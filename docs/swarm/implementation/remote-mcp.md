@@ -1,60 +1,65 @@
-# Удалённый MCP: внешний агент вызывает Swarm
+# Удалённый MCP-доступ к Swarm
 
-> Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../ARCHITECTURE.md), связи — [GRAPH.md](../GRAPH.md), навигация — [INDEX.md](../INDEX.md).
+**Зачем.** Разрешает внешнему MCP-клиенту выполнять ограниченный набор методов Swarm через Cloudflare Access и исходящий cloudflared tunnel. Это обратный путь от cloud agent: здесь внешний клиент вызывает Swarm, а не отправляет задачу в облако.
 
-**Зачем.** Обратный путь к облачному исполнителю: внешний агент (коннектор claude.ai, Muse Code) сам вызывает Swarm через интернет. Нынешний cloud\_mcp.rs держит туннель cloudflared; проверку Cf-Access-Jwt-Assertion по JWKS уже делает crates/eliot/src/mcp/origin\_auth.rs (jsonwebtoken). Не хватает принципала remote, Grant и флага remote в METHODS: сейчас удалённый клиент после Access видит весь реестр.
+**Владеет.** Проверкой Access JWT на origin; привязкой MCP-сессии к внешней идентичности; Grant-ом владельца; фильтрацией реестра METHODS; аудитом удалённых мутаций.
 
-**Владеет.** Путь Access → cloudflared → HTTP MCP на 127.0.0.1; проверку Cf-Access-Jwt-Assertion; принципал remote:<id>; Grant {principal, projects, methods, rev, expires} — запись в config.toml (секция cloud\_mcp, читает load\_remote\_manager\_grants, config.rs:2519).
+**Вход.** Streamable HTTP MCP request через Access; каждый запрос содержит Cf-Access-Jwt-Assertion.
 
-**Вход.** MCP-запросы с JWT.
+**Выход.** Вызов разрешённого метода от principal remote_manager; Event для каждой принятой удалённой мутации; стандартный MCP result/error.
 
-**Выход.** Вызовы реестра только с флагом remote из действующего Grant; Event на каждую мутацию удалённого принципала.
+**Статус проверки.** JWT/Grant путь и реальный Access/cloudflared tunnel не запускались; Managed OAuth поддержка внешних клиентов не квалифицирована.
 
-**Инварианты.**
-- Нет JWKS — 503; неверный токен — 401; сервер слушает только loopback.
-- Другой sub в той же MCP-сессии — 401; правка Grant поднимает rev.
-- Методы владельца удалённо не доступны по умолчанию.
-- cloudflared не ниже 2026.10.0; правило Access на /mcp не обходится вариантами пути.
+## Сущности и схема
 
-**Зависит от.** [cli-mcp.md](cli-mcp.md) (реестр, флаг remote), [security.md](security.md).
+- RemoteIdentity = {issuer, subject}. Ключ строится из точной пары JWT iss + sub; email — только отображаемый атрибут, не ключ авторизации. Сервер не принимает principal identity из body запроса.
+- Grant = {principal: RemoteIdentity, projects: [ProjectId], methods: [MethodId], rev: u64, expires: timestamp}. Владелец задаёт Grant в конфигурации секции cloud_mcp. Изменение или отзыв увеличивает rev.
+- MCP session binding = {session_id, identity: RemoteIdentity}. После первого валидированного запроса сессия навсегда привязывается к этой паре.
+- В реестре каждый метод имеет principals и отдельный флаг remote. Для вызова нужны оба условия: principals содержит закрытое значение remote_manager, remote = true, а текущий Grant разрешает MethodId и ProjectId. remote — свойство транспорта/доступа, не новый Principal variant.
+- При удалённой мутации Event хранит request id, principal type = remote_manager, RemoteIdentity, method, ProjectId и outcome. JWT, access token и секретные поля аргументов не сохраняются.
 
-**Статус.** Туннель и проверка JWT на origin есть в коде (cloud\_mcp.rs, origin\_auth.rs); принципал, Grant и флаг remote — нет; связка с claude.ai и Muse Code и адрес обратного вызова Meta не проверены. Этап 11.
+## Методы и поток запроса
 
----
+1. Клиент проходит Cloudflare Access. Наш MCP origin независимо проверяет подпись JWT по JWKS команды, aud = Access application AUD, iss = домен команды, exp и nbf с ограниченным допуском времени.
+2. JWKS кэшируется; неизвестный kid вызывает обновление ключей. Невозможность получить ключ для проверки даёт 503. Невалидный токен, не тот aud/iss, истёкший или ещё не действующий токен дают 401.
+3. Сервер читает текущий Grant на каждый вызов, проверяет subject/session binding и область Grant. Другой sub или issuer в существующей MCP session — 401. Нет действующего Grant, Grant истёк или область метода/проекта не совпала — 403 без раскрытия лишних сведений.
+4. Перед вызовом проверяются registry method, principals, remote flag, project scope и expiry. Недоступный метод не вызывается и не меняет Store.
+5. Мутация получает клиентский id до эффекта; Store фиксирует результат и Event в одной транзакции. Повтор с тем же id возвращает сохранённый результат, изменённый запрос с тем же id получает id_conflict.
 
-### Удалённый MCP: внешний агент вызывает Swarm
+## Инварианты
 
-Путь: внешний клиент → Cloudflare Access (Managed OAuth для MCP-клиентов или MCP server portal, GA с 24.09.2026) → туннель cloudflared (исходящее соединение с нашей машины, входящих портов нет) → HTTP MCP на 127.0.0.1 (нынешний cloud\_mcp.rs) → реестр.
+- Origin слушает только 127.0.0.1; наружу доступен только через исходящий tunnel. Нет HTTP MCP моста без JWT-проверки.
+- Access не заменяет проверку на origin. JWT, подпись, issuer, audience и временные claims проверяются для каждого запроса.
+- Удалённые методы выключены по умолчанию. Методы владельца — approve, изменение workflow, отмена чужих задач, настройки — не доступны удалённо без отдельного явного контракта и Grant.
+- Изменение Grant действует на следующий вызов уже открытой session; сервер не кэширует права дольше rev, которую он прочитал.
+- Привязка identity не зависит от email и не меняется при обновлении отображаемого профиля.
+- Удалённая мутация проходит общую идемпотентность command id и commit-before-ack в [core.md](core.md).
 
-- Проверка на нашей стороне, а не только у Cloudflare. Каждый запрос несёт Cf-Access-Jwt-Assertion; MCP-сервер проверяет подпись по JWKS команды (кэш, перечитать при неизвестном kid), aud = AUD приложения Access, iss = домен команды, exp и nbf с допуском на часы. Нет JWKS — 503; неверный токен — 401. Сервер слушает только loopback; моста без аутентификации нет.
-- Принципал. Из токена (sub, email) получается принципал remote:\<id>. Для него swarm\_run открывает не весь реестр METHODS, а только методы с флагом remote = true, в которых этот принципал есть в principals (раздел 14 [↗](../INDEX.md#карта-разделов), запись реестра). Методы владельца (approve, workflow edit, cancel чужих задач, настройки) удалённо не доступны по умолчанию.
-- Делегированный менеджер. Право удалённого агента — запись Grant {principal, projects, methods, rev, expires} в config.toml (секция cloud\_mcp), её пишет владелец; rev — ревизия конфига. MCP-сессия привязана к sub токена; другой sub в той же сессии — 401. Правка Grant поднимает rev, старые сессии перечитывают права.
-- Аудит. Каждая мутация удалённого принципала — Event с principal и id запроса; идемпотентность та же, что у локальных вызовов (id ставит клиент).
-- Версии. cloudflared закреплён не ниже 2026.10.0: с этой версии меняется нормализация путей для правил ingress с Access, включение по умолчанию запланировано на 08.02.2027. Проверка обхода вариантами пути входит в критерий этапа 11 в [backlog.md](../backlog.md).
-- Кто может прийти. Пользовательский коннектор claude.ai — вероятно, через Managed OAuth, не проверено. Локальный Muse Code умеет streamable\_http с OAuth 2.1 (muse mcp login) — по документации Muse, с Access не проверено. Хостинговый Muse подключает сторонние коннекторы только через платформу Meta с ревью, а не пользовательской настройкой: не поддерживаем. Адрес обратного вызова Meta из старой документации (agent.meta.ai/…/oauth/callback) на официальных страницах не найден и в allowed\_uris не вносится, пока не увиден в настоящем потоке авторизации.
+## Пределы и отказы
 
-## Сущность Grant (раздел 1а)
+- cloudflared для Access-защищённого ingress закрепляется не ниже 2026.11.0; URL normalization включается явно до начала работы. В 2026.11.0 нормализация расширена на semicolon-delimited path parameters. Новые версии планировали включать её по умолчанию с 2027-02-08; до этого срока default выключен, поэтому явная настройка обязательна.
+- Размер MCP HTTP body, лимиты числа проектов/методов в Grant и частота запросов пока не заданы целевым числом. До включения сервиса эти значения должны быть ограничены конфигурацией сервера/Access; открытый безлимитный body или неограниченное число активных сессий не допускаются.
+- JWKS недоступен и нет проверяемого кэшированного ключа: 503; токен невалиден: 401; смена identity в сессии: 401; Grant отсутствует, просрочен или scope mismatch: 403; неизвестный либо не remote-метод: отказ до handler.
+- Ошибка handler после возможного commit возвращается как стандартный idempotent/unknown result; повтор с тем же request id не исполняет мутацию второй раз.
+- Отказ Access, потеря tunnel или ошибка upstream не приводит к доступу без авторизации.
 
-| Сущность | Ключ | Пишет | Жизненный цикл | Главные инварианты | Что заменяет |
-| --- | --- | --- | --- | --- | --- |
+## Внешние факты и неопределённость
 
-| Grant | principal | владелец правкой config.toml (секция cloud\_mcp) | действует до expires или отзыва; rev растёт при правке | права удалённого принципала: projects и methods; только методы с флагом remote (раздел 10а [↗](plugins/cloud-agents.md)) | удалённый доступ через cloud\_mcp.rs, который открывал весь реестр |
+- Cloudflare Access Managed OAuth для не-браузерных клиентов был объявлен 2026-03-20; для MCP server portals указана поддержка стандартного OAuth 2.0. Источники: https://developers.cloudflare.com/changelog/post/2026-03-20-managed-oauth/ и https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/, сверено 2026-12-01.
+- MCP server portals стали generally available 2026-09-24. Источник: https://developers.cloudflare.com/changelog/post/2026-09-24-mcp-portals-ga/, сверено 2026-12-01.
+- Cloudflare changelog сообщает, что URL normalization начинается с cloudflared 2026.10.0, а поддержка semicolon path parameters добавлена в 2026.11.0; default включения перенесён на 2027-02-08. Источник: https://developers.cloudflare.com/changelog/post/2026-11-12-cloudflared-matrix-path-parameters/, сверено 2026-12-01.
+- Пользовательский коннектор claude.ai, вероятно, сможет войти через Managed OAuth, но связка не проверена. Локальный Muse Code документирует streamable_http/OAuth 2.1 login, однако совместимость с Access не проверена. Хостинговый Muse поддерживает сторонние коннекторы через Meta с review, а не пользовательскую настройку; не поддерживается. Адрес callback Meta из старой заметки не найден в официальной документации и не включается в allowed URIs.
 
-## Ребро Grant → Envelope (раздел 14а)
+## Приёмка
 
-| Ребро | Инвариант | Кто проверяет |
-| --- | --- | --- |
+- На машине владельца подтверждены loopback bind, Access JWT verification, JWKS refresh, Grant revocation, session identity binding и отсутствие доступа к методам без remote=true.
+- Настоящие клиенты проходят login, вызов разрешённого метода и отказ запрещённого метода; claude.ai и Muse допускаются в список только после отдельного запуска.
+- Варианты пути, включая encoded separators, dot segments и semicolon parameters, не обходят Access ingress rule при закреплённой версии cloudflared и явной URL normalization.
+- Повтор после потерянного ответа возвращает сохранённый результат; в Store нет второго Event/побочного эффекта.
+- До включения сервиса фиксируются численные body, request-rate и Grant/session limits; все они отклоняют превышение до метода.
 
-| Grant → Envelope | команда удалённого принципала принимается, только если метод с флагом remote есть в действующем Grant | admission |
+**Зависит от.** [plugins/README.md](plugins/README.md), [cli-mcp.md](cli-mcp.md), [core.md](core.md), [security.md](security.md), [plugins/cloud-agents.md](plugins/cloud-agents.md).
 
-## Решение и статус
+**Этап.** [Этап 11: облако и удалённый MCP](../backlog.md#этап-11-облако-и-удалённый-mcp).
 
-| Функция | Решение | Где живёт |
-| --- | --- | --- |
-
-| Удалённый MCP-клиент (cloud\_mcp.rs) | сохраняется, с проверкой JWT и Grant | этап 11, раздел 10а [↗](plugins/cloud-agents.md) |
-
-| Утверждение | Статус | Чем проверено |
-| --- | --- | --- |
-
-| Удалённый MCP через Access и cloudflared | туннель и проверка JWT есть в коде (cloud\_mcp.rs, origin\_auth.rs), запуском с Access не проверено | связка с claude.ai и Muse Code и адрес обратного вызова Meta не проверены |
+**Донор:** сопоставить текущий туннель/JWT origin path и Grant loader с целевым контрактом, не наследуя прежний доступ ко всему реестру: crates/eliot-daemon/src/mcp/{cloud_mcp.rs,origin_auth.rs}; config.rs:2519.

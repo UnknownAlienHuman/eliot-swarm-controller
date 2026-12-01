@@ -1,83 +1,78 @@
-# Hooks и injects: доставка, даже если агент не хочет
+# Hooks и инъекция сообщений
 
-> Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../ARCHITECTURE.md), связи — [GRAPH.md](../GRAPH.md), навигация — [INDEX.md](../INDEX.md).
+**Зачем.** Доставить durable сообщения в ход харнесса и дать runtime актуальный контекст перед компакцией/остановкой. Hook улучшает доставку и обратную связь; он не является границей полномочий и не может сам обеспечить Stop.
 
-**Зачем.** Сообщение должно дойти до агента, даже если он занят или не хочет (слова владельца). Hooks возвращают агента к работе и вносят сообщения в ход, но не являются барьером: агент с shell обходит их, а харнессы при ошибке хука продолжают работу.
+**Владеет.** Внутренней схемой HookRequest/HookReply, адресацией runtime, fallback доставкой, счётчиком Stop-блокировок и recovery событий хуков.
 
-**Владеет.** Порядок доставки (следующий ход → текущий ход → interrupt → остановка и resume); команда swarm hook <харнесс> <событие>; Stop hook со счётчиком блокировок в Store; перевыдача task.md после компакции (SessionStart compact или первым сообщением следующего хода).
+**Вход.** Нативный hook invocation от харнесса через команду swarm hook <harness> <event>; SWARM_RUNTIME_SOCK задаёт только адрес runtime. Полномочия подтверждаются Attempt-scoped handshake по [runtime.md](runtime.md), а не путём или аргументами CLI.
 
-**Вход.** Вызовы хуков харнесса → сокет runtime → демон.
+**Выход.** HookReply в native формате адаптера: allow/continue, block с причиной, либо additionalContext; Event hook_timeout и журнал решения runtime, если демон недоступен.
 
-**Выход.** Ответ в формате харнесса (block с причиной, additionalContext, пусто); Event hook_timeout.
+**Статус проверки.** Claude Code 2.1.332 локально подтвердил Stop response и PostToolUse additionalContext; другие харнессы сверены только по документации/исследованию и не запускались.
 
-**Инварианты.**
-- Stop hook держит не больше 3 раз подряд без прогресса; дальше решает детектор. Встроенным пределам харнессов не верим. Свой предел 3 меньше предела Claude Code по умолчанию (8 подряд, счёт сбрасывается вызовом инструмента, переопределяется CLAUDE\_CODE\_STOP\_HOOK\_BLOCK\_CAP: документация хуков (снимок 27.11.2026, /mnt/project-files/eliot-swarm-research/2026-11-27-v2.1/hooks-docs.md:2945) и CHANGELOG 2.1.333), поэтому наш предел срабатывает раньше предела харнесса.
-- Команда swarm hook в настройках каждого харнесса получает явный timeout, а не полагается на умолчание. Умолчание Claude Code для command-хуков 600 с, на UserPromptSubmit, PreModelSwitch и PostModelSwitch 30 с, на MessageDisplay 10 с (исследование 2026-12-01-r3, https://code.claude.com/docs/en/hooks). Явный timeout должен покрывать ожидание ответа runtime (2 с) и запуск процесса.
-- Таймаут хука 2 секунды (проектное значение, не внешний факт); при мёртвом демоне runtime отвечает из своего журнала и сам ведёт счёт блокировок до возврата демона; при недоступном runtime хук выходит с 0 и отпускает ход.
-- Обязательное (стоп, смена задачи, отзыв) делается действием: interrupt, новое поколение в Store, отказ интегратора. Текст — данные, а не разрешение.
-- Своего компактора и переписывания нативной истории нет.
+## Внутренняя схема
 
-**Зависит от.** [runtime.md](runtime.md) (сокет, журнал), [task-controller.md](task-controller.md) (детектор), плагины харнессов [README.md](plugins/README.md).
+- HookRequest = {event_id, event, native_session_id?, native_turn_id?, native_payload}. native_payload ограничен необходимыми полями; он не задаёт Task, principal или generation.
+- HookReply = {event_id, action: allow | block, reason?, additional_context?, task_md_rev?, evidence_ref?}. Адаптер переводит этот ответ в точный native schema закреплённой версии.
+- RuntimeBinding = {attempt_id, task_id, gen, runtime_id, socket}. Handshake с выданным данному Attempt credential аутентифицирует вызов; Task/gen, пришедшие аргументами CLI или из payload, игнорируются.
+- Счётчик stop_blocks, отпечаток F и ключ исхода K принадлежат Task. Писатель Store один — task controller. Их определения и обновление F/K заданы в [task-controller.md](task-controller.md); переходы Task/Attempt — в [automata.md](automata.md).
 
-**Статус.** Claude Code 2.1.332 проверен запуском (Stop hook, additionalContext в том же ходе, сброс счётчика вызовом инструмента); Codex, OpenCode, Gemini CLI сверены только по исходникам; ×10 нагрузка — гипотеза (замер этапа 8).
+## Доставка
 
----
+1. Отправитель записывает durable Envelope в Store. Delivery привязывает recipient к текущему Attempt при первой попытке; повтор той же Delivery не переадресуется незаметно другому поколению.
+2. Перед новым ходом runtime передаёт неистёкшие Envelope по порядку Store sequence. Харнесс подтверждает, что prompt принят; только это даёт delivery.applied. Принятие не означает, что модель прочитала или выполнила сообщение.
+3. Во время хода адаптер может дать current-turn delivery только при объявленной и проверенной capability (например, steer или additionalContext). Если capability отсутствует, сообщение остаётся в очереди следующего хода.
+4. Потерянный ACK не заменяется новой отправкой: Delivery становится unknown. Сверка/повтор подчиняются общему автомату Delivery; hook response сам по себе не подтверждает доставку.
+5. Ephemeral прогресс и подсказки не блокируют Stop и могут быть отброшены при переполнении.
 
-## 9. Hooks и injects: доставка, даже если агент не хочет
+## Stop и восстановление хода
 
-Порядок доставки от мягкого к жёсткому:
+- На Stop runtime проверяет текущий gen, непрочитанные durable Envelope, красные/ошибочные обязательные CheckRun и наличие swarm Note для текущего хода.
+- Если gen отозван/устарел, hook возвращает allow/empty. Отмена Task, stop агента или замена исполнителя выполняются записью перехода Store и interrupt/revoke runtime, а не ответом hook.
+- Если условие для продолжения есть и stop_blocks < 3, runtime возвращает block с redacted причиной/контекстом, увеличивает счётчик и даёт харнессу ещё один ход. Когда счётчик уже равен 3, очередной Stop разрешается; turn_end передаётся detector как обычно. Отдельного перехода Task для четвёртого вызова нет.
+- Прогресс для этого счётчика — изменение и F, и K вместе. Только тогда task controller обнуляет stop_blocks. Одно новое сообщение или косметический commit не считается сбросом.
+- Hook на SessionStart(compact) отдаёт task.md текущей ревизии, критерии, последнюю Stop/evidence, невыполненные проверки последнего CheckRun и последнюю Note. Своего компактора и переписывания native history нет. Если харнесс не сообщает событие компакции, runtime вкладывает ту же сводку первым сообщением следующего хода.
 
-1. На следующем ходе. Сообщение ждёт в ящике и добавляется к входу следующего хода.
-2. В текущий ход. Способ у каждого харнесса свой, таблица ниже.
-3. Принудительно. Interrupt и новый промпт с сообщением.
-4. Крайний случай. Остановить процесс и продолжить нативную сессию с этим сообщением первым.
+## Socket, сроки и отказы
 
-Сверено по исходникам (коммиты в приложении А [↗](../archive/DONORS.md)) и документации на 27.11.2026:
+- Unix socket имеет права 0600 в каталоге данных; Windows named pipe имеет ACL только для пользователя. Вызов не доверяет SWARM_TASK/SWARM_GEN, переданным харнессом.
+- Hook timeout — проектные 2 секунды на ответ runtime; настройки native hook выставляются явно и должны покрыть timeout плюс запуск процесса. Общий runtime frame предел остаётся 8 МиБ от плагина и 1 МиБ от демона.
+- Если демон жив, task controller пишет Stop counter/decision в Store до подтверждения hook. Если демон временно недоступен, runtime использует последний snapshot stop_blocks/F/K и ведёт локальную последовательность решений; каждое решение записывает с runtime sequence и fsync до ответа native hook. После reconnect Store принимает события идемпотентно, затем task controller сворачивает счётчик.
+- Если демон недоступен дольше daemon_lost_min, runtime останавливает харнесс по [runtime.md](runtime.md); хуки больше не вызываются.
+- Если сокет не найден, runtime не отвечает или таймаут истёк, hook fail-open: native allow/continue, redacted причина в stderr и Event hook_timeout, когда его можно записать. Durable Envelope остаётся pending, обязательный эффект затем подбирает reconcile/detector.
+- Любое подтверждение от hook означает только ответ адаптера. Hook не снимает Hold, не одобряет permission request и не разрешает работу в чужом проекте.
 
-| Харнесс | Вход в текущий ход | Не дать закончить | Interrupt | Продолжение сессии |
-| --- | --- | --- | --- | --- |
-| Codex (app-server) | turn/steer с expectedTurnId; без активного хода ошибка -32600 «no active turn to steer» (turn\_processor.rs:1264); thread/inject\_items добавляет элементы в историю треда без нового хода (документация app-server; поведение во время хода не описано); turn/interrupt завершает ход статусом interrupted. Пути файлов здесь — в репозитории Codex afe555b (приложение А [↗](../archive/DONORS.md)), а не в нашем | Stop hook: decision block или exit 2, флаг stop\_hook\_active; таймаут по умолчанию 600 с (не перепроверено в исследовании 2026-12-01-r3) | turn/interrupt {threadId, turnId} | thread/resume из \~/.codex/sessions |
-| Claude Code | additionalContext из PreToolUse, PostToolUse, PostToolBatch попадает в следующий запрос модели в том же ходе; в SDK у потоковых пользовательских сообщений есть поле priority (когда модель читает сообщение); допустимые значения не проверены (исследование 2026-12-01-r3, https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode) | Stop и SubagentStop: JSON-решение block с кодом 0 (swarm отвечает так; exit 2 с пустым stdout и stderr «No such file» становится неблокирующим, issue #99171); причина возвращается модели. Предел 8 подряд — по CHANGELOG 2.1.333 (в документации хуков не описан; исследование 2026-12-01-r3); переопределяется CLAUDE\_CODE\_STOP\_HOOK\_BLOCK\_CAP. Значение 8 локально не измерено: при CAP=3 ход 2.1.332 без инструментов оборвался после 4-го вызова хука; серия из 6 блокировок с инструментами между ними прошла (локальный прогон; сброс вызовом инструмента по документации и CHANGELOG не подтверждён) | interrupt в SDK | --resume, транскрипты в \~/.claude/projects |
-| OpenCode | POST /api/session/:id/prompt, delivery по умолчанию steer, иначе queue (session-inbox.ts:11) | хук experimental.idle (нестабильный) продолжает сессию синтетическим входом (goal.ts:209–224 по исследованию hooks-codex-opencode-acp.md §2a; исходников OpenCode в репо нет) | POST /api/session/:id/interrupt | сессии на сервере; при старте сервер продолжает осиротевшие ходы (packages/core/src/session/execution/restart.ts) |
-| Gemini CLI / Antigravity CLI | AfterTool additionalContext или переписывание запроса в BeforeModel (Gemini CLI) | AfterAgent deny или block: причина становится новым промптом (Gemini CLI); константа MAX\_TURNS = 100 (client.ts:86, по исходникам, не документация; действует ли она на повторы AfterAgent, не проверено; у нас свой счётчик блокировок). Antigravity: Stop decision «continue» возвращает агента в цикл, любое другое значение разрешает остановку (исследование 2026-12-01-r3) | новый ACP-промпт прерывает текущий ход | ACP session/load (только при объявленном loadSession) |
-| ACP | v1: нет; v2 (статус Preview, метка не найдена в исследовании 2026-12-01-r3): session/prompt во время работы | — | session/cancel | v1: session/resume (стабилен, RFD «Completed» 2026-04-22, при sessionCapabilities.resume) и session/load (только при loadSession); v2: session/resume (replayFrom не сверён), session/load нет |
+## onFailure и поведение продуктов
 
-Конкретика доставки:
+Нативные форматы/события не унифицируются. Каждый plugin adapter сообщает capability и переводит HookReply отдельно. Claude документирует onFailure для поддерживаемых hook types/version; это поле задаётся только после проверки закреплённой версии и реальной реакции на ошибку/timeout. Оно не заменяет runtime authority, не подтверждает Stop, и не действует на все события. Если конкретная связка не поддерживает это поле, используется явный fallback (обычно allow/continue) и диагностическая запись.
 
-- Codex steer — гонка: ход может закончиться между проверкой и вызовом. Целевое поведение (этап 8): на ошибку -32600 доставка переходит на turn/start с тем же сообщением. В текущем коде этого нет: отказ steer остаётся в ящике до следующего хода (plugins/codex/src/host.rs:2727–2787).
-- По заголовку issue OpenCode, хук idle может продолжать сессию после остановки пользователем (тело не прочитано, не проверено). Поэтому «стоп» для OpenCode — это interrupt плюс снятие агента с задачи в Store (новое поколение по трём фактам, раздел 3 [↗](daemon.md)), после чего swarm hook отвечает пусто, а не только снятие хука.
-- Сверено 01.12.2026 (исследование 2026-12-01-r3, https://opencode.ai/docs/server/): остановка у OpenCode — POST /api/session/{sessionID}/interrupt; эндпоинта с abort в списке нет (часть страницы после раздела /connect/oauth не прочитана). Idle-хук (session.idle и experimental.idle) в документированных событиях плагина не найден (https://opencode.ai/docs/build/plugins/server/), поэтому правило «стоп» от него не зависит.
-- Gemini CLI для подписок Google AI Pro и Ultra прекратил обслуживать запросы 18.06.2026; его заменяет Antigravity CLI, Enterprise Code Assist сохраняет доступ (исследование 2026-12-01-r3, https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/). Строки Gemini CLI оставлены для тех, у кого он работает.
+| Харнесс | Подтверждённый путь | Неопределённость на 2026-12-01 |
+| --- | --- | --- |
+| Claude Code | Документация описывает additionalContext, Stop decision и SessionStart source=compact; onFailure поддержан для command/HTTP начиная с 2.1.295 и mcp_tool с 2.1.328; пример блокировки — PreToolUse | При onFailure:block failure/timeout действует как exit code 2 для конкретного события; исключение PermissionRequest — deny. Поле не действует на Stop/SubagentStop/TaskCompleted/TeammateIdle и async hooks. Локальный запуск 2.1.332 подтвердил PostToolUse additionalContext и Stop response, но не failure/timeout policy |
+| Codex app-server | Stop и SessionStart/PostCompact перечислены в документации; turn/steer требует expectedTurnId | onFailure semantics и compaction source mapping не проверены запуском |
+| ACP v1 | session/cancel notification, cancel подтверждается итогом исходного prompt | Нет current-turn input в v1; ACP v2 Preview status/replayFrom не подтверждены |
+| Antigravity CLI | Документация Stop: decision=continue возвращает в цикл; default hook timeout 30 секунд | onFailure не найдено; error response в реальном CLI не проверен |
+| OpenCode | HTTP interrupt endpoint документирован | session.idle/experimental.idle не найден в документированном plugin event list; не используется для Stop |
+| Muse Code | Только локальный harness target | MSP hook operations не проверены; capabilities не объявляются |
 
-Stop hook (Claude Stop, Codex Stop, Gemini AfterAgent, OpenCode idle) не даёт агенту закончить ход, пока есть непрочитанные durable-сообщения, красные проверки или нет записи swarm note за этот ход. Блокировки считает демон, счётчик лежит в Store (при мёртвом демоне считает runtime и потом сворачивает в Store, [hooks.md](hooks.md)): 3 блокировки подряд без прогресса — хук отпускает, дальше решает детектор (раздел 5 [↗](task-controller.md)). На встроенные пределы харнессов не опираемся: у Claude Code предел 8 подряд — по CHANGELOG 2.1.333 (в документации хуков не описан); сброс вызовом инструмента по документации и CHANGELOG не подтверждён, локальный прогон — в разделе 13а [↗](../STATUS.md); значение по умолчанию локально не измерено; у остальных не проверено.
+## Внешние источники и неопределённость
 
-Все хуки — одна команда swarm hook <харнесс> <событие>. Она идёт в сокет runtime своего агента, runtime — в демон; ответ — в формате харнесса. Если демон мёртв, runtime отвечает из своего журнала: непрочитанные durable, последняя ревизия task.md, иначе пусто.
+- Claude hooks: https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails; версия/схема сверены 2026-12-01. Документация поддерживает onFailure:block для command/HTTP hooks с 2.1.295 и mcp_tool hooks с 2.1.328, приводит пример PreToolUse и указывает, что failure с block действует как exit code 2 для конкретного события; PermissionRequest отдельно получает deny. Поле не действует на Stop, SubagentStop, TaskCompleted, TeammateIdle и async hooks. Документационный контракт; каждый реальный failure/timeout всё равно квалифицируется на закреплённой версии.
+- Codex hooks/app-server: https://learn.chatgpt.com/docs/hooks.md и https://learn.chatgpt.com/docs/app-server.md, сверено 2026-12-01; поведение Codex не запускалось в доступной среде.
+- OpenCode server/plugin docs: https://opencode.ai/docs/server/ и https://opencode.ai/docs/build/plugins/server/, сверено 2026-12-01; idle events в проверенном списке не найдены, это не доказывает отсутствия скрытой experimental capability.
+- Antigravity hooks: https://antigravity.google/docs/hooks?tab=cli, сверено 2026-12-01; default timeout 30 секунд и Stop decision описаны, failure semantics неизвестны.
 
-Как хук узнаёт своего агента (решение этапа 8). Runtime при запуске харнесса кладёт в его окружение SWARM\_RUNTIME\_SOCK — путь сокета этого runtime (Unix-сокет 0600 в каталоге данных; на Windows именованный канал с ACL только на пользователя). swarm hook берёт путь только оттуда; полномочия вызова — Attempt этого runtime, имя задачи и поколение из аргументов не принимаются. Нет переменной или сокет не отвечает — хук отвечает «пропустить» в формате харнесса и пишет в stderr причину.
+## Приёмка
 
-onFailure (решение этапа 8). Claude Code: onFailure поддерживается у command и HTTP хуков (с 2.1.295) и у mcp\_tool хуков (с 2.1.328); на Stop и SubagentStop не действует — там ответ без демона даёт runtime из журнала (исследование 2026-12-01-r3, https://code.claude.com/docs/en/hooks). Привязка к PreToolUse, PostToolUse и PostToolBatch, которую давала прежняя запись, документацией не подтверждена; значение "block" взято из CHANGELOG и не проверено. Codex: в схеме command-хука есть поле onFailure (protocol/src/hooks.rs:152–166, исследование hooks-codex-opencode-acp.md §1b), в проверенной документации Codex его нет; его семантика при ошибке Stop не проверена (stop.rs:~375). OpenCode и Muse: onFailure не проверено. Antigravity: в документации hooks onFailure не найден (исследование 2026-12-01-r3); при ошибке его хука действует поведение харнесса по умолчанию.
+- Знание пути чужого runtime socket не даёт доступа: чужой или отозванный Attempt credential отвергается; подмена Task/gen в payload не даёт чужих полномочий.
+- На настоящем Claude Code красные проверки/отсутствующая Note возвращают исполнителя до трёх Stop-блокировок, четвёртый вызов отпускает его detector-у; F/K progress сбрасывает счётчик по контракту task-controller.
+- Проверены delivery next-turn, current-turn capability, ACK boundary, lost reply и fallback; потерянный ACK не выдаётся за applied и не создаёт дубликат.
+- SessionStart(compact) отдаёт текущую ревизию и остаток работы; для остальных адаптеров capability включается только после version-specific прогона.
+- Поведение failure/timeout проверено на версии каждого включённого hook. Неподтверждённая onFailure capability не записывается в конфиг и не считается барьером.
+- На стенде с 10 одновременно работающими агентами измеряются задержка и потеря/очередь событий hook относительно записанного baseline этапа 8. Десятикратный прирост throughput не является критерием; оптимизацию постоянным соединением выбирают по измеренному bottleneck.
 
-Остаток работы после компакции — это текст task.md текущей ревизии, последний Stop (причина и evidence) и невыполненные проверки последнего CheckRun. Его отдаёт SessionStart(compact) одним additionalContext.
+**Зависит от.** [runtime.md](runtime.md), [task-controller.md](task-controller.md), [automata.md](automata.md), [core.md](core.md), [plugins/README.md](plugins/README.md), [security.md](security.md).
 
-Четвёртая остановка. Stop hook блокирует остановку, пока stop\_blocks < 3 и нет прогресса; для hook прогресс — изменились и отпечаток F, и ключ исхода K ([task-controller.md](task-controller.md), «Отпечаток и ключ исхода»: определения действуют с этапа 3, Stop hook использует их с этапа 8). Четвёртая остановка не блокируется: ход заканчивается, turn\_end уходит в детектор как обычно ([task-controller.md](task-controller.md), «Детектор»), отдельного перехода Task для неё нет. stop\_blocks обнуляется, только когда меняются и F, и ключ исхода K ([task-controller.md](task-controller.md), «Отпечаток и ключ исхода»): косметическая правка без нового исхода проверок счётчик не сбрасывает.
+**Этап.** [Этап 8: хуки](../backlog.md#этап-8-хуки).
 
-Счёт блокировок при мёртвом демоне (решение этапа 8). Писатель счётчика один — task controller в Store (counters.stop\_blocks). Runtime при старте хода получает снимок счётчика и последние F и K. Пока демон недоступен (но не дольше daemon\_lost\_min, после которого runtime останавливает харнесс и хуков нет), runtime решает сам: снимок плюс свои блокировки этого перерыва, тот же предел 3, тот же признак прогресса. Каждое решение хука runtime пишет в свой журнал событием с runtime seq и fsync до ответа харнессу. После переподключения журнал уходит в демон как обычные события (идемпотентно по seq), и контроллер сворачивает их в counters.stop\_blocks; второго писателя Store нет. Если недоступен и сам runtime, хук после таймаута выходит с кодом 0 и отпускает ход: потерянная блокировка — это лишний ход, который подберёт детектор, а не зависший агент. Таймаут хука 2 секунды (проектное значение: ожидание ответа runtime). Умолчание харнесса у Claude Code для command-хуков — 600 с (проверено 2026-12-01, исследование 2026-12-01-r3); для Codex (600 с) и Gemini CLI (60 с) в этом раунде не перепроверено; у Antigravity 30 с. После компакции Claude Code вызывает SessionStart с source = compact (документация хуков); хук заново отдаёт task.md, критерии и последнюю swarm note. У харнессов без такого события runtime ставит то же первым сообщением следующего хода. Каждый хук — новый процесс; при ×10 нагрузке это тот же предел около 1,8 тыс. процессов/с на 4 vCPU. Замер — критерий этапа 8; если не держит, хук становится тонким клиентом постоянного соединения runtime.
-
-Поведение при ошибке хука разное. В Claude Code с 2.1.295 у command и HTTP хуков есть onFailure, с 2.1.328 и у mcp\_tool-хуков (документация хуков и CHANGELOG; исследование 2026-12-01-r3, https://code.claude.com/docs/en/hooks; запуском не проверено); по документации onFailure не действует на Stop, SubagentStop, TaskCompleted и TeammateIdle; асинхронные хуки в проверенном тексте не названы, не проверено. Для остальных харнессов поведение при ошибке или таймауте хука не проверено. Поэтому Stop hook — способ вернуть агента к работе, а не барьер, и даже block в onFailure не делает хук защитой: агент с shell может обойти его побочным путём. Всё обязательное делают демон и интегратор; то, что хуки потеряли, подбирает reconcile.
-
-Ни один харнесс не гарантирует, что модель послушает. Поэтому то, что обязательно (стоп, смена задачи, отзыв), делается действием: interrupt, снятие агента с задачи (новое поколение в Store), отказ интегратора. Просьба в тексте — только дополнение. Текст — это данные, а не разрешение (ADA AUT-R20).
-
-Claude Code 2.1.332 проверен запуском (раздел 13а [↗](../STATUS.md)): Stop hook возвращает агента к работе, предел блокировок (при CLAUDE\_CODE\_STOP\_HOOK\_BLOCK\_CAP=3) срабатывает только без вызовов инструментов между блокировками, additionalContext из PostToolUse доходит до модели в том же ходе. Codex, OpenCode и Gemini CLI сверены только по исходникам: в песочнице их нет. Известные проблемы, только по заголовкам issue (тела не читались, GitHub отсюда закрыт): Claude Code #96148, #96496; Codex #54884; OpenCode #62050, #62917; Gemini #30114, #30129. Перед реализацией каждого плагина — короткий прогон на установленной версии харнесса.
-
-## Компакция (раздел 4)
-
-Компакция — зона харнесса. По документации Claude Code после компакции заново загружает корневой CLAUDE.md и правила без области, правила по путям — по требованию; прежний контекст хуков сжимается, а SessionStart после компакции может добавить свежий (документация хуков: SessionStart получает source = compact). Для Codex не проверено, пересобирается ли начальный контекст на компакции (developer\_instructions нет в исследованиях); у Codex по исследованию есть события SessionStart и PostCompact, поле source не разобрано, и выбор пути для Codex не решён. Значит, общее «после компакции агент забывает задачу» неверно, но динамические детали задачи могут потеряться. Поэтому swarm hook на SessionStart(compact) отдаёт текущую ревизию task.md и остаток работы; для харнессов без такого события плагин ставит их первым сообщением следующего хода. Своего компактора и переписывания нативной истории нет.
-
-## Хуки отвечает runtime (раздел 14)
-
-- Хуки отвечает runtime из своего журнала и кэша, не дожидаясь демона: непрочитанные durable-сообщения лежат в журнале runtime, поэтому Stop hook укладывается в свой таймаут и под нагрузкой. Таймаут хука записывается как Event hook\_timeout; сообщение уходит первым входом следующего хода.
-
-## Этап миграции (раздел 12)
-
-Пункты и критерии этапов — только в [backlog.md](../backlog.md), здесь ссылки:
-- этап 8: [Хуки](../backlog.md#этап-8-хуки)
+**Донор:** проверить текущую доставку/хуки и сопоставления событий до переноса: plugins/{claude,codex,opencode,antigravity}/src/{host.rs,events.rs}; upstream Codex hook schema; текущий Claude StopBlock counter и runtime socket entrypoints. Пути старых файлов не являются target modules.

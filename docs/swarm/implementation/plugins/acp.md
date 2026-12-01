@@ -1,46 +1,52 @@
-# Общий ACP-плагин (Gemini CLI, Goose и другие, первая волна)
+# Общий ACP-адаптер
 
-> Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../../ARCHITECTURE.md), связи — [GRAPH.md](../../GRAPH.md), навигация — [INDEX.md](../../INDEX.md).
+**Зачем.** Базовый адаптер для локальных харнессов, реализующих Agent Client Protocol (ACP): создание сессии, отправка prompt, отмена и продолжение сессии.
 
-**Зачем.** Базовый путь для всех харнессов, которые реализуют ACP: запуск, промпт, отмена, продолжение сессии одним плагином. Gemini CLI остаётся здесь для тех, у кого он работает.
+**Владеет.** Переводом команд runtime в ACP-сообщения; согласованием session capabilities; преобразованием ACP-событий и ошибок в общие события runtime.
 
-**Владеет.** ACP-адаптер: session/prompt, session/cancel, session/load и session/resume; для v2 (Preview; метка и дата не найдены в исследовании 2026-12-01-r3) — session/prompt во время работы и resume с replayFrom (replayFrom не сверён); Gemini AfterAgent, AfterTool, BeforeModel.
+**Вход.** Общий контракт плагина из [README.md](README.md): describe, start, send(envelope), cancel, status.
 
-**Инварианты.**
-- В ACP v1 session/cancel — уведомление; подтверждение остановки приходит результатом исходного prompt со stopReason cancelled.
-- В ACP v1 нет входа в текущий ход; где этого мало, нужны нативные плагины.
-- session/resume стабилен в ACP v1 (RFD «Completed» 2026-04-22) и доступен только при sessionCapabilities.resume; session/load вызывается только при объявленном loadSession, в v2 его нет (исследование 2026-12-01-r3, https://agentclientprotocol.com/protocol/session-setup, https://agentclientprotocol.com/rfds/session-resume).
+**Выход.** ACP session id, turn events, delivery result, stopped confirmation, общий error.
 
-**Статус.** Сверено по исходникам; Gemini CLI и хуки запуском не проверены.
+**Статус проверки.** Документы ACP сверены 2026-12-01; ACP/Gemini CLI запуском в этой проверке не подтверждены.
 
----
+## Контракт API
 
-| Харнесс | Вход в текущий ход | Не дать закончить | Interrupt | Продолжение сессии |
-| --- | --- | --- | --- | --- |
+- describe сообщает фактическую версию ACP и только объявленные сервером возможности: resume, loadSession, hooks/steer, если они реально доступны.
+- start создаёт ACP session и возвращает session_id. Первый durable Envelope становится session/prompt.
+- send в ACP v1 добавляет сообщение следующим prompt. ACP v1 не имеет подтверждённого пути для ввода в уже работающий ход.
+- cancel отправляет session/cancel. В ACP v1 это уведомление; отмена подтверждена только результатом исходного prompt с stopReason = cancelled. Ответ уведомления сам по себе не переводит Attempt в stopped.
+- resume разрешён лишь при sessionCapabilities.resume. session/load разрешён лишь при loadSession. Отсутствие capability — явный unsupported и повод для doctor, если route требует продолжение.
+- ACP v2 может дать текущий ход, но его статус Preview, дата/метка Preview и поведение resume с replayFrom не подтверждены по доступной проверке 2026-12-01. До повторной сверки адаптер не объявляет эти возможности.
 
-| Gemini CLI | AfterTool additionalContext или переписывание запроса в BeforeModel | AfterAgent deny или block: причина становится новым промптом; предел 100 ходов на один запрос пользователя (по исходникам client.ts:86, 1004, не документация; влияние на повторы AfterAgent не проверено) | новый ACP-промпт прерывает текущий ход | ACP session/load (только при loadSession) |
+## Инварианты
 
-| ACP | v1: нет; v2 (статус Preview, метка не найдена): session/prompt во время работы | — | session/cancel | v1: session/resume (стабилен, при sessionCapabilities.resume) и session/load (только при loadSession); v2: session/resume (replayFrom не сверён), session/load нет |
+- Адаптер не обещает steer, interrupt или hook stop через ACP v1.
+- Недоставленное сообщение остаётся durable в общей очереди; отсутствие текущего хода означает queue-next-turn, а не ложное applied.
+- Плагин использует собственный retry только для безопасного запроса API; повтор durable Envelope подчиняется автомату Delivery в [automata.md](../automata.md).
+- События Gemini CLI, когда они поддерживаются конкретной версией, адаптируются к общей схеме hook: AfterTool может дать additionalContext, BeforeModel — изменить вход, AfterAgent — вернуть причину продолжения. Это capability отдельного харнесса, не часть ACP.
 
-## Вердикт (раздел 10)
+## Пределы и отказы
 
-Вердикты по харнессам: общий ACP-плагин — базовый путь для всех, кто реализует ACP; нативный плагин Codex — ради turn/steer, turn/interrupt и thread/inject\_items; нативный плагин Claude Code — ради хуков и режима маски секретов на Linux и WSL2 (на macOS — запрет чтения файлов); облачный плагин — задача наружу, результат ветка провайдера, которую интегратор забирает в refs/swarm/cloud/ и сканирует gitleaks до того, как она станет кандидатом (раздел 10а [↗](cloud-agents.md)).
+- Общие пределы кадра: 8 МиБ от плагина и 1 МиБ от демона; большие данные идут по ссылке на рабочий файл ([runtime.md](../runtime.md)).
+- Неподдержанная операция или версия протокола — permanent/unsupported, без изменения внешней сессии.
+- Потеря ответа после session/prompt или session/cancel — effect unknown; сначала читается состояние сессии, если API его даёт, иначе автоматического повтора нет.
+- Неизвестное значение capability не интерпретируется как true.
 
-ACP уже реализуют Gemini CLI, OpenCode, Goose, а Claude Code и Codex — через адаптеры. Один ACP-плагин покрывает базовый путь: запуск, промпт, отмена, продолжение сессии. В ACP v1 нет входа в текущий ход, в v2 есть (Preview, объявлен 20.11.2026). Поэтому нативные плагины нужны там, где ACP мало: turn/steer, turn/interrupt и inject\_items в Codex, хуки Claude Code (additionalContext, Stop) и квоты провайдера.
+## Внешние факты и проверка
 
-## Остановка поколения (раздел 3)
+- В документации ACP session setup указано, что session/load зависит от loadSession, а session/resume — от sessionCapabilities.resume; RFD о resume помечен Completed 2026-04-22. Источники: https://agentclientprotocol.com/protocol/session-setup и https://agentclientprotocol.com/rfds/session-resume, сверка 2026-12-01; запуском не проверено.
+- Для подписок Google AI Pro и Ultra Google объявил замену Gemini CLI на Antigravity CLI с 2026-06-18; Enterprise Code Assist сохраняет Gemini CLI. Источник: https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/, проверено 2026-12-01. Это не меняет общий ACP контракт.
 
-2. Запрос остановки: interrupt или cancel харнесса. В ACP v1 session/cancel — уведомление, подтверждение приходит результатом исходного prompt со stopReason cancelled; у каждого протокола свой признак.
+## Приёмка
 
-## Gemini CLI и Antigravity (раздел 11а)
+- На установленном харнессе capability negotiation совпадает с фактическими операциями; unsupported не маскируется.
+- Отмена ACP v1 приводит к stopped только после stopReason = cancelled.
+- Повторная отправка после неизвестного исхода не создаёт второй ход.
+- Для каждого поддерживаемого ACP-харнесса отдельно фиксируются версия, сценарии продолжения и фактический результат запуска.
 
-- Gemini CLI перестал обслуживать запросы для подписок Google AI Pro и Ultra с 18.06.2026; Antigravity CLI (agy) — его замена для них. Enterprise Code Assist сохраняет доступ (исследование 2026-12-01-r3, https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/). Плагин второй волны: ACP (`agy acp`, plugins/antigravity/src/profile.rs:853); таймаут хука по умолчанию 30 с (https://antigravity.google/docs/hooks?tab=cli), 30 с в host.rs:25 — таймаут RPC плагина. Gemini CLI остаётся для тех, у кого он работает, через общий ACP-плагин.
+**Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [hooks.md](../hooks.md).
 
-## Проверено и гипотезы (раздел 13а)
+**Этап.** [Этап 6: Runtime агента и служба ОС](../../backlog.md#этап-6-runtime-агента-и-служба-ос).
 
-| Утверждение | Статус | Чем проверено |
-| --- | --- | --- |
-
-| Хуки, steer и interrupt Codex, Gemini CLI, Antigravity CLI, OpenCode; Codex inject\_items во время хода; работа через прокси со своим CA | не проверено; сверено с документацией на 27.11 | их CLI в песочнице нет; только исходники; критерии этапов 8–10 |
-
-| Gemini CLI: 100 ходов | по исходникам, документацией не подтверждено | client.ts:86, 958, 1004: предел на один запрос пользователя (эффект на повторы AfterAgent не проверен); предел на сессию — model.maxSessionTurns, по умолчанию выключен (config.ts:1258); для подписок Google AI Pro и Ultra Gemini CLI заменён Antigravity CLI с 18.06.2026 (проверено 01.12.2026 по баннеру и блогу Google) |
+**Донор:** при извлечении адаптерного поведения сверить ACP-пути Gemini и Antigravity и capability-гейтинг: plugins/antigravity/src/profile.rs; Gemini CLI upstream client.ts и config.ts; реализации ACP-сессии в текущих vendor-плагинах. Эти пути не являются целевой схемой.

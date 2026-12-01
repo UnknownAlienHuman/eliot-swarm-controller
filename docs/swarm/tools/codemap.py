@@ -1,22 +1,26 @@
 """Проверка манифеста судьбы старого кода docs/swarm/code-map.toml.
 
 Запуск из корня репозитория: python3 -I docs/swarm/tools/codemap.py
-С --stage N (N — целое 0..12) печатает записи манифеста со stage N (любой fate) и правки edits со stage N.
-Без N или с неверным N — usage, код 2.
+Без аргументов проверяет закрытые этапы и текущий открытый этап (наименьший незакрытый).
+--stage N печатает судьбу и edits этапа N и проверяет его как preview.
+--open-stage N проверяет следующий незакрытый этап N перед его открытием.
+При неверном аргументе — usage, код 2.
 
 Код 1, если (подробно в README, раздел про codemap):
 - запись битая: неизвестный ключ, нет обязательного поля, fate или src не из списка, stage не 0..12, пустой why или take;
-- путь записи абсолютный, содержит .., повторяется или не существует; исключение: fate delete с отсутствующим путём
-  значит, что удаление выполнено, запись остаётся в манифесте;
+- путь записи абсолютный, содержит .., повторяется или не существует; исключение: fate delete/donor с отсутствующим путём
+  значит, что исходник удалён после переноса, запись остаётся в манифесте;
 - target (кроме delete) не файл внутри docs/swarm/implementation/ (абсолютный путь и .. отвергаются);
 - delete у каталога (путь с '/' на конце): удаляется только файл;
 - edits — непустой список таблиц { stage = 0..12, what = непустая строка };
 - файл .rs в crates/, plugins/, apps/, build/ не покрыт ни одной записью;
-- ребро зависимости: файл A ссылается на файл B (use, полный путь в коде, mod, #[path], pub use), B с fate delete или donor
-  на этапе N, и у A нет изменения на этапе не позже N (fate delete, donor или rewrite с stage <= N, или правка edits с stage <= N);
+- ребро зависимости: файл A ссылается на файл B, B имеет fate delete или donor на проверяемом этапе N,
+  а у A нет удаления до N, whole_file замены до N или правки edits с refs/symbols, покрывающей именно эту ссылку;
 - этап закрыт в backlog.md (все пункты отмечены), а файл с fate delete или donor этого этапа ещё в дереве.
 
-Граница проверки: рёбра через glob-импорт (use x::*) и строковые пути не учитываются; макросы не разбираются.
+Граница проверки: строковые пути и раскрытие макросов не учитываются. Методические вызовы распознаются по
+простому выводу типа параметров, типизированных локальных переменных и конструкторов; полный Rust type-checker
+этот скрипт не заменяет.
 """
 import bisect, pathlib, re, sys, tomllib
 from collections import Counter, defaultdict, deque
@@ -26,23 +30,26 @@ docs = root / "docs" / "swarm"
 impl = docs / "implementation"
 FATES = {"keep", "donor", "rewrite", "delete"}
 SRCS = {"reuse-map", "migration", "inventory", "checked", "inferred"}
-KEYS = {"path", "fate", "stage", "why", "take", "target", "src", "edits"}
+KEYS = {"path", "fate", "stage", "why", "take", "target", "src", "edits", "whole_file"}
 EDIT_KEYS = {"stage", "what"}
+EDIT_OPTIONAL_KEYS = {"refs", "symbols"}
 SCAN = ("crates", "plugins", "apps", "build")
 STAGE_RE = re.compile(r"^#{2,3}\s+Этап\s+([0-9]+)\s*(?:\.|—|:|$)")
 SECTION_RE = re.compile(r"^##\s")
 BOX_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\](?:\s|$)")
 
 
-def stage_arg():
-    """None, если --stage не задан; целое 0..12; 'bad' при пропущенном или неверном аргументе."""
-    if "--stage" not in sys.argv:
-        return None
-    i = sys.argv.index("--stage")
-    raw = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+def stage_args():
+    """(mode, stage), либо ('bad', None) для неверных аргументов."""
+    args = sys.argv[1:]
+    if not args:
+        return None, None
+    if len(args) != 2 or args[0] not in ("--stage", "--open-stage"):
+        return "bad", None
+    raw = args[1]
     if not re.fullmatch(r"[0-9]+", raw) or not 0 <= int(raw) <= 12:
-        return "bad"
-    return int(raw)
+        return "bad", None
+    return ("stage" if args[0] == "--stage" else "open-stage"), int(raw)
 
 
 def stage_ok(v):
@@ -58,6 +65,51 @@ MOD_RE = re.compile(r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 INLINE_MOD_RE = re.compile(r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*\{")
 DEF_RE = re.compile(r"(?=\b(fn|struct|enum|trait|type|static|union|mod|const|macro_rules!)\s*!?\s*([A-Za-z_]\w*))")
 PATH_RE = re.compile(r"(?<![\w:])((?:crate|self|super|[A-Za-z_]\w*)(?:::[A-Za-z_]\w*)+)")
+IMPL_RE = re.compile(r"\bimpl\s+([^{}]+)\{")
+FN_RE = re.compile(r"\bfn\s+((?:r#)?[A-Za-z_]\w*)\s*(?:<[^>{}]*>)?\s*\(")
+TYPE_RE = re.compile(r"(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*")
+TYPED_BINDING_RE = re.compile(
+    r"(?:\(|,)\s*(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*"
+    r"(?:&\s*(?:'[A-Za-z_]\w*\s*)?(?:mut\s+)?|\*\s*(?:const|mut)\s+)*"
+    r"(?:dyn\s+)?((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)"
+)
+LET_TYPED_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*:\s*"
+    r"(?:&\s*(?:'[A-Za-z_]\w*\s*)?(?:mut\s+)?|\*\s*(?:const|mut)\s+)*"
+    r"(?:dyn\s+)?((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)"
+)
+LET_CONSTRUCT_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*=\s*"
+    r"(?:[A-Za-z_]\w*::)*(?P<type>[A-Z]\w*)"
+    r"(?:\s*::\s*[A-Za-z_]\w*(?:\s*<[^;()]*>)?\s*\(|\s*\{)"
+)
+METHOD_CALL_RE = re.compile(r"(?<![\w.])(?P<receiver>self|[A-Za-z_]\w*)\s*\.\s*(?P<method>(?:r#)?[A-Za-z_]\w*)\s*\(")
+CALL_RE = re.compile(r"(?<![\w:.])(?P<name>(?:r#)?[A-Za-z_]\w*)\s*!?\s*\(")
+CONTROL_CALLS = {"if", "while", "for", "match", "loop", "fn", "sizeof", "alignof"}
+REF_RE = re.compile(r"^(.+\.rs):([1-9][0-9]*)(?:-([1-9][0-9]*))?$")
+SYMBOL_RE = re.compile(r"^(?:r#)?[A-Za-z_]\w*(?:::(?:r#)?[A-Za-z_]\w*)*$")
+
+
+def brace_end(text, opening):
+    """Position after a matching brace in comment/string-stripped Rust text."""
+    depth = 0
+    for i in range(opening, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(text)
+
+
+def type_name(raw):
+    """Bare final identifier of a simple Rust type/path."""
+    s = raw.strip()
+    s = re.sub(r"\bwhere\b.*$", "", s).strip()
+    s = re.sub(r"<.*", "", s).strip()
+    match = TYPE_RE.search(s)
+    return match.group(0).split("::")[-1].removeprefix("r#") if match else ""
 
 
 def strip_code(text):
@@ -168,7 +220,7 @@ def module_roots():
 
 
 def build_refs(all_files, roots, extern):
-    """{файл: {файл-цель: [(строка, вид)]}} для ссылок use, полный путь в коде, mod, #[path], pub use."""
+    """{файл: {файл-цель: [ссылки]}} для модулей, путей, glob-импортов и вызовов методов."""
     info = {}
     for f in all_files:
         raw = (root / f).read_text(encoding="utf-8", errors="replace")
@@ -184,9 +236,43 @@ def build_refs(all_files, roots, extern):
                               "line": line_of(m.start())})
         t2 = USE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), t)
         defs = {x[1] for x in DEF_RE.findall(t2)} - {"fn", "mut"}
+        methods = []
+        for im in IMPL_RE.finditer(t2):
+            end = brace_end(t2, im.end() - 1)
+            head = im.group(1).strip()
+            ty = type_name(head.rsplit("for", 1)[-1])
+            if not ty:
+                continue
+            for fm in FN_RE.finditer(t2, im.end(), end):
+                methods.append((ty, fm.group(1).removeprefix("r#"), line_of(fm.start(1))))
+        type_aliases = {
+            u["alias"]: u["segs"][-1].removeprefix("r#")
+            for u in uses if not u["glob"] and u["alias"] and u["segs"]
+        }
+        type_vars = {}
+        for pattern in (TYPED_BINDING_RE, LET_TYPED_RE):
+            for var, ty in pattern.findall(t2):
+                type_vars[var] = type_aliases.get(type_name(ty), type_name(ty))
+        for lm in LET_CONSTRUCT_RE.finditer(t2):
+            type_vars[lm.group(1)] = type_aliases.get(lm.group("type"), lm.group("type"))
+        method_calls = [
+            (m.group("receiver"), m.group("method").removeprefix("r#"), line_of(m.start()))
+            for m in METHOD_CALL_RE.finditer(t2)
+        ]
+        calls = []
+        for m in CALL_RE.finditer(t2):
+            before = t2[max(0, m.start() - 16):m.start()].rstrip()
+            name = m.group("name").removeprefix("r#")
+            if name in CONTROL_CALLS or before.endswith(("fn", "struct", "enum", "trait", "type", "macro_rules")):
+                continue
+            calls.append((name, line_of(m.start("name"))))
         info[f] = {
             "uses": uses,
             "defs": defs,
+            "methods": methods,
+            "type_vars": type_vars,
+            "method_calls": method_calls,
+            "calls": calls,
             "paths": [(mm.group(1), line_of(mm.start())) for mm in PATH_RE.finditer(t2)],
             "mod_path": [(mm.group(2), mm.group(1), line_of(mm.start(2))) for mm in MOD_PATH_RE.finditer(raw)],
             "mod": [(mm.group(1), line_of(mm.start(1))) for mm in MOD_RE.finditer(t)],
@@ -320,6 +406,13 @@ def build_refs(all_files, roots, extern):
             return {mod_file[T]} if T in mod_file else set()
         return item_files(T, segs[i], depth, seen)
 
+    methods_by_type = defaultdict(lambda: defaultdict(list))
+    methods_by_name = defaultdict(list)
+    for source, fi in info.items():
+        for ty, name, line in fi["methods"]:
+            methods_by_type[ty][name].append((source, line))
+            methods_by_name[name].append((source, ty, line))
+
     refs = {}
     for f in all_files:
         out = defaultdict(list)
@@ -327,26 +420,54 @@ def build_refs(all_files, roots, extern):
         if mt is not None:
             fi = info[f]
             aliases = {}
+            glob_modules = []
             for u in fi["uses"]:
                 if u["glob"]:
+                    T, i = walk(u["segs"], mt)
+                    if T is not None and i == len(u["segs"]):
+                        target = mod_file.get(T)
+                        glob_modules.append((T, u["line"], "::".join(u["segs"]) + "::*"))
+                        if target and target != f:
+                            out[target].append({"line": u["line"], "kind": "glob", "symbol": "::".join(u["segs"]) + "::*"})
                     continue
                 if u["alias"]:
                     aliases.setdefault(u["alias"], u["segs"])
                 for g in resolve_segs(u["segs"], mt):
                     if g != f:
-                        out[g].append((u["line"], "use"))
+                        out[g].append({"line": u["line"], "kind": "use", "symbol": "::".join(u["segs"])})
             for p, line in fi["paths"]:
                 segs = p.split("::")
                 if segs[0] in aliases and segs[0] not in ("crate", "self", "super"):
                     segs = aliases[segs[0]] + segs[1:]
                 if segs[0] in fi["defs"]:
                     continue
-                for g in resolve_segs(segs, mt):
+                targets = set(resolve_segs(segs, mt))
+                for T, _, _ in glob_modules:
+                    targets.update(resolve_segs(segs, T))
+                for g in targets:
                     if g != f:
-                        out[g].append((line, "path"))
+                        out[g].append({"line": line, "kind": "path", "symbol": "::".join(segs)})
+            for name, line in fi["calls"]:
+                if name in fi["defs"] or name in aliases:
+                    continue
+                for T, _, _ in glob_modules:
+                    for g in item_files(T, name, 0, frozenset()):
+                        if g != f:
+                            out[g].append({"line": line, "kind": "glob-symbol", "symbol": name})
             for ct, line in mods_of.get(f, []):
                 if mod_file.get(ct) and mod_file[ct] != f:
-                    out[mod_file[ct]].append((line, "mod"))
+                    out[mod_file[ct]].append({"line": line, "kind": "mod", "symbol": ct[-1]})
+            for receiver, name, line in fi["method_calls"]:
+                ty = fi["type_vars"].get(receiver)
+                candidates = methods_by_type.get(ty, {}).get(name, []) if ty else []
+                if not candidates:
+                    # A unique definition is safe to attribute without receiver inference.
+                    candidate_files = {x[0] for x in methods_by_name.get(name, [])}
+                    if len(candidate_files) == 1:
+                        candidates = [(next(iter(candidate_files)), 0)]
+                for g, _ in candidates:
+                    if g != f:
+                        out[g].append({"line": line, "kind": "method", "symbol": f"{ty}::{name}" if ty else name})
         refs[f] = dict(out)
     return refs
 
@@ -381,6 +502,11 @@ def check_entries(entries, errors):
             errors.append(f"{where}: take пуст")
         if e.get("fate") in ("keep", "donor") and "take" not in e:
             errors.append(f"{where}: у {e.get('fate')} нужен take")
+        if "whole_file" in e:
+            if not isinstance(e["whole_file"], bool):
+                errors.append(f"{where}: whole_file должен быть true или false")
+            elif e["whole_file"] and e.get("fate") not in ("rewrite", "donor"):
+                errors.append(f"{where}: whole_file=true допустим только для rewrite или donor")
         if "edits" in e:
             check_edits(where, e["edits"], errors)
         if e.get("fate") == "delete":
@@ -404,17 +530,18 @@ def check_entries(entries, errors):
             errors.append(f"{where}: путь должен быть относительным и без ..")
             continue
         is_delete = e.get("fate") == "delete"
+        removed_source = e.get("fate") in ("delete", "donor")
         t = root / p
         if p.endswith("/"):
             if not t.is_dir():
-                if not is_delete:
+                if not removed_source:
                     errors.append(f"{where}: пути нет в дереве (устаревшая запись)")
             elif is_delete:
                 errors.append(f"{where}: у delete путь — файл, каталог не допускается")
             elif not any(t.rglob("*.rs")):
                 errors.append(f"{where}: каталог без файлов .rs")
         elif not t.exists():
-            if not is_delete:
+            if not removed_source:
                 errors.append(f"{where}: пути нет в дереве (устаревшая запись)")
         elif not t.is_file():
             errors.append(f"{where}: каталог пишется с '/' на конце, файл — без")
@@ -430,13 +557,33 @@ def check_edits(where, edits, errors):
         if not isinstance(x, dict):
             errors.append(f"{where}: элемент edits не таблица")
             continue
-        if set(x) != EDIT_KEYS:
-            errors.append(f"{where}: в edits нужны ровно поля stage и what, есть {sorted(x)}")
+        if not EDIT_KEYS <= set(x) or set(x) - EDIT_KEYS - EDIT_OPTIONAL_KEYS:
+            errors.append(f"{where}: в edits обязательны stage и what; допустимы также refs и symbols; есть {sorted(x)}")
             continue
         if not stage_ok(x["stage"]):
             errors.append(f"{where}: edits.stage {x['stage']!r} не целое 0..12")
         if not isinstance(x["what"], str) or not x["what"].strip():
             errors.append(f"{where}: edits.what пуст")
+        for key in ("refs", "symbols"):
+            if key not in x:
+                continue
+            values = x[key]
+            if not isinstance(values, list) or not values or any(not isinstance(v, str) or not v.strip() for v in values):
+                errors.append(f"{where}: edits.{key} должен быть непустым списком непустых строк")
+                continue
+            if len(values) != len(set(values)):
+                errors.append(f"{where}: повторы в edits.{key}")
+            if key == "refs":
+                for ref in values:
+                    m = REF_RE.fullmatch(ref)
+                    if not m or (m.group(3) and int(m.group(3)) < int(m.group(2))):
+                        errors.append(f"{where}: edits.refs {ref!r} должен быть путь/файл.rs:строка[-конец]")
+                    elif pathlib.PurePosixPath(m.group(1)).is_absolute() or ".." in pathlib.PurePosixPath(m.group(1)).parts:
+                        errors.append(f"{where}: edits.refs {ref!r} должен быть относительным путём без ..")
+            else:
+                for symbol in values:
+                    if not SYMBOL_RE.fullmatch(symbol):
+                        errors.append(f"{where}: edits.symbols {symbol!r} должен быть Rust-символом или путём имён")
 
 
 def done_stages(path):
@@ -460,10 +607,27 @@ def done_stages(path):
     return {s for s, marks in stages.items() if marks and all(marks)}
 
 
+def edit_covers(edit, source, ref):
+    """An edit covers an edge only through its declared source location or symbol."""
+    for raw in edit.get("refs", []):
+        m = REF_RE.fullmatch(raw)
+        if not m or m.group(1) != source:
+            continue
+        first, last = int(m.group(2)), int(m.group(3) or m.group(2))
+        if first <= ref["line"] <= last:
+            return True
+    symbols = {s.removeprefix("r#") for s in edit.get("symbols", [])}
+    ref_symbol = ref.get("symbol", "").removeprefix("r#")
+    if ref_symbol in symbols:
+        return True
+    tail = ref_symbol.rsplit("::", 1)[-1]
+    return bool(tail and tail in symbols)
+
+
 def main():
-    n = stage_arg()
-    if n == "bad":
-        print("использование: codemap.py [--stage N], где N — целое от 0 до 12", file=sys.stderr)
+    mode, n = stage_args()
+    if mode == "bad":
+        print("использование: codemap.py [--stage N | --open-stage N], где N — целое от 0 до 12", file=sys.stderr)
         return 2
     try:
         data = tomllib.loads((docs / "code-map.toml").read_text(encoding="utf-8"))
@@ -501,11 +665,19 @@ def main():
     errors += [f"файл не покрыт манифестом: {r}" for r in uncovered]
 
     done = done_stages(docs / "backlog.md")
+    next_open = next((stage for stage in range(13) if stage not in done), None)
+    if mode == "open-stage" and n != next_open:
+        errors.append(f"--open-stage {n}: следующий незакрытый этап — {next_open if next_open is not None else 'нет'}")
+    checked_stages = set(done)
+    if next_open is not None:
+        checked_stages.add(next_open)
+    if mode in ("stage", "open-stage") and n is not None:
+        checked_stages.add(n)
     for rel, e in owned.items():
         if e["fate"] in ("delete", "donor") and e["stage"] in done:
             errors.append(f"{rel}: этап {e['stage']} закрыт в backlog.md, а файл ({e['fate']}) ещё в дереве")
 
-    # ребро: A ссылается на B, B с fate delete или donor на этапе N, а у A нет изменения на этапе не позже N
+    # Рёбра проверяются только для закрытых этапов, открытого этапа и явного preview.
     roots, extern = module_roots()
     refs = build_refs(files, roots, extern)
     for a in sorted(refs):
@@ -517,21 +689,33 @@ def main():
             if eb is None or eb["fate"] not in ("delete", "donor"):
                 continue
             sb = eb["stage"]
-            changed = (ea["fate"] in ("delete", "donor", "rewrite") and ea["stage"] <= sb) or \
-                any(ed["stage"] <= sb for ed in ea.get("edits", []) if isinstance(ed, dict) and "stage" in ed)
-            if not changed:
-                line, kind = min(locs)
-                errors.append(f"{a}:{line}: ссылается на {b} ({eb['fate']}, этап {sb}) [{kind}]; "
-                              f"у записи {ea['path']} нет правки на этапе не позже {sb} "
-                              f"(fate delete/donor/rewrite или edits)")
+            if sb not in checked_stages:
+                continue
+            source_removed = ea["fate"] == "delete" and ea["stage"] <= sb
+            whole_replacement = (ea.get("whole_file") is True and ea["fate"] in ("rewrite", "donor")
+                                 and ea["stage"] <= sb and isinstance(ea.get("target"), str))
+            if source_removed or whole_replacement:
+                continue
+            uncovered = []
+            for ref in locs:
+                covered = any(isinstance(ed, dict) and stage_ok(ed.get("stage")) and ed["stage"] <= sb
+                              and edit_covers(ed, a, ref) for ed in ea.get("edits", []))
+                if not covered:
+                    uncovered.append(ref)
+            for ref in sorted(uncovered, key=lambda x: (x["line"], x["kind"], x.get("symbol", ""))):
+                errors.append(f"{a}:{ref['line']}: ссылается на {b} ({eb['fate']}, этап {sb}) "
+                              f"[{ref['kind']}: {ref.get('symbol', '?')}]; для закрытия ребра добавьте в edits "
+                              f"stage <= {sb} с refs=['{a}:{ref['line']}'] или symbols=[...], "
+                              f"либо отметьте whole_file=true для полной замены {ea['path']} с target")
 
     inferred = sum(1 for e in entries if e.get("src") == "inferred")
     print(f"записей {len(entries)}, файлов .rs {len(files)}; по файлам: "
           + ", ".join(f"{k} {by_fate[k]}" for k in sorted(by_fate))
-          + f"; записей src = inferred: {inferred}; закрытые этапы: {sorted(done) or 'нет'}")
+          + f"; записей src = inferred: {inferred}; закрытые этапы: {sorted(done) or 'нет'}; "
+          + f"открытый этап: {next_open if next_open is not None else 'нет'}; проверяются: {sorted(checked_stages)}")
     for m in errors:
         print("ОШИБКА:", m)
-    if n is not None:
+    if mode in ("stage", "open-stage") and n is not None:
         for e in sorted((e for e in entries if e.get("stage") == n), key=lambda x: x.get("path", "")):
             print(f"{e['fate']:7} {e['path']}")
         for e in entries:

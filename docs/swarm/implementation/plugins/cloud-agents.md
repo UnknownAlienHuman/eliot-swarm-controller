@@ -1,129 +1,107 @@
-# Облачные исполнители (cloud agent, вторая волна)
+# Облачные исполнители
 
-> Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../../ARCHITECTURE.md), связи — [GRAPH.md](../../GRAPH.md), навигация — [INDEX.md](../../INDEX.md).
+**Зачем.** Передать задачу внешнему агенту и принять его результат как недоверенный Git-кандидат. Модель Task/Attempt/Candidate остаётся общей; Runtime имеет kind = remote и не владеет локальным процессом.
 
-**Зачем.** Отдать задачу облачному агенту провайдера и принять результат как ветку, не доверяя его заявлениям. Модель та же (Task, Attempt, Candidate, IntegrationStep), меняется только Runtime: kind = remote, без процесса на нашей машине.
+**Владеет.** Провайдерским API, внешней сессией, маркером идемпотентности, polling, отображением состояний, чтением result branch/PR и подготовкой vendor Candidate.
 
-**Владеет.** Облачный плагин по контракту A, без своего состояния (всё для переподключения в Store: external_ref); маркер сессии swarm:<task>:g<n>; fetch ветки провайдера в refs/swarm/cloud/<task>-g<n>; ключи облачных провайдеров по ссылкам на секреты; проверку ruleset при включении и раз в сутки. Продукты: Jules (этап 11); Claude Code on the web — после проверки состояний и операции поиска по маркеру (гипотеза; в критерий этапа 11 не входит); Copilot coding agent (после проверки ruleset, исключение 2 правила 10); Codex cloud и хостинговый Muse не поддерживаются; Cloudflare Sandbox — позже.
+**Вход/выход.** Общие команды плагина — [README.md](README.md). start/send создают или обновляют удалённую сессию; status/poll читают её; cancel просит остановить её, но отмена не считается подтверждённой до терминального состояния. Результат — замороженный OID Candidate, а не заявление провайдера о готовности.
 
-**Инварианты.**
-- Отправка «не больше одного раза»: sending с fsync, ответ потерян — unknown; повтор только если поиск по маркеру доказал, что сессии нет.
-- Кандидат — OID, а не имя ветки; queued только после терминального состояния сессии; push после него игнорируется.
-- gitleaks сразу после fetch; находка — ветка удаляется с remote, ключ скомпрометирован, уведомление.
-- Без ruleset на main (обход только у GitHub App Swarm) плагин для репозитория не включается.
-- unreachable ≠ смерть: после N = [cloud] unreachable\_polls (config.md, стартовое значение 3; гипотеза) неудачных опросов Attempt в lost; ветки orphan не принимаются.
-- Hold(quota) только из структурированного ответа провайдера.
+**Статус проверки.** Провайдерские материалы сверялись 2026-12-01; cloud agent API end-to-end не запускались. Jules mapping остаётся предварительной до этапа 11.
 
-**Зависит от.** [runtime.md](../runtime.md), [integrator.md](../integrator.md), [github.md](github.md), [security.md](../security.md).
+## Сущности и схема
 
-**Статус.** Только документация на 27.11; ни один облачный продукт не запускался (критерий этапа 11).
+- Remote Runtime = {kind: remote, vendor, external_ref, poll_cursor, last_seen}. Плагин не держит состояние, необходимое после рестарта: всё для восстановления лежит в Store.
+- LaunchMarker = swarm:<task-id>:r<rev>:g<gen>:<role>:<attempt_id>. Он отличает Task, ревизию, поколение, роль и Attempt при поиске create после потерянного ответа; op_id команды хранится отдельно как scoped Store intent.
+- ProviderStateClass ∈ {active, waiting_input, terminal_ok, terminal_fail, terminal_cancel}. Нераспознанное значение считается active и создаёт Event provider_state_unmapped; оно не допускает Candidate.
+- Для remote session также учитывается orphan = сессия ещё могла выполняться после нашего запроса отмены/потери связи.
+- Внешний результат — {vendor_ref, branch_or_pr, fetched_oid, base_oid, tree_oid}. Candidate фиксирует OID, source = vendor и base = merge-base с origin/main.
 
----
+## Методы и доставка
 
-## 10а. Облачные агенты и удалённый MCP
+- describe: kind = remote; согласованные capability — create, follow_up, poll, cancel, webhook и max_session_min. Capability отсутствует — явный unsupported; запуск для Task, где она обязательна, запрещён.
+- start: для каждого Attempt создаёт intent с op_id и stable LaunchMarker, сначала Store COMMIT-ит intent, затем пишет sending с fsync и зовёт API.
+- send/follow_up: каждая durable Envelope имеет собственный id и Delivery, привязанные к текущему Attempt; provider idempotency/readback ключом служит именно Envelope.id. applied означает «провайдер принял запрос», не «модель выполнила его».
+- create с потерянным ответом даёт unknown. Плагин ищет сессию по полному LaunchMarker; использовать найденную сессию или повторить create можно лишь после надёжного устранения неопределённости, иначе автоматического повтора нет.
+- follow_up с потерянным ответом тоже даёт unknown, но наличие session по LaunchMarker не доказывает применение сообщения. Нужен provider command id/receipt или readback конкретного сообщения с тем же Envelope.id. Если API не даёт проверяемого readback/deduplication — Delivery остаётся unknown и автоматически не отправляется повторно.
+- poll переводит внешнее состояние в ProviderStateClass. waiting_input переводит Task в held(blocked:owner); terminal state может подтвердить stopping или завершение обработки результата.
+- Результат получают fetch ветки/PR провайдера в refs/swarm/cloud/<task-id>-g<generation>, немедленно запускают SecretScan, затем замораживают Candidate по OID. Проверки, review и merge выполняет наша система на этом OID.
+- Пока сессия не terminal, новый push провайдера создаёт новый Candidate и новые проверки; задача не уходит в queued до terminal. Push после terminal не меняет уже замороженный OID и игнорируется.
 
-Два разных пути, и их нельзя смешивать. Облачный исполнитель получает задачу от Swarm и сдаёт результат веткой; процесса на нашей машине у него нет. Удалённый MCP — обратный путь: внешний агент сам вызывает Swarm через интернет. Первый — плагин типа cloud agent, второй — вход в реестр с отдельной аутентификацией.
+## Инварианты
 
-Факты о продуктах ниже взяты из официальных страниц на 27.11.2026 и запуском не проверены (13а). Где документации нет, так и сказано.
+- Ошибка провайдера, потеря опроса или отсутствие webhook не равны остановке. После configured числа неудачных опросов Attempt может стать lost; сессия становится orphan до подтверждения от провайдера.
+- Task cancel фиксирует отмену немедленно. Если у API нет операции остановки, внешний runtime остаётся orphan, его ветки не принимаются, владелец получает уведомление о возможном продолжающемся расходе квоты.
+- Отмена, отзыв gen и состояние orphan не освобождают сессионную ёмкость аккаунта. max_live и reserve общие для всех Route с одним account; parked, waiting_input и orphan занимают слот, пока провайдер не подтвердит, что сессия больше не удерживается.
+- Квотный Hold появляется только по структурированному ответу (например, HTTP 429 и retry-after). Текст ошибки создаёт Stop reason = provider_hint; он не ставит Hold и не меняет аккаунт.
+- Облачный агент недоверенный. Его ветка проходит gitleaks, локальные обязательные проверки и review; только интегратор может изменить main.
+- Облачный плагин не включается, пока GitHub ruleset на main не даёт обход только GitHub App Swarm и запрещает force-push/delete всем остальным. Ruleset перепроверяется при включении и не реже раза в сутки.
+- Ключи облачных провайдеров доступны плагину по SecretRef; секреты в Store/task.md не попадают. Секреты, установленные самим провайдером в удалённой среде, видны агенту и остаются остаточным риском.
 
-### Облачный исполнитель как Attempt без процесса
+## Пределы и отказы
 
-Модель та же: Task, Attempt роли executor, Candidate, IntegrationStep. Меняется только Runtime.
+- unreachable_polls стартует с 3 как гипотеза настройки, не внешний факт. Жёсткий лимит провайдера задаёт route turn_max_min и не превышает общий limits.turn_max_min.
+- Для Copilot первоначальный turn_max_min = 55 минут — консервативная целевая настройка только для отдельно квалифицированного режима. GitHub документирует максимум 59 минут для GitHub Actions-based session; это ограничение не переносится на cloud sandbox. Перед включением закрепить execution mode и подтвердить реальный timeout.
+- При неизвестном state плагин не принимает Candidate и продолжает безопасный polling; слишком долгое отсутствие изменения ловит детектор тишины.
+- SecretScan finding: Candidate отбрасывается, ветка провайдера удаляется, ключ считается скомпрометированным, владельцу отправляется уведомление без значения ключа.
+- Неоднозначный fetch, потерянный API ответ или отмена без подтверждения остаются unknown/orphan; положительный ответ без OID не считается Candidate.
 
-- Runtime kind = remote: поля vendor, external\_ref (id сессии или задачи у провайдера), poll\_cursor, last\_seen. PID, boot id и custody нет. Живость — опросом или вебхуком, где он есть: alive — провайдер вернул нетерминальное состояние; exited — терминальное (completed, failed, cancelled, timed\_out); unreachable — опрос не удался. unreachable не значит смерть: после N неудачных опросов Attempt уходит в lost, а не в stopped (раздел 14 [↗](../../INDEX.md#карта-разделов)).
-- Облачный плагин — обычный процесс плагина по контракту A, но он обслуживает много удалённых Attempt и ничего не помнит сам: всё, что нужно для переподключения, лежит в Store (external\_ref). Рестарт демона или плагина удалённую сессию не трогает; после рестарта плагин опрашивает провайдера по external\_ref.
-- Состояния провайдера (решение этапа 11). Плагин переводит состояние сессии провайдера в один из пяти классов: active, waiting\_input, terminal\_ok, terminal\_fail, terminal\_cancel. Класс задаёт таблица в плагине, а не код демона. Неизвестное таблице значение — active (живая, нетерминальная) с Event provider\_state\_unmapped: кандидат не принимается, пока состояние не терминально, а застрявшую сессию ловит детектор тишины. waiting\_input — Task в held(blocked:owner). Таблица сверяется с документацией провайдера в начале этапа 11 и при смене версии API; тест приёмки записан в критерии этапа 11 в [backlog.md](../../backlog.md).
-- Jules API v1alpha (developers.google.com/jules/api; описание по памяти, не проверено и не запускалось, сверить на этапе 11): состояния STATE\_UNSPECIFIED, QUEUED, PLANNING, AWAITING\_PLAN\_APPROVAL, AWAITING\_USER\_FEEDBACK, IN\_PROGRESS, PAUSED, FAILED, COMPLETED. Предварительно: COMPLETED — terminal\_ok, FAILED — terminal\_fail, AWAITING\_\* — waiting\_input, остальные — active; документация терминальные состояния явно не называет, отмены и удаления в API нет (только create, get, list, sendMessage, approvePlan). sessions.list не фильтрует: маркер ищется на стороне плагина по title и prompt с обходом всех страниц (pageSize ≤ 100). Claude Code on the web: состояния сессии в этой правке не сверялись — таблица заполняется по документации в начале этапа 11; до неё облачный исполнитель Claude не включается.
-- Задача внутрь — Delivery. Ни у одного из четырёх продуктов не найден ключ идемпотентности. Поэтому отправка «не больше одного раза»: sending пишется с fsync, затем вызов API; ответ потерян — unknown. Перед повторной отправкой плагин ищет у провайдера сессию с маркером swarm:\<task>:g\<n> в заголовке или первом сообщении; повтор только если поиск доказал, что сессии нет. Сообщения в уже идущую сессию — тоже Delivery; applied означает «провайдер принял», а не «модель выполнила».
-- Результат наружу — не сообщение, а ветка или PR провайдера с его префиксом (copilot/, claude/, ветка из outputs.pullRequest у Jules). Контракт «облако пушит в swarm-cloud/\<task>» из v2.5 отменён: провайдеры выбирают ветку сами. Swarm делает fetch ветки провайдера в refs/swarm/cloud/\<task>-g\<n>, сразу прогоняет gitleaks и замораживает Candidate по OID с source = vendor и base = merge-base с origin/main. Проверки идут в нашем check runner на замороженном дереве, merge делает наш интегратор.
-- Пока удалённая сессия жива, провайдер может дописывать ветку (автоисправления, ответы на комментарии). Поэтому задача из облака уходит в queued только после терминального состояния сессии; новый push провайдера до этого — новый Candidate и проверки заново; push после терминального состояния игнорируется (кандидат — OID, а не имя ветки).
-- Отмена. У большинства продуктов остановки по API нет (таблица ниже). Swarm cancel переводит Task в cancelled сразу; Attempt идёт в stopping, а без отмены у провайдера — в lost с пометкой orphan. Ветки orphan не принимаются. Владелец получает уведомление, что удалённая сессия продолжает тратить его квоту. Когда провайдер сообщит терминальное состояние, Attempt — stopped.
-- Сроки. Жёсткие пределы провайдера становятся ключом turn\_max\_min маршрута (config.md, [[route]]; не больше [limits] turn\_max\_min). Для Copilot стартовое значение 55 минут: предел 59 минут по документации провайдера не проверен. Тишина удалённой сессии — нет смены состояния за N опросов (N — [cloud] unreachable\_polls).
-- Квоты. Hold(quota) — только из структурированного ответа провайдера (HTTP 429 с retry-after и т. п.). Текст ошибки — подсказка для разбора, а не Hold (раздел 7 [↗](../routing.md)).
+## Провайдеры и проверенность
 
-### Защита main от облачных агентов
-
-Облачный агент пушит своим токеном провайдера, а не нашим, поэтому «у агента нет токена» здесь не работает. Барьер — правила GitHub на стороне remote: ruleset на main, в котором обходить запрет может только GitHub App Swarm (интегратор), а запрет force-push и удаления действует для всех. Пока такого ruleset нет, облачный плагин для репозитория не включается: демон проверяет ruleset через API при включении плагина и раз в сутки. Сверка (раздел 3 [↗](../daemon.md), инвариант 4) остаётся вторым рубежом и ловит то, что прошло мимо правил.
-
-### Учётные данные провайдеров
-
-Ключи облачных провайдеров держит только облачный плагин, по ссылкам на секреты (keyring ОС, 1Password CLI), в Store и task.md их нет. Исключения из правила 10, записанные явно:
-
-- Copilot coding agent принимает только пользовательский токен (PAT или OAuth user-to-server), а не токен установки GitHub App. Значит, плагин Copilot держит токен владельца с минимальными правами на один репозиторий; это токен уровня владельца у провайдера, и ruleset на main обязателен. Это исключение 2 правила 10 (security.md); подключение Copilot — только после того, как doctor проверил ruleset на main (решение аудита 01.12.2026).
-- Claude Code on the web запускается через `claude --cloud` (флаг документирован: https://code.claude.com/docs/en/claude-code-on-the-web, исследование 2026-12-01-r3). Вход — только через claude.ai, API-ключ отклоняется; организация может запретить запуск политикой allow_remote_sessions (та же страница, исследование 2026-12-01-r3). Состояния сессии и поиск по маркеру не проверены, поэтому Claude Code on the web в критерий этапа 11 не входит. Плагин использует вход владельца в CLI; Swarm сам учётные данные не читает.
-- Секреты внутри облачных сред (переменные окружения, network secrets) задаются у провайдера, живут дольше Attempt и видны агенту. Swarm их не передаёт и не контролирует; это остаточный риск, gitleaks ловит только то, что попало в ветку.
-
-### Продукты: что поддерживаем
-
-| Продукт | Задача внутрь | Сообщение в сессию | Отмена | Результат | Статус API | Решение |
-| --- | --- | --- | --- | --- | --- | --- |
-| Claude Code on the web | `claude --cloud "..."` (документирован, исследование 2026-12-01-r3) | `claude -p "..." --cloud <id>` (документирован; ставит сообщение в очередь и не ждёт ответа) | в документации не описана; есть архивирование и удаление, команды остановки нет | ветка claude/ или PR | CLI; запуск по расписанию — research preview (не проверено) | не в критерии этапа 11; после замера флагов и операций (гипотеза) |
-| Jules (Google) | Jules API v1alpha: создать сессию | sendMessage, approvePlan | нет | outputs.pullRequest | alpha, только опрос | облачный плагин, вторая волна |
-| GitHub Copilot coding agent | REST agent tasks (preview) или назначение issue | комментарий @copilot, подтверждения API нет | состояние cancelled есть, эндпоинта нет | одна ветка copilot/, draft PR | public preview; 59 минут на сессию (по документации, не проверено) | после проверки ruleset (исключение 2 правила 10) |
-| OpenAI Codex cloud | API задач не найден; codex cloud в CLI экспериментальный | не описано | не найдено | diff, codex apply | — | не поддерживаем, пока нет API |
-| Muse (muse.ai, хостинг) | API задач не найден | — | — | — | — | не поддерживаем |
-| Muse Code (локальный) | — | — | — | — | — | не облако: харнесс-плагин, раздел 11а [↗](../../INDEX.md#карта-разделов) |
-| Cloudflare Sandbox | контейнер на сессию; готовые раннеры для Claude Code, Codex, OpenCode (не проверено) | через Worker | остановка контейнера | ветка, которую пушит наш интегратор | Agents SDK; McpAgent заменён на createMcpHandler (не проверено) | позже: способ запускать наши харнессы удалённо как Runtime kind = remote |
-
-Пометка «вторая волна» значит: после того как первая волна (локальные харнессы) прошла критерии этапов 6–8. Плагин cloud agent обязан согласовать возможности в describe (поля протокола — [README.md](README.md)): cancel, follow\_up, webhook, max\_session\_min. Неподдержанное — явный отказ, а не тихий no-op.
-
-## Секреты: ветка облачного агента (раздел 4)
-
-- gitleaks прогоняется по каждому новому коммиту агента, как только демон его увидел, до ревьюера, разборщика и remote. Находка: коммит не идёт дальше, исполнитель получает сообщение без значения ключа и переписывает коммит; локальный коммит не покидает машину. Секрет, который уже попал в контекст самого исполнителя или в вывод инструмента до коммита, этим не ловится. Ветка облачного исполнителя (её имя выбирает провайдер, раздел 10а) сканируется сразу после fetch в refs/swarm/cloud/; находка — ветка удаляется с remote, ключ считается скомпрометированным, владелец получает уведомление.
-
-## Тип плагина (раздел 10)
-
-| Тип | Примеры | Что делает | Волна |
+| Провайдер | Задача/сообщение | Отмена и результат | Статус на 2026-12-01 |
 | --- | --- | --- | --- |
+| Jules | Jules API v1alpha: create session, sendMessage, approvePlan; state/output доступны через get/list | Документирован outputs.pullRequest; среди перечисленных методов нет cancel/stop | Alpha API; таблица ниже отражает текущие документированные enum values; live API не запускался |
+| GitHub Copilot coding agent | REST agent tasks public preview: start/list/get; отдельный task-message endpoint в перечисленном REST API не найден; follow-up через issue/PR comment требует отдельной квалификации | Статус cancelled есть, но отдельный cancel endpoint не подтверждён; task response включает artifacts/session data | Public preview; только user-to-server token, GitHub App installation token не поддерживается; auth и ruleset не квалифицированы |
+| Claude Code on the web | CLI запускает cloud session; follow-up через cloud session id | Отмена/terminal state и поиск по marker не подтверждены | Не входит в этап 11 acceptance |
+| OpenAI Codex cloud | Codex cloud CLI и OpenAI Agents API — разные интерфейсы. Agents API предоставляет managed Codex harness и sessions API | Agents API документирует input idempotency key, cancellation event, streaming events и immutable session artifacts; Git ref/PR Candidate handoff не квалифицирован | Отдельный потенциальный адаптер; не включать без OID import, auth, recovery и cancellation qualification |
+| Muse hosting | Нет пользовательского API задачи | — | Не поддерживается; Muse Code local описан в [muse-code.md](muse-code.md) |
+| Cloudflare Sandbox | Потенциальный способ запускать local harness удалённо | Жизненный цикл продукта и доставка не проверены | Позже, за пределами этого этапа |
 
-| cloud agent | Jules; Copilot после проверки ruleset (исключение 2 правила 10); Claude Code on the web — после проверки (гипотеза) | отправить задачу наружу; результат — ветка, кандидат по OID | вторая (раздел 10а) |
+### Предварительная таблица Jules
 
-Облачный агент с результатом-веткой не заменяет удалённого MCP-клиента (cloud\_mcp.rs): этот путь сохраняется отдельно, с проверкой JWT и Grant (раздел 10а).
+Это предварительная целевая map по официальной схеме Jules API v1alpha, сверенной 2026-12-01; live API не запускался. API является alpha и может измениться. Текущая схема перечисляет STATE_UNSPECIFIED, QUEUED, PLANNING, AWAITING_PLAN_APPROVAL, IN_PROGRESS, PAUSED, FAILED и COMPLETED; AWAITING_USER_FEEDBACK в текущем enum не указан. sessions.list возвращает nextPageToken; pageSize ограничен 1–100. Перед подключением повторно сверить схему и подтвердить поведение API.
 
-## Допущение (раздел 13)
-
-- Облачный исполнитель — недоверенный внешний харнесс: его заявлениям не верим, результат принимаем только как OID ветки после наших проверок; секреты, которые провайдер держит у себя, — его зона, и они перечислены (раздел 10а).
-
-## Изменённые старые правила (раздел 13б)
-
-| Старое правило | В v2.6 | Основание |
+| Состояние API | Класс | Примечание |
 | --- | --- | --- |
+| COMPLETED | terminal_ok | Выход ещё нужно импортировать и заморозить как Candidate по OID |
+| FAILED | terminal_fail | Candidate не принимается |
+| AWAITING_PLAN_APPROVAL | waiting_input | Task held(blocked:owner) |
+| QUEUED, PLANNING, IN_PROGRESS, PAUSED | active | PAUSED не раскрывает причину; продолжать ограниченный polling, Candidate не принимать |
+| STATE_UNSPECIFIED или неизвестное | active + provider_state_unmapped | Не считать сессию завершённой |
 
-| Облачный агент пушит в swarm-cloud/\<task> | любая ветка провайдера, кандидат по OID, main защищён ruleset | провайдеры сами выбирают ветку (раздел 10а) |
-| Хостинговый Muse подключается своим коннектором | не поддерживается | на официальных страницах есть только платформа коннекторов Meta с ревью (раздел 10а) |
+Для восстановления Jules create-unknown sessions.list обходит nextPageToken и ищет LaunchMarker в title/prompt. В текущей схеме среди перечисленных методов и полей не найден create idempotency key, поэтому поиск не гарантирует атомарного отсутствия при гонке. Документированный sendMessage принимает prompt и имеет пустой response; receipt/message id или readback по Envelope.id не квалифицированы, поэтому потерянный ответ follow_up не повторяется автоматически. Сессия содержит prompt, sourceContext, state и outputs; документированный output содержит ссылку на Pull Request, но не immutable commit OID.
 
-## Этап (раздел 12)
+### Предварительная таблица Copilot REST task API
 
-Пункты и критерии этапов — только в [backlog.md](../../backlog.md), здесь ссылки:
-- этап 11: [Облако и удалённый MCP](../../backlog.md#этап-11-облако-и-удалённый-mcp)
+Это target mapping для задокументированных task state на 2026-12-01; endpoint/статусы — public preview и end-to-end не запускались. idle остаётся active до terminal evidence, поскольку одна эта метка не доказывает завершение результата.
 
-## Статус (раздел 13а)
-
-| Утверждение | Статус | Чем проверено |
+| Состояние API | Класс | Примечание |
 | --- | --- | --- |
+| queued, in_progress, idle | active | Продолжать polling; idle сам по себе не допускает Candidate |
+| waiting_for_user | waiting_input | Task held(blocked:owner) |
+| completed | terminal_ok | Импортировать artifact/PR, проверить и заморозить Candidate по OID |
+| failed, timed_out | terminal_fail | Candidate не принимается |
+| cancelled | terminal_cancel | Считать отмену подтверждённой только после чтения этого state; API stop endpoint отдельно не подтверждён |
 
-| Облачные исполнители | только документация | Claude Code on the web, Jules, Copilot coding agent, Codex cloud по официальным страницам на 27.11; ни один не запускался; критерий этапа 11 |
+API states queued, in_progress, completed, failed, idle, waiting_for_user, timed_out, cancelled перечислены в официальной документации, но условия перехода между ними не считаются контрактом Swarm. REST endpoints не задают отдельный Envelope.id для task follow-up; comment-based updates не считаются идемпотентными Swarm Delivery без своего receipt/readback.
 
-## Переходы Attempt (копия из раздела 14)
+## Внешние источники и неопределённость
 
-### Жизненные циклы остальных сущностей
+- Claude Code on the web CLI: https://code.claude.com/docs/en/claude-code-on-the-web; источник сверялся 2026-12-01. Маркеры, поиск сессии, terminal state и cancel operation не проверены.
+- GitHub Copilot cloud agent API: https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/use-cloud-agent-via-the-api и https://docs.github.com/en/rest/agent-tasks/agent-tasks?apiVersion=2026-03-10; просмотрено 2026-12-01. REST task API — public preview; описаны start/list/get, user-to-server tokens (PAT, OAuth app, GitHub App user token) и состояния queued, in_progress, completed, failed, idle, waiting_for_user, timed_out, cancelled. GitHub App installation access tokens не поддерживаются. Максимум 59 минут документирован для GitHub Actions-based session; он не приписывается cloud sandbox. Request idempotency, cancellation endpoint и поиск по LaunchMarker не квалифицированы.
+- Jules API v1alpha: https://developers.google.com/jules/api/reference/rest/v1alpha/sessions, https://developers.google.com/jules/api/reference/rest/v1alpha/sessions/list и https://developers.google.com/jules/api/reference/rest; сверено 2026-12-01. Текущие state enum, session fields, outputs and pagination описаны выше; live поведение, duplicate-create recovery и фактический PR OID не проверены.
+- OpenAI Agents API: https://developers.openai.com/api/docs/guides/agents-api/overview, https://developers.openai.com/api/docs/guides/agents-api/architecture, https://developers.openai.com/api/docs/guides/agents-api/sessions и https://developers.openai.com/api/reference/typescript/resources/beta/subresources/agents/subresources/sessions; сверено 2026-12-01. Документация описывает OpenAI-managed Codex harness, durable sessions, input idempotency key, cancellation event, streaming events and immutable session artifacts. Она не определяет для этого проекта Git ref, PR merge base или Candidate OID handoff; это остаётся адаптерным контрактом для квалификации.
+- Отсутствие метода в перечисленных документах означает «не найден в проверенной документации», а не универсальное утверждение об отсутствии функции у всех интерфейсов или будущих версий.
 
-Живой Attempt — в состоянии starting или running. parked — не живой и не финальный: Task ушла в review, queued, integrating или held(budget|provider|analysis|blocked:\*); ход закончен или прерван, процессы вышли, id нативной сессии и Workspace сохранены (решение аудита 01.12.2026, DEC-01); в max\_live не считается, Workspace не отдаётся другому Attempt. Для remote parked — провайдер вернул waiting\_input или терминальное состояние и сообщения ему не шлются; такая сессия считается в лимите сессий аккаунта (routing.md), пока провайдер её держит. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
+## Приёмка
 
-#### Переходы Attempt
+- На настоящем Jules API потерянный ответ create восстанавливается без дубля только после испытания поиска по marker со всеми страницами, включая проверку гонки; если результат поиска неоднозначен, повторный create запрещён.
+- Отображение состояний сверено с официальной текущей схемой; неизвестное состояние удерживает Candidate, а COMPLETED само по себе не принимается без импорта и OID snapshot результата.
+- Provider ветка получает secret scan до review и Candidate checks; Candidate фиксирует OID, а не mutable branch name.
+- При отмене без API stop внешняя сессия остаётся занятым orphan слотом до provider terminal confirmation; Task cancel при этом немедленно записана.
+- GitHub ruleset допускает bypass только App Swarm; облачный push в main отклоняется. Copilot запускается только после отдельного auth/RBAC решения и version-qualified прогона выбранного environment mode, timeout, fetch и immutable OID.
 
-| Из | Событие | Условие | В | Gate | Что пишется |
-| --- | --- | --- | --- | --- | --- |
-| starting | `launch_ok` | — | running | — | Runtime {kind, pid или external\_ref} |
-| starting | `launch_failed` | — | lost | — | причина запуска |
-| starting | `stop_requested` | — | stopping | — | отмена во время запуска; runtime, поднявшийся позже, получает отказ по gen |
-| running | `runtime_restarted` | — | = | — | новый Runtime того же Attempt после resume |
-| running | `stop_requested` | — | stopping | — | отзыв разрешения записан до запроса |
-| running | `runtime_unreachable` | — | lost | — | local: runtime не отвечает; remote: опрос провайдера не удаётся N раз |
-| running | `park_confirmed` | Task ушла в review, queued, integrating или held(budget, provider, analysis или blocked:\*); ход закончен или прерван, процессы вышли | parked | — | id нативной сессии; Runtime закрыт |
-| stopping | `stop_confirmed` | — | stopped | — | ход закончен, процессы вышли, поток дочитан; remote: провайдер вернул терминальное состояние |
-| stopping | `stop_timeout` | — | lost | — | Workspace → quarantine; remote без отмены — сессия помечена orphan |
-| parked | `resume_requested` | Task вернулась в running из held, review, queued или integrating, gen не отозван | starting | — | новый Runtime, тот же n, запуск харнесса с resume сессии; если resume невозможен — replace_executor (gen+1) |
-| parked | `stop_requested` | — | stopping | — | отмена, замена исполнителя, вердикт разбора; local: процессов нет, сверка сразу даёт stop\_confirmed; remote: stop\_confirmed по терминальному состоянию провайдера, без отмены — stop\_timeout и orphan |
-| lost | `resumed` | старые процессы подтверждённо вышли, сессия та же, gen не отозван | running | — | новый Runtime, тот же n |
-| lost | `confirmed_gone` | — | stopped | — | сверка: процессов нет (local) или провайдер вернул терминальное состояние (remote) |
+**Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [integrator.md](../integrator.md), [github.md](github.md), [security.md](../security.md), [notify.md](notify.md), [remote-mcp.md](../remote-mcp.md).
+
+**Этап.** [Этап 11: облако и удалённый MCP](../../backlog.md#этап-11-облако-и-удалённый-mcp).
+
+**Донор:** сверить текущие cloud adapter hooks, внешние ветки, provider state parsing, credential resolution и branch cleanup; точные пути старого кода не определяют поля Remote Runtime/Candidate и в целевой схеме остаются только в code-map.toml.
