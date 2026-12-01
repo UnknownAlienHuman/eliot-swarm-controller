@@ -67,6 +67,7 @@ usd = "unknown"                # число или "unknown" (подписка):
 [limits]
 turn_max_min = 60
 tool_max_min = 20
+daemon_lost_min = 10      # runtime останавливает харнесс, если демон недоступен дольше
 claim_ttl_min = 10
 check_ttl_min = 30
 review_ttl_min = 120

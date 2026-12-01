@@ -1201,7 +1201,11 @@ fn require_current_owner(metadata: &fs::Metadata, description: &str) -> Result<(
     } else {
         Err(Error::new(
             "unsafe_data_dir",
-            format!("{description} is owned by another user"),
+            format!(
+                "{description} is owned by another user (uid {}, current {}); a directory created with sudo or by another account is refused. Run `sudo chown -R \"$(id -un)\" <dir>` if it is yours, or choose another directory with --data-dir",
+                metadata.uid(),
+                effective_uid()
+            ),
         ))
     }
 }

@@ -1,7 +1,8 @@
-"""Храповик архитектуры: deps.py, scc.py, check.py с порогами из ratchet.toml.
+"""Храповик архитектуры: deps.py, scc.py, check.py с порогами из ratchet.toml, codemap.py.
 
 Запуск из корня репозитория: python3 -I docs/swarm/tools/ratchet.py
-Код 1 — стало хуже (новое запрещённое ребро, цикл больше порога, проблема в автоматах).
+Код 1 — стало хуже (новое запрещённое ребро, цикл больше порога, проблема в автоматах,
+файл без судьбы в code-map.toml или не удалённый на закрытом этапе).
 Если стало лучше, печатает, какое число в ratchet.toml уменьшить.
 """
 import pathlib, re, subprocess, sys, tomllib
@@ -43,6 +44,11 @@ for src, limit in cfg["max_cycle"].items():
 p = run("check.py", cfg["automata"]["spec"])
 if p.returncode != 0:
     fail.append("check.py нашёл проблемы в автоматах")
+
+# 4. Судьба старого кода
+p = run("codemap.py")
+if p.returncode != 0:
+    fail.append("codemap.py нашёл проблемы в code-map.toml")
 
 print()
 for b in better:

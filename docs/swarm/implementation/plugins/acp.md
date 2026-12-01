@@ -33,7 +33,7 @@ ACP уже реализуют Gemini CLI, OpenCode, Goose, а Claude Code и Cod
 
 ## Gemini CLI и Antigravity (раздел 11а)
 
-- Antigravity CLI (agy) с 18.06.2026 заменил Gemini CLI для бесплатных пользователей и Google One. Плагин второй волны: headless -p со stream-json, хуки с таймаутом 30 с. Gemini CLI остаётся для тех, у кого он работает, через общий ACP-плагин.
+- Antigravity CLI (agy) с 18.06.2026 заменил Gemini CLI для бесплатных пользователей и Google One. Плагин второй волны: ACP (`agy acp`, plugins/antigravity/src/profile.rs:853), хуки с таймаутом 30 с. Gemini CLI остаётся для тех, у кого он работает, через общий ACP-плагин.
 
 ## Проверено и гипотезы (раздел 13а)
 

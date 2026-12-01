@@ -46,7 +46,7 @@ Windows: владение Job переносится, KILL\_ON\_JOB\_CLOSE не 
 ### Протокол runtime агента (NDJSON по stdio и сокет)
 
 - describe → имя, тип, версия харнесса, kind (local | remote), операции для реестра, согласованные возможности (resume, steer, approval, hooks, mask; для remote — cancel, follow\_up, webhook, max\_session\_min).
-- start {task, rev, gen, route, worktree, env\_allowlist, deadlines} → {runtime\_id, session\_id | external\_ref}. deadlines = {turn\_max\_s, tool\_max\_s, wall\_left\_s, daemon\_lost\_s}: runtime сам держит дедлайны хода и инструмента и остаток wall-бюджета по монотонным часам и прерывает ход по истечении, даже если демон лежит (сессия сохраняется для resume). Демон недоступен дольше daemon\_lost\_s (по умолчанию 10 минут) — runtime даёт доиграть текущий ход и останавливает харнесс до возвращения демона.
+- start {task, rev, gen, route, worktree, env\_allowlist, deadlines} → {runtime\_id, session\_id | external\_ref}. deadlines = {turn\_max\_s, tool\_max\_s, wall\_left\_s, daemon\_lost\_s} — в секундах; демон переводит из минут config.md (turn\_max\_min = 60, tool\_max\_min = 20, daemon\_lost\_min = 10) и wall\_left\_min бюджета: runtime сам держит дедлайны хода и инструмента и остаток wall-бюджета по монотонным часам и прерывает ход по истечении, даже если демон лежит (сессия сохраняется для resume). Демон недоступен дольше daemon\_lost\_s (по умолчанию 10 минут) — runtime даёт доиграть текущий ход и останавливает харнесс до возвращения демона.
 - send {конверт} → stored; дальше Delivery: stored → sending → applied | unknown (раздел 14 [↗](../INDEX.md#карта-разделов), переходы Delivery). Runtime сообщает исход событиями delivery.applied {id, turn} и delivery.unknown {id}.
 - cancel {mode: interrupt | stop} → запрос; подтверждение остановки — отдельное событие stopped {turn, processes\_exited, stream\_drained}.
 - status → {alive, session\_id | external\_ref, last\_event\_at}.
@@ -87,7 +87,7 @@ Windows: владение Job переносится, KILL\_ON\_JOB\_CLOSE не 
 
 ### Жизненные циклы остальных сущностей
 
-Живой Attempt — в состоянии starting или running. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
+Живой Attempt — в состоянии starting или running. parked — не живой и не финальный: ход закончен или прерван по held(budget|provider|blocked:\*), процессы вышли, id нативной сессии и Workspace сохранены; в max\_live не считается, Workspace не отдаётся другому Attempt. Для remote parked — провайдер вернул waiting\_input или терминальное состояние и сообщения ему не шлются; такая сессия считается в лимите сессий аккаунта (routing.md), пока провайдер её держит. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
 
 #### Переходы Attempt
 
@@ -99,8 +99,11 @@ Windows: владение Job переносится, KILL\_ON\_JOB\_CLOSE не 
 | running | `runtime_restarted` | — | = | — | новый Runtime того же Attempt после resume |
 | running | `stop_requested` | — | stopping | — | отзыв разрешения записан до запроса |
 | running | `runtime_unreachable` | — | lost | — | local: runtime не отвечает; remote: опрос провайдера не удаётся N раз |
+| running | `park_confirmed` | Task ушла в held(budget, provider или blocked:\*); ход закончен или прерван, процессы вышли | parked | — | id нативной сессии; Runtime закрыт |
 | stopping | `stop_confirmed` | — | stopped | — | ход закончен, процессы вышли, поток дочитан; remote: провайдер вернул терминальное состояние |
 | stopping | `stop_timeout` | — | lost | — | Workspace → quarantine; remote без отмены — сессия помечена orphan |
+| parked | `resume_requested` | Task вернулась в running из held, gen не отозван | starting | — | новый Runtime, тот же n, запуск харнесса с resume сессии |
+| parked | `stop_requested` | — | stopping | — | отмена, замена исполнителя, вердикт разбора; local: процессов нет, сверка сразу даёт stop\_confirmed; remote: stop\_confirmed по терминальному состоянию провайдера, без отмены — stop\_timeout и orphan |
 | lost | `resumed` | старые процессы подтверждённо вышли, сессия та же, gen не отозван | running | — | новый Runtime, тот же n |
 | lost | `confirmed_gone` | — | stopped | — | сверка: процессов нет (local) или провайдер вернул терминальное состояние (remote) |
 

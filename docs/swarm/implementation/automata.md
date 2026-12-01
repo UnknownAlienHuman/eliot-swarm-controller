@@ -11,12 +11,12 @@
 **Инварианты.**
 - Переходы со старым gen или старой ревизией отвергаются до таблицы; события в финальных состояниях — игнор с записью Event.
 - Для пары (состояние, событие) условия разных строк различны (детерминизм).
-- Живой Attempt — starting или running; не больше одного Runtime в running на Workspace.
+- Живой Attempt — starting или running (parked — не живой, сессия сохранена); не больше одного Runtime в running на Workspace.
 - Добавление вида Gate или причины Stop — правка спецификации и check.py.
 
 **Зависит от.** [core.md](core.md) (сущности). Читают: [task-controller.md](task-controller.md), [runtime.md](runtime.md), [integrator.md](integrator.md).
 
-**Статус.** Проверено скриптом: Task 10 состояний / 82 строки / 0 проблем; Attempt 5/10/0; Delivery 6/6/0; IntegrationStep 6/8/0; Gate 4/3/0. Скрипт не проверяет смысл условий.
+**Статус.** Проверено скриптом: Task 10 состояний / 82 строки / 0 проблем; Attempt 6/13/0; Delivery 6/6/0; IntegrationStep 6/8/0; Gate 4/3/0. Скрипт не проверяет смысл условий.
 
 ---
 
@@ -116,7 +116,7 @@ merged_oid = ""
 | `gate_approved` | владелец или auto | held |
 | `gate_rejected` | владелец | held |
 | `unblocked` | владелец или событие: причина blocked снята | held |
-| `budget_extended` | Gate budget\_extend | held |
+| `budget_extended` | Gate budget\_extend; до этапа 7 при budget\_extend = "auto" — task controller | held |
 | `dep_resolved` | Gate dependency: зависимость убрана или задача поправлена | held |
 | `hold_lifted` | supervisor: Hold снят | held |
 | `verdict` | разборщик (Verdict kind = analysis) | held |
@@ -130,7 +130,7 @@ merged_oid = ""
 
 | Из | Событие | Условие | В | Gate | Что пишется |
 | --- | --- | --- | --- | --- | --- |
-| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n+1 в starting, admission запуска, workflow\_rev |
+| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n+1 в starting с gen = 0, admission запуска, workflow\_rev; точное поколение ставит транзакция dispatch ([task-controller.md](task-controller.md), «Запуск Task») |
 | claimed | `launch_ok` | — | running | — | Attempt → running |
 | claimed | `launch_failed` | — | ready | — | Attempt → lost; n использован, attempts\_left не списан (хода не было); Hold на route только при ошибке класса route (auth, quota) |
 | claimed | `claim_ttl` | — | ready | — | Attempt → stopping; runtime, поднявшийся позже, получает отказ по gen |
@@ -174,16 +174,16 @@ merged_oid = ""
 | held | `edit` | другие причины | = | — | rev+1; причина остаётся |
 | ready, claimed, running, checking, review, queued, held | `cancel` | — | cancelled | — | Attempt → stopping (из starting тоже), ветка в archive-ref |
 | integrating | `cancel` | — | = | — | pending += cancel; применяется после исхода шага |
-| running | `blocked` | не «не могу» второй раз подряд | held(blocked:\<тип>) | — | Stop blocked:\<тип>; сессия сохраняется для resume |
+| running | `blocked` | не «не могу» второй раз подряд | held(blocked:\<тип>) | — | Stop blocked:\<тип>; сессия сохраняется для resume, Attempt parked |
 | running | `blocked` | «не могу» второй раз подряд | held(analysis) | — | Stop blocked:cant, action = analysis; Attempt → stopping |
-| claimed, running, checking, review, queued | `budget_exhausted` | — | held(budget) | — | Stop budget; для running ход доигрывается до конца, затем остановка с сохранением сессии |
-| integrating | `budget_exhausted` | — | = | — | pending += budget; после исхода шага, если задача не в финале, — held(budget) |
+| claimed, running, checking, review, queued | `budget_exhausted` | — | held(budget) | — | Stop budget; для running ход доигрывается до конца или до дедлайна хода, затем Attempt parked (сессия сохранена) |
+| integrating | `budget_exhausted` | — | = | — | pending += budget; после исхода шага — held(budget) с prev = running, только если исход вернул задачу в running; иначе pending budget снимается |
 | ready | `dep_cancelled` | — | held(dependency) | — | Gate dependency владельцу |
 | held | `dep_cancelled` | — | = | — | причина меняется на dependency, если была другая, prev сохраняется |
 | claimed | `provider_hold` | — | ready | — | Attempt → stopping; n использован |
-| running | `provider_hold` | — | held(provider) | — | ход прерывается, сессия сохраняется; другой аккаунт сам не выбирается (раздел 7 [↗](routing.md)) |
+| running | `provider_hold` | — | held(provider) | — | ход прерывается, сессия сохраняется, Attempt parked; другой аккаунт сам не выбирается (раздел 7 [↗](routing.md)) |
 | claimed | `runtime_died` | — | ready | — | как launch\_failed |
-| running | `runtime_died` | restarts\_10min < 3 после этого | = | — | resume той же сессии тем же Attempt (lost → running), новый Runtime |
+| running | `runtime_died` | restarts\_10min < 3 после этого | = | — | Stop runtime\_died с кодом выхода; resume той же сессии тем же Attempt (lost → running), новый Runtime |
 | running | `runtime_died` | restarts\_10min = 3 после этого | held(analysis) | — | Stop restart\_limit; route получает Hold cooldown |
 | checking, review, queued, integrating, held | `runtime_died` | — | игнор | — | агент в этом состоянии не нужен; Attempt восстанавливается при возврате в running |
 | running | `silence` | silence < 2 после этого | = | — | Stop silence, action = ping |
@@ -199,7 +199,7 @@ merged_oid = ""
 | held | `gate_rejected` | вид replace\_executor | running | — | тот же gen, resume; причина в Stop |
 | held | `gate_rejected` | вид analysis\_verdict | held(analysis) | — | вердикт отклонён, нужен другой разборщик |
 | held | `unblocked` | held\_reason = blocked:\<тип> | prev | — | ответ владельца доставляется агенту |
-| held | `budget_extended` | held\_reason = budget | prev | — | budget += порция |
+| held | `budget_extended` | held\_reason = budget | prev | — | budget += порция; prev = running — Attempt parked → starting (resume\_requested) |
 | held | `dep_resolved` | held\_reason = dependency | ready | — | depends исправлены; если была правка — rev+1 |
 | held | `hold_lifted` | held\_reason = provider | prev | — | resume на том же route |
 | held | `infra_fixed` | held\_reason = infra | checking | — | новый CheckRun |
@@ -229,7 +229,7 @@ Verdict → переход (одна таблица вместо двух сло
 
 ### Жизненные циклы остальных сущностей
 
-Живой Attempt — в состоянии starting или running. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
+Живой Attempt — в состоянии starting или running. parked — не живой и не финальный: ход закончен или прерван по held(budget|provider|blocked:\*), процессы вышли, id нативной сессии и Workspace сохранены; в max\_live не считается, Workspace не отдаётся другому Attempt. Для remote parked — провайдер вернул waiting\_input или терминальное состояние и сообщения ему не шлются; такая сессия считается в лимите сессий аккаунта (routing.md), пока провайдер её держит. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
 
 #### Переходы Attempt
 
@@ -241,8 +241,11 @@ Verdict → переход (одна таблица вместо двух сло
 | running | `runtime_restarted` | — | = | — | новый Runtime того же Attempt после resume |
 | running | `stop_requested` | — | stopping | — | отзыв разрешения записан до запроса |
 | running | `runtime_unreachable` | — | lost | — | local: runtime не отвечает; remote: опрос провайдера не удаётся N раз |
+| running | `park_confirmed` | Task ушла в held(budget, provider или blocked:\*); ход закончен или прерван, процессы вышли | parked | — | id нативной сессии; Runtime закрыт |
 | stopping | `stop_confirmed` | — | stopped | — | ход закончен, процессы вышли, поток дочитан; remote: провайдер вернул терминальное состояние |
 | stopping | `stop_timeout` | — | lost | — | Workspace → quarantine; remote без отмены — сессия помечена orphan |
+| parked | `resume_requested` | Task вернулась в running из held, gen не отозван | starting | — | новый Runtime, тот же n, запуск харнесса с resume сессии |
+| parked | `stop_requested` | — | stopping | — | отмена, замена исполнителя, вердикт разбора; local: процессов нет, сверка сразу даёт stop\_confirmed; remote: stop\_confirmed по терминальному состоянию провайдера, без отмены — stop\_timeout и orphan |
 | lost | `resumed` | старые процессы подтверждённо вышли, сессия та же, gen не отозван | running | — | новый Runtime, тот же n |
 | lost | `confirmed_gone` | — | stopped | — | сверка: процессов нет (local) или провайдер вернул терминальное состояние (remote) |
 
@@ -269,10 +272,10 @@ Ephemeral-сообщения (прогресс, подсказки) в Delivery 
 | sending | `rejected_known` | конфликт, красная проверка, lease\_lost | failed | — | класс исхода |
 | sending | `no_answer` | — | unknown | — | — |
 | unknown | `origin_reachable` | — | done | — | OID достижим из origin/main |
-| unknown | `origin_at_old` | ref на ожидаемом старом OID | failed | — | шаг не дошёл до remote |
-| unknown | `remote_unreadable` | — | = | — | очередь стоит |
+| unknown | `origin_at_old` | ref на ожидаемом старом OID | failed | — | класс not\_sent: шаг не дошёл до remote; Task остаётся в integrating, новый шаг planned того же кандидата в голове очереди; второй not\_sent подряд — step\_unexpected |
+| unknown | `remote_unreadable` | — | = | — | очередь стоит; через integrate\_ttl — step\_unknown, Task в held(integration\_unknown) |
 
-Классы исхода шага и переход Task: ok — step\_merged; conflict и red — step\_rejected; lease\_lost — step\_lease\_lost; auth и network без ответа — step\_unknown после сверки; всё прочее — step\_unexpected.
+Классы исхода шага и переход Task: ok — step\_merged; conflict и red — step\_rejected; lease\_lost — step\_lease\_lost; network до sending — повтор с backoff; без ответа после sending — шаг unknown и чтение origin, step\_unknown только если сверка не решила; not\_sent — новый шаг, второй подряд — step\_unexpected; всё прочее — step\_unexpected.
 
 #### Переходы Gate
 
@@ -294,12 +297,14 @@ Ephemeral-сообщения (прогресс, подсказки) в Delivery 
 | Автомат | Состояний | Строк | Проблем |
 | --- | --- | --- | --- |
 | Task v2.6 | 10 | 82 | 0 |
-| Attempt v2.6 | 5 | 10 | 0 |
+| Attempt v2.6 | 6 | 13 | 0 |
 | Delivery v2.6 | 6 | 6 | 0 |
 | IntegrationStep v2.6 | 6 | 8 | 0 |
 | Gate | 4 | 3 | 0 |
 
 Что скрипт не ловит: смысл условий (он сравнивает их как строки) и событие, которого нет в таблице событий. На этапе 1 обе таблицы генерируются из reducer в eliot-core, и тот же скрипт в CI сверяет код со спецификацией.
+
+Для каждого события Task в коде указан потребитель; тест reducer связывает событие с переходом и действием, а не только таблицу (ADA SYS-D32). На каждый запрещённый переход — тест с конкретным событием (ADA AUT-R08).
 
 ### Stop (причина остановки)
 

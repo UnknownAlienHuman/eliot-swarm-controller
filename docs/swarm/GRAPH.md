@@ -62,7 +62,7 @@ graph LR
 
 | Модуль | Что в нём | На чём строится |
 | --- | --- | --- |
-| eliot-core | типы, reducer переходов, трейт Checked, METHODS, таблица ошибок провайдера; без tokio, файлов и процессов | нынешний eliot-core |
+| eliot-core | типы, reducer переходов, трейт Checked, METHODS (сейчас в eliot-daemon router/discovery.rs, переезжает на этапе 1), таблица ошибок провайдера; без tokio, файлов и процессов | нынешний eliot-core |
 | eliot-store | Store: commands и admission, events, Task и Attempt, кандидаты, журнал интегратора, бюджеты | нынешний eliot-store; схема сокращается по мере срезов |
 | eliot-daemon | акторы и супервизор, task controller, scheduler (выбор задачи и route, справедливость между проектами), интегратор, reconcile, API, проверка JWT и Grant | нынешний демон, срез за срезом |
 | agent runtime | отсоединённый процесс на агента: адаптер харнесса, stdio, журнал доставки, сокет, custody и владение Job, дедлайны; для kind = remote — облачный плагин без своего состояния | нынешний per-agent плагин плюс custody.rs, windows.rs, unix.rs |
@@ -163,7 +163,7 @@ graph TD
 | Циклы модулей не растут | scc.py с порогом: порог = текущему размеру, при уменьшении порог в CI тоже уменьшается | 0 | daemon 32, core 4, plugin 5, store 4 |
 | Автоматы без тупиков | check.py по таблице переходов, которую генерирует reducer | 1 | v2.6: 0 проблем по таблицам раздела 14 [↗](INDEX.md#карта-разделов) |
 | Таблицу пишет один модуль | тест в eliot-store: INSERT, UPDATE и DELETE по таблице встречаются только в модуле-владельце; список исключений только сокращается | 1 | 41 таблица |
-| Процессы запускают только runtime и раннеры | clippy disallowed-methods на std::process::Command::new и tokio::process::Command::new; разрешение через allow только в модулях runtime, check runner, forge-push и git-раннера | 1 | не мерили |
+| Процессы запускают только runtime и раннеры | clippy disallowed-methods на std::process::Command::new и tokio::process::Command::new; исключение — #[expect(clippy::disallowed\_methods, reason = …)] на месте вызова и только в runtime, check runner, forge-push и git-раннере | 1 | не мерили |
 | Старые имена не возвращаются | grep в CI по новому коду: auditing, paused, stuck, accepted, awaiting\_owner, blocked\_ttl, swarm-cloud, kind = signal, Goal как тип | 2 | — |
 
 Храповик — главное: правило не требует сразу чистого кода, но не даёт стать хуже. Каждый срез миграции (раздел 12 [↗](implementation/migration.md)) обязан уменьшить хотя бы одно число в этой таблице или не трогать его.

@@ -4,11 +4,11 @@
 
 ## Как пользоваться
 
-1. Всегда читай [ARCHITECTURE.md](ARCHITECTURE.md): суть, роли, правила, модель. Это минимум контекста.
-2. Возьми рецепт для своего типа задачи ниже: 1–3 файла блока. Каждый файл начинается со шапки (зачем, владеет, вход, выход, инварианты, зависит от, статус) и дальше содержит дословный текст v2.6.
+1. Читай [ARCHITECTURE.md](ARCHITECTURE.md) один раз в начале разговора: суть, роли, правила, модель. Это минимум контекста.
+2. Возьми рецепт для своего типа задачи ниже: 1–3 файла блока (контекст этапа в backlog.md — до 5). Каждый файл начинается со шапки (зачем, владеет, вход, выход, инварианты, зависит от, статус) и дальше содержит дословный текст v2.6.
 3. Ссылка «раздел N» в тексте — номер раздела v2.6; стрелка ↗ рядом ведёт туда, где он теперь. Раздел, разнесённый по нескольким файлам, — в карте разделов ниже.
 4. Добавляешь зависимость, таблицу или модуль — [GRAPH.md](GRAPH.md). Опираешься на механизм — метка в [STATUS.md](STATUS.md). Старое слово из кода или разговора — словарь в [core.md](implementation/core.md#словарь-старое-слово--имя-в-спецификации).
-5. Следующая задача — первый неотмеченный пункт [backlog.md](backlog.md); там же контекст этапа и открытые вопросы.
+5. Следующая задача — первый неотмеченный пункт [backlog.md](backlog.md); там же контекст этапа и решения по спецификации. Трогаешь старый код — его судьба и этап в [code-map.toml](code-map.toml). Откуда правило работы агента — [RULES.md](RULES.md) (трассировка agent-development-automation).
 6. [archive/](archive/HISTORY.md) — история версий, доноры, инвентаризация старой документации, полный текст спецификации v2.6 ([archive/spec-v2.6.md](archive/spec-v2.6.md)). Исполнителю не нужен.
 7. Остальное в `docs/` вне `docs/swarm/` (vision, architecture, roadmap, decisions, spec, harnesses, reference) описывает **текущий** код до миграции. Где оно расходится с этими документами, правы эти документы; отменённые решения отмечены в `docs/decisions.md`. Контракт desktop — `docs/design/fluent-design-system.md`, он действует.
 
@@ -44,6 +44,8 @@
 | [GRAPH.md](GRAPH.md) | Граф: сущности, модули, кто что пишет | 15 |
 | [STATUS.md](STATUS.md) | Что проверено и что гипотеза | 20 |
 | [backlog.md](backlog.md) | Бэклог реализации | 17 |
+| [RULES.md](RULES.md) | Правила agent-development-automation: где покрыты, куда приняты, что отклонено | 32 |
+| [code-map.toml](code-map.toml) | Судьба каждого файла старого кода: keep, donor, rewrite, delete и этап | 120 |
 | [implementation/automata.md](implementation/automata.md) | Контракты задачи и автоматы | 35 |
 | [implementation/cli-mcp.md](implementation/cli-mcp.md) | CLI-маршрутизатор, реестр, малый MCP, eliot-client | 13 |
 | [implementation/config.md](implementation/config.md) | Конфигурация конвейера: workflow.toml, routes.toml, triggers.toml | 8 |
@@ -76,6 +78,7 @@
 | [tools/build_backlog.py](tools/build_backlog.py) | генерация backlog.md из таблицы этапов | 7 |
 | [tools/build_index.py](tools/build_index.py) | генерация этого файла | 10 |
 | [tools/check.py](tools/check.py) | проверка автоматов по таблицам | 5 |
+| [tools/codemap.py](tools/codemap.py) | проверка code-map.toml: покрытие, цели, закрытые этапы (храповик) | 5 |
 | [tools/coverage.py](tools/coverage.py) | проверка, что каждая строка v2.6 есть в документах | 3 |
 | [tools/deps.py](tools/deps.py) | запрещённые рёбра крейтов (храповик) | 2 |
 | [tools/ratchet.py](tools/ratchet.py) | храповик для CI: deps, scc, check с порогами | 2 |

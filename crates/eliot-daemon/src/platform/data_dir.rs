@@ -24,14 +24,24 @@ pub fn repairable_data_dir_acl(error: &Error) -> bool {
 /// Confirm an existing unsafe target was initialized by Swarm without reading
 /// its token or any data from the root.
 pub fn check_acl_repair_target(path: &Path, mut problem: Error) -> Result<()> {
-    if let Err(error) = validate_private_file(&path.join(OWNER_TOKEN_FILE)) {
+    let token = path.join(OWNER_TOKEN_FILE);
+    if let Err(error) = validate_private_file(&token) {
         if error.code == "unsafe_private_file" {
             return Err(error);
         }
-        *problem.message = format!(
-            "{}. Cannot identify this directory as initialized by Swarm: {}",
-            problem.message, error.message
-        );
+        let missing = fs::symlink_metadata(&token)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        *problem.message = if missing {
+            format!(
+                "{}. The directory has no {OWNER_TOKEN_FILE}, so Swarm did not create it and will not change its permissions, whoever owns it. Move it aside or delete it if it is empty, and start again so Swarm creates it itself, or choose another directory with --data-dir",
+                problem.message
+            )
+        } else {
+            format!(
+                "{}. Cannot identify this directory as initialized by Swarm: {}",
+                problem.message, error.message
+            )
+        };
         return Err(problem);
     }
     #[cfg(windows)]
