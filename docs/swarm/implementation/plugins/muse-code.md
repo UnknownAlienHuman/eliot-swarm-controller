@@ -1,41 +1,56 @@
-# Плагин Muse Code (локальный харнесс, вторая волна)
+# Нативный адаптер Muse Code (MSP)
 
-> Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../../ARCHITECTURE.md), связи — [GRAPH.md](../../GRAPH.md), навигация — [INDEX.md](../../INDEX.md).
+**Зачем.** Подключить локальный Muse Code через его MSP JSON-RPC протокол по stdio. Это отдельный harness, не ACP и не hosted cloud agent.
 
-**Зачем.** Muse Code — локальный харнесс (не облако): процесс по MSP (протокол сессий @muse-code/sdk; имя пакета взято из архива спецификации v2.6, в коде плагина его нет, не проверено) поверх @muse-code/sdk. Хостинговый Muse (muse.ai) не поддерживается.
+**Владеет.** MSP session lifecycle, native turn ids, cursor-based view events, bounded readback, resume preflight и перевод native errors/events в Runtime, Delivery и Attempt.
 
-**Владеет.** Адаптер MSP; закреплённая пара версий SDK и muse; проверка модели (что отвечает заказанная модель) из старого адаптера.
+**Вход/выход.** Общий контракт [README.md](README.md): describe, start, send, cancel, status и events.put. MSP принимает JSON-RPC-команды; event stream сообщает terminal turn outcomes. Runtime kind = local.
 
-**Инварианты.**
-- SDK — Developer Preview до 1.0, хост обновляется сам: пара версий закреплена и проверяется doctor.
-- Ошибки только текстом («API error 429») — подсказка, не Hold.
+**Статус проверки.** Схемы Muse Code 1.4.0/1.4.20 сопоставлены; live stdio probe 1.4.20 отказал до session/start из-за пустого model catalog, успешный live запуск не подтверждён.
 
-**Статус.** Вторая волна (этап 12); не запускалось.
+## Схема и операции
 
----
+- initialize {clientInfo, capabilities} → {grantedCapabilities, schemaFingerprint}. Сохраняется версия хоста и его schema fingerprint.
+- session/start {commandId, workspaceRoot?, approvalMode?} → sessionId. commandId генерирует вызывающая сторона до отправки; потерянный ответ не позволяет автоматически создать вторую session.
+- session/resume {commandId, sessionId, modelId?, excludeItems?} → session, history mode, pending request ids, viewCursor. До вызова выполняется readback/preflight точной сессии; новая генерация получает только сохранённую историю, не публикует старые элементы как новые сообщения.
+- turn/start {commandId, sessionId, input, ifBusy, reasoningEffort?} → {commandId, disposition, startedNewTurn, status, turnId}. Durable Envelope id связывается с caller-minted commandId.
+- turn/steer {commandId, sessionId, expectedTurnId, input} → result with absorbed turnId. Пара sessionId/expectedTurnId обязательна, чтобы поздний steer не попал в следующий ход.
+- turn/cancel {commandId, sessionId, turnId} → admission response. Stop подтверждается только terminal turn/completed со значением completed, failed или cancelled и дочитанным view stream.
+- view/page и view/readback читают события после сохранённого cursor. Уникальность события и source receipt связывают event stream с commit-before-ack.
+- item/readOutput — read-only запрос диапазона stored output; maximum page size 6 MiB. Сохраняются только безопасные content headers/пути, не полный body инструмента.
+- approval/request и userInput/request — запросы от native сервера, не разрешение на действие. Permission request отклоняется и поднимает blocked:permission владельцу; user-input capability не объявляется, пока её Gate/ответная схема не квалифицирована.
 
-- Muse Code — харнесс-плагин второй волны: локальный процесс по MSP поверх @muse-code/sdk в паре с закреплённой версией muse. SDK — Developer Preview до 1.0, хост обновляется сам, поэтому пара версий закреплена и проверяется doctor; проверка модели (что отвечает заказанная модель) остаётся из старого адаптера.
+## Инварианты и отказы
 
-Где харнесс отдаёт ошибку только текстом (Antigravity «Individual quota reached», Muse «API error 429»), шаблон живёт в той же общей таблице и помечен хрупким. Текст — только подсказка: он ставит Stop provider и проверку, но Hold и смену route делает только структурный сигнал (код ошибки, rate\_limit\_event, статус RPC). Квоту Claude берём из rate\_limit\_event, а не из quota.rs.
+- Неизвестный terminal status не закрывает Attempt и не подтверждает остановку; остаётся unknown, пока view stream или status не даст однозначное состояние.
+- Повтор commandId допустим только для MSP write, который гарантирует дедупликацию по тому же id и тому же смыслу. Потерянный ответ иначе даёт Delivery unknown, не новую команду.
+- При resume проверяются retained session identity, workspace scope, active turn и состояние view. Несовпадение/неполный readback прекращает запуск до любого нового turn.
+- Точное запрошенное modelId должно быть найдено/разрешено текущим model catalog. Если host возвращает пустой catalog или модель не подтверждена, launch завершается ошибкой до session/start; незапрошенная fallback-модель не подставляется.
+- Ошибка провайдера кодируется по структурированному MSP/RPC error kind/code. Только текст «API error 429» даёт Stop reason = provider_hint; автоматический quota Hold возможен лишь по структурированному ограничению.
+- Credential content и token значения не читаются и не экспортируются. Полученный от host auth state не доказывает валидность credential; реальная операция может завершиться auth error.
 
-- Hold ставится только по структурированному сигналу: rate\_limit\_event Claude Code, HTTP-статус с retry-after, код ошибки протокола. Квотные поля Codex в документации не найдены, поэтому для Codex Hold только по классу ошибки с retry\_after. Где харнесс отдаёт только текст (Antigravity «Individual quota reached», Muse «API error 429»), текст — подсказка: Stop provider, решает разбор или владелец, автоматического Hold нет.
+## Пределы
 
-## Тип плагина (раздел 10)
+- MSP frame и общий plugin frame подчиняются пределам [README.md](README.md): максимум 8 МиБ от плагина, 1 МиБ от демона. Oversized output readback режется на страницы не более 6 МиБ.
+- Native commandId — UUIDv7 в формате хоста. Сроки RPC/хода и очередь сообщений наследуются от [runtime.md](../runtime.md), они не задаются отдельно Muse.
+- Незнакомые дополнительные поля schema могут игнорироваться только при additive-optional изменении. Неизвестная семантика обязательного поля, write operation или terminal status блокирует соответствующую capability.
 
-| Тип | Примеры | Что делает | Волна |
-| --- | --- | --- | --- |
+## Внешние факты и текущая квалификация
 
-| harness | общий ACP-адаптер; нативные Codex, Claude, OpenCode | runtime агента, продолжение сессии, доставка сообщений, события в общем виде | первая |
-| harness | Muse Code, Antigravity CLI | runtime агента, продолжение сессии, доставка сообщений, события в общем виде | вторая |
+Проводные DTO построены по JSON schema, экспортированной командой muse schema generate-json-schema из Muse Code 1.4.0-R4161.1 (bundle fingerprint sha256:36466f63…0d3d7f). Read-only сравнение с экспортом 1.4.20-R8619.1 от 2026-11-14 показало, что смоделированные формы неизменны или имеют только новые optional поля; у экспорта 1.4.20 нет fingerprint field. Это проверка схемы, не live-совместимость.
 
-## Продукты (раздел 10а)
+Live stdio probe на Muse Code 1.4.20-R8619.1 вернул пустой bundledCatalog; exact-model lookup отказал до session/start. Результат — безопасный отказ, но успешный live launch/resume/turn на этой версии не подтверждён. Пара @muse-code/sdk и версия Muse Code из прежней заметки не является целевой зависимостью: этот адаптер реализует MSP поверх JSON-RPC и не копирует SDK код.
 
-| Продукт | Задача внутрь | Сообщение в сессию | Отмена | Результат | Статус API | Решение |
-| --- | --- | --- | --- | --- | --- | --- |
+## Приёмка
 
-| Muse (muse.ai, хостинг) | API задач не найден | — | — | — | — | не поддерживаем |
-| Muse Code (локальный) | — | — | — | — | — | не облако: харнесс-плагин, раздел 11а [↗](../../INDEX.md#карта-разделов) |
+- Doctor фиксирует версию, schema fingerprint, модель/провайдера и capability set; unknown required schema/change блокирует route.
+- На настоящей поддерживаемой версии проверены create, exact model lookup, send, stream readback, cancel confirmation и resume preflight.
+- Потерянный ответ не создаёт вторую session/turn; старые event pages не повторно превращаются в новые действия.
+- Неизвестный terminal status, неполный readback и permission request не позволяют результату пройти как successful.
+- В журнале не появляются credential values и full tool output; output page не превышает 6 MiB.
 
-## Удалённый MCP (раздел 10а)
+**Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [core.md](../core.md), [routing.md](../routing.md), [security.md](../security.md), [hooks.md](../hooks.md).
 
-- Кто может прийти. Пользовательский коннектор claude.ai — вероятно, через Managed OAuth, не проверено. Локальный Muse Code умеет streamable\_http с OAuth 2.1 (muse mcp login) — по документации Muse, с Access не проверено. Хостинговый Muse подключает сторонние коннекторы только через платформу Meta с ревью, а не пользовательской настройкой: не поддерживаем. Адрес обратного вызова Meta из старой документации (agent.meta.ai/…/oauth/callback) на официальных страницах не найден и в allowed\_uris не вносится, пока не увиден в настоящем потоке авторизации.
+**Этап.** [Этап 12: вторая волна и эксплуатация](../../backlog.md#этап-12-вторая-волна-и-эксплуатация).
+
+**Донор:** сверить существующий MSP host, native DTOs, session start/resume preflight, view event handling, provider error mapping и stored output readback: plugins/muse/src/{host.rs,native/types.rs,native/client.rs,native/requests.rs,events/}; целевой контракт закрепляет wire guarantees, но не эти текущие module names.

@@ -24,7 +24,7 @@ ALLOWED = {                       # целевой граф: кто от ког�
     "eliot-plugin": {"eliot-core"},
     "eliot-client": {"eliot-core"},
     "plugin": {"eliot-core", "eliot-plugin"},   # плагин -> плагин запрещён: группы plugin здесь нет
-    "eliot-daemon": {"eliot-core", "eliot-store", "eliot-plugin"},
+    "eliot-daemon": {"eliot-core", "eliot-store", "eliot-plugin", "eliot-client"},
     "swarm-desktop": {"eliot-core", "eliot-client"},
 }
 ONLY_IN = {"rusqlite": {"eliot-store"}}   # внешние крейты, разрешённые одному владельцу

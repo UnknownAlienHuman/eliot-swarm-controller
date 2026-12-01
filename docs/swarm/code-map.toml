@@ -6,7 +6,7 @@
 #   take   что взять или поправить (keep, donor)
 #   src    откуда решение: reuse-map | migration | inventory | checked | inferred
 #          checked — сверено с кодом и спецификацией 01.12.2026; inferred — вывод, сверить до исполнения
-#   edits  [{ stage, what }] — правки файла на других этапах, кроме своего (решение аудита 01.12.2026, DEC-38)
+#   edits  [{ stage, what, refs?, symbols? }] — правки файла на других этапах, кроме своего (решение аудита 01.12.2026, DEC-38)
 # path — файл .rs или каталог с "/" на конце; файл покрывает самая длинная подходящая запись.
 # Когда все пункты этапа в backlog.md отмечены, файлов delete и donor этого этапа в дереве быть не должно.
 
@@ -25,7 +25,7 @@ fate = "keep"
 stage = 1
 target = "cli-mcp.md"
 take = "UI и вид остаются; импорты eliot_daemon и eliot заменяются на eliot-client на этапе 1 (S1-10)"
-why = "десктоп линкует демон и крейт eliot; импорты остаются исключениями ratchet.toml до этапа 1 (backlog.md, этап 0, решения)"
+why = "десктоп линкует демон и крейт eliot; импорты остаются исключениями ratchet.toml до этапа 1 (backlog.md, этап 1, решения)"
 src = "migration"
 
 [[entry]]
@@ -38,19 +38,19 @@ src = "checked"
 [[entry]]
 path = "apps/swarm-desktop/src/client.rs"
 fate = "rewrite"
-stage = 0
+stage = 1
 target = "cli-mcp.md"
-take = "этап 0: client_call, client_call_typed, wait_command, wait_terminal, data_dir идут через eliot-client; этап 1: методы реестра"
+take = "этап 1: client_call, client_call_typed, wait_command, wait_terminal, data_dir идут через eliot-client; этап 1: методы реестра"
 why = "макрос на 55 методов заменяется генерацией из реестра (этап 1)"
 src = "reuse-map"
 
 [[entry]]
 path = "apps/swarm-desktop/src/live.rs"
 fate = "keep"
-stage = 0
+stage = 1
 target = "cli-mcp.md"
 take = "убрать offers_start и OFFER_START_AFTER (кнопка Start Swarm); подписка events.subscribe с ожиданием 25 с (WAKE_WAIT_MS) остаётся как есть"
-why = "опроса раз в 2–10 с нет: live.rs уже long-poll (live.rs:23); но offers_start (live.rs:34, 73–74) ведёт к кнопке Start Swarm (ui/chat_ui/decision.rs:1471–1509), а desktop запуск и удержание демона снимаются на этапе 0 (backlog этап 0)"
+why = "опроса раз в 2–10 с нет: live.rs уже long-poll (live.rs:23); но offers_start (live.rs:34, 73–74) ведёт к кнопке Start Swarm (ui/chat_ui/decision.rs:1471–1509), а desktop запуск и удержание демона снимаются на этапе 1 (backlog этап 1)"
 src = "checked"
 
 [[entry]]
@@ -67,7 +67,7 @@ path = "apps/swarm-desktop/src/settings.rs"
 fate = "keep"
 stage = 7
 target = "cli-mcp.md"
-take = "чтение старой Material-темы убрать, когда Fluent покроет экраны; импорты eliot_daemon уходят на этапе 0 (клиент) и этапе 1 (настройки, профили, окно)"
+take = "чтение старой Material-темы убрать, когда Fluent покроет экраны; импорты eliot_daemon уходят на этапе 1 (клиент) и этапе 1 (настройки, профили, окно)"
 why = "экраны Material заморожены и удаляются на этапе 7 (migration.md)"
 src = "migration"
 
@@ -85,7 +85,7 @@ path = "apps/swarm-desktop/src/ui.rs"
 fate = "keep"
 stage = 7
 target = "cli-mcp.md"
-take = "вырезать ссылки на организацию; импорты eliot_daemon уходят на этапе 0 (клиент) и этапе 1 (настройки, профили, окно)"
+take = "вырезать ссылки на организацию; импорты eliot_daemon уходят на этапе 1 (клиент) и этапе 1 (настройки, профили, окно)"
 why = "организация удаляется (reuse-map); стадия выведена"
 src = "inferred"
 edits = [{ stage = 7, what = "mod inbox_ui; (ui.rs:50) убирается: экран owner inbox уходит на этапе 7" }, { stage = 12, what = "mod automation_ui; (ui.rs:41), mod scripts_ui; (ui.rs:62) и use eliot_core::api::{script_edit} (ui.rs:33) убираются на этапе 12 вместе с файлами" }]
@@ -103,7 +103,7 @@ path = "apps/swarm-desktop/src/ui/bulk_ui.rs"
 fate = "keep"
 stage = 7
 target = "task-controller.md"
-take = "массовая чистка с планом и подтверждением через Gate, apply через eliot-client; удаление регистраций через config_client остаётся; импорты eliot_daemon уходят на этапе 0 (клиент) и этапе 1 (настройки, профили, окно)"
+take = "массовая чистка с планом и подтверждением через Gate, apply через eliot-client; удаление регистраций через config_client остаётся; импорты eliot_daemon уходят на этапе 1 (клиент) и этапе 1 (настройки, профили, окно)"
 why = "план Gate появляется только на этапе 7 (backlog этап 7: gate, swarm inbox), а не на этапе 6"
 src = "checked"
 
@@ -128,10 +128,10 @@ src = "checked"
 [[entry]]
 path = "apps/swarm-desktop/src/ui/link_ui.rs"
 fate = "keep"
-stage = 0
+stage = 1
 target = "cli-mcp.md"
-take = "подключение к демону через eliot-client; проверка и перезапуск демона убираются"
-why = "десктоп не держит демон (этап 0)"
+take = "подключение через eliot-client; перезапуск остаётся явной последовательностью stop/start отдельного демона с ограниченным ожиданием готовности"
+why = "десктоп не держит демон (этап 1)"
 src = "migration"
 
 [[entry]]
@@ -178,10 +178,10 @@ src = "migration"
 [[entry]]
 path = "apps/swarm-desktop/src/ui/shell_ui.rs"
 fate = "keep"
-stage = 0
+stage = 1
 target = "cli-mcp.md"
 take = "ensure_running и eliot_daemon::startup заменяются на eliot-client; организацию вырезать на этапе 7"
-why = "первая правка: отвязка от демона (этап 0)"
+why = "первая правка: отвязка от демона (этап 1)"
 src = "migration"
 edits = [{ stage = 7, what = "Inbox(super::inbox_ui::InboxMsg) (shell_ui.rs:186): экран inbox уходит на этапе 7" }]
 
@@ -306,7 +306,7 @@ path = "crates/eliot-core/src/api/harness.rs"
 fate = "keep"
 stage = 0
 target = "plugins/README.md"
-take = "quota DTO переводятся на структурированные сигналы харнесса (11а); файл читает quota.rs не будет"
+take = "DTO capabilities и metadata обнаружения входа сохраняются; отсутствие quota reader не выдаётся за измеренную квоту; общий тип не зависит от удаляемого адаптерного quota-модуля"
 why = "установка харнессов и каталог моделей остаются; quota.rs удаляется на этапе 0"
 src = "checked"
 
@@ -427,7 +427,7 @@ path = "crates/eliot-core/src/lib.rs"
 fate = "keep"
 stage = 1
 target = "core.md"
-take = "Error.code строка переводится в enum: 263 различных литеральных кода в Error::new(...) и 125 вызовов с нелитеральным кодом (DEC-37, 01.12.2026), строки на проводе те же; METHODS и is_read_only переезжают в ядро на этапе 0 (сейчас router/discovery.rs:40, DEC-35)"
+take = "Error.code строка переводится в enum: 263 различных литеральных кода в Error::new(...) и 125 вызовов с нелитеральным кодом (DEC-37, 01.12.2026), строки на проводе те же; METHODS и is_read_only переезжают в ядро на этапе 1 (сейчас router/discovery.rs:40, DEC-35)"
 why = "коды ошибок переводятся шагами на этапе 1; файл велик, но судьба одна"
 src = "reuse-map"
 edits = [{ stage = 12, what = "pub use api::{...scripts...} (lib.rs:8) убирается на этапе 12 вместе с api/scripts.rs" }]
@@ -463,9 +463,9 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-core/src/observe.rs"
 fate = "rewrite"
-stage = 0
+stage = 7
 target = "operations.md"
-take = "убрать рост нативных сессий (SESSION_GROWTH_KIND:20, OBSERVED_ROLLOUT_FAMILIES:24, SessionGrowthThresholds:102–113); сигналы тяжёлых процессов и дрейфа харнесса оставить; наблюдение сессий вернётся на этапе 12"
+take = "этап 7: удалить только рост нативных сессий SESSION_GROWTH_KIND, OBSERVED_ROLLOUT_FAMILIES, SessionGrowthThresholds и потребителей/реэкспорты; процессную нагрузку и дрейф версий сохранить; наблюдение сессий квалифицируется отдельно на этапе 12"
 why = "наблюдение нативных сессий исключено до этапа 12 (operations.md, 'Наблюдение и атрибуция', вторая волна); первая волна не читает каталоги сессий харнессов"
 src = "checked"
 
@@ -495,6 +495,7 @@ target = "security.md"
 take = "полная и потоковая маскировка литеральных секретов; contains_native_secret (secrets.rs:61) на этапе 0 проверяет полезную нагрузку Memory API: известные значения демона и узнаваемые формы учётных данных, без значений токенов харнесса"
 why = "секреты не удаляются, модуль без внутренних импортов"
 src = "reuse-map"
+edits = [{ stage = 0, what = "сохранить поиск известных значений и покрыть формы credentials в ключах/значениях payload до admission", refs = ["crates/eliot-core/src/secrets.rs:61-92"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/secrets/"
@@ -739,7 +740,7 @@ target = "daemon.md"
 take = "дедлайн на обработчик RPC по deadline_s реестра (сейчас ограничено только чтение строки, daemon.rs:2297); global_rules и project_rule_namespaces (daemon.rs:423–425) уйдут со старым движком правил на этапе 12"
 why = "daemon.md 41: дедлайн на каждый обработчик — этап 1; старый движок правил в том же файле не возвращается (migration.md 12)"
 src = "checked"
-edits = [{ stage = 3, what = "вызов router::run_tool_failure_attention (daemon.rs:825) убирается: сигнал ошибок инструмента входит в детектор no_progress (этап 3)" }, { stage = 7, what = "use eliot_core::api::{...} (daemon.rs:15) уходит с waits.rs; вызовы run_attention (daemon.rs:807) и run_completion_digest (daemon.rs:901) убираются на этапе 7" }, { stage = 9, what = "Mutex вокруг Store (store.lock(), daemon.rs:551 и 601) заменяется писателем Store на этапе 9" }]
+edits = [{ stage = 1, what = "перенести семейство client_call*, wait_command/wait_terminal и клиентское ожидание выхода в eliot-client; серверный dispatch/listener остаётся демону" }, { stage = 3, what = "вызов router::run_tool_failure_attention (daemon.rs:825) убирается: сигнал ошибок инструмента входит в детектор no_progress (этап 3)" }, { stage = 7, what = "use eliot_core::api::{...} (daemon.rs:15) уходит с waits.rs; вызовы run_attention (daemon.rs:807) и run_completion_digest (daemon.rs:901) убираются на этапе 7" }, { stage = 9, what = "Mutex вокруг Store (store.lock(), daemon.rs:551 и 601) заменяется писателем Store на этапе 9" }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/daemon/workers.rs"
@@ -827,9 +828,9 @@ src = "inferred"
 [[entry]]
 path = "crates/eliot-daemon/src/lib.rs"
 fate = "keep"
-stage = 0
+stage = 1
 target = "daemon.md"
-take = "обновлять список модулей на каждом срезе; на этапе 0 реэкспорт start_background_daemon (lib.rs:72) и mod startup уходят вместе с переездом запуска в eliot-client"
+take = "обновлять список модулей на каждом срезе; на этапе 1 реэкспорт start_background_daemon (lib.rs:72) и mod startup уходят вместе с переездом запуска в eliot-client"
 why = "список модулей меняется на каждом этапе"
 src = "checked"
 
@@ -869,24 +870,24 @@ target = "runtime.md"
 take = "отсоединённый запуск и каталог (operator.rs:40-70)"
 why = "reuse-map: оставить; стадия выведена"
 src = "inferred"
-edits = [{ stage = 0, what = "start_detached_daemon (operator.rs:42) уходит в eliot-client вместе с startup.rs; daemon_alive (operator.rs:507) уходит в клиентскую половину каталога данных eliot-client; wait_for_daemon_exit (operator.rs:532) удаляется: единственный вызывающий daemon.rs:1951 уходит в клиент, где ожидание идёт по живости pid" }]
+edits = [{ stage = 1, what = "start_detached_daemon (operator.rs:42) уходит в eliot-client вместе с startup.rs; daemon_alive (operator.rs:507) уходит в клиентскую половину каталога данных eliot-client; wait_for_daemon_exit (operator.rs:532) удаляется: единственный вызывающий daemon.rs:1951 уходит в клиент, где ожидание идёт по живости pid" }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/custody.rs"
 fate = "keep"
 stage = 6
 target = "runtime.md"
-take = "убрать JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE у агентских Job (строка 509); suspend-assign-resume (567-612) оставить"
-why = "рестарт убивает агентов из-за kill-on-close (сверено)"
+take = "перенести владение Agent Job и его handle в runtime; JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE сохранить; suspend-assign-resume и подтверждение выхода семейства сохранить"
+why = "контракт A сохраняет kill-on-close на runtime; удаление флага оставило бы бесхозных писателей worktree"
 src = "reuse-map"
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/data_dir.rs"
 fate = "keep"
-stage = 0
+stage = 1
 target = "daemon.md"
-take = "без правок: flock и LockFileEx (363-383)"
-why = "единственный экземпляр демона на машину"
+take = "этап 1: клиентское открытие существующего каталога, metadata/owner checks, daemon-info и чтение owner.token выносятся в eliot-client; создание/ACL, daemon.lock и listener остаются серверу"
+why = "один демон на приватный каталог данных; клиент не владеет daemon.lock и созданием каталога"
 src = "reuse-map"
 
 [[entry]]
@@ -903,7 +904,7 @@ path = "crates/eliot-daemon/src/platform/ipc.rs"
 fate = "keep"
 stage = 0
 target = "daemon.md"
-take = "IpcStream с LocalPeer (ipc.rs:17) остаётся в демоне без правок: сокет и именованный канал (61-125); eliot-client пишет свой подключатель без LocalPeer, проверка пира остаётся делом сервера (backlog.md, этап 0, решения)"
+take = "IpcStream с LocalPeer (ipc.rs:17) остаётся в демоне без правок: сокет и именованный канал (61-125); eliot-client пишет свой подключатель без LocalPeer, проверка пира остаётся делом сервера (backlog.md, этап 1, решения)"
 why = "локальный транспорт CLI и демона"
 src = "reuse-map"
 
@@ -958,10 +959,10 @@ path = "crates/eliot-daemon/src/platform/windows.rs"
 fate = "keep"
 stage = 6
 target = "runtime.md"
-take = "убрать KILL_ON_JOB_CLOSE у агентских Job (строка 1219); start_background_daemon_executable (202) и start_background_daemon (119) уходят в eliot-client на этапе 0"
+take = "KILL_ON_JOB_CLOSE сохранить; Agent Job принадлежит runtime этапа 6, не демону; start_background_daemon_executable и start_background_daemon выносятся в eliot-client на этапе 1"
 why = "рестарт убивает агентов на Windows (сверено)"
 src = "reuse-map"
-edits = [{ stage = 0, what = "start_background_daemon (windows.rs:119) и start_background_daemon_executable (windows.rs:202) переезжают в eliot-client вместе с startup.rs (backlog.md, этап 0)" }]
+edits = [{ stage = 1, what = "start_background_daemon (windows.rs:119) и start_background_daemon_executable (windows.rs:202) переезжают в eliot-client вместе с startup.rs (backlog.md, этап 1)" }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/windows/data_acl.rs"
@@ -1392,7 +1393,7 @@ path = "crates/eliot-daemon/src/router/discovery.rs"
 fate = "keep"
 stage = 1
 target = "cli-mcp.md"
-take = "диспетчер и обработчики остаются; реестр METHODS (144 записи, схемы, флаги мутаций) и is_read_only переезжают в eliot-core на этапе 0 (DEC-35); principals и remote-флаг — этап 1"
+take = "диспетчер и обработчики остаются; реестр METHODS (144 записи, схемы, флаги мутаций) и is_read_only переезжают в eliot-core на этапе 1 (DEC-35); principals и remote-флаг — этап 1"
 why = "реестр уже есть; генерация из него на этапе 1"
 src = "migration"
 
@@ -1475,9 +1476,10 @@ path = "crates/eliot-daemon/src/router/inference.rs"
 fate = "rewrite"
 stage = 0
 target = "security.md"
-take = "Memory API (D-38) остаётся; убрать открытие .credentials.json и сбор credential_values (354-360) со второй проверкой (361), вызов через вход самого CLI; отсутствие входа по метаданным файла (adhoc::VersionKey::read), полезная нагрузка через SecretPolicy::contains_native_secret рядом с проверкой известных значений (315)"
+take = "Memory API остаётся Windows-only; удалить чтение и изменение ACL файла входа (inference.rs:350-362), credential_values и вторую проверку с собранными токенами; metadata-only отсутствие входа и реальный CLI определяют auth, приватный CLAUDE_CONFIG_DIR сохраняется; payload включая ключи проверяется SecretPolicy без чтения токенов"
 why = "файл читает учётные данные Claude, это нарушает критерий этапа 0 (security.md, «Секреты»)"
 src = "checked"
+edits = [{ stage = 0, what = "убрать ACL/read_private_bytes/разбор файла входа и сбор его секретов; сохранить Windows-only/private profile и усилить payload scan до admission", refs = ["crates/eliot-daemon/src/router/inference.rs:8", "crates/eliot-daemon/src/router/inference.rs:315-321", "crates/eliot-daemon/src/router/inference.rs:350-366"], symbols = ["credential_values", "credentials_file", "credentials_unavailable"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/insertion_facts.rs"
@@ -1875,10 +1877,10 @@ src = "inventory"
 [[entry]]
 path = "crates/eliot-daemon/src/startup.rs"
 fate = "rewrite"
-stage = 0
+stage = 1
 target = "cli-mcp.md"
 take = "файл переезжает в eliot-client целиком (ensure_running, reachable, retryable, ожидание готовности, open_client_data_dir) вместе с порождением процесса swarm daemon; бинарь swarm приходит аргументом (startup.rs:29): CLI передаёт current_exe, desktop файл swarm рядом со своим исполняемым файлом; не в crates/eliot, потому что desktop после этапа 1 от eliot не зависит"
-why = "desktop не держит демон (этап 0)"
+why = "desktop не держит демон (этап 1)"
 src = "migration"
 
 [[entry]]
@@ -2013,6 +2015,7 @@ target = "plugins/README.md"
 take = "общий разбор и проекция квот плагинов остаются; windows_credential_json (quota.rs:206-237) удаляется на этапе 0 вместе с plugins/antigravity/src/quota.rs, единственным вызывающим; windows_credential_last_written (quota.rs:192) остаётся: читает только время записи"
 why = "последнее чтение содержимого keyring ОС для нужд Swarm (критерий этапа 0, правило 10 security.md)"
 src = "checked"
+edits = [{ stage = 0, what = "после удаления Antigravity quota удалить Windows чтение содержимого keyring; metadata-only проверку времени сохранить", refs = ["crates/eliot-plugin/src/quota.rs:211-216"], symbols = ["windows_credential_json"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/edit_path.rs"
@@ -2075,6 +2078,7 @@ target = "plugins/README.md"
 take = "рамки NDJSON (protocol.rs:51-174) и манифест; урезать AgentStartParams (около 25 полей, привязанных к Store) и подтверждения events.put оставить"
 why = "reuse-map: сузить текущий протокол, новый не писать; урезание идёт вместе с рантаймом агента (этап 6)"
 src = "reuse-map"
+edits = [{ stage = 1, what = "перенести общие RpcRequest/RpcResponse/RpcError в eliot-core; оставить совместимый реэкспорт и кадры приватного протокола" }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/resume.rs"
@@ -2111,6 +2115,7 @@ target = "security.md"
 take = "поле credentials_file и подстановка значений из файла учётных данных убрать; адаптер остаётся общим для вызова через CLI"
 why = "text_inference.rs:20-22 объявляет credentials_file и credential_values; security.md:17 прямо называет его передачей пути к файлу учётных данных"
 src = "checked"
+edits = [{ stage = 0, what = "убрать поля, требующие чтения credentials адаптером; CLI использует свой приватный профиль", refs = ["crates/eliot-plugin/src/text_inference.rs:20-22"], symbols = ["credentials_file", "credentials_unavailable", "credential_values"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/turn_containment.rs"
@@ -2969,10 +2974,10 @@ src = "checked"
 [[entry]]
 path = "crates/eliot/src/cli/autostart.rs"
 fate = "keep"
-stage = 0
+stage = 1
 target = "daemon.md"
 take = "исключения автостарта вынести из main.rs:165-172 в конфигурацию"
-why = "автостарт остаётся; захардкоженный список чинится на этапе 0"
+why = "автостарт остаётся; захардкоженный список чинится на этапе 1"
 src = "checked"
 
 [[entry]]
@@ -3064,9 +3069,9 @@ src = "checked"
 [[entry]]
 path = "crates/eliot/src/main.rs"
 fate = "keep"
-stage = 0
+stage = 1
 target = "cli-mcp.md"
-take = "исключения автостарта захардкожены в main.rs:165-172, на этапе 0 вынести в конфигурацию; вызов ensure_running (main.rs:175-180) идёт через eliot-client"
+take = "исключения автостарта захардкожены в main.rs:165-172, на этапе 1 вынести в конфигурацию; вызов ensure_running (main.rs:175-180) идёт через eliot-client"
 why = "починка из reuse-map: захардкоженный список"
 src = "reuse-map"
 edits = [{ stage = 12, what = "eliot_plugin_antigravity::install::discovery() (main.rs:22), run() (main.rs:255) и run_hook_helper() (main.rs:261) убираются на этапе 12" }]
@@ -3104,7 +3109,7 @@ fate = "delete"
 stage = 12
 why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "checked"
-edits = [{ stage = 0, what = "quota_readback (capabilities.rs:57-69) становится None; KEYRING_TARGET переезжает сюда из quota.rs для ModelLoginSource::Keyring (capabilities.rs:30-33), который читает только время записи" }]
+edits = [{ stage = 0, what = "quota_readback (capabilities.rs:57-69) становится None; KEYRING_TARGET переезжает сюда из quota.rs для ModelLoginSource::Keyring (capabilities.rs:30-33), который читает только время записи", refs = ["plugins/antigravity/src/capabilities.rs:32", "plugins/antigravity/src/capabilities.rs:65", "plugins/antigravity/src/capabilities.rs:66"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/catalog_presentation.rs"
@@ -3119,7 +3124,7 @@ fate = "delete"
 stage = 12
 why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "checked"
-edits = [{ stage = 0, what = "turn_restriction и reset_delay_ms переезжают сюда из quota.rs (вызовы events.rs:977, 2660)" }]
+edits = [{ stage = 0, what = "turn_restriction и reset_delay_ms переезжают сюда из quota.rs (вызовы events.rs:977, 2660)", refs = ["plugins/antigravity/src/events.rs:977", "plugins/antigravity/src/events.rs:2660"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/host.rs"
@@ -3127,7 +3132,7 @@ fate = "delete"
 stage = 12
 why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "checked"
-edits = [{ stage = 0, what = "quota.read (host.rs:239) отвечает unsupported вместо crate::quota::read" }]
+edits = [{ stage = 0, what = "quota.read (host.rs:239) отвечает unsupported вместо crate::quota::read", refs = ["plugins/antigravity/src/host.rs:239"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/install.rs"
@@ -3149,7 +3154,7 @@ fate = "delete"
 stage = 12
 why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "checked"
-edits = [{ stage = 0, what = "mod quota; (lib.rs:14) убирается вместе с quota.rs" }]
+edits = [{ stage = 0, what = "mod quota; (lib.rs:14) убирается вместе с quota.rs", refs = ["plugins/antigravity/src/lib.rs:14"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/mcp.rs"
@@ -3248,9 +3253,10 @@ path = "plugins/claude/src/capabilities.rs"
 fate = "rewrite"
 stage = 0
 target = "plugins/claude-code.md"
-take = "quota_readback с crate::quota::quota_evidence снять (quota.read отвечает unsupported до этапа 8); external_quota_route (capabilities.rs:110), EXTERNAL_ROUTE_MARKERS (capabilities.rs:223) и quota::uses_external_route (capabilities.rs:184) убрать вместе с quota.rs; files: .credentials.json как метаданные входа оставить (ModelLoginSource::Files не трогать); этап 0"
+take = "quota_readback становится None; удалить external_quota_route и EXTERNAL_ROUTE_MARKERS вместе с quota::uses_external_route; quota.read отвечает unsupported, ModelLoginSource::Files metadata сохраняется"
 why = "capabilities.rs:109-115 подключает quota.rs, который удаляется на этапе 0; backlog этап 0 (квота Claude до этапа 8 неизвестна)"
 src = "checked"
+edits = [{ stage = 0, what = "удалить quota-зависимости, указанные в take, вместе с читателем секрета; источник 838e07e6", refs = ["plugins/claude/src/capabilities.rs:112", "plugins/claude/src/capabilities.rs:184", "plugins/claude/src/capabilities.rs:223"], symbols = ["external_quota_route", "EXTERNAL_ROUTE_MARKERS"] }]
 
 [[entry]]
 path = "plugins/claude/src/events.rs"
@@ -3288,7 +3294,7 @@ target = "plugins/claude-code.md"
 take = "запуск плагина, отправка, interrupt, компакция через /compact (host.rs:1383-1480); страж SessionStart (2172-2184) заменить init-записью; quota-зависимости убрать; этап 0: вызов crate::quota::read (host.rs:561) убрать вместе с quota.rs"
 why = "reuse-map: отправка, interrupt и компакция берутся; страж SessionStart заменяется в хуках (этап 8)"
 src = "reuse-map"
-edits = [{ stage = 0, what = "вызов quota.read (host.rs:561, crate::quota::read) заменяется ответом unsupported до этапа 8; quota-зависимости убираются вместе с quota.rs" }]
+edits = [{ stage = 0, what = "вызов quota.read (host.rs:561, crate::quota::read) заменяется ответом unsupported до этапа 8; quota-зависимости убираются вместе с quota.rs", refs = ["plugins/claude/src/host.rs:561"] }]
 
 [[entry]]
 path = "plugins/claude/src/inference.rs"
@@ -3298,6 +3304,7 @@ target = "security.md"
 take = "вызов текстового инференса через вход самого CLI без чтения accessToken; credential_values, credentials_file и credentials_unavailable убрать"
 why = "inference.rs:16 и 39 берут accessToken/refreshToken из .credentials.json; security.md:17 относит это к нарушениям, backlog этап 0 требует вызов через вход CLI"
 src = "checked"
+edits = [{ stage = 0, what = "убрать credential fields и извлечение токенов; CLI-вызов сохранить", refs = ["plugins/claude/src/inference.rs:16-18", "plugins/claude/src/inference.rs:35-39"], symbols = ["credential_values"] }]
 
 [[entry]]
 path = "plugins/claude/src/native/auth.rs"
@@ -3516,7 +3523,7 @@ fate = "delete"
 stage = 10
 why = "перенос учётных данных из канонического файла в изолированный: сырой ключ в файле авторизации уходит с шлюзом подстановки (migration, этап 10); до этого — названное исключение правила 10 security.md, критерий этапа 0 его не касается"
 src = "checked"
-edits = [{ stage = 0, what = "quota_credential_for (auth.rs:679) и quota_credential (auth.rs:765) удаляются вместе с веткой opencode-go; единственный вызов в quota.rs:54 уходит на этапе 0; изоляционный код auth.rs остаётся до этапа 10" }]
+edits = [{ stage = 0, what = "quota_credential_for (auth.rs:679) и quota_credential (auth.rs:765) удаляются вместе с веткой opencode-go; единственный вызов в quota.rs:54 уходит на этапе 0; изоляционный код auth.rs остаётся до этапа 10", refs = ["plugins/opencode/src/native/auth.rs:679", "plugins/opencode/src/native/auth.rs:765"], symbols = ["quota_credential_for", "quota_credential"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/client.rs"
@@ -3571,6 +3578,7 @@ target = "plugins/opencode.md"
 take = "ветку opencode-go (read_go_legacy, ключ из auth export через native::auth::quota_credential) удалить; путь Console через установленный CLI (native::usage) оставить"
 why = "quota.rs:40-41 и 53-55 берут экспортированный ключ Go; security.md:17 относит это к нарушениям, backlog этап 0 удаляет ветку opencode-go"
 src = "checked"
+edits = [{ stage = 0, what = "удалить read_go_legacy и его ветку read/quota_evidence/note; Console usage сохранить", refs = ["plugins/opencode/src/quota.rs:37-54", "plugins/opencode/src/quota.rs:135-153"], symbols = ["read_go_legacy"] }]
 
 [[entry]]
 path = "plugins/claude/src/lib.rs"
@@ -3580,7 +3588,7 @@ target = "plugins/claude-code.md"
 take = "адаптер Claude как образец: native/client, native/types, mcp_config, auth (проверка статуса через CLI), install, instructions, capabilities, profile_config, lib"
 why = "reuse-map: лучший базовый образец, честного перевода 40-50 процентов; остальное — точечные правки ниже"
 src = "checked"
-edits = [{ stage = 0, what = "mod quota; (lib.rs:13) убирается вместе с quota.rs" }]
+edits = [{ stage = 0, what = "mod quota; (lib.rs:13) убирается вместе с quota.rs", refs = ["plugins/claude/src/lib.rs:13"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/lib.rs"

@@ -1,8 +1,8 @@
 name: Architecture ratchet
 
 # Храповик архитектуры (docs/swarm/tools/ratchet.py): запрещённые рёбра крейтов,
-# циклы модулей и автоматы. Без сборки Rust, секунды. Падает только при ухудшении
-# относительно порогов в docs/swarm/tools/ratchet.toml.
+# циклы модулей, автоматы, карта старого кода и целевые документы. Без сборки Rust.
+# Пороги сравниваются с базовой веткой PR и не могут стать слабее.
 on:
   pull_request:
   push:
@@ -25,5 +25,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Ratchet (deps, scc, check)
+          fetch-depth: 0
+      - name: Ratchet (architecture and target docs)
         run: python3 -I docs/swarm/tools/ratchet.py

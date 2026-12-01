@@ -1,62 +1,56 @@
-# Forge-плагин GitHub
+# GitHub forge adapter
 
-> Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../../ARCHITECTURE.md), связи — [GRAPH.md](../../GRAPH.md), навигация — [INDEX.md](../../INDEX.md).
+**Зачем.** Дать интегратору ограниченный API для Git refs, pull requests, rulesets и внешних CI результатов. Ни CLI агента, ни runtime исполнителя forge credentials не получают.
 
-**Зачем.** GitHub нужен только интегратору: push веток и main, PR, ruleset, выдача короткоживущих токенов, чтение check runs внешнего CI. Для старта и работы задачи до кандидата GitHub не нужен.
+**Владеет.** GitHub App installation token на один repository, взаимодействием с GitHub REST/Git transport, ruleset admission и переводом CI check runs в CheckRun с source = ci.
 
-**Владеет.** Токены установки GitHub App (на один репозиторий, 1 час, по документации, не проверено); процесс forge-push; ruleset на main с обходом только для GitHub App Swarm; поиск PR по head-ветке перед созданием; CheckRun с source = ci.
+**Вход.** Только команда интегратора: repository, ref, ожидаемый OID, новый OID или данные PR/check run. Запрос не содержит token/private key.
 
-**Инварианты.**
-- Токен forge есть только у forge-push; агенты и интегратор-актор его не держат.
-- Push ветки: --force-with-lease с ожидаемым SHA, перед повтором ls-remote; push main только fast-forward на проверенный OID.
-- Force-push и удаление main запрещены всем.
-- Сверка видит на remote SHA, которого интегратор не отправлял, и поднимает тревогу.
+**Выход.** Подтверждённый remote OID/PR/CheckRun или структурированная ошибка с effect = none | applied | unknown.
 
-**Зависит от.** [integrator.md](../integrator.md), [security.md](../security.md).
+**Статус проверки.** Документация token сверена 2026-12-01; App token issuance, live ruleset и push поведение ещё не квалифицированы.
 
-**Статус.** Против настоящего GitHub не проверено (этап 5: «push в main чужим токеном отклонён»); поиск по маркеру под нагрузкой GitHub не проверен.
+## Схемы методов
 
----
+- read_ruleset {repository, branch} → {bypass_actors, force_push, deletion, required_checks, observed_at}. Для main приемлем только ruleset, где обход разрешён App Swarm, а force-push и deletion запрещены всем.
+- push_ref {repository, ref, expected_old_oid, new_oid} → {remote_oid}. Перед каждым retry сначала читается текущий remote OID.
+- push_main {repository, expected_old_oid, new_oid} → {remote_oid}. Допускается только fast-forward к уже принятому Candidate OID.
+- ensure_pr {repository, head_ref, base_ref, candidate_oid, title, body} → существующий или созданный PR. Перед созданием ищется открытый PR по head branch, чтобы не создавать второй после потерянного ответа.
+- read_check_runs {repository, candidate_oid} → CheckRun list, привязанный к этому OID, а не mutable branch name.
+- issue_token {repository, requested_permissions} выполняется отдельным forge-push процессом. Private key читается только им; token не возвращается в daemon Store, output, agent env или logs.
 
-## Тип плагина (раздел 10)
+## Инварианты и границы
 
-| Тип | Примеры | Что делает | Волна |
-| --- | --- | --- | --- |
+- Installation token ограничен одним App installation/repository и живёт не более часа по документации GitHub. Настройка прав меньше минимального требуемого набора.
+- Только отдельная ОС учётная запись forge-push читает private key и держит краткоживущий token. Интегратор отправляет OID/ref как запрос и токен не получает.
+- Push в ветку использует expected_old_oid lease. Push main — fast-forward на проверенный OID; direct push агента, force-push и удаление main запрещены ruleset.
+- Подтверждение merge — достижимость Candidate OID из origin/main. Результат CI применяется только к тому же candidate_oid и версии workflow.
+- Для API без idempotency key маркер/поиск перед повтором обязателен. Нельзя повторять внешний эффект при unknown без чтения remote state.
+- Для cloud agent route правила main перепроверяются при включении адаптера и ежедневно. Отсутствующий/нечитаемый ruleset выключает cloud route ([cloud-agents.md](cloud-agents.md)).
 
-| forge | GitHub | PR, ruleset, выдача короткоживущих токенов; внутри интегратора | первая |
+## Отказы
 
-## Токен и push (раздел 4)
+- Условия ruleset слабее требуемых или ответ GitHub неполон: forge configuration unsupported; cloud route disabled; merge не запускается.
+- Lease mismatch означает remote ref изменился: состояние перечитывается, Candidate/review обновляются; force push не применяется автоматически.
+- Потерянный ответ на push или PR create → effect unknown; адаптер сначала читает ref/PR по head branch. Ответ не принимается по exit code одного процесса.
+- Недостаточная авторизация, rate limit и серверная ошибка возвращаются как структурированный класс/retry_after, если присутствует. Неизвестный текст не переводится в quota Hold.
+- Ошибка чтения check runs — error, не passed; внешний CI status не заменяет обязательные локальные проверки.
 
-- Токен forge есть только у процесса forge-push. Это короткий процесс, который служба swarm-forge (отдельная учётная запись ОС) запускает на каждый запрос интегратора «отправить такой-то OID в такую-то ветку», и он выходит. Токен — токен установки GitHub App на один репозиторий, живёт 1 час (по документации, не проверено). Закрытый ключ App лежит у отдельной учётной записи ОС, от которой запускается только forge-push; процесс демона и агенты его не читают. Интегратор-актор токена не держит. Агенты токена не видят: в их окружении его нет.
+## Внешние факты и статус
 
-- Push агентов. Worktree делят refs и конфигурацию репозитория, поэтому недействительный pushurl и отключённый помощник учётных данных — не неизменяемый запрет для агента с shell. Настоящий барьер — отсутствие токена у агента, ruleset на main с обходом только для GitHub App Swarm и GitHub push protection; сверка видит на remote SHA, которого интегратор не отправлял.
+Документация GitHub указывает installation access token с ограничением на installation/repository и максимальным сроком один час: https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app, сверено 2026-12-01; token issuance и реальный repository ruleset ещё не квалифицированы запуском.
 
-## Идемпотентность внешних шагов (раздел 6)
+GitHub API для PR/check runs/rulesets — внешние changing APIs. Точные endpoint/schema version должны фиксироваться и сверяться при открытии этапа 5; поиск PR по head branch и поведение при нагрузке пока не проверены.
 
-### Идемпотентность внешних шагов
+## Приёмка
 
-- push ветки: --force-with-lease=<ветка>:<ожидаемый SHA>; перед повтором ls-remote.
-- push main: только fast-forward на проверенный OID; после потери ответа — проверка достижимости.
-- PR: перед созданием ищем PR по head-ветке (так уже делает publication.rs:1455 перед 826).
-- merge: доказательство — достижимость OID кандидата из origin/main.
-- deploy: только через плагин с ключом (задача, OID); плагин сначала читает версию на цели; компенсация — предыдущая версия.
-- API без ключа идемпотентности: маркер в теле объекта, поиск по маркеру перед повтором (предложение, поведение поиска GitHub под нагрузкой не проверено).
+- На настоящем GitHub token можно выдать только forge-push процессу; агентский token не проходит push в main.
+- Ruleset readback доказывает App Swarm как единственного bypass actor и запрет force-push/delete.
+- Push после потерянного ответа завершается сверкой OID без второго эффекта; PR повторно использует PR по head branch.
+- CheckRun source = ci сопоставлен с неизменным candidate_oid; отсутствие обязательного статуса не становится зелёным.
 
-## Ruleset (раздел 14)
+**Зависит от.** [integrator.md](../integrator.md), [security.md](../security.md), [checks.md](checks.md), [cloud-agents.md](cloud-agents.md), [automata.md](../automata.md).
 
-Main защищён ruleset: прямой push в main может делать только GitHub App Swarm как bypass actor; force-push и удаление main запрещены всем. Это пункт этапа 5 с критерием «push в main чужим токеном отклонён».
+**Этап.** [Этап 5: публикация и проверки](../../backlog.md#этап-5-публикация-и-проверки).
 
-## Защита main от облачных агентов (раздел 10а)
-
-### Защита main от облачных агентов
-
-Облачный агент пушит своим токеном провайдера, а не нашим, поэтому «у агента нет токена» здесь не работает. Барьер — правила GitHub на стороне remote: ruleset на main, в котором обходить запрет может только GitHub App Swarm (интегратор), а запрет force-push и удаления действует для всех. Пока такого ruleset нет, облачный плагин для репозитория не включается: демон проверяет ruleset через API при включении плагина и раз в сутки. Сверка (раздел 3 [↗](../daemon.md), инвариант 4) остаётся вторым рубежом и ловит то, что прошло мимо правил.
-
-## Внешний CI (раздел 11а)
-
-- Внешний CI: forge-плагин читает check runs GitHub по запушенному кандидату в CheckRun с source = ci; workflow может требовать их как обязательные.
-
-## Этап (раздел 12)
-
-Пункты и критерии этапов — только в [backlog.md](../../backlog.md), здесь ссылки:
-- этап 5: [Публикация и проверки](../../backlog.md#этап-5-публикация-и-проверки)
+**Донор:** проверить текущую логику publication/remote lookup перед переносом, особенно поиск существующего PR и условный push: crates/eliot-daemon/src/publication.rs:826,1455; целевая схема выше определяет ожидаемый эффект, а не текущую реализацию.
