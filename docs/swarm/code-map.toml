@@ -1371,7 +1371,7 @@ path = "crates/eliot-daemon/src/router/discovery.rs"
 fate = "keep"
 stage = 1
 target = "cli-mcp.md"
-take = "METHODS остаётся реестром (144 записи, схемы, флаги мутаций)"
+take = "диспетчер и обработчики остаются; реестр METHODS (144 записи, схемы, флаги мутаций) переезжает в eliot-core на этапе 1"
 why = "реестр уже есть; генерация из него на этапе 1"
 src = "migration"
 

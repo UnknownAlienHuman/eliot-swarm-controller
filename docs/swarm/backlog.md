@@ -29,9 +29,9 @@
 
 Контекст: [cli-mcp.md](implementation/cli-mcp.md), [core.md](implementation/core.md), [automata.md](implementation/automata.md), [GRAPH.md](GRAPH.md), [store.md](implementation/store.md).
 
-- [ ] трейт Checked в eliot-core (сейчас макрос в apps/swarm-desktop/src/client.rs:84; derive не обязателен)
+- [ ] трейт Checked в eliot-core (сейчас трейт в apps/swarm-desktop/src/client.rs:82-88 и макрос checked! с :91; derive не обязателен)
 - [ ] генератор таблицы переходов из reducer и сверка check.py с automata.md; Task к нему подключается на этапе 2 (reducer Task в коде ещё нет)
-- [ ] у каждой таблицы Store назван модуль-владелец (таблица владельцев в store.md); тест «один писатель» сверяет SQL записи с этой таблицей, исключения — константа в самом тесте, список только сокращается
+- [ ] у каждой таблицы Store назван модуль-владелец — таблица «таблица Store → модуль-владелец» заводится в store.md по нынешней схеме (сейчас там только правило, store.md:14); тест «один писатель» сверяет SQL записи с ней, исключения — константа в самом тесте, список только сокращается
 - [ ] clippy disallowed-methods на запуск процессов: уже настроен в clippy.toml с уровнем warn (Cargo.toml:68) — поднять до deny; исключения — #[expect] на месте вызова с reason
 - [ ] METHODS переезжает из eliot-daemon router/discovery.rs в eliot-core; у записи появляются principals и флаг remote
 - [ ] из METHODS генерируются матч диспетчера, список ролей (по principal) и MCP (search, run)
@@ -50,7 +50,7 @@
 - [ ] захват одной IMMEDIATE-транзакцией с admission (как launch\_project\_manager)
 - [ ] task.edit пишет новую ревизию и экспорт в work-truth.git
 - [ ] reducer Task в eliot-core по таблице automata.md; таблица переходов генерируется из него и сверяется check.py
-- [ ] Attempt создаётся при claim с gen = 0, точное поколение ставит транзакция dispatch (task-controller.md, «Захват»)
+- [ ] Attempt создаётся при claim с gen = 0, точное поколение ставит транзакция dispatch (task-controller.md, «Запуск Task», шаги 2 и 4)
 
 **Удаляется в этом этапе.** — (старый путь ещё работает для остальных брифов)
 
@@ -104,9 +104,9 @@
 - [ ] пустой GIT\_CONFIG\_GLOBAL, свои HOME и XDG в git-раннере наблюдения (git\_monitor.rs), как уже сделано в git\_actions.rs
 - [ ] gitleaks на каждом новом коммите агента
 - [ ] сеть check runner отрезана на Linux, способ для macOS и Windows выбран
-- [ ] classify\_outcome (router/project\_checks.rs:1698) переезжает в eliot-core
+- [ ] classify\_outcome (router/project\_checks.rs:1698) переезжает в eliot-core; проверки проекта идут через check runner по workflow, остаток router/project\_checks.rs удаляется
 
-**Удаляется в этом этапе.** публикация из грязного worktree (publication.rs:405, `git add --all`), тип GitPublishTrigger (eliot-core api/git.rs:326) и его построение в automation/definition.rs:1609 (это и есть «авто-правило»; сам файл — донор этапа 12); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 5`
+**Удаляется в этом этапе.** публикация из грязного worktree (publication.rs:405, `git add --all`), тип GitPublishTrigger (eliot-core api/git.rs:326) и его построение в automation/definition.rs:1609 (это и есть «авто-правило»; сам файл — донор этапа 12), router/project\_checks.rs после выноса classify\_outcome; полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 5`
 
 **Критерий приёмки.** против настоящего GitHub: потеря ответа после push закрывается проверкой достижимости; канарейка с ключом не доходит ни до ревьюера, ни до remote; push в main с токеном пользователя отклонён ruleset
 
@@ -122,7 +122,7 @@
 - [ ] владение Windows Job в runtime
 - [ ] переподключение по PID и времени старта
 - [ ] остановка поколения: отзыв, запрос, подтверждение, карантин
-- [ ] второй харнесс на runtime по контракту A после Claude Code — Codex; предупреждения Codex идут событием runtime в журнал доставки, plugins/codex/src/events/warnings.rs удаляется (native/store\_policy.rs уходит на этапе 12 вместе с discovery.rs)
+- [ ] второй харнесс на runtime по контракту A после Claude Code — Codex; предупреждения Codex идут событием runtime в журнал доставки, plugins/codex/src/events/warnings.rs удаляется (native/store\_policy.rs уходит на этапе 12 вместе с plugins/codex/src/discovery.rs)
 - [ ] SIGTERM и закрытие консоли: демон закрывается штатно, runtime не трогает
 - [ ] Windows: остаётся задача Планировщика (служба SCM работает в сеансе 0 без профиля, харнессы там не войдут); уведомление swarm notify при исчерпании лимита перезапусков
 - [ ] macOS: время старта процесса и boot id, сигналы процессам (custody), путь сокета не длиннее 104 байт, launchd; до этого macOS не поддерживается
@@ -193,13 +193,13 @@
 
 - [ ] облачный плагин (новый крейт plugins/cloud-agents/) для Claude Code on the web и Jules: Runtime kind = remote, маркер сессии, кандидат по OID из refs/swarm/cloud/
 - [ ] удалённый MCP через Access и cloudflared с проверкой JWT и Grant
-- [ ] Runtime kind = remote в Store: provider, external\_ref, provider\_state, poll\_at, last\_seen (core.md)
+- [ ] Runtime kind = remote в Store: vendor, external\_ref, poll\_cursor, last\_seen (cloud-agents.md)
 - [ ] таблица состояний Claude Code on the web по документации на дату этапа, рядом с таблицей Jules в cloud-agents.md
-- [ ] опрос: нет ответа провайдера дольше срока — Runtime unreachable и lost у Attempt; сессия провайдера без нашей задачи — orphan, отчёт владельцу; неизвестное состояние — provider\_state\_unmapped и held(analysis); квотный ответ — Hold(quota) на route
+- [ ] опрос: нет ответа провайдера дольше срока — Runtime unreachable и lost у Attempt; сессия провайдера без нашей задачи — orphan, отчёт владельцу; неизвестное таблице состояние — active с Event provider\_state\_unmapped, кандидат не принимается (cloud-agents.md); квотный ответ — Hold(quota) на route
 - [ ] gitleaks на коммитах, полученных fetch из refs/swarm/cloud/, до того как кандидат пойдёт в проверки
 - [ ] принципал remote и флаг remote у METHODS; Grant читается из config.toml (секция cloud\_mcp, config.rs:2519)
 
-**Удаляется в этом этапе.** доступ удалённого клиента ко всему реестру после Access: без принципала remote и Grant (сейчас cloud\_mcp.rs и crates/eliot/src/mcp/ отдают весь METHODS); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 11`
+**Удаляется в этом этапе.** доступ удалённого клиента к любому методу после Access: принципал remote видит только методы с флагом remote из своего Grant (сейчас любой метод открывает общий инструмент crates/eliot/src/mcp.rs, он переписывается на этапе 1); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 11`
 
 **Критерий приёмки.** (против настоящего провайдера, без подделок) облачный push в main отклонён; потерянный ответ отправки не даёт второй сессии; принципал remote не видит методов без флага remote; без JWKS — 503
 
@@ -220,7 +220,7 @@
 - [ ] команды steer, interrupt, why, diagnose, doctor, workflow edit и swarm upgrade в реестре METHODS (cli-mcp.md)
 - [ ] чекпоинт хода: WIP-коммит по протоколу остановки поколения вместо checkpoint\_restore\_write
 - [ ] сроки хранения (operations.md) вместо agent\_retirement.rs
-- [ ] вызывающие discovery.rs переходят на реестр: catalog.rs:638 и 996, command.rs:1223, update\_probe.rs:25, resolution.rs:190, cleanup.rs:2897
+- [ ] вызывающие plugin\_host/host/discovery.rs переходят на реестр, файл удаляется: catalog.rs:638 и 996, command.rs:1223, update\_probe.rs:25, resolution.rs:190, cleanup.rs:2897
 
 **Удаляется в этом этапе.** остатки старых триггеров и watchers (automation/, кроме сопоставления правил, которое уходит в eliot-core), agent\_retirement; полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 12`
 

@@ -130,7 +130,7 @@ merged_oid = ""
 
 | Из | Событие | Условие | В | Gate | Что пишется |
 | --- | --- | --- | --- | --- | --- |
-| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n+1 в starting с gen = 0, admission запуска, workflow\_rev; точное поколение ставит транзакция dispatch ([task-controller.md](task-controller.md), «Захват») |
+| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n+1 в starting с gen = 0, admission запуска, workflow\_rev; точное поколение ставит транзакция dispatch ([task-controller.md](task-controller.md), «Запуск Task») |
 | claimed | `launch_ok` | — | running | — | Attempt → running |
 | claimed | `launch_failed` | — | ready | — | Attempt → lost; n использован, attempts\_left не списан (хода не было); Hold на route только при ошибке класса route (auth, quota) |
 | claimed | `claim_ttl` | — | ready | — | Attempt → stopping; runtime, поднявшийся позже, получает отказ по gen |
