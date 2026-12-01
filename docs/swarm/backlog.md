@@ -11,15 +11,17 @@
 Контекст: [security.md](implementation/security.md), [claude-code.md](implementation/plugins/claude-code.md), [migration.md](implementation/migration.md), [GRAPH.md](GRAPH.md).
 
 - [ ] удалить plugins/claude/src/quota.rs (читает учётные данные Claude) — первым, до остального
+- [ ] убрать чтение файлов авторизации: вызовы quota.rs Claude (host.rs:561, capabilities.rs:112), ветка opencode-go в plugins/opencode/src/quota.rs (opencode auth export, native/auth.rs), plugins/claude/src/inference.rs, crates/eliot-plugin text\_inference.rs, ModelLoginSource::Files (capabilities.rs, router/catalog.rs); Memory API ходит через вход самого CLI
 - [x] AGENTS.md под правила раздела 1
 - [ ] узкие тесты: reducer переходов eliot-core и Store на временном SQLite
 - [ ] desktop перестаёт запускать и держать демон
 - [x] в CI — deps.py, scc.py и check.py из приложения В с порогами по текущим числам (храповик)
+- [ ] храповик сравнивает состав циклов модулей, а не только размер; у каждого скрипта храповика пара образцов «принять / отклонить», которую ratchet.py прогоняет (ADA SYS-D58, SYS-D61)
 - [ ] desktop ходит в демон через новый крейт eliot-client
 
 **Удаляется в этом этапе.** plugins/claude/src/quota.rs (читает учётные данные Claude) — первым; запрет тестов; отменённые D-12, D-14, D-18, D-21, D-28, D-34
 
-**Критерий приёмки.** тесты и три скрипта проходят в CI; desktop не зависит от eliot-daemon; в коде нет чтения файлов авторизации харнессов; в AGENTS.md нет запрета тестов
+**Критерий приёмки.** тесты и три скрипта проходят в CI; desktop не зависит от eliot-daemon; в коде нет чтения файлов авторизации харнессов для нужд Swarm (квота, inference, слежение за входом); перенос файла входа OpenCode в изолированный профиль (native/auth.rs) — названное исключение правила 10 security.md до шлюза этапа 10; в AGENTS.md нет запрета тестов
 
 ## Этап 1. Узкий реестр
 
@@ -64,11 +66,7 @@
 
 **Критерий приёмки.** задача брифа доходит до кандидата без старых правил; ложное «готово» дважды уходит на разбор; исчерпанный бюджет ставит held(budget), а не продолжает
 
-**Открытые вопросы спецификации (найдены прогоном задач на свежих агентах).**
-
-- Какой из лимитов порции (attempts_left, wall_left_min, usd_left) вызывает budget_exhausted и как списывается расход при usd_left = unknown: инвариант запрещает считать неизвестное нулём, но правило списания не записано.
-- Как продолжается работа после budget_extended из running: в переходах Attempt нет stopped → running; записать, что это новый Runtime того же Attempt через resume (как при lost) или новый Attempt.
-- Куда возвращается held(budget), пришедший из integrating через pending: prev после исхода шага не определён.
+**Решения по вопросам спецификации (01.12.2026).** Списание бюджета, продолжение после budget\_extended (Attempt parked → starting) и возврат held(budget) из integrating — [task-controller.md, «Списание бюджета»](implementation/task-controller.md) и таблицы [automata.md](implementation/automata.md).
 
 ## Этап 4. Кандидат и журнал интегратора
 
@@ -83,10 +81,7 @@
 
 **Критерий приёмки.** 10 merge подряд без ручного шага; kill -9 интегратора на каждом шаге — 0 потерь и 0 дублей; правка критериев после ревью снимает допуск
 
-**Открытые вопросы спецификации (найдены прогоном задач на свежих агентах).**
-
-- origin_at_old: таблица IntegrationStep ведёт шаг в failed; записать, что дальше — новый шаг той же очереди или возврат Task в queued.
-- Сеть без ответа после sending: классы исхода говорят «повтор с backoff», таблица — unknown; записать, что после sending всегда unknown и чтение origin, а backoff — только до sending.
+**Решения по вопросам спецификации (01.12.2026).** origin\_at\_old — шаг failed с классом not\_sent, новый шаг того же кандидата в голове очереди, второй подряд — step\_unexpected; после sending ответа нет — всегда unknown и чтение origin, backoff только до sending — [integrator.md, «Журнал шагов»](implementation/integrator.md), таблица IntegrationStep в [automata.md](implementation/automata.md).
 
 ## Этап 5. Публикация и проверки
 
@@ -95,7 +90,7 @@
 - [ ] вход публикации — кандидат
 - [ ] forge-push с токеном GitHub App, ключ App у отдельной учётной записи
 - [ ] ruleset на main с обходом только для App
-- [ ] пустой GIT\_CONFIG\_GLOBAL в раннере интегратора
+- [ ] пустой GIT\_CONFIG\_GLOBAL, свои HOME и XDG в git-раннере наблюдения (git\_monitor.rs), как уже сделано в git\_actions.rs
 - [ ] gitleaks на каждом новом коммите агента
 - [ ] сеть check runner отрезана на Linux, способ для macOS и Windows выбран
 
@@ -114,6 +109,9 @@
 - [ ] переподключение по PID и времени старта
 - [ ] остановка поколения: отзыв, запрос, подтверждение, карантин
 - [ ] второй харнесс
+- [ ] SIGTERM и закрытие консоли: демон закрывается штатно, runtime не трогает
+- [ ] Windows: служба SCM или задача Планировщика — выбрать; уведомление swarm notify при исчерпании лимита
+- [ ] macOS: время старта процесса и boot id, сигналы процессам (custody), путь сокета не длиннее 104 байт, launchd; до этого macOS не поддерживается
 
 **Удаляется в этом этапе.** убийство групп при рестарте демона, пометка агентов lost до проверки, loss\_recovery в нынешнем виде
 
@@ -133,7 +131,7 @@
 
 ## Этап 8. Хуки
 
-Контекст: [hooks.md](implementation/hooks.md), [runtime.md](implementation/runtime.md), [claude-code.md](implementation/plugins/claude-code.md), [codex.md](implementation/plugins/codex.md).
+Контекст: [hooks.md](implementation/hooks.md), [task-controller.md](implementation/task-controller.md) (отпечаток и ключ исхода), [runtime.md](implementation/runtime.md), [claude-code.md](implementation/plugins/claude-code.md), [codex.md](implementation/plugins/codex.md).
 
 - [ ] swarm hook через runtime
 - [ ] Stop hook со счётчиком в Store
@@ -144,10 +142,7 @@
 
 **Критерий приёмки.** агент с красными проверками возвращается к работе, на 4-й раз решает детектор; SessionStart(compact) отдаёт текущую ревизию task.md; хуки держат ×10 нагрузки (замер) или переведены на постоянное соединение
 
-**Открытые вопросы спецификации (найдены прогоном задач на свежих агентах).**
-
-- Определить «отпечаток» для детектора прогресса (дерево коммита, ветка, что исключается) и ключ исхода проверок.
-- Что делает Stop hook при мёртвом демоне со счётчиком блокировок (runtime отвечает из журнала, но кто считает блокировки).
+**Решения по вопросам спецификации (01.12.2026).** Отпечаток F и ключ исхода K — [task-controller.md, «Отпечаток и ключ исхода»](implementation/task-controller.md); счёт блокировок при мёртвом демоне — [hooks.md](implementation/hooks.md).
 
 ## Этап 9. Эволюция писателя Store
 
@@ -182,9 +177,7 @@
 
 **Критерий приёмки.** облачный push в main отклонён; потерянный ответ отправки не даёт второй сессии; принципал remote не видит методов без флага remote; без JWKS — 503
 
-**Открытые вопросы спецификации (найдены прогоном задач на свежих агентах).**
-
-- Перечень состояний сессии Jules и Claude Code on the web, терминальные значения и поиск сессии по маркеру — сверить по документации провайдеров на дату этапа.
+**Решения по вопросам спецификации (01.12.2026).** Классы состояний провайдера и предварительная таблица Jules — [cloud-agents.md](implementation/plugins/cloud-agents.md). Остаётся работой этапа: таблица Claude Code on the web по документации на дату этапа; приёмка — тест потерянного ответа и поиска по маркеру.
 
 ## Этап 12. Вторая волна и эксплуатация
 

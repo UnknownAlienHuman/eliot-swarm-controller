@@ -1,11 +1,12 @@
 # Скрипты проверок
 
-> Приложение В v2.6. Скрипты вынесены в исполняемые файлы рядом: [check.py](check.py), [deps.py](deps.py), [scc.py](scc.py). Храповик для CI — [ratchet.py](ratchet.py) с порогами в [ratchet.toml](ratchet.toml). Сборка документации из v2.6 — [split_v26.py](split_v26.py), [build_index.py](build_index.py), [build_backlog.py](build_backlog.py); [coverage.py](coverage.py) проверяет, что каждая строка v2.6 попала в документы.
+> Приложение В v2.6. Скрипты вынесены в исполняемые файлы рядом: [check.py](check.py), [deps.py](deps.py), [scc.py](scc.py). Храповик для CI — [ratchet.py](ratchet.py) с порогами в [ratchet.toml](ratchet.toml); он же запускает [codemap.py](codemap.py). Сборка документации из v2.6 — [split_v26.py](split_v26.py), [build_index.py](build_index.py), [build_backlog.py](build_backlog.py); [coverage.py](coverage.py) проверяет, что каждая строка v2.6 попала в документы.
 
 Запуск:
 - `python3 -I check.py ../implementation/automata.md` — автоматы по таблицам (можно и по самому v2.6).
 - `python3 -I deps.py <корень репозитория>` — запрещённые рёбра крейтов.
 - `python3 -I scc.py <src-dir> [предел]` — самый большой цикл модулей.
+- `python3 -I docs/swarm/tools/codemap.py` из корня репозитория — манифест судьбы старого кода [code-map.toml](../code-map.toml): каждая запись валидна (fate keep | donor | rewrite | delete, stage 0..12, target — файл в implementation/, take у keep и donor), путь существует, каждый `.rs` в crates/, plugins/, apps/, build/ покрыт самой длинной записью, у закрытого этапа (все пункты backlog.md отмечены) не осталось файлов delete и donor. Новые файлы находятся сами, регистрации нет.
 - `python3 -I docs/swarm/tools/ratchet.py` из корня репозитория — всё вместе с порогами (так запускает CI).
 - Пересборка документов: `python3 -I split_v26.py ../archive/spec-v2.6.md ..`, затем `build_index.py` и `build_backlog.py` с теми же аргументами, затем `coverage.py`. Пересборка затирает ручные правки в собранных файлах: после того как документы начали жить своей жизнью, правьте их напрямую, а скрипты сборки оставьте как историю.
 

@@ -1,8 +1,10 @@
 name: Rust
 
 # Owner policy (2026-11-18): CI is not run on every PR or push. Run it on demand
-# (Actions > Rust > Run workflow) on Linux after a major stage, such as a new plugin.
-# Windows is covered by the local controller gate and live qualification.
+# (Actions > Rust > Run workflow) after a major stage, such as a new plugin, and for any
+# change to platform code (data dir, process custody, IPC, worktree guard).
+# The matrix builds and tests on Windows too: Windows-only code was never compiled in CI
+# before 2026-12-01. macOS is not supported yet (docs/swarm/STATUS.md, backlog stage 6). Runtime qualification stays on real machines.
 on:
   workflow_dispatch:
 
@@ -15,9 +17,13 @@ concurrency:
 
 jobs:
   build:
-    name: Rust (ubuntu-latest)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,3 +40,5 @@ jobs:
         # vendor agents through Swarm on real tasks, with exact binary, model, principal,
         # outcomes, and owned cleanup recorded in the PR.
         run: cargo build --locked --all-targets -p eliot -p eliot-core -p eliot-store -p eliot-plugin -p eliot-daemon -p eliot-plugin-codex -p eliot-plugin-muse -p eliot-plugin-claude -p eliot-plugin-opencode -p eliot-plugin-antigravity -p swarm-desktop
+      - name: Tests
+        run: cargo test --locked -p eliot-core -p eliot-store -p eliot-plugin -p eliot-daemon
