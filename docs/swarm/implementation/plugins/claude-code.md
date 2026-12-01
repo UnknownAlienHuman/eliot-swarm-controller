@@ -2,7 +2,7 @@
 
 > Источник фактов: целевая архитектура v2.6 (27.11.2026). Текст ниже шапки перенесён из неё дословно; «раздел N» и «приложение X» — номера v2.6, ссылка ↗ ведёт туда, где он теперь. Общая суть — [ARCHITECTURE.md](../../ARCHITECTURE.md), связи — [GRAPH.md](../../GRAPH.md), навигация — [INDEX.md](../../INDEX.md).
 
-**Зачем.** Нативный плагин нужен ради хуков (additionalContext в текущий ход, Stop), квоты из rate_limit_event и режима маски секретов на macOS, Linux и WSL2. Базовый запуск и resume покрыл бы ACP, но этого мало.
+**Зачем.** Нативный плагин нужен ради хуков (additionalContext в текущий ход, Stop), квоты из rate_limit_event и режима маски секретов (маска файлов на Linux и WSL2; на macOS — запрет чтения, этап 10). Базовый запуск и resume покрыл бы ACP, но этого мало.
 
 **Владеет.** Адаптер stream-json Claude Code; хуки Stop, SubagentStop, PreToolUse, PostToolUse, PostToolBatch, SessionStart(compact) через swarm hook; interrupt в SDK; --resume; квота из rate_limit_event; запуск в режиме mask.
 

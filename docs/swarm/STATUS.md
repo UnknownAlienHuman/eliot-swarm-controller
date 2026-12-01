@@ -78,7 +78,9 @@
 | onFailure хуков Claude Code | только CHANGELOG | block для command и HTTP с 2.1.295, для mcp\_tool с 2.1.328; по документации не действует на Stop, SubagentStop, TaskCompleted, TeammateIdle и асинхронные хуки |
 | Граф и автоматы | проверено скриптами | deps.py, scc.py, check.py (приложение В [↗](tools/README.md)); check.py читает таблицы раздела 14 [↗](INDEX.md#карта-разделов), поэтому полнота проверяется по документу, а не по списку в скрипте |
 | Облачные исполнители | только документация | Claude Code on the web, Jules, Copilot coding agent, Codex cloud по официальным страницам на 27.11; ни один не запускался; критерий этапа 11 |
-| Удалённый MCP через Access и cloudflared | только документация | проверка JWT на нашей стороне; связка с claude.ai и Muse Code и адрес обратного вызова Meta не проверены |
+| Удалённый MCP через Access и cloudflared | туннель и проверка JWT в коде (cloud\_mcp.rs, origin\_auth.rs) | принципал remote и Grant — этап 11; связка с claude.ai и Muse Code и адрес обратного вызова Meta не проверены |
+| onFailure хуков | по документации | Claude Code: block на PreToolUse, PostToolUse, PostToolBatch; на Stop не действует; Codex, OpenCode, Antigravity, Muse — onFailure нет, при ошибке хука поведение харнесса по умолчанию |
+| Ключ провайдера на нативном Windows | ключ в файле харнесса | маски файлов на Windows нет; убирает только шлюз подстановки (этап 10) |
 | KillMode в юните systemd | проверено по коду | linux.rs: Restart=on-failure и StartLimitBurst есть, KillMode нет; пункт этапа 6 |
 | Доноры | проверено по коду | 61 утверждение по локальным клонам с коммитами: 36 верно, 18 частично, 5 неверно, 1 только CHANGELOG, 1 не найдено (приложение А [↗](archive/DONORS.md)) |
 

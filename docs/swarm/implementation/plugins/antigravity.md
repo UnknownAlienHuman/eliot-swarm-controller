@@ -4,7 +4,7 @@
 
 **Зачем.** Antigravity CLI (agy) с 18.06.2026 заменил Gemini CLI для бесплатных пользователей и Google One.
 
-**Владеет.** Адаптер headless -p со stream-json; хуки с таймаутом 30 с.
+**Владеет.** Запуск через общий ACP-плагин (`agy acp`, как в plugins/antigravity/src/profile.rs:853, [acp.md](acp.md)); хуки с таймаутом 30 с. Headless -p со stream-json не используется.
 
 **Инварианты.** Ошибка квоты только текстом («Individual quota reached») — подсказка для разбора, не Hold.
 
@@ -12,7 +12,7 @@
 
 ---
 
-- Antigravity CLI (agy) с 18.06.2026 заменил Gemini CLI для бесплатных пользователей и Google One. Плагин второй волны: headless -p со stream-json, хуки с таймаутом 30 с. Gemini CLI остаётся для тех, у кого он работает, через общий ACP-плагин.
+- Antigravity CLI (agy) с 18.06.2026 заменил Gemini CLI для бесплатных пользователей и Google One. Плагин второй волны: ACP (`agy acp`), хуки с таймаутом 30 с. Gemini CLI остаётся для тех, у кого он работает, через общий ACP-плагин.
 
 Где харнесс отдаёт ошибку только текстом (Antigravity «Individual quota reached», Muse «API error 429»), шаблон живёт в той же общей таблице и помечен хрупким. Текст — только подсказка: он ставит Stop provider и проверку, но Hold и смену route делает только структурный сигнал (код ошибки, rate\_limit\_event, статус RPC). Квоту Claude берём из rate\_limit\_event, а не из quota.rs.
 

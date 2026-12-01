@@ -1,6 +1,6 @@
 # Бэклог реализации
 
-> Сгенерировано скриптом [tools/build_backlog.py](tools/build_backlog.py) из таблицы этапов v2.6 (раздел 12, теперь [migration.md](implementation/migration.md)). Тексты пунктов, удалений и критериев — дословно из спецификации.
+> Первая версия сгенерирована скриптом [tools/build_backlog.py](tools/build_backlog.py) из таблицы этапов v2.6 (раздел 12, теперь [migration.md](implementation/migration.md)). Дальше файл правится руками и он главный: при расхождении с таблицей этапов прав этот файл.
 
 **Как брать задачу.** Этапы идут по порядку; внутри этапа пункт — одна задача или одна ветка с PR. Контекст задачи: [ARCHITECTURE.md](ARCHITECTURE.md) плюс файлы из строки «Контекст». Каждый срез обязан уменьшить хотя бы одно число храповика ([GRAPH.md](GRAPH.md), [tools/ratchet.toml](tools/ratchet.toml)) или не трогать его; что удаляется — удаляется в том же этапе. Открытый вопрос этапа решается в начале этапа, решение записывается в файл блока (implementation/), а не в отдельный отчёт.
 
@@ -27,31 +27,36 @@
 
 ## Этап 1. Узкий реестр
 
-Контекст: [cli-mcp.md](implementation/cli-mcp.md), [core.md](implementation/core.md), [automata.md](implementation/automata.md), [GRAPH.md](GRAPH.md).
+Контекст: [cli-mcp.md](implementation/cli-mcp.md), [core.md](implementation/core.md), [automata.md](implementation/automata.md), [GRAPH.md](GRAPH.md), [store.md](implementation/store.md).
 
-- [ ] трейт Checked в eliot-core
-- [ ] таблица переходов Task генерируется из reducer и проверяется check.py
-- [ ] у каждой таблицы Store назван модуль-владелец, тест «один писатель» с сокращающимся списком исключений
-- [ ] clippy disallowed-methods на запуск процессов
+- [ ] трейт Checked в eliot-core (сейчас макрос в apps/swarm-desktop/src/client.rs:84; derive не обязателен)
+- [ ] генератор таблицы переходов из reducer и сверка check.py с automata.md; Task к нему подключается на этапе 2 (reducer Task в коде ещё нет)
+- [ ] у каждой таблицы Store назван модуль-владелец (таблица владельцев в store.md); тест «один писатель» сверяет SQL записи с этой таблицей, исключения — константа в самом тесте, список только сокращается
+- [ ] clippy disallowed-methods на запуск процессов: уже настроен в clippy.toml с уровнем warn (Cargo.toml:68) — поднять до deny; исключения — #[expect] на месте вызова с reason
+- [ ] METHODS переезжает из eliot-daemon router/discovery.rs в eliot-core; у записи появляются principals и флаг remote
 - [ ] из METHODS генерируются матч диспетчера, список ролей (по principal) и MCP (search, run)
-- [ ] коды ошибок в enum, строки на проводе те же
+- [ ] коды ошибок в enum, строки на проводе те же (сейчас 88 разных строковых литералов кода; enum покрывает все)
 
-**Удаляется в этом этапе.** ручной список ролей в router/auth.rs, нынешний MCP-инструмент без схем
+**Удаляется в этом этапе.** ручной список ролей внутри router/auth.rs (файл остаётся, keep); нынешний MCP-инструмент swarm с method и params в crates/eliot/src/mcp.rs (rewrite в swarm\_search и swarm\_run); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 1`
 
 **Критерий приёмки.** новая операция добавляется одной записью и видна в RPC и MCP; CLI и desktop переходят на сгенерированное постепенно; CLI-грамматика, обработчики и UX из реестра не генерируются
 
 ## Этап 2. Task и Attempt для брифа папки
 
-Контекст: [store.md](implementation/store.md), [automata.md](implementation/automata.md), [daemon.md](implementation/daemon.md).
+Контекст: [store.md](implementation/store.md), [automata.md](implementation/automata.md), [daemon.md](implementation/daemon.md), [task-controller.md](implementation/task-controller.md).
 
 - [ ] в существующем Store: Task с ревизией, исходным запросом, kind, бюджетом
 - [ ] Attempt с поколением
 - [ ] захват одной IMMEDIATE-транзакцией с admission (как launch\_project\_manager)
 - [ ] task.edit пишет новую ревизию и экспорт в work-truth.git
+- [ ] reducer Task в eliot-core по таблице automata.md; таблица переходов генерируется из него и сверяется check.py
+- [ ] Attempt создаётся при claim с gen = 0, точное поколение ставит транзакция dispatch (task-controller.md, «Захват»)
 
 **Удаляется в этом этапе.** — (старый путь ещё работает для остальных брифов)
 
 **Критерий приёмки.** бриф папки создаёт Task; правка задачи даёт новую ревизию; захват двумя процессами — один исполнитель
+
+**Решения слепой проверки (01.12.2026).** Бриф папки — нынешний вход задачи из файла брифа в папке проекта; этап переводит на Task только его, остальные брифы идут старым путём до этапа 7.
 
 ## Этап 3. Task controller для этого сценария
 
@@ -72,16 +77,20 @@
 
 ## Этап 4. Кандидат и журнал интегратора
 
-Контекст: [integrator.md](implementation/integrator.md), [automata.md](implementation/automata.md).
+Контекст: [integrator.md](implementation/integrator.md), [automata.md](implementation/automata.md), [task-controller.md](implementation/task-controller.md), [daemon.md](implementation/daemon.md).
 
 - [ ] кандидат (ревизия, gen, база, дерево и коммит) с правилом эквивалентности
 - [ ] журнал шагов с remote, ref, ожидаемым старым и новым OID
 - [ ] доказательство merge-base --is-ancestor
 - [ ] очередь встаёт, если remote не читается
+- [ ] ревью кандидата: назначение при зелёных проверках, вердикт review, gate accept\_review (task-controller.md, «Ревью»; automata.md, review\_accept)
+- [ ] доказательство интеграции переезжает из WorkCommitProof и settle\_work\_commit (eliot-store owner\_decisions/) в журнал интегратора
+- [ ] порядок очереди интеграции — FIFO по времени входа в queued в пределах репозитория; задача из held возвращается в хвост
+- [ ] ключ переиспользования проверки — дерево, база, версия команды проверки, окружение (integrator.md); допуск кандидата снимается правкой задачи отдельно
 
-**Удаляется в этом этапе.** ветвь интеграции по трейлерам как доказательство
+**Удаляется в этом этапе.** доказательство интеграции через WorkCommitProof (eliot-store owner\_decisions/; в коде трейлеров Swarm-\* нет, ветви по трейлерам тоже); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 4`
 
-**Критерий приёмки.** 10 merge подряд без ручного шага; kill -9 интегратора на каждом шаге — 0 потерь и 0 дублей; правка критериев после ревью снимает допуск
+**Критерий приёмки.** 10 merge подряд без ручного шага; kill -9 интегратора на каждом шаге журнала (до записи шага, после sending, после ответа) против локального bare-репозитория — 0 потерь и 0 дублей (дубль — второй коммит того же кандидата в main или второй шаг с тем же ожидаемым новым OID); правка критериев после ревью снимает допуск
 
 **Решения по вопросам спецификации (01.12.2026).** origin\_at\_old — шаг failed с классом not\_sent, новый шаг того же кандидата в голове очереди, второй подряд — step\_unexpected; после sending ответа нет — всегда unknown и чтение origin, backoff только до sending — [integrator.md, «Журнал шагов»](implementation/integrator.md), таблица IntegrationStep в [automata.md](implementation/automata.md).
 
@@ -95,41 +104,48 @@
 - [ ] пустой GIT\_CONFIG\_GLOBAL, свои HOME и XDG в git-раннере наблюдения (git\_monitor.rs), как уже сделано в git\_actions.rs
 - [ ] gitleaks на каждом новом коммите агента
 - [ ] сеть check runner отрезана на Linux, способ для macOS и Windows выбран
+- [ ] classify\_outcome (router/project\_checks.rs:1698) переезжает в eliot-core
 
-**Удаляется в этом этапе.** публикация из грязного worktree, её GitPublishTrigger и авто-правило; выдача токенов forge агентам
+**Удаляется в этом этапе.** публикация из грязного worktree (publication.rs:405, `git add --all`), тип GitPublishTrigger (eliot-core api/git.rs:326) и его построение в automation/definition.rs:1609 (это и есть «авто-правило»; сам файл — донор этапа 12); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 5`
 
 **Критерий приёмки.** против настоящего GitHub: потеря ответа после push закрывается проверкой достижимости; канарейка с ключом не доходит ни до ревьюера, ни до remote; push в main с токеном пользователя отклонён ruleset
 
+**Решения слепой проверки (01.12.2026).** forge-push — подкоманда swarm forge-push, которую интегратор запускает отдельным процессом: вход JSON в stdin {remote, ref, old\_oid, new\_oid}, выход JSON {outcome, new\_oid} с классами integrator.md; токен установки App она получает сама по ключу App. Отдельная учётная запись: на Linux — системная служба swarm-forge (User=swarm-forge, Unix-сокет с группой пользователя), на Windows — служба под виртуальной учётной записью NT SERVICE\\swarm-forge с каналом, открытым только пользователю; ставится один раз командой swarm forge-push install с правами администратора. Ruleset на main: запрет прямого push и force-push, обход только у GitHub App Swarm, линейная история; ставит владелец через gh api repos/{owner}/{repo}/rulesets, doctor проверяет. gitleaks — закреплённая версия 8.x, путь и sha256 бинаря в config.toml, правила по умолчанию плюс канарейка; запускается интегратором на `git log base..candidate` до проверок, а также на note и journal.md; находка — Stop с evidence и held(analysis), кандидат не уходит ни ревьюеру, ни в remote. Сеть check runner: Linux — `unshare --user --map-root-user --net` (без привилегий; если ядро запрещает user namespace, раннер не стартует и doctor это показывает); Windows — процесс в AppContainer без capability internetClient; macOS — после этапа 6. Выдачи токенов forge агентам в коде нет; вместо удаления — тест, что в окружении агента нет GH\_TOKEN и GITHUB\_TOKEN.
+
 ## Этап 6. Runtime агента и служба ОС
 
-Контекст: [runtime.md](implementation/runtime.md), [daemon.md](implementation/daemon.md).
+Контекст: [runtime.md](implementation/runtime.md), [daemon.md](implementation/daemon.md), [codex.md](implementation/plugins/codex.md).
 
 - [ ] отсоединённый runtime по контракту A
 - [ ] KillMode=process в юните systemd
-- [ ] дедлайны хода и остаток wall-бюджета в runtime
+- [ ] дедлайны хода и остаток wall-бюджета в runtime: протокол в секундах, демон переводит из минут config.md (turn\_max\_min = 60, tool\_max\_min = 20, daemon\_lost\_min = 10)
 - [ ] владение Windows Job в runtime
 - [ ] переподключение по PID и времени старта
 - [ ] остановка поколения: отзыв, запрос, подтверждение, карантин
-- [ ] второй харнесс (Codex): убрать plugins/codex/src/events/warnings.rs и native/store\_policy.rs
+- [ ] второй харнесс на runtime по контракту A после Claude Code — Codex; предупреждения Codex идут событием runtime в журнал доставки, plugins/codex/src/events/warnings.rs удаляется (native/store\_policy.rs уходит на этапе 12 вместе с discovery.rs)
 - [ ] SIGTERM и закрытие консоли: демон закрывается штатно, runtime не трогает
-- [ ] Windows: служба SCM или задача Планировщика — выбрать; уведомление swarm notify при исчерпании лимита
+- [ ] Windows: остаётся задача Планировщика (служба SCM работает в сеансе 0 без профиля, харнессы там не войдут); уведомление swarm notify при исчерпании лимита перезапусков
 - [ ] macOS: время старта процесса и boot id, сигналы процессам (custody), путь сокета не длиннее 104 байт, launchd; до этого macOS не поддерживается
+- [ ] нативные дочерние сессии и перенос семейства источников при смене — в runtime: eliot-store native\_children.rs и source\_handoff.rs переписываются, plugin\_host/host/native\_children.rs и source\_handoff.rs удаляются
+- [ ] сверка неизвестного исхода хода после переподключения: история прерывания из транскрипта (plugins/claude/src/history.rs) и ResumePreflight (crates/eliot-plugin/src/resume.rs)
 
-**Удаляется в этом этапе.** убийство групп при рестарте демона, пометка агентов lost до проверки, loss\_recovery в нынешнем виде
+**Удаляется в этом этапе.** убийство групп при рестарте демона (platform/custody.rs:89 restart\_groups), пометка агентов lost до проверки и loss\_recovery в нынешнем виде (router.rs), проверка вендорного launcher при запуске агента (plugin\_host/launcher\_update.rs); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 6`
 
-**Критерий приёмки.** kill -9 демона и systemctl restart при 3 живых агентах на Linux и Windows: все 3 подхвачены, ни один не заменён; при остановленном на час демоне зависший ход прерван runtime; смерть runtime гасит потомков; смена поколения не теряет незакоммиченное и не пишет WIP поверх живого процесса
+**Критерий приёмки.** kill -9 демона и systemctl restart при 3 живых агентах на Linux и Windows: все 3 подхвачены, ни один не заменён; при остановленном на час демоне зависший ход прерван runtime по turn\_max\_min, а харнесс остановлен по daemon\_lost\_min; смерть runtime гасит потомков; смена поколения не теряет незакоммиченное и не пишет WIP поверх живого процесса
 
 ## Этап 7. Владелец, Fluent, завершение миграции
 
-Контекст: [task-controller.md](implementation/task-controller.md), [cli-mcp.md](implementation/cli-mcp.md).
+Контекст: [task-controller.md](implementation/task-controller.md), [cli-mcp.md](implementation/cli-mcp.md), [automata.md](implementation/automata.md), [fluent-design-system.md](../design/fluent-design-system.md).
 
 - [ ] gate, swarm inbox, swarm approve, budget\_extend
-- [ ] экраны Fluent на новых данных
-- [ ] оставшиеся брифы и цели на Task
+- [ ] экраны Fluent на новых данных: список задач, карточка задачи (ревизии, Attempt, Stop, Gate), inbox с Gate и approve; экран блокированной цели (inbox\_ui.rs) становится карточкой задачи в held
+- [ ] оставшиеся брифы и цели на Task: cadence\_ms Goal не переносится (Task идёт по событиям, не по таймеру), базовая стоимость сессии — в бюджет usd route, эскалация — в Gate analysis\_verdict и replace\_executor
+- [ ] пакетное решение владельца: swarm approve по нескольким Gate (донор — api/owner\_inbox.rs)
+- [ ] уведомление родителя при завершении дочерних на Task (доноры — digests.rs; файлы остаются до этого этапа, пока ими пользуется старый путь)
 
-**Удаляется в этом этапе.** old owner inbox, mail notices, completion digests, старые таблицы holds, attention, incidents — когда у них не осталось вызывающих; экраны Material заморожены
+**Удаляется в этом этапе.** старый owner inbox, mail notices, completion digests, attention и incidents (router/attention/incidents.rs; таблицы incidents нет), legacy-holds и migrate\_legacy\_holds (provider\_holds остаётся), autonomy, organization, overview, waits, project\_broadcast — когда у них не осталось вызывающих; экраны старого вида не правятся, только переводятся на Fluent; полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 7`
 
-**Критерий приёмки.** при всех gate = owner ни один необратимый переход не случается без approve; поиск по коду: у старых путей нет вызывающих
+**Критерий приёмки.** при всех gate = owner ни один необратимый переход (merge, cleanup, deploy) не случается без approve; файлов из `codemap.py --stage 7` в дереве нет
 
 ## Этап 8. Хуки
 
@@ -138,9 +154,10 @@
 - [ ] swarm hook через runtime
 - [ ] Stop hook со счётчиком в Store
 - [ ] перевыдача задачи после компакции
-- [ ] onFailure там, где харнесс его поддерживает
+- [ ] onFailure: "block" на PreToolUse, PostToolUse и PostToolBatch Claude Code (hooks.md); у остальных харнессов — запись в STATUS.md
+- [ ] SWARM\_RUNTIME\_SOCK в окружении харнесса; swarm hook берёт полномочия только из сокета своего runtime (hooks.md)
 
-**Удаляется в этом этапе.** —
+**Удаляется в этом этапе.** router/context\_notes.rs и router/insertion\_facts.rs (факты вставки уходят в хуки); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 8`
 
 **Критерий приёмки.** агент с красными проверками возвращается к работе, на 4-й раз решает детектор; SessionStart(compact) отдаёт текущую ревизию task.md; хуки держат ×10 нагрузки (замер) или переведены на постоянное соединение
 
@@ -150,10 +167,11 @@
 
 Контекст: [store.md](implementation/store.md).
 
-- [ ] замер ожидания писателя в нынешнем Store
-- [ ] по результату — групповая фиксация шире пачек инструментов, физическое разделение базы, cache.db
+- [ ] замер ожидания писателя в нынешнем Store: crates/eliot-daemon/examples/throughput.rs ingress 600 с при 1, 4 и 16 воркерах и стенд с 10 агентами; метрики — ожидание писателя (запрос записи → store.lock и BEGIN IMMEDIATE) и p50/p99 подтверждения (приём RPC → commit); машины — Windows-машина владельца и Linux
+- [ ] один write\_tx вместо 188 ручных фенсов поверх нынешних таблиц (store.md, «Store»)
+- [ ] по результату — групповая фиксация шире пачек инструментов, физическое разделение базы; cache.db — только если ждут читатели производных данных (overview, поиск); при p99 ≤ 50 мс и ожидании писателя p99 ≤ 10 мс пункт не делается
 
-**Удаляется в этом этапе.** глобальные блокировки там, где замер показал очередь
+**Удаляется в этом этапе.** глобальные блокировки там, где замер показал очередь: Mutex вокруг Store в daemon.rs (store.lock()) и статические Mutex модулей eliot-daemon (список — `rg 'static.*Mutex' crates/eliot-daemon`)
 
 **Критерий приёмки.** решение по замеру, а не по счёту store.lock; p99 подтверждения ≤ 50 мс на целевой машине
 
@@ -163,21 +181,27 @@
 
 - [ ] маска файлов Claude Code на Linux и WSL2, запрет чтения на macOS
 - [ ] шлюз подстановки для остальных харнессов — только после замера
+- [ ] имя настроек маски и сетевого прокси Claude Code сверить с документацией той версии, что стоит на машине, и записать в claude-code.md
 
-**Удаляется в этом этапе.** файлы авторизации с сырым ключом там, где шлюз встал
+**Удаляется в этом этапе.** файлы авторизации с сырым ключом там, где шлюз встал; перенос файла входа OpenCode в изолированный профиль (plugins/opencode/src/native/auth.rs) — когда шлюз встал для OpenCode; полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 10`
 
-**Критерий приёмки.** в окружении и файлах агента нет настоящего ключа провайдера; отражённый провайдером заголовок вычищен из ответа
+**Критерий приёмки.** в окружении и файлах агента нет настоящего ключа провайдера (на нативном Windows маски нет — там критерий выполняет только шлюз, до него STATUS.md помечает «ключ в файле харнесса»); отражённый провайдером заголовок вычищен из ответа
 
 ## Этап 11. Облако и удалённый MCP
 
-Контекст: [cloud-agents.md](implementation/plugins/cloud-agents.md), [remote-mcp.md](implementation/remote-mcp.md), [github.md](implementation/plugins/github.md).
+Контекст: [cloud-agents.md](implementation/plugins/cloud-agents.md), [remote-mcp.md](implementation/remote-mcp.md), [github.md](implementation/plugins/github.md), [runtime.md](implementation/runtime.md), [plugins/README.md](implementation/plugins/README.md).
 
-- [ ] облачный плагин для Claude Code on the web и Jules: Runtime kind = remote, маркер сессии, кандидат по OID из refs/swarm/cloud/
+- [ ] облачный плагин (новый крейт plugins/cloud-agents/) для Claude Code on the web и Jules: Runtime kind = remote, маркер сессии, кандидат по OID из refs/swarm/cloud/
 - [ ] удалённый MCP через Access и cloudflared с проверкой JWT и Grant
+- [ ] Runtime kind = remote в Store: provider, external\_ref, provider\_state, poll\_at, last\_seen (core.md)
+- [ ] таблица состояний Claude Code on the web по документации на дату этапа, рядом с таблицей Jules в cloud-agents.md
+- [ ] опрос: нет ответа провайдера дольше срока — Runtime unreachable и lost у Attempt; сессия провайдера без нашей задачи — orphan, отчёт владельцу; неизвестное состояние — provider\_state\_unmapped и held(analysis); квотный ответ — Hold(quota) на route
+- [ ] gitleaks на коммитах, полученных fetch из refs/swarm/cloud/, до того как кандидат пойдёт в проверки
+- [ ] принципал remote и флаг remote у METHODS; Grant читается из config.toml (секция cloud\_mcp, config.rs:2519)
 
-**Удаляется в этом этапе.** общий токен удалённого MCP, открывавший весь реестр
+**Удаляется в этом этапе.** доступ удалённого клиента ко всему реестру после Access: без принципала remote и Grant (сейчас cloud\_mcp.rs и crates/eliot/src/mcp/ отдают весь METHODS); полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 11`
 
-**Критерий приёмки.** облачный push в main отклонён; потерянный ответ отправки не даёт второй сессии; принципал remote не видит методов без флага remote; без JWKS — 503
+**Критерий приёмки.** (против настоящего провайдера, без подделок) облачный push в main отклонён; потерянный ответ отправки не даёт второй сессии; принципал remote не видит методов без флага remote; без JWKS — 503
 
 **Решения по вопросам спецификации (01.12.2026).** Классы состояний провайдера и предварительная таблица Jules — [cloud-agents.md](implementation/plugins/cloud-agents.md). Остаётся работой этапа: таблица Claude Code on the web по документации на дату этапа; приёмка — тест потерянного ответа и поиска по маркеру.
 
@@ -192,9 +216,17 @@
 - [ ] хранение и диск
 - [ ] обновление с откатом
 - [ ] Docker
+- [ ] журнал падений (crash record) и swarm who по трейлерам Swarm-Task и Swarm-Gen, которые ставит git-раннер runtime
+- [ ] команды steer, interrupt, why, diagnose, doctor, workflow edit и swarm upgrade в реестре METHODS (cli-mcp.md)
+- [ ] чекпоинт хода: WIP-коммит по протоколу остановки поколения вместо checkpoint\_restore\_write
+- [ ] сроки хранения (operations.md) вместо agent\_retirement.rs
+- [ ] вызывающие discovery.rs переходят на реестр: catalog.rs:638 и 996, command.rs:1223, update\_probe.rs:25, resolution.rs:190, cleanup.rs:2897
 
-**Удаляется в этом этапе.** остатки старых триггеров и watchers
+**Удаляется в этом этапе.** остатки старых триггеров и watchers (automation/, кроме сопоставления правил, которое уходит в eliot-core), agent\_retirement; полный список файлов — `python3 -I docs/swarm/tools/codemap.py --stage 12`
 
-**Критерий приёмки.** каждый пункт раздела 11а работает на одном проекте; откат версии без потери задач
+**Критерий приёмки.** каждый пункт этого этапа (Muse Code, Antigravity, триггеры, наблюдение сессий, учёт расхода, хранение, обновление с откатом, Docker) работает на одном проекте; откат версии без потери задач
 
 Canonical JSON и sha256 команд не удаляются: на них стоит семантический digest admission (command\_payload\_digest, admission.rs:52-107) и ответ id\_conflict (admission.rs:116-123). Квитанции источников (source\_state) и events.put с commit-before-ack остаются границей эффекта плагина (раздел 10).
+
+**Решения слепой проверки (01.12.2026).** triggers.toml: записи [[trigger]] с id, workflow, одним из cron = "…" или on\_event = {kind, filter} и шаблоном задачи. Наблюдение сессий — каталоги ~/.claude/projects, ~/.codex/sessions и хранилище OpenCode, только чтение. Учёт расхода — поля tokens\_in, tokens\_out, usd, source (provider, estimate или unknown), attempt, route. «Watchers» — автоматизация automation/ и наблюдатели router, которые code-map ведёт до этапа 12.
+

@@ -1,6 +1,7 @@
 """Проверка манифеста судьбы старого кода docs/swarm/code-map.toml.
 
 Запуск из корня репозитория: python3 -I docs/swarm/tools/codemap.py
+С --stage N печатает файлы с fate delete и donor этапа N (полный список «Удаляется» этапа).
 Код 1, если:
 - запись битая (поле, fate, stage, target, take);
 - путь записи не существует (устаревшая запись) или повторяется;
@@ -85,6 +86,11 @@ def main():
           + f"; записей src = inferred: {inferred}; закрытые этапы: {sorted(done) or 'нет'}")
     for m in errors:
         print("ОШИБКА:", m)
+    if "--stage" in sys.argv:
+        n = int(sys.argv[sys.argv.index("--stage") + 1])
+        for rel, e in sorted(owned.items()):
+            if e["stage"] == n and e["fate"] in ("delete", "donor"):
+                print(f"{e['fate']:6} {rel}")
     print("манифест:", "провал" if errors else "ok", f"({len(errors)} ошибок)")
     return 1 if errors else 0
 

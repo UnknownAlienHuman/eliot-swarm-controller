@@ -119,7 +119,7 @@ path = "apps/swarm-desktop/src/ui/inbox_ui.rs"
 fate = "donor"
 stage = 7
 target = "cli-mcp.md"
-take = "экран решения по заблокированной цели переносится в goal_ui; остальное уходит с owner inbox"
+take = "экран решения по заблокированной цели становится карточкой задачи в held с Gate; остальное уходит с owner inbox"
 why = "старый owner inbox уходит на этапе 7; решение по цели остаётся"
 src = "checked"
 
@@ -262,7 +262,7 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-core/src/api/digests.rs"
 fate = "donor"
-stage = 3
+stage = 7
 target = "task-controller.md"
 take = "digest_mode_completed, digest_text, fair_excerpt_cap: набор дочерних all/any и одно сообщение родителю"
 why = "Владельческое требование «завершение дочерней задачи уведомляет родителя» сохраняется (task-controller.md:166-167); digest — текущая реализация, его замена появляется в контроллере (этап 3), а не «отменяется» вместе с почтой."
@@ -1049,7 +1049,7 @@ src = "checked"
 path = "crates/eliot-daemon/src/plugin_host/launcher_update.rs"
 fate = "delete"
 stage = 6
-why = "проверка вендорного launcher не в перечне 2.6; стадия выведена, нужна сверка"
+why = "проверка обновления вендорного launcher при запуске агента (host.rs:838) не в перечне 2.6; версию харнесса проверяет doctor; уходит с переписанным запуском этапа 6"
 src = "checked"
 
 [[entry]]
@@ -1130,7 +1130,7 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-daemon/src/router/attention/incidents.rs"
 fate = "donor"
-stage = 3
+stage = 7
 target = "task-controller.md"
 take = "desired_incident, freeze_report, persist_loss_report: диагностика остановки и её фиксация"
 why = "Владельческое требование «обнаружение остановки с уведомлением» сохраняется; incidents.rs — единственная текущая логика диагноза остановки (desired_incident, freeze_report); детектор появляется на этапе 3 (no_progress, разбор)."
@@ -1360,7 +1360,7 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-daemon/src/router/digests.rs"
 fate = "donor"
-stage = 3
+stage = 7
 target = "task-controller.md"
 take = "run_completion_digest, poll_completion_digests_once: регистрация набора, id сообщения = id регистрации, повтор не дублирует"
 why = "Тот же владельческий пункт про уведомление родителя (task-controller.md:167); идемпотентность повтора по id — требование доставки «хотя бы один раз» (decisions.md, допущения); удалять до замены этапом 3 нельзя."
@@ -2272,7 +2272,7 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-store/src/digests.rs"
 fate = "donor"
-stage = 3
+stage = 7
 target = "task-controller.md"
 take = "digest_register (идемпотентность по id и payload), pending_completion_digests_page, mark_digest_delivered_in_tx, closed_completion_parent_eligible"
 why = "Уведомление родителя при завершении дочерних (владельческое требование, task-controller.md:167); store-регистрация с id_conflict — граница эффекта (migration.md: идемпотентность команд), её переносить, а не удалять вместе с почтой."
@@ -2619,7 +2619,7 @@ path = "crates/eliot-store/src/remote_managers.rs"
 fate = "rewrite"
 stage = 11
 target = "remote-mcp.md"
-why = "делегированные гранты и удалённые принципалы возвращены (Grant); этап 11"
+why = "делегированные полномочия и удалённые эндпоинты протокола передачи проекта; Grant живёт в config.toml (config.rs:2519), файл переписывается под принципал remote; этап 11"
 src = "inventory"
 
 [[entry]]
@@ -3257,8 +3257,8 @@ src = "checked"
 [[entry]]
 path = "plugins/codex/src/native/store_policy.rs"
 fate = "delete"
-stage = 6
-why = "backlog этап 6 прямо требует убрать plugins/codex/src/native/store_policy.rs; его единственный вызов идёт из discovery.rs, который переписывается на этапе 12"
+stage = 12
+why = "единственный вызов идёт из discovery.rs (переписывается на этапе 12); уходит вместе с ним"
 src = "checked"
 
 [[entry]]

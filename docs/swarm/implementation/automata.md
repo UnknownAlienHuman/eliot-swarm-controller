@@ -130,7 +130,7 @@ merged_oid = ""
 
 | Из | Событие | Условие | В | Gate | Что пишется |
 | --- | --- | --- | --- | --- | --- |
-| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n+1 в starting, admission запуска, workflow\_rev |
+| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n+1 в starting с gen = 0, admission запуска, workflow\_rev; точное поколение ставит транзакция dispatch ([task-controller.md](task-controller.md), «Захват») |
 | claimed | `launch_ok` | — | running | — | Attempt → running |
 | claimed | `launch_failed` | — | ready | — | Attempt → lost; n использован, attempts\_left не списан (хода не было); Hold на route только при ошибке класса route (auth, quota) |
 | claimed | `claim_ttl` | — | ready | — | Attempt → stopping; runtime, поднявшийся позже, получает отказ по gen |
@@ -183,7 +183,7 @@ merged_oid = ""
 | claimed | `provider_hold` | — | ready | — | Attempt → stopping; n использован |
 | running | `provider_hold` | — | held(provider) | — | ход прерывается, сессия сохраняется, Attempt parked; другой аккаунт сам не выбирается (раздел 7 [↗](routing.md)) |
 | claimed | `runtime_died` | — | ready | — | как launch\_failed |
-| running | `runtime_died` | restarts\_10min < 3 после этого | = | — | resume той же сессии тем же Attempt (lost → running), новый Runtime |
+| running | `runtime_died` | restarts\_10min < 3 после этого | = | — | Stop runtime\_died с кодом выхода; resume той же сессии тем же Attempt (lost → running), новый Runtime |
 | running | `runtime_died` | restarts\_10min = 3 после этого | held(analysis) | — | Stop restart\_limit; route получает Hold cooldown |
 | checking, review, queued, integrating, held | `runtime_died` | — | игнор | — | агент в этом состоянии не нужен; Attempt восстанавливается при возврате в running |
 | running | `silence` | silence < 2 после этого | = | — | Stop silence, action = ping |
