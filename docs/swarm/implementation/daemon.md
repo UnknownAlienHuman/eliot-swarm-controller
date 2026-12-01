@@ -14,7 +14,7 @@
 
 **Зависит от.** [store.md](store.md), [runtime.md](runtime.md), [task-controller.md](task-controller.md), [integrator.md](integrator.md).
 
-**Статус.** Схема супервизии и пределы — целевая политика. Контракт отсоединённого runtime, Windows Job и остановка поколения требуют запусков этапа 6; результаты прототипов — [STATUS.md](../STATUS.md).
+**Статус.** Схема супервизии и пределы — целевая политика. Локальный Windows профиль использует учётную запись владельца. Контракт отсоединённого runtime, Windows Job, pipe и остановка поколения требуют реальных запусков этапа 6; результаты прототипов — [STATUS.md](../STATUS.md).
 
 Донор: `crates/eliot-daemon/src/router/goals.rs`, `automation.rs` (событийное пробуждение), `platform/`, `startup.rs`, `workspaces.rs` (платформенные операции); границы переноса — [code-map.toml](../code-map.toml).
 
@@ -27,11 +27,20 @@
 | Harness supervisor | Actor и runtime каждого Attempt | Переподключение либо подтверждение смерти и resume |
 | Интегратор на репозиторий | Очередь и check runner | Сверка незавершённого шага; чужие репозитории продолжают |
 | Runtime вне дерева демона | Харнесс, его процессы и дедлайны | Контракт A: смерть runtime прерывает исполнение, работа остаётся в Task и Git |
-| Служба swarm-forge | Короткий forge-push | Изолированный токен; ответ или unknown по записанному шагу |
+| Forge process | Короткий forge/Git вызов | Изолированная Git-конфигурация и явно выбранная auth; ответ или unknown по записанному шагу |
 
-Служба ОС запускает демон в среде пользователя: systemd user на Linux, задача Планировщика на Windows. Токен forge принадлежит отдельной служебной учётной записи; это другой процесс и другой жизненный цикл. macOS не допускается до платформенной квалификации этапа 6.
+Служба ОС запускает демон в среде пользователя: systemd user на Linux, задача Task Scheduler на Windows. В локальном профиле Runtime и forge process запускаются отдельными процессами под той же учётной записью; отдельная ОС-учётка не требуется и не заявляется как граница. При настроенном App token он остаётся в forge process и не передаётся агенту, но отдельный процесс того же пользователя не защищён от произвольного hostile same-user кода. Hardened deployment может выделить forge process отдельную ОС-учётку. macOS не допускается до платформенной квалификации этапа 6.
 
 Стартовые пределы: агент — не больше 3 падений за скользящие 10 минут; systemd — 4 запуска за 4 минуты с паузой 60 секунд; Windows — 3 перезапуска через минуту. Это политика, не измеренный оптимум. Исчерпание лимита агента даёт Stop restart_limit, Hold cooldown и разбор, а не бесконечный локальный retry. Исчерпание лимита демона вызывает `swarm notify` вне демона.
+
+### Локальный канал Windows
+
+- CLI подключается к именованному pipe, имя которого определяется выбранным data-dir/экземпляром демона. DACL разрешает подключение текущему владельцу, а `PIPE_REJECT_REMOTE_CLIENTS` отказывает клиентам по сети; права текущей учётки не разделяют владельца, daemon и его агента.
+- При соединении стороны сверяют daemon instance и `proto_version`. Для владельческого RPC используется owner principal, для hook/runtime — Attempt-scoped credential и актуальные task/rev/gen/attempt_id. Один PID, pipe path, environment marker или SID не доказывает полномочия Attempt.
+- API server проверяет process identity и OS token клиента; CLI проверяет identity listener до доверия его ответам. Windows предоставляет PID клиента и сервера через [GetNamedPipeClientProcessId](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid) и [GetNamedPipeServerProcessId](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeserverprocessid). Один PID не доказывает trust; ACL, instance/protocol handshake и credential проверяются на Windows.
+- Owner principal задаёт полномочие внутри приложения, но локальная pipe ACL/SID не доказывает присутствие владельца-человека: hostile agent shell под той же учёткой может обращаться к доступному ему CLI/pipe. Это не обещает барьер approval против same-user кода.
+- Эти правила защищают от удалённого клиента, чужой учётки и случайной подмены endpoint. Same-user процесс может иметь те же права Windows; это не локальный sandbox.
+- Источник флага remote-client: [Microsoft CreateNamedPipeW](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew). Конкретные ACL, handshake и server identity проверяются на Windows; перечисленные настройки сами по себе не являются результатом прогона.
 
 ## Захват задачи
 
@@ -41,9 +50,13 @@ Claim — IMMEDIATE-транзакция: idempotency/admission, ready, акту
 
 GitHub для claim не нужен: определения и состояние локальны. В первой волне один каталог Store принадлежит одному демону. Второй демон с тем же каталогом отвергается эксклюзивной блокировкой; отдельный QA-каталог не даёт права управлять рабочими задачами или процессами первого.
 
+### Отказ Store и полный диск
+
+Если durable-запись получает FULL/IOERR или исход COMMIT нельзя установить, демон закрывает admission/dispatch и не выполняет новые external effects. Он не crash-loop-ит ради повторения той же записи и не объявляет неподтверждённый RPC принятым. При явном owner stop, который не удалось durable зафиксировать, демон best-effort физически останавливает известные local runtimes, возвращает `degraded/unavailable` (не accepted) и оставляет запуск закрытым до сверки Store, runtime journal и Git после восстановления места. Для remote sessions без подтверждённого cancel исход остаётся unknown/orphan. Recovery транзакций и журналов принадлежит [store.md](store.md); резервная полоса управления в норме помогает при backlog, но не превращает полный диск в durable ACK.
+
 ## Восстановление и смена поколения
 
-Падение actor в демоне означает переподключение к прежнему runtime. Смерть runtime означает проверку семейства процессов, затем resume той же нативной сессии и Attempt. Смена харнесса или отказ от resume — новый Attempt по вердикту и gate replace_executor.
+Падение actor в демоне означает переподключение к прежнему runtime. Смерть runtime означает проверку семейства процессов, затем resume той же нативной сессии и Attempt. Смена харнесса или отказ от resume — новый Attempt через тот же gate replace_executor; качество требует analysis Verdict, проверенный отказ маршрута допускает явно настроенный fallback без LLM-разбора.
 
 Смена поколения имеет три границы:
 
@@ -69,7 +82,7 @@ Watch — сигнал перечитать, а не журнал. Controller д
 
 Курсор сверки Git хранится в Store. После восстановления backup сначала применяются подтверждённые команды владельца; старые gen не оживают до сверки.
 
-Сроки ожиданий controller при простое демона не считаются истёкшими автоматически. При восстановлении сначала читаются runtime и фактические исходы, затем восстанавливается оставшееся ожидание. Нельзя сериализовать монотонный Instant и считать его валидным после reboot. Runtime самостоятельно считает длительности хода, инструмента, wall-бюджета и недоступности демона; потеря связи их не обнуляет.
+Elapsed timers controller при простое процесса не объявляются истёкшими только по wall clock. После рестарта сначала сверяются runtime, его durable elapsed time и фактические исходы. Сроки, зависящие от календарного времени (Grant, JWT, cron, retention), используют UTC и проверяются после resume/reboot; monotonic counters не сериализуются через reboot. Локальный сон ОС не входит в интервалы runtime по контракту [runtime.md](runtime.md); системные часы назад не увеличивают сохранённый бюджет. При подозрительном скачке UTC новые remote-auth действия ждут достоверного времени. Общая классификация сроков и сон описаны в [operations.md](operations.md).
 
 ## Слои и API
 

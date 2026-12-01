@@ -10,6 +10,7 @@ import re
 import sys
 from collections import defaultdict, deque
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 
 
@@ -22,9 +23,9 @@ GROUPS = {
 MACHINES = {
     "Task": ("ready", {"done", "cancelled"}),
     "Attempt": ("starting", {"stopped"}),
-    "Delivery": ("stored", {"applied", "unknown", "expired", "rejected"}),
+    "Delivery": ("stored", {"applied", "expired", "rejected"}),
     "IntegrationStep": ("planned", {"done", "failed", "cancelled"}),
-    "Gate": ("open", {"approved", "rejected", "superseded"}),
+    "Gate": ("open", {"rejected", "superseded"}),
 }
 
 HEADING = {
@@ -41,14 +42,43 @@ TASK_GATE_KINDS = {
     "claim", "accept_review", "merge", "replace_executor",
     "budget_extend", "dependency", "analysis_verdict",
 }
-VERDICT_KINDS = {"continue", "edit", "mark_hard", "replace", "restart_clean", "split", "cancel", "requeue"}
+VERDICT_KINDS = {"continue", "edit", "mark_hard", "replace", "restart_clean", "split", "cancel"}
 NON_COUNTER_NUMERIC_FIELDS = {"attempts_left"}
+
+# Only the following named guard dimensions are interpreted by the partition
+# checks. Free-form prose is never treated as a machine-proven predicate.
+FINITE_DOMAINS: dict[str, tuple[str, ...]] = {
+    "children": ("empty", "nonempty"),
+    "session": ("resumable", "not_resumable"),
+    "queue_ticket": ("empty", "nonempty"),
+    "task_kind": ("change", "report"),
+    "review_subject_kind": ("code_candidate", "report", "no_change"),
+    "result_class": ("change", "no_change", "report", "missing", "invalid"),
+    "provider_state": ("terminal_ok", "terminal_fail", "terminal_cancel"),
+    "import_outcome": ("ready", "unavailable", "secret_found"),
+    "launch_class": ("route", "other"),
+    "blocked_reason": ("cant", "other"),
+    "owner_stop": ("false", "true"),
+    "gate_kind": tuple(sorted(TASK_GATE_KINDS)),
+    "verdict": tuple(sorted(VERDICT_KINDS)),
+    "pending.edit": ("false", "true"),
+    "pending.cancel": ("false", "true"),
+    "pending.budget": ("false", "true"),
+    "pending.owner_stop": ("false", "true"),
+}
 
 
 @dataclass
 class MarkdownTable:
     columns: list[str]
     rows: list[list[str]]
+
+
+@dataclass
+class GuardSpec:
+    numbers: dict[str, list[tuple[str, int]]]
+    categories: dict[str, set[str]]
+    prose: str
 
 
 def clean(value: str) -> str:
@@ -136,7 +166,19 @@ def target_states(destination: str, source: str) -> set[str]:
 
 
 def numeric_guards(guard: str) -> list[tuple[str, str, int]]:
-    return [(name, op, int(value)) for name, op, value in NUMERIC_GUARD.findall(clean(guard))]
+    token = re.compile(
+        r"(?:(?<![\w.])(?P<name>[A-Za-z_][\w.]*)\s*(?P<op><=|>=|<|>|==|=)\s*(?P<value>\d+)"
+        r"|\bи\s*(?P<implicit_op><=|>=|<|>|==|=)\s*(?P<implicit_value>\d+))"
+    )
+    result: list[tuple[str, str, int]] = []
+    previous: str | None = None
+    for match in token.finditer(clean(guard)):
+        if match.group("name"):
+            previous = match.group("name")
+            result.append((previous, match.group("op"), int(match.group("value"))))
+        elif previous:
+            result.append((previous, match.group("implicit_op"), int(match.group("implicit_value"))))
+    return result
 
 
 def matches_number(value: int, op: str, threshold: int) -> bool:
@@ -150,77 +192,266 @@ def matches_number(value: int, op: str, threshold: int) -> bool:
     }[op]
 
 
-def check_numeric_partitions(pair: tuple[str, str], guards: list[str], problems: list[str]) -> None:
-    by_name: dict[str, list[tuple[int, str, int]]] = defaultdict(list)
-    for guard in guards:
-        for name, op, value in numeric_guards(guard):
-            by_name[name].append((len(guard), op, value))
-
-    for name, predicates in by_name.items():
-        if len(predicates) < 2:
-            continue
-        # Predicate rows may carry other conjuncts. The local numeric partition
-        # still has to be disjoint and total over its counter's reachable range.
-        ops = [(op, value) for _, op, value in predicates]
-        high = max(value for _, value in ops)
-        has_upper_cut = any(op in ("<", "<=") for op, _ in ops)
-        low = 0 if has_upper_cut else min(value for _, value in ops)
-        if any(op in (">", ">=") for op, _ in ops):
-            high += 1
-        for value in range(low, high + 1):
-            hits = sum(matches_number(value, op, threshold) for op, threshold in ops)
-            if hits > 1:
-                problems.append(f"пересечение числовых guard: {pair[0]} + {pair[1]}, {name}={value}")
-            elif hits == 0:
-                problems.append(f"дыра числового guard: {pair[0]} + {pair[1]}, {name}={value}")
+def _enum_values(value: str, known: set[str]) -> set[str]:
+    value = clean(value).lower().replace("или", ",")
+    return {item for item in known if re.search(rf"(?<![\w]){re.escape(item)}(?![\w])", value)}
 
 
-def pending_constraints(guard: str) -> dict[str, bool] | None:
+def pending_constraints(guard: str, allow_implicit: bool = False) -> dict[str, str] | None:
+    """Read only the four named pending bits; prose outside them is not parsed."""
     text = clean(guard).lower()
-    if "pending" not in text:
+    if "pending" not in text and not allow_implicit:
         return None
-    result: dict[str, bool] = {}
+    result: dict[str, str] = {}
+    keys = ("edit", "cancel", "budget", "owner_stop")
     if "pending пуст" in text:
-        result.update(edit=False, cancel=False, budget=False)
-    if "не содержит ни edit, ни cancel" in text:
-        result.update(edit=False, cancel=False)
-    if "не содержит edit" in text or "не содержит edit и" in text:
-        result["edit"] = False
-    if "не содержит cancel" in text:
-        result["cancel"] = False
-    if re.search(r"(?<!не )содержит edit", text) or "есть edit" in text:
-        result["edit"] = True
-    if re.search(r"(?<!не )содержит cancel", text) or "есть cancel" in text:
-        result["cancel"] = True
-    if "budget отсутствует" in text:
-        result["budget"] = False
+        result.update({key: "false" for key in keys})
+    for match in re.finditer(r"не содержит(?:\s+ни)?\s+([^;]+)", text):
+        clause = match.group(1).replace("ни ", "")
+        result.update({key: "false" for key in keys if re.search(rf"\b{key}\b", clause)})
+    for match in re.finditer(r"(?<!не )содержит\s+([^;]+)", text):
+        clause = match.group(1)
+        result.update({key: "true" for key in keys if re.search(rf"\b{key}\b", clause)})
+    if re.search(r"\bowner_stop\s+есть\b", text):
+        result["owner_stop"] = "true"
+    if re.search(r"\bowner_stop\s+(?:нет|отсутствует)\b", text):
+        result["owner_stop"] = "false"
+    if allow_implicit:
+        for match in re.finditer(
+            r"\b(?:нет|не)\s+((?:edit|cancel|budget|owner_stop)(?:(?:/|,|\s+и\s+|\s+или\s+)(?:edit|cancel|budget|owner_stop))*)",
+            text,
+        ):
+            result.update({key: "false" for key in re.findall(r"edit|cancel|budget|owner_stop", match.group(1))})
+        for key in ("edit", "cancel", "budget", "owner_stop"):
+            if re.search(rf"\b(?:нет|не)\s+{key}\b", text):
+                result[key] = "false"
+            if re.search(rf"\b{key}\s+(?:есть|присутствует)\b", text):
+                result[key] = "true"
+            if re.search(rf"\b{key}\s+отсутствует\b", text):
+                result[key] = "false"
     if "budget присутствует" in text:
-        result["budget"] = True
+        result["budget"] = "true"
+    if "budget отсутствует" in text:
+        result["budget"] = "false"
     return result or None
 
 
+def explicit_guard(guard: str) -> GuardSpec:
+    """Extract a closed set of named dimensions; preserve the rest as prose."""
+    numbers: dict[str, list[tuple[str, int]]] = defaultdict(list)
+    finite: dict[str, set[str]] = {}
+    prose: list[str] = []
+
+    def add(name: str, values: set[str]) -> None:
+        if name in finite:
+            finite[name] &= values
+        else:
+            finite[name] = values
+
+    def consume(clause: str, pattern: str, dim: str, values) -> str:
+        nonlocal consumed
+        matches = list(re.finditer(pattern, clause))
+        for match in matches:
+            add(dim, values(match))
+            clause = clause.replace(match.group(0), " ")
+            consumed = True
+        return clause
+
+    for raw_clause in clean(guard).lower().split(";"):
+        clause = raw_clause.strip()
+        if not clause or clause in {"—", "-"}:
+            continue
+        consumed = False
+        parsed_numbers = numeric_guards(clause)
+        if parsed_numbers:
+            consumed = True
+        for name, op, value in parsed_numbers:
+            numbers[name].append((op, value))
+        clause = NUMERIC_GUARD.sub(" ", clause)
+        clause = re.sub(r"\bи\s*(?:<=|>=|<|>|==|=)\s*\d+", " ", clause)
+        clause = re.sub(r"\bпосле этого\b", " ", clause)
+
+        pending = pending_constraints(raw_clause)
+        if pending:
+            for key, value in pending.items():
+                add(f"pending.{key}", {value})
+            clause = re.sub(r"\bpending\b[^;]*", " ", clause)
+            consumed = True
+
+        clause = consume(clause, r"\btask\.children\s+(пуст|непуст)\b", "children", lambda m: {"empty" if m.group(1) == "пуст" else "nonempty"})
+        clause = consume(clause, r"\bqueue_ticket\s+(пуст|непуст)\b", "queue_ticket", lambda m: {"empty" if m.group(1) == "пуст" else "nonempty"})
+        if "session" in clause and any(token in clause for token in ("resumable", "parked", "readback")):
+            add("session", {"not_resumable" if re.search(r"\bнет\b|\bне подтвержд", clause) else "resumable"})
+            clause = re.sub(r"[^;]*session[^;]*", " ", clause)
+            consumed = True
+
+        for pattern, dimension, mapper in (
+            (r"\btask\.kind\s*=\s*(change|report)\b", "task_kind", lambda m: {m.group(1)}),
+            (r"(?<![.\w])kind\s*=\s*(change|report)\b", "task_kind", lambda m: {m.group(1)}),
+            (r"\breviewsubject\.kind\s*=\s*(code_candidate|report|no_change)\b", "review_subject_kind", lambda m: {m.group(1)}),
+            (r"\bresult_class\s*=\s*(change|no_change|report|missing|invalid)\b", "result_class", lambda m: {m.group(1)}),
+            (r"\bresult\.kind\s*=\s*(change|no_change|report)\b", "result_class", lambda m: {m.group(1)}),
+            (r"\bprovider_state\s*=\s*(terminal_ok|terminal_fail|terminal_cancel)\b", "provider_state", lambda m: {m.group(1)}),
+            (r"\bimport_outcome\s*=\s*(ready|unavailable|secret_found)\b", "import_outcome", lambda m: {m.group(1)}),
+            (r"\bclass\s*=\s*(route|other)\b", "launch_class", lambda m: {m.group(1)}),
+        ):
+            clause = consume(clause, pattern, dimension, mapper)
+        clause = consume(clause, r"\bresult\s*=\s*no_commit/no_change\b", "result_class", lambda m: {"missing"})
+        clause = consume(clause, r"\bresult\s*=\s*no_change\b", "result_class", lambda m: {"no_change"})
+        clause = consume(clause, r"\bresult\s*!=\s*no_change\b", "result_class", lambda m: set(FINITE_DOMAINS["result_class"]) - {"no_change"})
+        clause = consume(clause, r"\b(?:review_required|review)\s*=\s*(true|false)\b", "review_required", lambda m: {m.group(1)})
+
+        if "cloud_import_allowed" in clause:
+            add("cloud_import_allowed", {"true"})
+            clause = clause.replace("cloud_import_allowed", " ")
+            consumed = True
+        if "blocked reason" in clause:
+            if re.search(r"blocked reason\s*!=\s*cant|blocked reason не cant", clause):
+                add("blocked_reason", {"other"})
+                clause = re.sub(r"blocked reason\s*!=\s*cant|blocked reason не cant", " ", clause)
+                consumed = True
+            elif re.search(r"blocked reason\s*=\s*cant", clause):
+                add("blocked_reason", {"cant"})
+                clause = re.sub(r"blocked reason\s*=\s*cant", " ", clause)
+                consumed = True
+
+        gate_names = _enum_values(clause, set(TASK_GATE_KINDS)) if "вид" in clause else set()
+        if gate_names:
+            add("gate_kind", gate_names)
+            clause = re.sub(r"\bвид\b[^;]*", " ", clause)
+            consumed = True
+        verdict_match = re.search(r"\bverdict\s*(!=|=)\s*([^;]+)", clause)
+        if verdict_match:
+            operator, values = verdict_match.groups()
+            mentioned = _enum_values(values, set(VERDICT_KINDS))
+            add("verdict", set(VERDICT_KINDS) - mentioned if operator == "!=" else mentioned)
+            clause = clause.replace(verdict_match.group(0), " ")
+            consumed = True
+
+        if "owner_stop" in clause and ("отсутствует" in clause or "есть" in clause or "нет" in clause):
+            add("owner_stop", {"true" if "есть" in clause else "false"})
+            clause = re.sub(r"\bowner_stop\s+(?:есть|отсутствует|нет)\b", " ", clause)
+            consumed = True
+
+        leftover = re.sub(r"[,:()\s]+", " ", clause).strip()
+        if leftover:
+            # If a known expression shared a clause with prose, keep that prose
+            # as part of the scope; it is not interpreted as another predicate.
+            prose.append(leftover)
+        elif not consumed:
+            prose.append(raw_clause.strip())
+
+    return GuardSpec(dict(numbers), finite, " ; ".join(sorted(prose)))
+
+
+def _critical_values(specs: list[GuardSpec], field: str) -> list[int]:
+    thresholds = [value for spec in specs for _, value in spec.numbers.get(field, [])]
+    values = {0}
+    for threshold in thresholds:
+        values.update(value for value in (threshold - 1, threshold, threshold + 1) if value >= 0)
+    return sorted(values)
+
+
+def _compatible(left: GuardSpec, right: GuardSpec) -> bool:
+    if left.prose != right.prose:
+        return False
+    for dimension in set(left.categories) & set(right.categories):
+        if not left.categories[dimension] & right.categories[dimension]:
+            return False
+    for field in set(left.numbers) | set(right.numbers):
+        predicates = left.numbers.get(field, []) + right.numbers.get(field, [])
+        values = _critical_values([left, right], field)
+        if not any(all(matches_number(value, op, bound) for op, bound in predicates) for value in values):
+            return False
+    return True
+
+
+def check_numeric_partitions(pair: tuple[str, str], guards: list[str], problems: list[str]) -> None:
+    """Check numeric boundaries only within equal prose and named dimensions."""
+    specs = [explicit_guard(guard) for guard in guards]
+    for index, left in enumerate(specs):
+        for right in specs[index + 1:]:
+            if left.numbers and right.numbers and _compatible(left, right):
+                message = f"пересечение числовых guard: {pair[0]} + {pair[1]}"
+                if message not in problems:
+                    problems.append(message)
+
+    # A one-counter partition can be checked as a complete interval. For
+    # multi-counter guards we check conjunctions for overlap, but do not invent
+    # reachability between independent or derived counters.
+    fields = {field for spec in specs for field in spec.numbers}
+    if len(fields) != 1 or pair == ("running", "no_progress"):
+        return
+    field = next(iter(fields))
+    scopes: dict[tuple[str, tuple[tuple[str, tuple[str, ...]], ...]], list[GuardSpec]] = defaultdict(list)
+    for spec in specs:
+        if field in spec.numbers:
+            scope = (spec.prose, tuple(sorted((key, tuple(sorted(values))) for key, values in spec.categories.items())))
+            scopes[scope].append(spec)
+    for scoped_specs in scopes.values():
+        if len(scoped_specs) < 2:
+            continue
+        for value in _critical_values(scoped_specs, field):
+            hits = sum(
+                all(matches_number(value, op, bound) for op, bound in spec.numbers[field])
+                for spec in scoped_specs
+            )
+            if hits != 1:
+                kind = "дыра" if hits == 0 else "пересечение"
+                message = f"{kind} числового guard: {pair[0]} + {pair[1]}, {field}={value}"
+                if message not in problems:
+                    problems.append(message)
+
+
+def check_named_partition(pair: tuple[str, str], guards: list[str], dimension: str, problems: list[str]) -> None:
+    """Check overlaps for a named enum; callers separately require full coverage."""
+    specs = [explicit_guard(guard) for guard in guards]
+    for index, left in enumerate(specs):
+        left_values = left.categories.get(dimension)
+        if not left_values:
+            continue
+        for right in specs[index + 1:]:
+            right_values = right.categories.get(dimension)
+            if right_values and left_values & right_values and _compatible(left, right):
+                message = f"пересечение {dimension} guard: {pair[0]} + {pair[1]}"
+                if message not in problems:
+                    problems.append(message)
+
+
 def check_pending_partition(pair: tuple[str, str], guards: list[str], problems: list[str]) -> None:
-    parsed = [pending_constraints(guard) for guard in guards]
-    if not any(item is not None for item in parsed):
+    if pair[1] not in {"step_rejected", "step_lease_lost", "step_cancelled", "reconcile_absent", "pending_cancel"}:
+        return
+    specs = [explicit_guard(guard) for guard in guards]
+    pending_keys = ("edit", "cancel", "budget", "owner_stop")
+    parsed = [pending_constraints(guard, allow_implicit=pair[1] == "reconcile_absent") or {} for guard in guards]
+    if not any(item for item in parsed):
         return
 
     if pair[1] == "pending_cancel":
-        if len(guards) != 1 or not ("cancel" in guards[0] and "edit" in guards[0] and "или" in guards[0]):
-            problems.append(f"pending_cancel должен покрывать cancel или edit: {pair[0]} + {pair[1]}")
+        if len(guards) != 1 or not all(bit in guards[0] for bit in ("cancel", "edit", "owner_stop")) or "или" not in guards[0]:
+            problems.append(f"pending_cancel должен покрывать cancel, edit или owner_stop: {pair[0]} + {pair[1]}")
         return
 
-    valid = []
-    for edit in (False, True):
-        for cancel in (False, True):
-            for budget in (False, True):
-                if pair[1] not in {"step_cancelled", "pending_cancel"} or edit or cancel:
-                    valid.append({"edit": edit, "cancel": cancel, "budget": budget})
-    for assignment in valid:
+    dimensions = [f"pending.{key}" for key in pending_keys]
+    if pair[1] in {"step_rejected", "step_lease_lost", "step_cancelled", "reconcile_absent"}:
+        dimensions.append("session")
+    domains = [FINITE_DOMAINS[dimension] for dimension in dimensions]
+    for values in product(*domains):
+        assignment = dict(zip(dimensions, values))
+        if pair[1] in {"step_cancelled", "pending_cancel"} and not (
+            assignment.get("pending.edit") == "true"
+            or assignment.get("pending.cancel") == "true"
+            or assignment.get("pending.owner_stop") == "true"
+        ):
+            continue
         hits = 0
-        for constraint in parsed:
-            if constraint is not None and all(assignment[k] == v for k, v in constraint.items()):
+        for spec, constraint in zip(specs, parsed):
+            if constraint and all(assignment[f"pending.{key}"] == value for key, value in constraint.items()):
+                session_constraint = spec.categories.get("session")
+                if session_constraint and assignment.get("session") not in session_constraint:
+                    continue
                 hits += 1
-        key = ",".join(name for name, value in assignment.items() if value) or "empty"
+        key = ",".join(name for name, value in assignment.items() if value == "true") or "empty"
         if hits > 1:
             problems.append(f"пересечение pending guard: {pair[0]} + {pair[1]} ({key})")
         elif hits == 0:
@@ -257,20 +488,27 @@ def check_pair_guards(name: str, pair: tuple[str, str], guard_rows: list[str], p
     if name == "Task" and pair == ("running", "blocked"):
         if not any("blocked reason не cant" in guard or "blocked reason != cant" in guard for guard in normalized):
             problems.append("нет ветви нового типа blocked: running + blocked")
-        if not any("cant = 2" in guard for guard in normalized):
+        if not any("cant >= 2" in guard for guard in normalized):
             problems.append("нет ветви второго cant: running + blocked")
 
     required_numeric = {
-        ("running", "result_change"): {"false_done": {("<", 2), ("=", 2)}},
-        ("checking", "checks_red"): {"false_done": {("<", 2), ("=", 2)}},
-        ("checking", "check_infra"): {"CheckRun.error_retries": {("=", 1), ("=", 2)}},
-        ("review", "review_reject"): {"review_rejects": {("<", 3), ("=", 3)}},
-        ("running", "silence"): {"silence": {("<", 2), ("=", 2), ("=", 3)}},
-        ("running", "no_progress"): {"no_progress_turns": {("=", 15), ("=", 16)}, "no_progress": {("=", 1), ("=", 2)}},
-        ("running", "blocked"): {"cant": {("=", 1), ("=", 2)}},
-        ("running", "turn_deadline"): {"turn_deadlines": {("<", 2), ("=", 2)}},
-        ("running", "tool_deadline"): {"tool_deadlines": {("<", 2), ("=", 2)}},
-        ("running", "runtime_died"): {"restarts_10min": {("<", 3), ("=", 3)}},
+        ("running", "result_change"): {"false_done": {("<", 2), (">=", 2)}},
+        ("checking", "checks_red"): {"false_done": {("<", 2), (">=", 2)}},
+        ("checking", "check_infra"): {"CheckRun.error_retries": {("<", 2), (">=", 2)}},
+        ("review", "review_reject"): {"review_rejects": {("<", 3), (">=", 3)}},
+        ("running", "silence"): {"silence": {("<", 2), ("=", 2), (">=", 3)}},
+        ("running", "no_progress"): {"no_progress_turns": {(">=", 15), ("<=", 15), (">=", 16)}, "no_progress": {("<", 2), (">=", 2)}},
+        ("running", "blocked"): {"cant": {("<", 2), (">=", 2)}},
+        ("running", "turn_deadline"): {"turn_deadlines": {("<", 2), (">=", 2)}},
+        ("running", "tool_deadline"): {"tool_deadlines": {("<", 2), (">=", 2)}},
+        ("running", "runtime_died"): {"restarts_10min": {("<", 3), (">=", 3)}},
+        ("claimed", "launch_failed"): {"launch_failures": {("<", 3), (">=", 3)}},
+        ("claimed", "claim_ttl"): {"launch_failures": {("<", 3), (">=", 3)}},
+        ("claimed", "runtime_died"): {"launch_failures": {("<", 3), (">=", 3)}},
+        ("running", "resume_failed"): {"launch_failures": {("<", 3), (">=", 3)}},
+        ("review", "review_ttl"): {"aux_restarts": {("<", 3), (">=", 3)}},
+        ("review", "aux_died"): {"aux_restarts": {("<", 3), (">=", 3)}},
+        ("held", "aux_died"): {"aux_restarts": {("<", 3), (">=", 3)}},
     }
     if name == "Task" and pair in required_numeric:
         found: dict[str, set[tuple[str, int]]] = defaultdict(set)
@@ -283,54 +521,36 @@ def check_pair_guards(name: str, pair: tuple[str, str], guard_rows: list[str], p
                 problems.append(f"дыра numeric guard: {pair[0]} + {pair[1]} / {field}, нет {sorted(missing)}")
 
     if name == "Task" and pair == ("review", "review_accept"):
-        valid_inputs = [("change", "change"), ("change", "no_change"), ("report", "report")]
-        for kind, result in valid_inputs:
-            hits = 0
-            for guard in normalized:
-                matches = (
-                    ("kind = change" in guard and "result != no_change" in guard and kind == "change" and result != "no_change")
-                    or ("kind = report" in guard and kind == "report")
-                    or ("result = no_change" in guard and result == "no_change")
-                )
-                hits += int(matches)
-            if hits == 0:
-                problems.append(f"дыра review_accept для kind={kind}, result={result}")
-            elif hits > 1:
-                problems.append(f"пересечение review_accept для kind={kind}, result={result}")
+        candidate_rows = [
+            guard for guard in normalized
+            if "ReviewSubject.kind = code_candidate" in guard
+            and "kind = change" in guard and "result != no_change" in guard
+        ]
+        for ticket_value in ("пуст", "непуст"):
+            hits = sum(f"queue_ticket {ticket_value}" in guard for guard in candidate_rows)
+            if hits != 1:
+                outcome = "дыра" if hits == 0 else "пересечение"
+                problems.append(f"{outcome} review_accept code_candidate для queue_ticket {ticket_value}")
+        if not any("ReviewSubject.kind = report" in guard and "kind = report" in guard and "no_change" in guard for guard in normalized):
+            problems.append("дыра review_accept для report/no_change → done")
 
     if name == "Task" and pair == ("held", "edit"):
-        required_branches = ["held_reason = blocked:unclear", "held_reason = gate:", "другие причины"]
+        required_branches = ["held_reason = blocked:unclear", "held_reason = gate:", "другие held_reason"]
         for branch in required_branches:
             if not any(branch in guard for guard in normalized):
                 problems.append(f"дыра held + edit: нет ветви {branch}")
 
     if name == "Task" and pair == ("held", "verdict"):
-        used = [
-            {kind for kind in VERDICT_KINDS if re.search(rf"\b{re.escape(kind)}\b", guard)}
-            for guard in normalized
-        ]
-        flattened: set[str] = set()
-        for index, kinds in enumerate(used):
-            overlap = flattened & kinds
-            if overlap:
-                problems.append(f"пересечение Verdict guard: {sorted(overlap)}")
-            flattened.update(kinds)
-        if flattened != VERDICT_KINDS:
-            problems.append(f"дыра Verdict guard: отсутствуют {sorted(VERDICT_KINDS - flattened)}")
+        check_named_partition(pair, normalized, "verdict", problems)
+        used = set().union(*(explicit_guard(guard).categories.get("verdict", set()) for guard in normalized))
+        if used != VERDICT_KINDS:
+            problems.append(f"дыра Verdict guard: отсутствуют {sorted(VERDICT_KINDS - used)}")
 
     if name == "Task" and pair == ("held", "gate_rejected"):
-        branch_sets = [
-            {kind for kind in TASK_GATE_KINDS if re.search(rf"\b{re.escape(kind)}\b", guard)}
-            for guard in normalized
-        ]
-        flattened: set[str] = set()
-        for kinds in branch_sets:
-            overlap = flattened & kinds
-            if overlap:
-                problems.append(f"пересечение Gate kind guard: {sorted(overlap)}")
-            flattened.update(kinds)
-        if flattened != TASK_GATE_KINDS:
-            problems.append(f"дыра Gate kind guard: отсутствуют {sorted(TASK_GATE_KINDS - flattened)}")
+        check_named_partition(pair, normalized, "gate_kind", problems)
+        used = set().union(*(explicit_guard(guard).categories.get("gate_kind", set()) for guard in normalized))
+        if used != TASK_GATE_KINDS:
+            problems.append(f"дыра Gate kind guard: отсутствуют {sorted(TASK_GATE_KINDS - used)}")
 
 
 def contract_text_check(md: str, problems: list[str]) -> None:
@@ -341,6 +561,7 @@ def contract_text_check(md: str, problems: list[str]) -> None:
         ],
         "Счётчики Task": [
             "false_done", "review_rejects", "stop_blocks", "replacements",
+            "launch_failures", "aux_restarts",
             "no_progress_turns", "no_progress", "silence", "restarts_10min",
             "cant", "turn_deadlines", "tool_deadlines", "auto_extends",
         ],
@@ -397,6 +618,8 @@ def check_counters(
     required_reset_evidence = {
         "false_done": ("checks_green", "gen+1"),
         "review_rejects": ("review_accept", "gen+1"),
+        "launch_failures": ("успешный launch_ok", "infra_fixed"),
+        "aux_restarts": ("вход в новый review/analysis subject",),
         "stop_blocks": ("f", "k", "оба известны и изменились"),
         "replacements": ("не сбрасывается",),
         "no_progress_turns": ("доказанном прогрессе", "gen+1"),
@@ -414,6 +637,8 @@ def check_counters(
         for evidence in required_reset_evidence.get(name, ()):
             if evidence not in text:
                 problems.append(f"неполное правило сброса counter {name}: нет {evidence}")
+        if name == "aux_restarts" and "предел 3 после increment" not in clean(row.get("Область", "")).lower():
+            problems.append("не указан предел aux_restarts в таблице счётчиков")
 
     declared = row_names
     guard_text = "\n".join(
@@ -448,8 +673,13 @@ def check_transition_contracts(
         if "held" in source and event == "verdict" and "author_attempt_id" not in guard:
             problems.append("analyst Verdict не привязан к текущему author_attempt_id")
         if "review" in source and event == "review_ttl":
-            if "отзывается" not in writes or "новый reviewer" not in writes or "attempt_id" not in writes:
-                problems.append("review_ttl должен отзывать старый reviewer Attempt до нового attempt_id")
+            if "отзывается" not in writes or "останавливается" not in writes:
+                problems.append("review_ttl должен отозвать и остановить старый reviewer")
+            if "aux_restarts >= 3" in guard:
+                if "не назначать" not in writes or "infra_fixed" not in writes:
+                    problems.append("review_ttl на пределе должен оставить Task held(infra) без нового reviewer")
+            elif "новый reviewer" not in writes or "attempt_id" not in writes:
+                problems.append("review_ttl ниже предела должен назначить нового reviewer attempt_id")
         if source == {"integrating"} and event == "step_merged":
             if "IntegrationStep.new_oid" not in writes or "merged_oid" not in writes:
                 problems.append("step_merged должен сохранять фактический IntegrationStep.new_oid в merged_oid")
@@ -478,8 +708,10 @@ def check_transition_contracts(
         problems.append("provider_hint должен оставаться информационным, а provider_hold — структурным событием")
 
     for row in rows_as_dicts(integration_table):
-        if clean(row.get("Событие", "")) == "ok" and "новый OID" not in clean(row.get("Что пишется", "")):
-            problems.append("IntegrationStep.ok должен сохранять фактический OID результата")
+        if clean(row.get("Событие", "")) == "ok":
+            writes = clean(row.get("Что пишется", ""))
+            if "receipt/OID по step" not in writes or "только push_main" not in writes:
+                problems.append("IntegrationStep.ok должен сохранять receipt по step; только push_main может завершить Task")
 
 
 def analyse(name: str, table: MarkdownTable | None, events: dict[str, set[str]] | None = None) -> tuple[int, list[str]]:

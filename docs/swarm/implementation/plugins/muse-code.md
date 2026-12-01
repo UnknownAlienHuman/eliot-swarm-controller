@@ -15,10 +15,10 @@
 - session/resume {commandId, sessionId, modelId?, excludeItems?} → session, history mode, pending request ids, viewCursor. До вызова выполняется readback/preflight точной сессии; новая генерация получает только сохранённую историю, не публикует старые элементы как новые сообщения.
 - turn/start {commandId, sessionId, input, ifBusy, reasoningEffort?} → {commandId, disposition, startedNewTurn, status, turnId}. Durable Envelope id связывается с caller-minted commandId.
 - turn/steer {commandId, sessionId, expectedTurnId, input} → result with absorbed turnId. Пара sessionId/expectedTurnId обязательна, чтобы поздний steer не попал в следующий ход.
-- turn/cancel {commandId, sessionId, turnId} → admission response. Stop подтверждается только terminal turn/completed со значением completed, failed или cancelled и дочитанным view stream.
+- turn/cancel {commandId, sessionId, turnId} → admission response. Terminal turn/completed и дочитанный view stream устанавливают исход хода; completed/failed не переименовываются в cancelled. Для mode=stop дополнительно подтверждается выход принадлежащих runtime процессов/custody; terminal turn сам по себе не освобождает Workspace.
 - view/page и view/readback читают события после сохранённого cursor. Уникальность события и source receipt связывают event stream с commit-before-ack.
 - item/readOutput — read-only запрос диапазона stored output; maximum page size 6 MiB. Сохраняются только безопасные content headers/пути, не полный body инструмента.
-- approval/request и userInput/request — запросы от native сервера, не разрешение на действие. Permission request отклоняется и поднимает blocked:permission владельцу; user-input capability не объявляется, пока её Gate/ответная схема не квалифицирована.
+- approval/request и userInput/request сохраняют точные session/turn/request id и предложенные choices. Если запрос действительно ждёт человека, Task получает blocked:permission/owner, а владелец отвечает через существующий native reply bridge; разрешённое native policy действие не получает второго Swarm approval. Ответ допускает только предложенные варианты, все обязательные вопросы и one-shot reply. Capability объявляется после квалификации этой схемы; неподдержанный запрос получает явный unsupported, а не поддельное одобрение или молчаливый отказ всей сессии.
 
 ## Инварианты и отказы
 
@@ -28,6 +28,8 @@
 - Точное запрошенное modelId должно быть найдено/разрешено текущим model catalog. Если host возвращает пустой catalog или модель не подтверждена, launch завершается ошибкой до session/start; незапрошенная fallback-модель не подставляется.
 - Ошибка провайдера кодируется по структурированному MSP/RPC error kind/code. Только текст «API error 429» даёт Stop reason = provider_hint; автоматический quota Hold возможен лишь по структурированному ограничению.
 - Credential content и token значения не читаются и не экспортируются. Полученный от host auth state не доказывает валидность credential; реальная операция может завершиться auth error.
+- Native workflow-child facts связываются с родительскими Attempt/session/turn и source receipt; поздний child не возрождает отозванного родителя. Они наблюдаются в parent Runtime/custody по [runtime.md](../runtime.md), не становятся второй моделью Swarm Task. Дедупликация учитывает полный method/cursor/item/revision/turn, а не один cursor. Потеря projection фиксируется и требует readback до нового send.
+- Model-hold revision/settings и allowance path identity переносятся только как метаданные квалифицированного native quota readback; отсутствие такого readback даёт unknown. Они не дают права читать credential content или создавать Hold по тексту.
 
 ## Пределы
 
@@ -46,7 +48,7 @@ Live stdio probe на Muse Code 1.4.20-R8619.1 вернул пустой bundled
 - Doctor фиксирует версию, schema fingerprint, модель/провайдера и capability set; unknown required schema/change блокирует route.
 - На настоящей поддерживаемой версии проверены create, exact model lookup, send, stream readback, cancel confirmation и resume preflight.
 - Потерянный ответ не создаёт вторую session/turn; старые event pages не повторно превращаются в новые действия.
-- Неизвестный terminal status, неполный readback и permission request не позволяют результату пройти как successful.
+- Неизвестный terminal status, неполный readback и ещё не разрешённый permission request не позволяют результату пройти как successful. Подтверждённый native ответ возобновляет тот же Attempt без повторного разрешения Swarm.
 - В журнале не появляются credential values и full tool output; output page не превышает 6 MiB.
 
 **Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [core.md](../core.md), [routing.md](../routing.md), [security.md](../security.md), [hooks.md](../hooks.md).

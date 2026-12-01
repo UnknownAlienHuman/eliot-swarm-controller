@@ -14,9 +14,13 @@
 | CheckRun, IntegrationStep | интегратор; check runner сообщает результат | [integrator](implementation/integrator.md), [checks](implementation/plugins/checks.md) |
 | Workspace, резервирование, archive-ref, quarantine, cleanup | workspace; другие владельцы запрашивают операцию | [integrator](implementation/integrator.md), [daemon](implementation/daemon.md) |
 | Grant | владелец через конфигурацию; admission читает актуальную проекцию | [remote-mcp](implementation/remote-mcp.md) |
+| Project, ProjectPolicy, ProcessProfile, SecretRef | владелец через config API; Store хранит принятую ревизию, секрет хранится отдельно | [config](implementation/config.md), [security](implementation/security.md) |
+| Account и Route | владелец через routes API; supervisor пишет только Hold, claim читает ёмкость | [routing](implementation/routing.md), [config](implementation/config.md) |
+| Занятость Account / очередь Project | проекции Attempt/Runtime и Task/IntegrationStep; отдельного владельца изменяемого счётчика или очереди нет | [core](implementation/core.md) |
+| Уведомление owner / срабатывание Trigger | обычные Envelope/Delivery и admission receipt; новых Notice/TriggerRun нет | [notify](implementation/plugins/notify.md), [config](implementation/config.md) |
 | Определение Task/workflow/routes/triggers и его ревизия | API → Store; Git-экспортёр после COMMIT из export_pending | [store](implementation/store.md), [config](implementation/config.md) |
 | Команда runtime | controller записывает намерение в Store, runtime подтверждает по op_id | [automata](implementation/automata.md), [runtime](implementation/runtime.md) |
-| Remote ref/main | forge-push службы swarm-forge по допущенному IntegrationStep | [integrator](implementation/integrator.md), [github](implementation/plugins/github.md) |
+| Remote ref/main | отдельный forge-процесс по допущенному IntegrationStep; local — текущий владелец, hardened — изолированная identity | [integrator](implementation/integrator.md), [github](implementation/plugins/github.md) |
 
 Outbox и export_pending — служебные записи атомарного перехода, не новые независимые сущности с собственной политикой. Store не вызывает Git или харнесс в транзакции. Grant и Route не требуют отдельного второго записываемого источника рядом с конфигурацией.
 
@@ -63,6 +67,8 @@ graph TD
 ```
 
 Зависимости только вниз. Controller читает контракт соседнего блока и обменивается Event, но не импортирует его внутреннюю реализацию. Блокирующее IO не занимает поток выполнения асинхронного обработчика.
+
+Акторы владеют ограниченными ящиками, ожидающими IO и таймерами; потеря этой памяти восстанавливается из Store. Task controller принимает предметные решения, supervisor наблюдает и восстанавливает процесс, reconcile собирает пропущенные факты и передаёт их владельцу. Reconcile не запускает второй scheduler и не переписывает статусы в обход reducer. Store сериализует решения, но не выбирает модель и не управляет процессом. Это одна цепочка ответственности, а не конкурирующие оркестраторы.
 
 ## Как граф удерживается
 

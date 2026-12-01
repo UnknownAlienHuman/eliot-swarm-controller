@@ -2,26 +2,30 @@
 
 **Зачем.** Выполнять workflow checks в общем runner как команды, а не как отдельные vendor plugins. Демон сам собирает доказательство результата Candidate и не принимает сообщение исполнителя «готово» за успех проверки.
 
-**Владеет.** Workflow check schema, выводом обязательных проверок из Candidate, CheckRun lifecycle, изоляцией check process и результатом gate.
+**Владеет.** Workflow check schema, выводом обязательных проверок из Candidate, CheckRun lifecycle и результатом gate. Уровень изоляции процесса выбирается профилем запуска; локальный режим не обещает изоляцию от кода кандидата.
 
-**Вход.** Зафиксированный Candidate {task, rev, gen, base, tree, commit, source}; workflow revision из main/work-truth; список команд и project resource policy.
+**Вход.** Неизменный subject_key {task, rev, gen, kind, base, tree, commit, payload_digest?}: Candidate для change либо базовое дерево и объяснение no_change; workflow revision из main/work-truth; список команд и project resource policy.
 
-**Выход.** CheckRun {candidate_key, check_id, attempt_n, status, exit_code, output_digest, reason, started_at, finished_at}; статусы queued, running, passed, failed, error, superseded.
+**Выход.** CheckRun {subject_key, check_id, attempt_n, status, exit_code, output_digest, reason, started_at, finished_at}; статусы queued, running, passed, failed, error, superseded.
 
-**Статус проверки.** Target CheckRun schema; bounded output и сетевая изоляция вне Linux не квалифицированы. Приёмка runner — этап 5.
+**Статус проверки.** Target CheckRun schema. Локальный runner на Windows не требует отдельной учётной записи или сетевого jail; это выполняемый владельцем локальный процесс с доступом к обычному toolchain и сети. Hardened runner — отдельный профиль, его механизмы на Windows и других ОС ещё не квалифицированы. Приёмка runner — этап 5.
 
 ## Workflow schema и сообщения
 
-Обязательная запись проверки задаёт команду, gate и artifact; если gate/artifact отсутствует, схема workflow отвергает конфигурацию. Пример целевого синтаксиса:
+Обязательная запись проверки задаёт полную команду, gate и artifact; если gate/artifact отсутствует, схема workflow отвергает конфигурацию. Подстановок, в том числе `{crate}`, нет. Форма совпадает с [config.md](../config.md):
 
-    [checks.rust]
-    run = "cargo clippy -p {crate} -- -D warnings && cargo test -p {crate}"
-    gate = "merge"
-    artifact = "candidate"
+```toml
+[checks.rust]
+run = "cargo clippy -p eliot-core -- -D warnings"
+gate = "merge"
+artifact = "subject.commit"
+```
 
 - Команда и её версия читаются из workflow, зафиксированного не в ветке исполнителя.
+- Для change subject.commit равен Candidate.commit; для no_change — зафиксированному base_oid из Task.result. Объяснение/evidence no_change сохраняется неизменяемым вместе с его digest и намерением проверки. CheckRun.subject_key — значение этих полей, а не ссылка на ReviewSubject. После обязательных проверок controller строит ReviewSubject с конкретными итоговыми CheckRun refs и назначает независимое review. Новый runner при инфраструктурном повторе не требует менять исходное объяснение или заранее обещанный id проверки. Candidate и merge для no_change не создаются.
+- Если workflow не задаёт ни одной обязательной check-команды, в evidence явно сохраняется этот пустой набор и его revision; синтетический passed CheckRun не создаётся. Такой change/no_change обязательно проходит review. Если команда задана, её отсутствие, пропуск или нулевой набор ожидаемых тестов остаются ошибкой, а не «пустым набором» workflow.
 - Интегратор вычисляет required checks из изменённых путей и правил workflow; список от агента может быть дополнительным входом, но не уменьшает обязательный набор.
-- Каждая проверка запускается отдельным check runner процессом над неизменным snapshot Candidate.
+- Каждая проверка запускается отдельным check runner процессом над неизменным snapshot Candidate. В локальном режиме процесс работает под текущим пользователем владельца; сборка и тесты могут запускать код кандидата с правами этого пользователя.
 - CheckRun действителен только для ключа {base, tree, workflow_revision, command_revision, environment}. Новый candidate/revision/gen делает старый результат superseded.
 - CheckRun с source = ci относится к внешнему CI и candidate_oid; он не подменяет локальный обязательный CheckRun.
 
@@ -32,8 +36,9 @@
 - Новая ревизия Candidate/Workflow отменяет ненужный runner; запоздалый результат записывается как событие, но не меняет Task.
 - Изменения, ослабляющие тесты/CI/конфиг линтера вне разрешённого scope, отклоняются интегратором.
 - Mutable resources разных Workspaces изолированы: отдельный CARGO_TARGET_DIR, диапазон портов SWARM_PORT_BASE, временная тестовая база. Ресурс, который нельзя разделить, объявляется exclusive и проверяется по одному.
-- Окружение runner очищается и получает только allowlist. Сетевой доступ ограничивается согласно ОС; пока вне Linux механизм не квалифицирован. Сами команды, запускаемые агентом внутри harness, этим runner не контролируются.
-- Каждая команда имеет check_ttl и журналит исход. Численный предел stdout/stderr не определён этим контрактом; runner обязан иметь bounded output до включения в production, при превышении результат не может считаться passed без полного доказательства.
+- В локальном режиме runner использует обычное окружение владельца, нужное для toolchain и package restore; сетевой доступ не ограничивается. Поэтому проверка кандидата может обратиться в сеть и к ресурсам, доступным этому пользователю. Это упрощает сборку на одной Windows-машине, но не является песочницей от кода кандидата.
+- Hardened-профиль может задать очищенное окружение, отдельного низкопривилегированного пользователя и сетевую политику. Если такой профиль включён, но ОС не может применить его, check получает error и не считается passed. Сами команды, запускаемые агентом внутри harness, check runner не контролирует.
+- Каждая команда имеет check_ttl и журналит исход. Суммарный очищенный stdout+stderr ограничен check_output_max_mib (по умолчанию 64 МиБ): поток пишется в ограниченный артефакт с digest, в оперативной памяти остаётся хвост до 16 КиБ на поток. При превышении runner завершает семейство процессов и выдаёт error/output_limit; усечённый вывод не становится полным доказательством. Потеря/ошибка записи артефакта тоже error, а не passed. Это явный предел первой реализации, его можно изменить в workflow.
 
 ## Отказы
 
@@ -41,17 +46,17 @@
 - Ошибка запуска, пропуск или deadline: CheckRun error; обязательный gate не открывается.
 - Изменился Candidate пока runner работает: runner отменяется и получает superseded; его поздний exit code не переиспользуется.
 - Недостаточно места/прав/ресурсов либо потерян output digest: error, причина сохраняется в Event.
-- Сетевой sandbox недоступен на ОС: check runner не выдаёт заявленную изоляцию; политика маршрута должна заблокировать выполнение либо явно ограничить риск, не включать сеть молча.
+- Hardened-профиль или его обязательная сетевая политика недоступны на ОС: CheckRun error. Локальный профиль продолжает работать с сетью и правами владельца, явно показывая этот уровень доверия.
 
 ## Приёмка
 
 - Required checks выводятся из изменений Candidate и workflow, а не из заявлений агента; пропущенная обязательная проверка даёт MISSING/UNKNOWN error.
-- Один runner-процесс выполняет команду на frozen tree с отдельными временными ресурсами; внешняя настройка не влияет на workflow branch candidate.
+- Один runner-процесс выполняет команду на frozen tree с отдельными временными ресурсами; внешняя настройка не влияет на workflow branch candidate. Для локального профиля проверено/показано, что команда выполняется с правами текущего владельца и сетью.
 - Новая ревизия/gen supersedes выполняющуюся проверку, а её поздний ответ не открывает gate.
-- Сетевой периметр квалифицирован отдельно на каждой поддерживаемой ОС; check output bounded и отсутствие/обрезка нужных доказательств остаётся ошибкой.
+- Если выбран hardened-профиль, сетевой периметр квалифицирован отдельно на каждой поддерживаемой ОС; check output bounded и отсутствие/обрезка нужных доказательств остаётся ошибкой. Локальный профиль не заявляет сетевую изоляцию.
 
 **Зависит от.** [integrator.md](../integrator.md), [config.md](../config.md), [security.md](../security.md), [automata.md](../automata.md).
 
 **Этап.** [Этап 5: публикация и проверки](../../backlog.md#этап-5-публикация-и-проверки).
 
-**Донор:** сверить замороженную интеграцию, общий process runner, подготовку scratch worktree, git-write guard и resource isolation перед переносом: crates/eliot-daemon/src/{git_integration.rs,project_checks.rs,scripts/process.rs}; crates/eliot-store/src/lib.rs:5169. Эти вызовы — источники для извлечения, не обязательные целевые имена модулей.
+**Донор:** сверить замороженную интеграцию, общий process runner, подготовку scratch worktree, git-write guard и resource isolation перед переносом: crates/eliot-daemon/src/{git_integration.rs,router/project_checks.rs,scripts/process.rs}; crates/eliot-store/src/lib.rs:5169. Эти вызовы — источники для извлечения, не обязательные целевые имена модулей.

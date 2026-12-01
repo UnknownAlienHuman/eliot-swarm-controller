@@ -11,7 +11,7 @@
 ## Контракт API
 
 - describe включает ACP operations, resume, hooks и interrupt только после проверки их наличия в закреплённой версии.
-- start создаёт локальную ACP session; send передаёт Envelope; cancel завершает активный ход через ACP cancel и подтверждает stop только по итоговому состоянию сессии.
+- start создаёт локальную ACP session; send передаёт Envelope; cancel прерывает prompt через ACP cancel. Итог cancelled подтверждает прерывание хода; mode=stop дополнительно завершает принадлежащие runtime процессы и дочитывает stream по общему контракту. ACP transport находится в eliot-plugin, зависимости на соседний vendor plugin нет.
 - Stop hook переводит нативное решение continue в общий ответ «block»; иное решение разрешает завершение хода. Сообщение и счёт блокировок формирует [hooks.md](../hooks.md).
 - Документация не описывает onFailure для hooks. До проверки конкретной версии адаптер не рассчитывает на fail-closed реакцию; все обязательные запреты выполняются действиями демона и интегратора.
 - Ошибка квоты, представленная лишь текстом «Individual quota reached», создаёт Stop с reason = provider_hint. Текст не ставит Hold. Структурированный ответ с HTTP/RPC code и retry_after идёт в общую классификацию routing.

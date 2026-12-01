@@ -12,11 +12,11 @@
 
 **Сущности и сообщения.**
 
-- PluginDescriptor {name, version, kind, operations, capabilities}. kind — local | remote; operations перечисляет методы реестра, которые плагин реализует; capabilities сообщает только проверенные для закреплённой версии возможности.
-- CommandScope = {op_id, task_id, rev, gen, attempt_id}. Каждая команда требует этот scope; op_id — стабильный ID intent из Store outbox, а task/rev/gen/attempt_id образуют fencing context. Все ответы, turn refs, delivery receipts и события сохраняют scope, чтобы старые результаты нельзя было применить к другому Attempt.
-- start {scope, route, workspace, env_allowlist, deadlines} → {scope, runtime_id, session_id | external_ref}. Сроки передаются в секундах и измеряются монотонными часами.
+- PluginDescriptor {name, version, proto_version, kind, operations, capabilities}. kind — local | remote; operations перечисляет методы реестра, которые плагин реализует; capabilities сообщает только проверенные для закреплённой версии возможности. Handshake выбирает совместимую версию до start; несовместимый плагин даёт unsupported_protocol, без нативного эффекта.
+- CommandScope = {op_id, task_id, rev, gen, attempt_id}. Каждая команда эффекта конкретного Attempt требует этот scope; describe/handshake и read-only doctor используют полномочия соединения до появления Task и не требуют фиктивного Attempt; op_id — стабильный ID intent из Store outbox, а task/rev/gen/attempt_id образуют fencing context. Все ответы, turn refs, delivery receipts и события сохраняют scope, чтобы старые результаты нельзя было применить к другому Attempt.
+- start {scope, route, workspace, env_allowlist, deadlines} → {scope, runtime_id, session_id | external_ref}. Локальные интервалы передаются в секундах активного монотонного времени; внешние абсолютные сроки — UTC по [runtime.md](../runtime.md).
 - send {scope, envelope} → stored. Envelope и адресат заданы в [core.md](../core.md); результат доставки отдельно сообщает delivery.applied {scope, id, turn_id, receipt} или delivery.unknown {scope, id}.
-- cancel {scope, mode: interrupt | stop} → запрос. Подтверждение — событие stopped {scope, turn_id, processes_exited, stream_drained}, а не ответ на сам запрос.
+- cancel {scope, mode: interrupt | stop} → запрос. Interrupt завершается `turn_end(interrupted)` и не утверждает смерти процесса. Для local stop после отмены хода runtime завершает принадлежащую ему группу/Job, ждёт выхода процессов и дочитывает stream, затем выдаёт stopped {scope, processes_exited, stream_drained}. Для remote stop требуется terminal state провайдера. Ответ на cancel и завершение только prompt не освобождают Workspace или account slot сами по себе.
 - status {scope} → {scope, alive, session_id | external_ref, last_event_at, command_outcomes}.
 - events.put {scope, batch, receipt} → ACK только после COMMIT. Квитанция содержит source, cursor, id, digest и границы пачки в том же Attempt context; повтор уже принятой пачки идемпотентен.
 
@@ -28,6 +28,7 @@
 - Swarm владеет задачей, поколением, допуском результата и повтором между маршрутами. Харнесс владеет диалогом, инструментами и компакцией; retry харнесса не дублируется retry Swarm.
 - Неподдержанная возможность — явный unsupported, а не no-op. Проверка/doctor может запретить claim на route, если закреплённая версия или обязательная capability не подтверждена.
 - Плагины vendor не зависят друг от друга; плагины зависят только от core и общей библиотеки плагинов.
+- ACP transport/session types размещаются в eliot-plugin, vendor-профиль (в том числе Antigravity) использует эту библиотеку. Он не зависит от бинарного ACP-плагина. Выбор общего транспорта не переносит provider policy в core и не создаёт вторую модель Task.
 
 **Пределы.** NDJSON-кадр от плагина — не более 8 МиБ, от демона — не более 1 МиБ. Превышение кадра отклоняется как permanent protocol error. Большие данные передаются ссылкой на файл в рабочем каталоге. Сроки, ограничение очереди, процессный лимит и журнал runtime заданы в [runtime.md](../runtime.md) и [core.md](../core.md); адаптер не повышает их собственным таймаутом.
 
