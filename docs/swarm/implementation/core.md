@@ -26,14 +26,14 @@
 
 ## 1а. Единая модель: шестнадцать сущностей
 
-Правило одно: у каждого понятия одно имя, одна таблица и один модуль-владелец, который её пишет. Остальные модули вызывают функции владельца и не пишут в его таблицу. Новое понятие появляется, только если его нельзя выразить полем или состоянием уже существующей сущности. Во всех разделах ниже используются только эти имена.
+Правило одно: у каждого понятия одно имя, одна таблица и один модуль-владелец, который её пишет. Остальные модули вызывают функции владельца и не пишут в его таблицу. Колонка «Пишет» — логический владелец: модуль демона, который вызывает модуль-владелец таблицы в eliot-store; физически SQL выполняет поток-писатель Store (store.md, «Кто пишет»). Новое понятие появляется, только если его нельзя выразить полем или состоянием уже существующей сущности. Во всех разделах ниже используются только эти имена.
 
 ### Сущности Store
 
 | Сущность | Ключ | Пишет | Жизненный цикл | Главные инварианты | Что заменяет |
 | --- | --- | --- | --- | --- | --- |
 | Task | id, rev | task controller | ready → claimed → running → checking → review → queued → integrating → done; held; cancelled (раздел 14 [↗](../INDEX.md#карта-разделов)) | переход условный по (rev, gen); kind (change или report) и review — поля; parent и children дают дерево; depends без циклов; gate\_wait — какой переход ждёт Gate; pending — намерения во время шага интегратора; бюджет и счётчики — поля Task | Goal (цель = Task верхнего уровня), назначение и brief из папки (origin = folder), индекс git\_work\_tasks, manager\_budgets |
-| Attempt | task, role, n | task controller | starting → running → stopping → stopped; lost → running при resume; running → parked → starting при held с сохранённой сессией (раздел 14 [↗](../INDEX.md#карта-разделов)) | живой — starting или running; у Task не больше одного живого Attempt роли executor; смена харнесса — новый Attempt (gen+1); n роли executor — это поколение (gen); credential выдаётся на Attempt; ветка swarm/\<task>-g\<n> | рабочий агент и его поколения, отдельный счётчик attempt, сессия как сущность (теперь поле session\_ref), launch и resume intents |
+| Attempt | task, role, n | task controller | starting → running → stopping → stopped; lost → running при resume; running → parked → starting при held с сохранённой сессией; полный список переходов — automata.md (раздел 14 [↗](../INDEX.md#карта-разделов)) | живой — starting или running; у Task не больше одного живого Attempt роли executor; смена харнесса — новый Attempt (gen+1); n роли executor — это поколение (gen); credential выдаётся на Attempt; ветка swarm/\<task>-g\<n> | рабочий агент и его поколения, отдельный счётчик attempt, сессия как сущность (теперь поле session\_ref), launch и resume intents |
 | Runtime | runtime\_id | harness supervisor | alive → exited или unreachable | kind = local (процесс) или remote (сессия облачного провайдера: vendor, external\_ref, poll\_cursor, last\_seen по [cloud-agents.md](plugins/cloud-agents.md); живость опросом, этап 11); служит ровно одному Attempt; local переподключается по PID, времени старта и boot id | processes, custody\_binding, owned\_exits (часть) |
 | Envelope | id (ULID) | Store, admission | один раз записан, дальше неизменен | kind = message или command; дедупликация по семантическому digest; полномочия из соединения | commands, messages; сигналы агента done, blocked, note становятся командами |
 | Delivery | envelope, получатель, попытка | Store; runtime сообщает исход | stored → sending → applied; unknown; expired; rejected (раздел 14 [↗](../INDEX.md#карта-разделов)) | рестарт при sending — всегда unknown; повтор после unknown только у идемпотентного по id харнесса; ephemeral в Delivery не попадает | флаги доставки в messages и commands, restart\_deferred\_sends |
@@ -42,16 +42,16 @@
 | CheckRun | tree, check, n | интегратор через check runner | queued → running → passed, failed, error или superseded; пропущенная или не собравшая тестов проверка — error ([checks.md](plugins/checks.md)) | результат переиспользуется только при том же ключе: дерево, база, версия команды проверки, окружение ([integrator.md](integrator.md)) | project\_check\_obligations, goal\_check\_history |
 | Verdict | id | task controller | неизменен | kind = review или analysis; review — по каждому критерию для одного кандидата; analysis — один исход из списка (раздел 14 [↗](../INDEX.md#карта-разделов)) | результаты ревью, аудит через switch (store goals/audit.rs) |
 | Gate | task, rev, kind | task controller (строки с decided\_by = auto с этапа 3, owner с этапа 7) | open → approved, rejected или superseded | auto тоже пишет Gate (decided\_by = auto): одна история решений; новая ревизия или кандидат делает открытый Gate superseded | owner inbox, решения владельца, snooze, флаг awaiting\_owner |
-| Stop | id | task controller | неизменен | одна причина (reason) из закрытого списка раздела 14 [↗](../INDEX.md#карта-разделов) и действие ping, steer, interrupt, resume, analysis или hold; origin — кто поставил | событие детектора, stop\_reasons, тип blocked, причины смены поколения |
+| Stop | id | task controller | неизменен | одна причина (reason) из закрытого списка раздела 14 [↗](../INDEX.md#карта-разделов) и действие ping, steer, interrupt, resume, analysis или hold; origin — кто поставил; class — класс причины после разбора (product\_defect, check\_gap, precondition, environment; пусто до разбора) | событие детектора, stop\_reasons, тип blocked, причины смены поколения |
 | IntegrationStep | task, rev, gen, step, n | интегратор | planned → sending → done или failed; unknown; cancelled (раздел 14 [↗](../INDEX.md#карта-разделов)) | пишется до эффекта, sending — до вызова remote; в одной транзакции с переходом Task; unknown решается только чтением origin | git\_integration\_custody, намерения публикации, cleanup\_plans |
 | Workspace | путь | модуль workspace демона: остальные зовут его функцию в своей транзакции; sweeper удаляет | active → archived → removed; quarantine | один пишущий Attempt на worktree; quarantine не удаляется до сверки; archive-ref до удаления | workspaces, git\_workspaces, git\_work\_state |
-| Hold | route, reason | harness supervisor; переходы Task зовут его функцию в своей транзакции | действует до until или до снятия | route с Hold не выбирается для claim; причины quota, cooldown, breaker, auth, version; только по структурному сигналу харнесса, текст ошибки — подсказка; хранит версию харнесса | provider\_holds, harness\_auth\_holds и их \_new, \_next копии |
+| Hold | route, reason | harness supervisor; переходы Task зовут его функцию в своей транзакции | действует до until или до снятия | route с Hold не выбирается для claim; причины quota, cooldown, breaker, auth, version; только по структурному сигналу харнесса, текст ошибки — подсказка; хранит версию харнесса | harness\_auth\_holds и их \_new, \_next копии; provider\_holds остаётся таблицей хранения Hold |
 | Grant | principal | владелец правкой config.toml (секция cloud\_mcp) | действует до expires или отзыва; rev растёт при правке | права удалённого принципала: projects и methods; только методы с флагом remote (раздел 10а [↗](plugins/cloud-agents.md)) | удалённый доступ через cloud\_mcp.rs, который открывал весь реестр |
 | Note | task, n | Store по команде note | дописывается | проходит детектор секретов до записи; экспорт в journal.md | context notes; пакет передачи не хранится, а собирается из сущностей по id |
 
 Файлы, а не строки Store: workflow.toml (Workflow с ревизией; Task запоминает ревизию, по которой идёт), routes.toml (Route), instructions/\<роль>.md, task.md как экспорт ревизии Task.
 
-Сопоставление со старыми таблицами — предложение. Точный список того, что сливается и удаляется, фиксируется на этапе 1, когда каждая таблица получает модуль-владельца. Нынешний Store: 87 таблиц, 93 файла в src; грубый подсчёт по запросам INSERT, UPDATE и DELETE показывает 41 таблицу из 96 упомянутых, которую пишут два и больше модулей (commands — 15 модулей, agents — 14, source\_state — 13). Это и есть распад, от которого защищает правило «один владелец».
+Сопоставление со старыми таблицами — предложение. Точный список того, что сливается и удаляется, фиксируется на этапе 1, когда каждая таблица получает модуль-владельца. Нынешний Store: 87 таблиц, 100 файлов в src (на 45c45d8; на 541507c было 93); грубый подсчёт по запросам INSERT, UPDATE и DELETE показывает 41 таблицу из 96 упомянутых, которую пишут два и больше модулей (commands — 15 модулей, agents — 14, source\_state — 13). Это и есть распад, от которого защищает правило «один владелец».
 
 ### Что убрано как понятие
 
@@ -107,6 +107,7 @@ id (ULID) создаёт клиент и записывает в локальн�
 - Ephemeral при переполнении: выбросить самое старое.
 - Durable ограничен не только каналом. У каждого получателя и у Store в целом есть предел незавершённых durable-сообщений по числу и байтам, у журнала runtime агента — по байтам. Сверх предела submit отвечает отказом с retry\_after: отправитель получает отсрочку, а не бесконечный приём работы.
 - Отправитель никогда не ждёт ответа агента синхронно. У gen\_server таймаут вызова роняет только вызывающего, а сервер запрос выполняет (gen.erl, do\_call). Поэтому любой запрос несёт id, выполнение идемпотентно, ответ приходит отдельным сообщением.
+- Обратное давление в условии claim (automata.md) здесь не определяется: его определение — в [task-controller.md](task-controller.md), «Ход работы»; сюда входит только пункт про ящики и durable-пределы (решение аудита 01.12.2026).
 
 ### Гарантии и ошибки записи
 
@@ -132,7 +133,7 @@ ttl_s = 3600              # для ephemeral и steer; ephemeral не созда
 body = "текст на естественном языке"
 ```
 
-Адрес разрешается в момент доставки: task:\<id> — текущий владелец из Store, role:<роль> — свободный агент роли или новый по workflow.toml. Отпечаток команды — семантический digest существующей admission (command\_payload\_digest, admission.rs:52-107), а не sha256 сырых байтов: повтор с тем же id и тем же смыслом — exists, с другим — id\_conflict (admission.rs:116-123). Ephemeral не пишется на диск, не создаёт Delivery и теряется при рестарте. Текст из внешних источников (issue, письмо, вывод инструмента) runtime передаёт харнессу в ограждении «цитируемые данные»: это данные, а не поручение. Полномочия отправителя берутся из аутентифицированного соединения, а не из полей from, task и gen.
+Адрес разрешается в момент первой попытки доставки: task:\<id> — текущий владелец из Store, role:<роль> — свободный агент роли или новый по workflow.toml; повтор той же Delivery использует уже зафиксированный адрес (раздел «Доставка в харнесс: граница эффекта»). Отпечаток команды — семантический digest существующей admission (command\_payload\_digest, admission.rs:52-107), а не sha256 сырых байтов: повтор с тем же id и тем же смыслом — exists, с другим — id\_conflict (admission.rs:116-123). Ephemeral не пишется на диск, не создаёт Delivery и теряется при рестарте. Текст из внешних источников (issue, письмо, вывод инструмента) runtime передаёт харнессу в ограждении «цитируемые данные»: это данные, а не поручение. Полномочия отправителя берутся из аутентифицированного соединения, а не из полей from, task и gen.
 
 ## Контракт: переходы Delivery (копия из раздела 14)
 
@@ -153,4 +154,4 @@ Ephemeral-сообщения (прогресс, подсказки) в Delivery 
 
 | Модуль | Что в нём | На чём строится |
 | --- | --- | --- |
-| eliot-core | типы, reducer переходов, трейт Checked, METHODS (сейчас в eliot-daemon router/discovery.rs, переезжает на этапе 1), таблица ошибок провайдера; без tokio, файлов и процессов | нынешний eliot-core |
+| eliot-core | типы, reducer переходов, трейт Checked, METHODS (сейчас в eliot-daemon router/discovery.rs, переезжает на этапе 0; principals и remote — этап 1), таблица ошибок провайдера; без tokio, файлов и процессов | нынешний eliot-core |

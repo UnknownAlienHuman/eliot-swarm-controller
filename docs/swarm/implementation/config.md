@@ -8,7 +8,7 @@
 
 **Вход.** swarm workflow edit владельца (демон пишет новую ревизию).
 
-**Выход.** Task фиксирует workflow_rev при claim; открытые Gate пересчитываются по новому режиму.
+**Выход.** Task записывает workflow_rev при claim; после swarm workflow edit открытая Task берёт новый на своём следующем переходе; открытые Gate пересчитываются по новому режиму.
 
 **Инварианты.**
 - Прямая правка файла в work-truth.git не читается (видна сверке и отклоняется).
@@ -41,6 +41,9 @@ routes.toml             харнессы, модели, аккаунты, при
 ```toml
 [checks.rust]
 run = "cargo clippy -p {crate} -- -D warnings && cargo test -p {crate}"
+gate = "merge"                 # какой gate держит проверка; обязательна для обязательных проверок
+artifact = "candidate.commit"  # что проверяется; обязательна для обязательных проверок
+# exclusive = "<ресурс>"       # необязательно: ресурс, который проверка занимает одна
 
 [review]
 enabled = true                # политика проекта, а не обязательство каждой задачи
@@ -50,15 +53,15 @@ reviewer = "other-family"     # другая семья моделей, если
 mode = "squash"
 
 [gate]                         # auto | owner
-claim = "auto"                 # старт задачи
+claim = "auto"                 # старт задачи; до этапа 3 ключ не действует (Gate не пишется)
 replace_executor = "auto"      # замена исполнителя
 accept_review = "auto"         # принять вердикт ревью
 merge = "auto"                 # push main
 cleanup = "auto"               # удаление веток и worktree
 deploy = "owner"
 analysis_verdict = "auto"      # вердикт разбора
-budget_extend = "auto"         # продление бюджета задачи на одну порцию
-dependency = "auto"            # отказ зависимости: auto ждёт dep_resolved, owner решает сам
+budget_extend = "auto"         # продление бюджета задачи на одну порцию; ход с неизвестной ценой решает владелец
+dependency = "auto"            # отказ зависимости: auto — задача ждёт dep_resolved без запроса владельца; owner — Gate владельцу
 
 [budget]                       # на задачу, все роли и попытки вместе
 attempts = 6
@@ -71,7 +74,7 @@ max_auto_extends = 2           # после стольких авто-продл
 [limits]
 turn_max_min = 60
 tool_max_min = 20
-daemon_lost_min = 10      # runtime останавливает харнесс, если демон недоступен дольше
+daemon_lost_min = 10      # runtime останавливает харнесс, если демон недоступен дольше (в протоколе — секунды)
 claim_ttl_min = 10
 check_ttl_min = 30
 review_ttl_min = 120
@@ -79,15 +82,45 @@ integrate_ttl_min = 30
 held_ttl_min = 240
 ```
 
+Пороги детектора (тишина, нет прогресса, отказы ревью, дедлайны ходов, false_done) в этот файл не входят: их место — [task-controller.md](task-controller.md), до замера они стартовые (гипотеза).
+
+[checks.*]: обязательная проверка без gate или artifact — ошибка схемы. Подстановка {crate} здесь не описана (не проверено). exclusive задаёт ресурс, который проверка занимает одна.
+
 Весь конвейер описан файлами work-truth.git (идея WORKFLOW.md из Symphony): роли, этапы, проверки, гейты, политика ревью и merge. Чтобы развернуть другое производство — документацию, данные, — меняются workflow, роли и проверки, а не код.
+
+## routes.toml (схема маршрутов)
+
+Маршрут — (харнесс, модель, аккаунт). Ключи ниже использует [routing.md](routing.md) и [cloud-agents.md](plugins/cloud-agents.md). Все числа — стартовые гипотезы (решение аудита 01.12.2026).
+
+```toml
+[[route]]
+id = "codex-gpt-x-acct-1"
+harness = "codex"
+model = "gpt-x"
+account = "acct-1"
+priority = 1
+fallback = ["claude-a"]        # id других route, на которые переходит claim при Hold
+max_live = 2                   # одновременно живых Attempt на route
+reserve = 1                    # claim не берёт route сверх max_live − reserve
+price = "unknown"              # "unknown" или [вход, выход] в USD за 1M токенов
+turn_max_min = 55              # необязательно, не больше [limits] turn_max_min (Copilot — 55)
+verified_version = "0.0.0"     # версия харнесса, на которой проверен маршрут
+
+[probe]
+probe_min = 15                 # раз в probe_min проба Hold без until (routing.md)
+
+[cloud]
+poll_s = 30                    # интервал опроса облачного исполнителя
+unreachable_polls = 3          # N неудачных опросов подряд: Attempt → lost (cloud-agents.md)
+```
 
 ## Смена workflow (раздел 14)
 
-Смена workflow. Task при claim фиксирует workflow\_rev. Правка workflow.toml идёт через swarm workflow edit: демон пишет новую ревизию в work-truth.git; открытые Gate пересчитываются по новому режиму (auto ↔ owner), задача получает новый workflow\_rev на следующем переходе. Правка проходит проверку схемы; невалидная отклоняется целиком, действует прежняя ревизия. Прямая правка файла в work-truth.git не читается.
+Смена workflow. Task при claim записывает workflow\_rev. Правка workflow.toml идёт через swarm workflow edit (метод появляется на этапе 7): демон пишет новую ревизию в work-truth.git; открытые Gate пересчитываются по новому режиму (auto ↔ owner); открытая Task берёт новый workflow\_rev на своём следующем переходе. Правка проходит проверку схемы; невалидная отклоняется целиком, действует прежняя ревизия. Прямая правка файла в work-truth.git не читается.
 
 ## Смена режима (раздел 11)
 
-- Режим меняется командой swarm workflow edit без рестарта: демон пишет новую ревизию workflow, новое значение действует со следующего перехода любой задачи, и при этом переходе задача получает новый workflow\_rev. Ручная правка файла мимо демона видна сверке и отклоняется.
+- Режим меняется командой swarm workflow edit (метод появляется на этапе 7) без рестарта: демон пишет новую ревизию workflow, новое значение действует со следующего перехода любой задачи; открытая Task берёт новый workflow\_rev на своём следующем переходе. Ручная правка файла мимо демона видна сверке и отклоняется.
 
 ## Триггеры (раздел 11а)
 

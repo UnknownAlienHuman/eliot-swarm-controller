@@ -1,6 +1,6 @@
 # Индекс и навигация
 
-> Документация Swarm собрана из целевой архитектуры v2.6 (27.11.2026). Этот файл генерируется скриптом [tools/build_index.py](tools/build_index.py); правь скрипт, а не файл.
+> Документация Swarm собрана из целевой архитектуры v2.6 (27.11.2026). Этот файл раньше генерировался скриптом [tools/build_index.py](tools/build_index.py); теперь он правится вручную (решение аудита 01.12.2026).
 
 ## Как пользоваться
 
@@ -32,7 +32,7 @@
 | Секреты и права агентов | [implementation/security.md](implementation/security.md), [implementation/integrator.md](implementation/integrator.md) | 52 |
 | Конфигурация конвейера (workflow, routes, triggers) | [implementation/config.md](implementation/config.md), [implementation/task-controller.md](implementation/task-controller.md) | 55 |
 | Эксплуатация: наблюдение, учёт, диск, обновление | [implementation/operations.md](implementation/operations.md), [implementation/daemon.md](implementation/daemon.md) | 36 |
-| Этап миграции N | [implementation/migration.md](implementation/migration.md), [STATUS.md](STATUS.md), + файлы блоков этапа | 46 |
+| Этап миграции N | [backlog.md](backlog.md) (раздел этапа), [STATUS.md](STATUS.md), + файлы из «Контекст» этапа | 37 + |
 | Сквозной тест или поведение при сбое | [implementation/scenarios.md](implementation/scenarios.md), + файл блока | 24 |
 | Решение по архитектуре, новый модуль или сущность | [GRAPH.md](GRAPH.md), [implementation/decisions.md](implementation/decisions.md), [STATUS.md](STATUS.md) | 63 |
 
@@ -76,7 +76,7 @@
 | [implementation/task-controller.md](implementation/task-controller.md) | Task controller: цикл задачи до готовности | 37 |
 | [tools/README.md](tools/README.md) | Скрипты проверок | 3 |
 | [tools/build_backlog.py](tools/build_backlog.py) | генерация backlog.md из таблицы этапов | 7 |
-| [tools/build_index.py](tools/build_index.py) | генерация этого файла | 10 |
+| [tools/build_index.py](tools/build_index.py) | прежний генератор этого файла; не запускать, файл правится вручную | 10 |
 | [tools/check.py](tools/check.py) | проверка автоматов по таблицам | 5 |
 | [tools/codemap.py](tools/codemap.py) | проверка code-map.toml: покрытие, цели, закрытые этапы (храповик) | 5 |
 | [tools/coverage.py](tools/coverage.py) | проверка, что каждая строка v2.6 есть в документах | 3 |

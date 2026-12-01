@@ -40,10 +40,10 @@ Route — тройка (харнесс, модель, аккаунт). Путь 
 ### Квоты, маршруты и аккаунты
 
 - Hold ставится только по структурированному сигналу: rate\_limit\_event Claude Code, HTTP-статус с retry-after, код ошибки протокола. Квотные поля Codex в документации не найдены, поэтому для Codex Hold только по классу ошибки с retry\_after. Где харнесс отдаёт только текст (Antigravity «Individual quota reached», Muse «API error 429»), текст — подсказка: Stop provider, решает разбор или владелец, автоматического Hold нет.
-- Чтение квот заменяет plugins/claude/src/quota.rs, который удаляется на этапе 0: квота берётся из событий харнесса, файлы учётных данных Swarm не читает.
+- Файл plugins/claude/src/quota.rs удаляется на этапе 0. До этапа 8 квота Claude unknown; rate\_limit\_event подключается к Hold на этапе 8 (решение аудита 01.12.2026). Файлы учётных данных Swarm не читает. plugins/antigravity/src/quota.rs тоже удаляется на этапе 0: quota.read Antigravity отвечает unsupported, keyring не читается.
 - Смена маршрута не меняет аккаунт молча. В routes.toml у route есть account; автоматическая замена разрешена только на route того же account из списка fallback, который владелец записал явно. Другой аккаунт — только через gate или ручную правку. Нет разрешённой замены — held(provider).
 - Ёмкость: max\_live на аккаунт (одновременные сессии) и reserve — сколько сессий оставлено владельцу для ручной работы. claim не берёт route сверх max\_live − reserve.
-- Hold без until снимается пробой: раз в probe\_min дешёвый запрос через тот же харнесс; успех — hold\_lifted.
+- Hold без until снимается пробой: раз в probe\_min (config.md) дешёвый запрос через тот же харнесс; успех — hold\_lifted. Пробы появляются с этапом 6 (нужны настоящий харнесс и runtime); до того Hold без until пробой не снимается.
 - Модель и effort на ходу меняются только командой владельца или workflow, с записью в Attempt; список разрешённых моделей — в routes.toml.
 - Локальные модели — обычный route с account = local; на Windows через WSL2 — только если doctor видит модель.
 
@@ -52,4 +52,4 @@ Route — тройка (харнесс, модель, аккаунт). Путь 
 | Сущность | Ключ | Пишет | Жизненный цикл | Главные инварианты | Что заменяет |
 | --- | --- | --- | --- | --- | --- |
 
-| Hold | route, reason | harness supervisor | действует до until или до снятия | route с Hold не выбирается для claim; причины quota, cooldown, breaker, auth; только по структурному сигналу харнесса, текст ошибки — подсказка; хранит версию харнесса | provider\_holds, harness\_auth\_holds и их \_new, \_next копии |
+| Hold | route, reason | harness supervisor | действует до until или до снятия | route с Hold не выбирается для claim; причины quota, cooldown, breaker, auth; только по структурному сигналу харнесса, текст ошибки — подсказка; хранит версию харнесса | harness\_auth\_holds и их \_new, \_next копии; provider\_holds остаётся таблицей хранения Hold |
