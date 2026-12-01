@@ -795,9 +795,9 @@ pub(crate) fn default_data_dir() -> Result<PathBuf> {
                 ));
             }
             None => std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
+                .or_else(|| crate::platform::unix::account_home().ok())
                 .map(|path| path.join(".local").join("share").join("eliot")),
         }
     };
@@ -828,9 +828,10 @@ fn selected_root_pointer_dir() -> Result<PathBuf> {
                     "XDG_CONFIG_HOME must be absolute",
                 ));
             }
-            None => PathBuf::from(
-                home.ok_or_else(|| Error::new("data_dir_unavailable", "HOME is not set"))?,
-            )
+            None => match home {
+                Some(home) => PathBuf::from(home),
+                None => crate::platform::unix::account_home()?,
+            }
             .join(".config"),
         }
     };

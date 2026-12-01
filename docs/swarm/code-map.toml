@@ -38,9 +38,9 @@ src = "checked"
 [[entry]]
 path = "apps/swarm-desktop/src/client.rs"
 fate = "rewrite"
-stage = 1
+stage = 0
 target = "cli-mcp.md"
-take = "обёртки генерируются из реестра; трейт Checked (client.rs:84) переезжает в eliot-core"
+take = "этап 0: client_call, client_call_typed, wait_command, wait_terminal, data_dir идут через eliot-client; этап 1: методы реестра"
 why = "макрос на 55 методов заменяется генерацией из реестра (этап 1)"
 src = "reuse-map"
 
@@ -67,7 +67,7 @@ path = "apps/swarm-desktop/src/settings.rs"
 fate = "keep"
 stage = 7
 target = "cli-mcp.md"
-take = "чтение старой Material-темы убрать, когда Fluent покроет экраны"
+take = "чтение старой Material-темы убрать, когда Fluent покроет экраны; импорты eliot_daemon уходят на этапе 0 (клиент) и этапе 1 (настройки, профили, окно)"
 why = "экраны Material заморожены и удаляются на этапе 7 (migration.md)"
 src = "migration"
 
@@ -85,9 +85,9 @@ path = "apps/swarm-desktop/src/ui.rs"
 fate = "keep"
 stage = 7
 target = "cli-mcp.md"
-take = "вырезать ссылки на организацию"
+take = "вырезать ссылки на организацию; импорты eliot_daemon уходят на этапе 0 (клиент) и этапе 1 (настройки, профили, окно)"
 why = "организация удаляется (reuse-map); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/automation_ui.rs"
@@ -101,7 +101,7 @@ path = "apps/swarm-desktop/src/ui/bulk_ui.rs"
 fate = "keep"
 stage = 7
 target = "task-controller.md"
-take = "массовая чистка с планом и подтверждением через Gate, apply через eliot-client; удаление регистраций через config_client остаётся"
+take = "массовая чистка с планом и подтверждением через Gate, apply через eliot-client; удаление регистраций через config_client остаётся; импорты eliot_daemon уходят на этапе 0 (клиент) и этапе 1 (настройки, профили, окно)"
 why = "план Gate появляется только на этапе 7 (backlog этап 7: gate, swarm inbox), а не на этапе 6"
 src = "checked"
 
@@ -254,9 +254,11 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/api/coordination.rs"
-fate = "delete"
+take = "почта и общие переменные удаляются; claims и who остаются (область записи Task)"
+target = "task-controller.md"
+fate = "rewrite"
 stage = 7
-why = "почта и общие переменные отменены (13б)"
+why = "почта и общие переменные отменены (13б); ClaimSetRequest, normalize_claim_glob (api/goals.rs:448, router/goal_scope.rs:330, config/projects.rs:731), claim_globs_overlap_normalized и лимиты MAX_CLAIMS_PER_AGENT, MAX_WHO_WORKERS используются attribution.rs (store и router) — файл не удаляется (проверено 01.12.2026)"
 src = "checked"
 
 [[entry]]
@@ -364,7 +366,7 @@ stage = 1
 target = "cli-mcp.md"
 take = "события вызовов MCP переводятся на два инструмента swarm_search и swarm_run"
 why = "старый MCP-инструмент заменяется на этапе 1; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-core/src/api/task_record.rs"
@@ -421,7 +423,7 @@ path = "crates/eliot-core/src/lib.rs"
 fate = "keep"
 stage = 1
 target = "core.md"
-take = "Error.code строка переводится в enum (66 кодов), строки на проводе те же; METHODS остаётся"
+take = "Error.code строка переводится в enum (101 кодов (grep Error::new, 01.12.2026)), строки на проводе те же; METHODS переезжает в ядро на этапе 0 (сейчас router/discovery.rs:40)"
 why = "коды ошибок переводятся шагами на этапе 1; файл велик, но судьба одна"
 src = "reuse-map"
 
@@ -531,7 +533,7 @@ stage = 6
 target = "runtime.md"
 take = "заморозка снимка профиля и поиск исполняемого файла для запуска агента вне задачи"
 why = "запуск агента остаётся; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/adhoc/check_inventory.rs"
@@ -540,7 +542,7 @@ stage = 12
 target = "operations.md"
 take = "инвентаризация версий харнессов для doctor"
 why = "версии харнессов и doctor возвращены (INVENTORY); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/automation.rs"
@@ -567,7 +569,7 @@ stage = 12
 target = "core.md"
 take = "сопоставление правил (definition.rs:684-2107) в eliot-core; globset и regex по донорам"
 why = "чистая логика сопоставления уходит в ядро; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/automation/projects.rs"
@@ -594,7 +596,7 @@ stage = 12
 target = "config.md"
 take = "правка правил заменяется swarm workflow edit с проверкой полного пространства имён"
 why = "правка workflow.toml вместо правки правил событий; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/automation/schedule.rs"
@@ -675,7 +677,7 @@ stage = 12
 target = "config.md"
 take = "оставить общие Run-гранты, таймерные границы убрать"
 why = "триггеры возвращаются минимальными (этап 12); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/config/profiles_edit.rs"
@@ -684,7 +686,7 @@ stage = 7
 target = "config.md"
 take = "без правок"
 why = "секция профилей и сводка profile.list нужны харнессам; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/config/projects.rs"
@@ -702,7 +704,7 @@ stage = 12
 target = "operations.md"
 take = "без правок"
 why = "настройки при сломанном конфиге нужны для отката обновления; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/config/settings.rs"
@@ -727,7 +729,7 @@ path = "crates/eliot-daemon/src/daemon.rs"
 fate = "keep"
 stage = 1
 target = "daemon.md"
-take = "дедлайн на обработчик RPC по deadline_s реестра (сейчас ограничено только чтение строки, daemon.rs:2297); global_rules и project_rule_namespaces (daemon.rs:411–418) уйдут со старым движком правил на этапе 12"
+take = "дедлайн на обработчик RPC по deadline_s реестра (сейчас ограничено только чтение строки, daemon.rs:2297); global_rules и project_rule_namespaces (daemon.rs:423–425) уйдут со старым движком правил на этапе 12"
 why = "daemon.md 41: дедлайн на каждый обработчик — этап 1; старый движок правил в том же файле не возвращается (migration.md 12)"
 src = "checked"
 
@@ -738,7 +740,7 @@ stage = 3
 target = "daemon.md"
 take = "список рабочих переписать под дерево супервизии; правила и цели по событиям"
 why = "дерево супервизии из daemon.md; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/daemon_process.rs"
@@ -747,7 +749,7 @@ stage = 6
 target = "runtime.md"
 take = "ограниченный захват вывода и ожидание опустошения семейства процессов"
 why = "подтверждённая остановка поколения нужна runtime (этап 6); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/fs_invalidation.rs"
@@ -756,7 +758,7 @@ stage = 3
 target = "task-controller.md"
 take = "подсказки пробуждения от ФС; истина остаётся за перечитыванием Git"
 why = "пробуждение по событию, не по опросу; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/git_actions.rs"
@@ -790,7 +792,7 @@ path = "crates/eliot-daemon/src/git_monitor.rs"
 fate = "rewrite"
 stage = 4
 target = "integrator.md"
-take = "GitProbe-раннер оставить (вынос в git/runner.rs на этапе 4, очистка GIT_CONFIG_GLOBAL и HOME/XDG на этапе 5); checkpoint_restore_write (git_monitor.rs:1430) и откат хода удалить, чекпоинты вернутся на этапе 12"
+take = "GitProbe-раннер оставить (вынос в git/runner.rs на этапе 4, очистка GIT_CONFIG_GLOBAL и HOME/XDG на этапе 5); checkpoint_restore_write (git_monitor.rs:1430) и откат хода удаляются на этапе 12 вместе со стеком восстановления (work_truth/restore.rs, router/checkpoint_restore.rs), чекпоинты вернутся на этапе 12"
 why = "откат хода через reset — чекпоинт этапа 12 (operations.md 'Учёт, хранение и диск'); в migration.md 'Что сохраняется' откатов нет"
 src = "checked"
 
@@ -810,7 +812,7 @@ stage = 6
 target = "plugins/README.md"
 take = "без правок"
 why = "декларации адаптеров для демона и редактора; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/lib.rs"
@@ -828,7 +830,7 @@ stage = 12
 target = "operations.md"
 take = "без правок"
 why = "диагностика и crash-записи, диск (operations.md); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/maintenance.rs"
@@ -846,7 +848,7 @@ stage = 6
 target = "daemon.md"
 take = "без правок; Git-сверку по тихим привязкам сократить событиями"
 why = "факты ОС и счётчики для обнаружения остановки; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/operator.rs"
@@ -855,7 +857,7 @@ stage = 6
 target = "runtime.md"
 take = "отсоединённый запуск и каталог (operator.rs:40-70)"
 why = "reuse-map: оставить; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/custody.rs"
@@ -981,7 +983,7 @@ stage = 6
 target = "runtime.md"
 take = "сохранить запуск плагина (2085-2148) и crash-nonce (840-926); валидаторы 3308-3482 удалить"
 why = "хост плагинов сокращается до протокола 2.2; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/actor.rs"
@@ -990,7 +992,7 @@ stage = 6
 target = "runtime.md"
 take = "жизненный цикл агента и остановка поколения: отзыв, запрос, подтверждение"
 why = "runtime агента (этап 6); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/discovery.rs"
@@ -1013,7 +1015,7 @@ path = "crates/eliot-daemon/src/plugin_host/host/native_children.rs"
 fate = "delete"
 stage = 6
 why = "удаляется по reuse-map; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/observation.rs"
@@ -1034,7 +1036,7 @@ path = "crates/eliot-daemon/src/plugin_host/host/source_handoff.rs"
 fate = "delete"
 stage = 6
 why = "удаляется по reuse-map; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/source_intake.rs"
@@ -1139,28 +1141,28 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-daemon/src/router/attention/observe.rs"
 fate = "donor"
-stage = 3
+stage = 7
 target = "task-controller.md"
 take = "capture_agent, process_observation, probe_native_status"
-why = "Спецификация требует признак жизни из вывода, вызовов и CPU (decisions.md, таблица 13б); observe.rs — текущий захват этих сигналов, его удаление до детектора (этап 3) оставит детектор без входа."
+why = "Спецификация требует признак жизни из вывода, вызовов и CPU (decisions.md, таблица 13б); observe.rs — текущий захват этих сигналов, его удаление до детектора (этап 3) оставит детектор без входа.; вызывающий router/attention.rs удаляется на этапе 7"
 src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/attention/recovery.rs"
 fate = "donor"
-stage = 3
+stage = 7
 target = "task-controller.md"
 take = "busy-восстановление и окно подозрения как вход детектора no_progress"
-why = "детектор сливает существующие сигналы; файл даёт правило окна подозрения"
+why = "детектор сливает существующие сигналы; файл даёт правило окна подозрения; вызывающий router/attention.rs удаляется на этапе 7"
 src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/attention/steps.rs"
 fate = "donor"
-stage = 3
+stage = 7
 target = "task-controller.md"
 take = "claim_step, submit_step, send_turn_notice, question_text"
-why = "Сценарий 24 «тишина в running» из спецификации требует ту же лестницу шагов; steps.rs — её текущая реализация, удалять до появления детектора этапа 3 нельзя."
+why = "Сценарий 24 «тишина в running» из спецификации требует ту же лестницу шагов; steps.rs — её текущая реализация, удалять до появления детектора этапа 3 нельзя.; вызывающий router/attention.rs удаляется на этапе 7"
 src = "checked"
 
 [[entry]]
@@ -1177,7 +1179,7 @@ stage = 12
 target = "operations.md"
 take = "claims и swarm who остаются, проекции переписать под Task"
 why = "учёт и swarm who владеет operations.md (inferred по стадии)"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/auth.rs"
@@ -1245,7 +1247,7 @@ stage = 4
 target = "integrator.md"
 take = "архив перед удалением (3410-3530) оставить, путь решения об удалении воркдерева (2040-2115, 3104-3352) переписать"
 why = "reuse-map: git-часть; стадия интегратора предположена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/cleanup/child_completion.rs"
@@ -1310,9 +1312,9 @@ path = "crates/eliot-daemon/src/router/command.rs"
 fate = "rewrite"
 stage = 1
 target = "core.md"
-take = "конверт команды; classify_start_result (command.rs:2338) в ядро; таблица переходов (291) остаётся"
+take = "конверт команды; classify_start_result (command.rs:2338) в ядро; таблица переходов crates/eliot-core/src/command.rs:291 (command_transition_allowed) остаётся"
 why = "reuse-map: command.rs переписать в один конверт; стадия предположена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/command_verbs.rs"
@@ -1321,7 +1323,7 @@ stage = 1
 target = "core.md"
 take = "вербы выполнения в один конверт команды"
 why = "reuse-map: command_verbs переписать; стадия предположена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/config_ops.rs"
@@ -1334,9 +1336,11 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/context_notes.rs"
-fate = "delete"
+take = "факты вставки и no_check_before_end уходят; карточки передачи и возобновления, заметки фактов и inject.wait остаются до пакета передачи (task-controller.md, «Передача задачи и компакция»)"
+target = "task-controller.md"
+fate = "rewrite"
 stage = 8
-why = "Файл доставляет факты вставки, включая no_check_before_end (context_notes.rs:265-268), до замены — Stop hook этапа 8 (hooks.md:49). Почтовая часть уходит на этапе 7, но сам файл удаляем вместе с этой заменой, иначе этап 7 стоит раньше замены (migration.md)."
+why = "файл доставляет карточки передачи и возобновления (switch.rs:842, project_assignment.rs:92, handoff.rs:64, command_verbs.rs:570), заметки фактов (attention/steps.rs:99, work_truth.rs:375, tool_incident.rs:206), inject.wait (router.rs:1013, cli/waits.rs:158) и expire_next_input_contexts (maintenance.rs:255); факты вставки и no_check_before_end (context_notes.rs:265-268) уходят до замены Stop hook этапа 8 (hooks.md:49) (проверено 01.12.2026)"
 src = "checked"
 
 [[entry]]
@@ -1399,7 +1403,7 @@ stage = 3
 target = "task-controller.md"
 take = "scope и check_inputs переходят на Task (task-controller.md:47)"
 why = "scope сохраняется как поле Task; стадия предположена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/goals.rs"
@@ -1424,7 +1428,7 @@ path = "crates/eliot-daemon/src/router/handoff.rs"
 fate = "keep"
 stage = 0
 target = "routing.md"
-take = "без изменений: передача владельца (admission)"
+take = "без изменений: передача владельца (admission); вызывает context_notes::queue_handoff_task_card (handoff.rs:64)"
 why = "reuse-map: оставить handoff.rs"
 src = "reuse-map"
 
@@ -1444,7 +1448,7 @@ stage = 4
 target = "integrator.md"
 take = "дочерние агенты получают свой воркдерев вместо общего (hierarchy.rs:434-456)"
 why = "reuse-map: исправление; стадия предположена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/inference.rs"
@@ -1478,7 +1482,7 @@ stage = 3
 target = "task-controller.md"
 take = "очередь запусков переписать на захват Task в одной транзакции"
 why = "стадия 3 предположена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/launch_refusal.rs"
@@ -1487,7 +1491,7 @@ stage = 0
 target = "routing.md"
 take = "без изменений: реакция на отказ модели, через hold"
 why = "inferred"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/launch_result.rs"
@@ -1591,12 +1595,12 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/project_checks.rs"
-fate = "donor"
-stage = 5
+fate = "rewrite"
+stage = 7
 target = "core.md"
-take = "classify_outcome (project_checks.rs:1698) в ядро; остальное уходит с проверками"
+take = "classify_outcome — донор CheckRun (этап 5); заморозка запуска и раннер проверок выносятся по частям; файл уходит, когда цели переходят на Task (этап 7)"
 why = "reuse-map: чистая логика в ядро; стадия предположена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/provider_resilience.rs"
@@ -1623,7 +1627,7 @@ stage = 3
 target = "task-controller.md"
 take = "повтор падений по классу и коду как вход детектора"
 why = "детектор 2.2 сливает существующие сигналы (reuse-map); стадия предположена (inferred)"
-src = "reuse-map"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/resolution.rs"
@@ -1636,12 +1640,12 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/routing.rs"
-fate = "donor"
+fate = "rewrite"
 stage = 3
 target = "core.md"
-take = "ранжирование маршрутов (routing.rs:55-135) в ядро; остальное уходит"
-why = "reuse-map: чистая логика в ядро; стадия предположена (inferred)"
-src = "reuse-map"
+take = "ранжирование 55-135 — донор выбора маршрута; route_launch_profile, route_handoff, route_provider_switch, routing.preview остаются до замены выбором маршрута routing.md"
+why = "reuse-map: ранжирование в ядро; route_launch_profile (router.rs:4378), route_handoff (switch.rs:412, work_truth.rs:1017), route_provider_switch (switch.rs:421) и routing.preview (router.rs:1115; apps/swarm-desktop/src/client.rs:129) живут дальше; стадия предположена (inferred)"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/rules.rs"
@@ -1691,7 +1695,7 @@ path = "crates/eliot-daemon/src/router/switch.rs"
 fate = "keep"
 stage = 0
 target = "routing.md"
-take = "без изменений: событийный воркер переключения"
+take = "без изменений: событийный воркер переключения; вызывает context_notes::queue_handoff_task_card (switch.rs:842)"
 why = "reuse-map: оставить switch.rs (уже событийный)"
 src = "reuse-map"
 
@@ -1702,7 +1706,7 @@ stage = 2
 target = "automata.md"
 take = "бюджет полей карточки задачи (task_card.rs:4-10) поправить"
 why = "reuse-map: исправление; стадия предположена (inferred)"
-src = "reuse-map"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/task_records.rs"
@@ -1720,7 +1724,7 @@ stage = 3
 target = "task-controller.md"
 take = "повтор ошибки инструмента в ходе как сигнал детектора"
 why = "один из четырёх сигналов детектора (reuse-map); стадия предположена (inferred)"
-src = "reuse-map"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/turn_preview.rs"
@@ -1774,7 +1778,7 @@ stage = 12
 target = "operations.md"
 take = "без правок"
 why = "замеры RPC для эксплуатации; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts.rs"
@@ -1783,7 +1787,7 @@ stage = 12
 target = "config.md"
 take = "общий вход Run-скриптов переписать под триггеры cron и on_event"
 why = "триггеры возвращаются минимальными (этап 12); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/auth.rs"
@@ -1799,7 +1803,7 @@ path = "crates/eliot-daemon/src/scripts/edit.rs"
 fate = "delete"
 stage = 12
 why = "правка скриптов заменяется swarm workflow edit; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/freeze.rs"
@@ -1808,7 +1812,7 @@ stage = 12
 target = "config.md"
 take = "заморозка запуска по триггеру; образец для on_event"
 why = "триггеры (этап 12); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/process.rs"
@@ -1817,7 +1821,7 @@ stage = 6
 target = "runtime.md"
 take = "захват вывода и опустошение семейства процессов (daemon_process)"
 why = "подтверждённая остановка (этап 6); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/setup.rs"
@@ -1826,7 +1830,7 @@ stage = 12
 target = "config.md"
 take = "без правок"
 why = "явные ссылки на файлы настройки, Store не пишет; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/skill.rs"
@@ -1835,7 +1839,7 @@ stage = 8
 target = "hooks.md"
 take = "без правок"
 why = "материализация навыка агента при старте; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/stand_cleanup.rs"
@@ -1862,7 +1866,7 @@ stage = 7
 target = "operations.md"
 take = "без правок"
 why = "просмотр живых ходов для экранов Fluent; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/update_backup.rs"
@@ -1903,7 +1907,7 @@ stage = 2
 target = "store.md"
 take = "чтение инструкций задачи из tasks/<id>/"
 why = "хранение задач в Git переписывается (этап 2); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/work_truth/task_record_reads.rs"
@@ -1912,7 +1916,7 @@ stage = 2
 target = "store.md"
 take = "чтение разрешённых секций задачи из коммитов tasks/<id>/"
 why = "хранение задач в Git переписывается (этап 2); стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/work_truth_repo.rs"
@@ -1921,7 +1925,7 @@ stage = 0
 target = "store.md"
 take = "страж репозитория вне проекта (100-194) без правок"
 why = "reuse-map: оставить; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/work_truth_repo/retention.rs"
@@ -1939,7 +1943,7 @@ stage = 4
 target = "integrator.md"
 take = "создание воркдерева с закреплённой базой (483-578); заменить ancestor-проверку удаления (1313)"
 why = "воркдеревья интегратора; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspace_git/containment.rs"
@@ -1948,7 +1952,7 @@ stage = 0
 target = "integrator.md"
 take = "без правок: fresh-upstream proof для удаления ветки"
 why = "reuse-map: оставить; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspace_git/readback.rs"
@@ -1957,7 +1961,7 @@ stage = 0
 target = "integrator.md"
 take = "без правок"
 why = "чтение идентичности checkout; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspaces.rs"
@@ -1966,7 +1970,7 @@ stage = 4
 target = "integrator.md"
 take = "оркестрация управляемых воркдеревьев; владение Store сохранить"
 why = "воркдеревья интегратора; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-plugin/src/"
@@ -1979,9 +1983,11 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-plugin/src/edit_path.rs"
-fate = "delete"
-stage = 12
-why = "вызывается plugins/antigravity/src/events.rs:2600 и events/checkpoints.rs:76-77,150; Antigravity — плагин второй волны (migration.md этап 12), наблюдение сессий тоже этап 12 (operations.md:5, :23); на этапе 3 удалять нельзя (migration.md:10)"
+take = "путь-безопасность для Git и плагинов (canonical_root, reject_links, normalize)"
+target = "security.md"
+fate = "keep"
+stage = 0
+why = "вызывается git_monitor.rs:233, 2417, 2440 (CanonicalEditRoot, normalize, canonical_root, reject_links), router/patch_digest/diff_text.rs:12, plugins/claude/src/events.rs:2061, plugins/claude/src/events/hooks.rs:229, plugins/opencode/src/events.rs:2603; все пять вызывающих живут дальше, поэтому файл keep (проверено 01.12.2026)"
 src = "checked"
 
 [[entry]]
@@ -2039,29 +2045,29 @@ src = "reuse-map"
 
 [[entry]]
 path = "crates/eliot-plugin/src/resume.rs"
-fate = "donor"
+fate = "keep"
 stage = 6
 target = "runtime.md"
 take = "ResumePreflight::verify: неизвестный ход не переигрывается, продолжение только с новым вводом"
-why = "Resume обязателен (daemon.md:82 «затем то же исполнение продолжается resume»); ResumePreflight используется в plugins/codex/src/host.rs:3600 и plugins/muse/src/host.rs:2827; удаление на этапе 3 сломает их до появления замены (этап 6)."
+why = "Resume обязателен (daemon.md:82 «затем то же исполнение продолжается resume»); ResumePreflight используется в plugins/codex/src/host.rs:3600 и plugins/muse/src/host.rs:2827; codex/src/host.rs — keep, поэтому файл остаётся; в runtime этапа 6 ResumePreflight берётся как есть"
 src = "checked"
 
 [[entry]]
 path = "crates/eliot-plugin/src/settle.rs"
-fate = "donor"
+fate = "keep"
 stage = 6
 target = "runtime.md"
 take = "подтверждение остановки и хода (ход закончен, поток дочитан) — в общий runtime как stop_confirmed"
-why = "runtime.md: подтверждения не удаляются, повторный код сводится в общий runtime (перепроверено 01.12.2026 слепой проверкой)"
+why = "runtime.md: подтверждения не удаляются, повторный код сводится в общий runtime; вызывают plugins/claude/src/events.rs и plugins/opencode/src/host.rs (keep), поэтому файл остаётся (аудит 01.12.2026)"
 src = "migration"
 
 [[entry]]
 path = "crates/eliot-plugin/src/stop_readback.rs"
 fate = "donor"
-stage = 6
+stage = 12
 target = "runtime.md"
 take = "подтверждение остановки и хода (ход закончен, поток дочитан) — в общий runtime как stop_confirmed"
-why = "runtime.md: подтверждения не удаляются, повторный код сводится в общий runtime (перепроверено 01.12.2026 слепой проверкой)"
+why = "runtime.md: подтверждения не удаляются, повторный код сводится в общий runtime (перепроверено 01.12.2026 слепой проверкой); потребители plugins/muse и plugins/antigravity живут до этапа 12"
 src = "migration"
 
 [[entry]]
@@ -2076,10 +2082,10 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-plugin/src/turn_containment.rs"
 fate = "donor"
-stage = 6
+stage = 12
 target = "runtime.md"
 take = "wait_for_containment_stop, stop_after_cancel, model_disposition"
-why = "Спецификация требует подтверждённой остановки (daemon.md:66, этап 6 «остановка поколения: отзыв, запрос, подтверждение, карантин»); функции вызываются в plugins/muse/src/events/mod.rs:674 и :1714, их удаление на этапе 3 опережает замену."
+why = "Спецификация требует подтверждённой остановки (daemon.md:66, этап 6 «остановка поколения: отзыв, запрос, подтверждение, карантин»); функции вызываются в plugins/muse/src/events/mod.rs:674 и :1714, muse (rewrite, этап 12) живёт до этапа 12."
 src = "checked"
 
 [[entry]]
@@ -2130,7 +2136,7 @@ fate = "rewrite"
 stage = 3
 target = "task-controller.md"
 why = "назначение по папке и его допуски уходят с assignment_busy на этапе 3; судьба выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-store/src/attention_lookup.rs"
@@ -2262,10 +2268,10 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/coordination.rs"
-fate = "donor"
-stage = 3
+fate = "rewrite"
+stage = 7
 target = "task-controller.md"
-take = "notice_claim, notice_release, due_mail_notice_recipients: одно открытое уведомление, cooldown"
+take = "retain_write_tx и Sender переносятся в keep-файл хранилища до удаления почты; notice_claim, notice_release, due_mail_notice_recipients — донор (этап 3)"
 why = "Владельческие требования «пробуждение по ответу» и «пробуждение по завершению фонового процесса» сохраняются; файл содержит shared notice gate, а не только почту и переменные (заголовок файла); почта удаляется, пробуждение переносится."
 src = "checked"
 
@@ -2359,7 +2365,7 @@ fate = "rewrite"
 stage = 3
 target = "task-controller.md"
 why = "передача задачи одной транзакцией переписывается под Task; reuse-map называет handoff.rs для роутера, судьба здесь выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot-store/src/handoff/"
@@ -2525,9 +2531,9 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-store/src/owner_decisions.rs"
 fate = "donor"
-stage = 3
+stage = 7
 target = "task-controller.md"
-take = "ключ залипания (owner_decisions.rs:41-48) и StuckState как один из четырёх сигналов детектора"
+take = "ключ залипания (owner_decisions.rs:41-48) — для группировки причин разбора; StuckState в детектор не берётся: сигналы детектора свои (task-controller.md, «Детектор»); файл уходит со старым owner inbox (этап 7), подмодуль owner_decisions/ — на этапе 4"
 why = "reuse-map: логика залипания и сигнал детектора берутся в task-controller, файл удаляется"
 src = "reuse-map"
 
@@ -2601,7 +2607,7 @@ path = "crates/eliot-store/src/provider_holds.rs"
 fate = "keep"
 stage = 6
 target = "routing.md"
-take = "Hold по точному сигналу; сохранить исходный retry_after вендора и причину игнора (provider_holds.rs:1568-1577); legacy-миграцию migrate_legacy_holds удалить вместе со схемой"
+take = "Hold по точному сигналу; сохранить исходный retry_after вендора и причину игнора (provider_holds.rs:1568-1577); legacy-миграцию migrate_legacy_holds удалить вместе со схемой; migrate_legacy_holds удаляется на этапе 7 (backlog.md)"
 why = "Hold и SEND-пробы остаются; правка ошибок повторной попытки"
 src = "reuse-map"
 
@@ -2911,15 +2917,6 @@ why = "автостарт остаётся; захардкоженный спи�
 src = "checked"
 
 [[entry]]
-path = "crates/eliot/src/cli/autostart/"
-fate = "keep"
-stage = 0
-target = "daemon.md"
-take = "без изменений; список исключений берётся из конфигурации"
-why = "платформенный автостарт остаётся"
-src = "checked"
-
-[[entry]]
 path = "crates/eliot/src/cli/autostart/linux.rs"
 fate = "rewrite"
 stage = 6
@@ -2933,8 +2930,8 @@ path = "crates/eliot/src/cli/autostart/windows.rs"
 fate = "rewrite"
 stage = 6
 target = "daemon.md"
-take = "выбрать службу SCM или задачу Планировщика и уведомление swarm notify при исчерпании лимита; до выбора файл не менять"
-why = "daemon.md:54 и backlog этап 6 («Windows: служба SCM или задача Планировщика — выбрать») оставляют выбор на этап 6, поэтому «без изменений» на этапе 0 неверно"
+take = "задача Планировщика остаётся (выбор 01.12.2026, daemon.md); добавить задачу по событию сбоя с swarm notify при исчерпании лимита перезапусков"
+why = "daemon.md и backlog этап 6: служба SCM работает в сеансе 0 без профиля, харнессы там не войдут, поэтому остаётся задача Планировщика"
 src = "checked"
 
 [[entry]]
@@ -2978,7 +2975,7 @@ stage = 2
 target = "task-controller.md"
 take = "команды задач переходят на Task с ревизией"
 why = "CLI для Task на этапе 2; стадия выведена"
-src = "checked"
+src = "inferred"
 
 [[entry]]
 path = "crates/eliot/src/cli/update.rs"
@@ -3103,7 +3100,7 @@ path = "plugins/claude/src/capabilities.rs"
 fate = "rewrite"
 stage = 0
 target = "plugins/claude-code.md"
-take = "quota_readback с crate::quota::quota_evidence снять (quota.read отвечает unsupported до этапа 8); files: .credentials.json как метаданные входа оставить (ModelLoginSource::Files не трогать)"
+take = "quota_readback с crate::quota::quota_evidence снять (quota.read отвечает unsupported до этапа 8); files: .credentials.json как метаданные входа оставить (ModelLoginSource::Files не трогать); этап 0: quota::uses_external_route (capabilities.rs:184) убрать вместе с quota.rs"
 why = "capabilities.rs:109-115 подключает quota.rs, который удаляется на этапе 0; backlog этап 0 (квота Claude до этапа 8 неизвестна)"
 src = "checked"
 
@@ -3127,10 +3124,10 @@ src = "checked"
 
 [[entry]]
 path = "plugins/claude/src/history.rs"
-fate = "donor"
+fate = "keep"
 stage = 6
 target = "plugins/claude-code.md"
-take = "точная история прерывания из транскрипта для сверки неизвестного исхода"
+take = "точная история прерывания для сверки неизвестного исхода (native.turn_evidence)"
 why = "правило 7: неизвестный исход выясняется чтением источника (перепроверено 01.12.2026 слепой проверкой)"
 src = "inventory"
 
@@ -3139,7 +3136,7 @@ path = "plugins/claude/src/host.rs"
 fate = "keep"
 stage = 8
 target = "plugins/claude-code.md"
-take = "запуск плагина, отправка, interrupt, компакция через /compact (host.rs:1383-1480); страж SessionStart (2172-2184) заменить init-записью; quota-зависимости убрать"
+take = "запуск плагина, отправка, interrupt, компакция через /compact (host.rs:1383-1480); страж SessionStart (2172-2184) заменить init-записью; quota-зависимости убрать; этап 0: вызов crate::quota::read (host.rs:561) убрать вместе с quota.rs"
 why = "reuse-map: отправка, interrupt и компакция берутся; страж SessionStart заменяется в хуках (этап 8)"
 src = "reuse-map"
 
@@ -3163,9 +3160,11 @@ src = "checked"
 
 [[entry]]
 path = "plugins/claude/src/native/models.rs"
-fate = "delete"
+take = "model.list и documented_models — каталог моделей Claude для маршрутов"
+target = "plugins/claude-code.md"
+fate = "keep"
 stage = 7
-why = "reuse-map: native/models.rs удаляется (чтение каталога моделей вне сессии)"
+why = "documented_models используется router/catalog.rs:530, 542, 2626; model.list нужен каталогу маршрутов; прежняя пометка «удаляется» снята проверкой 01.12.2026"
 src = "checked"
 
 [[entry]]
@@ -3344,7 +3343,7 @@ path = "plugins/opencode/src/events.rs"
 fate = "keep"
 stage = 6
 target = "plugins/opencode.md"
-take = "классификатор events.rs:3767-3793; убрать steer_input_removed"
+take = "классификатор events.rs:3767-3793"
 why = "reuse-map: классификатор взять; сопутствующая логика по host переписывается (этап 6)"
 src = "reuse-map"
 
@@ -3353,7 +3352,7 @@ path = "plugins/opencode/src/host.rs"
 fate = "rewrite"
 stage = 6
 target = "plugins/opencode.md"
-take = "взять prompt_with_delivery и interrupt; удалить resume-доказательства (host.rs:1728-2610) и steer_input_removed (:3509)"
+take = "взять prompt_with_delivery и interrupt; удалить resume-доказательства (host.rs:1728-2610) и steer_input_removed (:3509); steer_input_removed (host.rs:3509) убирается здесь, не в events.rs"
 why = "reuse-map: переписать хост OpenCode; второй харнесс первой волны (этап 6)"
 src = "reuse-map"
 

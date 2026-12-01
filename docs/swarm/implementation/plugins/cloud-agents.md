@@ -50,14 +50,14 @@
 Ключи облачных провайдеров держит только облачный плагин, по ссылкам на секреты (keyring ОС, 1Password CLI), в Store и task.md их нет. Исключения из правила 10, записанные явно:
 
 - Copilot coding agent принимает только пользовательский токен (PAT или OAuth user-to-server), а не токен установки GitHub App. Значит, плагин Copilot держит токен владельца с минимальными правами на один репозиторий; это токен уровня владельца у провайдера, и ruleset на main обязателен.
-- Claude Code on the web запускается через claude --cloud и требует входа в claude.ai, а не API-ключа. Плагин использует вход владельца в CLI; Swarm сам учётные данные не читает.
+- Claude Code on the web запускается через claude --cloud (флаг не проверен на установленной версии; сверить на этапе 11) и требует входа в claude.ai, а не API-ключа. Плагин использует вход владельца в CLI; Swarm сам учётные данные не читает.
 - Секреты внутри облачных сред (переменные окружения, network secrets) задаются у провайдера, живут дольше Attempt и видны агенту. Swarm их не передаёт и не контролирует; это остаточный риск, gitleaks ловит только то, что попало в ветку.
 
 ### Продукты: что поддерживаем
 
 | Продукт | Задача внутрь | Сообщение в сессию | Отмена | Результат | Статус API | Решение |
 | --- | --- | --- | --- | --- | --- | --- |
-| Claude Code on the web | claude --cloud (вход claude.ai) | claude -p --cloud \<id> | не описана, только архивирование | ветка claude/ или PR | CLI; запуск по расписанию — research preview | облачный плагин, вторая волна |
+| Claude Code on the web | claude --cloud (вход claude.ai; флаг не проверен) | claude -p --cloud \<id> | не описана, только архивирование | ветка claude/ или PR | CLI; запуск по расписанию — research preview | облачный плагин, вторая волна |
 | Jules (Google) | Jules API v1alpha: создать сессию | sendMessage, approvePlan | нет | outputs.pullRequest | alpha, только опрос | облачный плагин, вторая волна |
 | GitHub Copilot coding agent | REST agent tasks (preview) или назначение issue | комментарий @copilot, подтверждения API нет | состояние cancelled есть, эндпоинта нет | одна ветка copilot/, draft PR | public preview; 59 минут на сессию | после решения по пользовательскому токену |
 | OpenAI Codex cloud | API задач не найден; codex cloud в CLI экспериментальный | не описано | не найдено | diff, codex apply | — | не поддерживаем, пока нет API |
@@ -110,7 +110,7 @@
 
 ### Жизненные циклы остальных сущностей
 
-Живой Attempt — в состоянии starting или running. parked — не живой и не финальный: ход закончен или прерван по held(budget|provider|blocked:\*), процессы вышли, id нативной сессии и Workspace сохранены; в max\_live не считается, Workspace не отдаётся другому Attempt. Для remote parked — провайдер вернул waiting\_input или терминальное состояние и сообщения ему не шлются; такая сессия считается в лимите сессий аккаунта (routing.md), пока провайдер её держит. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
+Живой Attempt — в состоянии starting или running. parked — не живой и не финальный: ход закончен или прерван по held(budget|provider|analysis|blocked:\*), процессы вышли, id нативной сессии и Workspace сохранены; в max\_live не считается, Workspace не отдаётся другому Attempt. Для remote parked — провайдер вернул waiting\_input или терминальное состояние и сообщения ему не шлются; такая сессия считается в лимите сессий аккаунта (routing.md), пока провайдер её держит. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
 
 #### Переходы Attempt
 
@@ -122,7 +122,7 @@
 | running | `runtime_restarted` | — | = | — | новый Runtime того же Attempt после resume |
 | running | `stop_requested` | — | stopping | — | отзыв разрешения записан до запроса |
 | running | `runtime_unreachable` | — | lost | — | local: runtime не отвечает; remote: опрос провайдера не удаётся N раз |
-| running | `park_confirmed` | Task ушла в held(budget, provider или blocked:\*); ход закончен или прерван, процессы вышли | parked | — | id нативной сессии; Runtime закрыт |
+| running | `park_confirmed` | Task ушла в held(budget, provider, analysis или blocked:\*); ход закончен или прерван, процессы вышли | parked | — | id нативной сессии; Runtime закрыт |
 | stopping | `stop_confirmed` | — | stopped | — | ход закончен, процессы вышли, поток дочитан; remote: провайдер вернул терминальное состояние |
 | stopping | `stop_timeout` | — | lost | — | Workspace → quarantine; remote без отмены — сессия помечена orphan |
 | parked | `resume_requested` | Task вернулась в running из held, gen не отозван | starting | — | новый Runtime, тот же n, запуск харнесса с resume сессии |

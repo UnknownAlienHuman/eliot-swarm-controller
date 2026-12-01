@@ -9,10 +9,11 @@
 | Сущность | Пишет (модуль-владелец) | Файл блока |
 | --- | --- | --- |
 | Task, Attempt, Candidate, Verdict, Gate, Stop | task controller (eliot-daemon) через API Store | [task-controller.md](implementation/task-controller.md), [automata.md](implementation/automata.md) |
-| Runtime, Hold | harness supervisor (eliot-daemon) | [daemon.md](implementation/daemon.md), [routing.md](implementation/routing.md) |
+| Runtime, Hold | harness supervisor (eliot-daemon); переходы Task зовут функцию Hold в своей транзакции | [daemon.md](implementation/daemon.md), [routing.md](implementation/routing.md) |
 | Envelope, Delivery, Event, Note | Store и admission; исход Delivery сообщает runtime | [core.md](implementation/core.md), [store.md](implementation/store.md) |
-| CheckRun, IntegrationStep, Workspace | интегратор (check runner, sweeper удаляет Workspace) | [integrator.md](implementation/integrator.md) |
-| Grant | владелец через CLI | [remote-mcp.md](implementation/remote-mcp.md) |
+| CheckRun, IntegrationStep | интегратор (check runner) |
+| Workspace | модуль workspace демона; остальные зовут его функцию в своей транзакции, sweeper удаляет | [integrator.md](implementation/integrator.md) |
+| Grant | владелец: секция cloud\_mcp в config.toml (config.rs:2519) | [remote-mcp.md](implementation/remote-mcp.md) |
 | task.md, journal.md, workflow.toml, routes.toml, triggers.toml | демон в work-truth.git (владелец — через swarm workflow edit) | [store.md](implementation/store.md), [config.md](implementation/config.md) |
 | main и ветки на remote | только forge-push по команде интегратора | [integrator.md](implementation/integrator.md), [plugins/github.md](implementation/plugins/github.md) |
 
@@ -54,7 +55,7 @@ graph LR
 | daemon, task-controller, integrator, routing, operations | eliot-daemon (акторы и супервизор, task controller, scheduler, интегратор, reconcile, API) |
 | runtime, plugins/* | agent runtime, eliot-plugin, plugins/codex, claude, opencode, muse, antigravity |
 | cli-mcp, remote-mcp | бинарник swarm (CLI), eliot-client, API демона, cloud_mcp.rs |
-| integrator (forge-push, check runner) | короткие процессы интегратора |
+| integrator (check runner; forge-push — через службу swarm-forge) | короткие процессы интегратора; forge-push запускает служба swarm-forge под отдельной учётной записью |
 
 ---
 
@@ -69,7 +70,7 @@ graph LR
 | swarm (CLI) | разбор команды, swarm hook | ручной разбор; вызов через сгенерированный диспетчер |
 | eliot-plugin | общий Peer, PendingCalls, EarlyEventBuffer, native\_lifecycle, retry | нынешний eliot-plugin/1 |
 | eliot-client | протокол клиента, client\_call и client\_call\_typed, разбор кадров RPC; единственный путь CLI, MCP и desktop в демон | выносится из eliot-daemon на этапе 0 |
-| forge-push, check runner | короткие процессы интегратора | git-раннер git\_monitor.rs, scripts/process.rs, publication.rs |
+| forge-push (служба swarm-forge), check runner | check runner — короткий процесс интегратора; forge-push запускает служба swarm-forge по запросу интегратора | git-раннер git\_monitor.rs, scripts/process.rs, publication.rs |
 
 ## 14а. Граф: сущности, модули и правила против распада
 
@@ -163,7 +164,7 @@ graph TD
 | Циклы модулей не растут | scc.py с порогом: порог = текущему размеру, при уменьшении порог в CI тоже уменьшается | 0 | daemon 32, core 4, plugin 5, store 4 |
 | Автоматы без тупиков | check.py по таблице переходов, которую генерирует reducer | 1 | v2.6: 0 проблем по таблицам раздела 14 [↗](INDEX.md#карта-разделов) |
 | Таблицу пишет один модуль | тест в eliot-store: INSERT, UPDATE и DELETE по таблице встречаются только в модуле-владельце; список исключений только сокращается | 1 | 41 таблица |
-| Процессы запускают только runtime и раннеры | clippy disallowed-methods на std::process::Command::new и tokio::process::Command::new; исключение — #[expect(clippy::disallowed\_methods, reason = …)] на месте вызова и только в runtime, check runner, forge-push и git-раннере | 1 | не мерили |
+| Процессы запускают только runtime и раннеры | clippy disallowed-methods на std::process::Command::new и tokio::process::Command::new; исключение — #[expect(clippy::disallowed\_methods, reason = …)] на месте вызова и только в runtime, check runner, службе swarm-forge (запуск forge-push) и git-раннере | 1 | не мерили |
 | Старые имена не возвращаются | grep в CI по новому коду: auditing, paused, stuck, accepted, awaiting\_owner, blocked\_ttl, swarm-cloud, kind = signal, Goal как тип | 2 | — |
 
 Храповик — главное: правило не требует сразу чистого кода, но не даёт стать хуже. Каждый срез миграции (раздел 12 [↗](implementation/migration.md)) обязан уменьшить хотя бы одно число в этой таблице или не трогать его.
