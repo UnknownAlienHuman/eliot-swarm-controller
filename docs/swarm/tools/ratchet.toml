@@ -20,3 +20,7 @@ allowed_violations = [
 # Автоматы (check.py) должны давать 0 проблем.
 [automata]
 spec = "docs/swarm/implementation/automata.md"
+
+# Число записей code-map.toml (codemap.py). Записи не удаляются: меньше — ошибка, больше — поднимите.
+[codemap]
+min_entries = 444

@@ -49,6 +49,16 @@ if p.returncode != 0:
 p = run("codemap.py")
 if p.returncode != 0:
     fail.append("codemap.py нашёл проблемы в code-map.toml")
+# Записи не удаляются (исполненное delete остаётся в манифесте), поэтому их число только растёт:
+# пропавшая явная запись иначе молча унаследовала бы судьбу каталога.
+m = re.search(r"записей (\d+)", p.stdout)
+need = cfg.get("codemap", {}).get("min_entries", 0)
+if not m:
+    fail.append("codemap.py не напечатал число записей")
+elif int(m.group(1)) < need:
+    fail.append(f"записей в code-map.toml {m.group(1)} < {need}: явную запись удалили")
+elif int(m.group(1)) > need:
+    better.append(f"записей в code-map.toml {m.group(1)} > {need}, поднимите codemap.min_entries")
 
 print()
 for b in better:

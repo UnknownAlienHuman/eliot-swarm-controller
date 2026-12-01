@@ -6,15 +6,17 @@
 
 ## Кто что пишет
 
+Физический писатель SQLite — один поток Store. Логический владелец каждой таблицы — один модуль eliot-store, который вызывает только модуль демона из строки ниже (решение аудита 01.12.2026). Тест «один писатель» в eliot-store сверяет пары «таблица — модуль» с базовой линией, которую печатает сам. eliot-daemon SQL не пишет.
+
 | Сущность | Пишет (модуль-владелец) | Файл блока |
 | --- | --- | --- |
-| Task, Attempt, Candidate, Verdict, Gate, Stop | task controller (eliot-daemon) через API Store | [task-controller.md](implementation/task-controller.md), [automata.md](implementation/automata.md) |
+| Task, Attempt, Candidate, Verdict, Gate, Stop | task controller (eliot-daemon) через модуль eliot-store, который вызывает только он | [task-controller.md](implementation/task-controller.md), [automata.md](implementation/automata.md) |
 | Runtime, Hold | harness supervisor (eliot-daemon); переходы Task зовут функцию Hold в своей транзакции | [daemon.md](implementation/daemon.md), [routing.md](implementation/routing.md) |
 | Envelope, Delivery, Event, Note | Store и admission; исход Delivery сообщает runtime | [core.md](implementation/core.md), [store.md](implementation/store.md) |
-| CheckRun, IntegrationStep | интегратор (check runner) |
-| Workspace | модуль workspace демона; остальные зовут его функцию в своей транзакции, sweeper удаляет | [integrator.md](implementation/integrator.md) |
+| CheckRun, IntegrationStep | интегратор (check runner) через модуль eliot-store, который вызывает только он | [integrator.md](implementation/integrator.md) |
+| Workspace (worktree, ветки, карантин) | модуль workspace демона; остальные зовут его функцию в своей транзакции, sweeper удаляет; таблица worktree — через модуль eliot-store, который вызывает только он | [integrator.md](implementation/integrator.md) |
 | Grant | владелец: секция cloud\_mcp в config.toml (config.rs:2519) | [remote-mcp.md](implementation/remote-mcp.md) |
-| task.md, journal.md, workflow.toml, routes.toml, triggers.toml | демон в work-truth.git (владелец — через swarm workflow edit) | [store.md](implementation/store.md), [config.md](implementation/config.md) |
+| task.md, journal.md, workflow.toml, routes.toml, triggers.toml | модуль work_truth демона (eliot-daemon) пишет work-truth.git после COMMIT из строки outbox (export_pending), Store git не трогает; менять определения — через swarm workflow edit | [store.md](implementation/store.md), [config.md](implementation/config.md) |
 | main и ветки на remote | только forge-push по команде интегратора | [integrator.md](implementation/integrator.md), [plugins/github.md](implementation/plugins/github.md) |
 
 ## Блоки документации и их зависимости
@@ -63,13 +65,13 @@ graph LR
 
 | Модуль | Что в нём | На чём строится |
 | --- | --- | --- |
-| eliot-core | типы, reducer переходов, трейт Checked, METHODS (сейчас в eliot-daemon router/discovery.rs, переезжает на этапе 1), таблица ошибок провайдера; без tokio, файлов и процессов | нынешний eliot-core |
+| eliot-core | типы, reducer переходов, трейт Checked, METHODS и is\_read\_only (переезжают из eliot-daemon router/discovery.rs на этапе 0; principals и флаг remote — этап 1), таблица ошибок провайдера; без tokio, файлов и процессов | нынешний eliot-core |
 | eliot-store | Store: commands и admission, events, Task и Attempt, кандидаты, журнал интегратора, бюджеты | нынешний eliot-store; схема сокращается по мере срезов |
 | eliot-daemon | акторы и супервизор, task controller, scheduler (выбор задачи и route, справедливость между проектами), интегратор, reconcile, API, проверка JWT и Grant | нынешний демон, срез за срезом |
 | agent runtime | отсоединённый процесс на агента: адаптер харнесса, stdio, журнал доставки, сокет, custody и владение Job, дедлайны; для kind = remote — облачный плагин без своего состояния | нынешний per-agent плагин плюс custody.rs, windows.rs, unix.rs |
 | swarm (CLI) | разбор команды, swarm hook | ручной разбор; вызов через сгенерированный диспетчер |
 | eliot-plugin | общий Peer, PendingCalls, EarlyEventBuffer, native\_lifecycle, retry | нынешний eliot-plugin/1 |
-| eliot-client | протокол клиента, client\_call и client\_call\_typed, разбор кадров RPC; единственный путь CLI, MCP и desktop в демон | выносится из eliot-daemon на этапе 0 |
+| eliot-client | протокол клиента, семейство client\_call\*, wait\_command и wait\_terminal, клиентская половина каталога данных (поиск и открытие без блокировки, daemon info, owner.token, проверка владельца на чтение, живость процесса, свой подключатель к сокету или каналу без LocalPeer); запуск демона startup.rs (ensure\_running, reachable, retryable, порождение процесса `swarm daemon`); единственный путь CLI, MCP и desktop в демон | выносится из eliot-daemon на этапе 0 |
 | forge-push (служба swarm-forge), check runner | check runner — короткий процесс интегратора; forge-push запускает служба swarm-forge по запросу интегратора | git-раннер git\_monitor.rs, scripts/process.rs, publication.rs |
 
 ## 14а. Граф: сущности, модули и правила против распада
@@ -101,12 +103,14 @@ graph LR
 | Task → Attempt | не больше одного живого Attempt роли executor; его n = Task.gen | условие перехода в Store |
 | Attempt → Runtime | Runtime служит одному Attempt; новый Runtime только после подтверждённой смерти старого; remote — после терминального состояния сессии провайдера или пометки orphan | harness supervisor, сверка по identity процесса или по external\_ref |
 | Grant → Envelope | команда удалённого принципала принимается, только если метод с флагом remote есть в действующем Grant | admission |
-| Attempt → Workspace | один пишущий Attempt на worktree; quarantine не отдаётся другому | интегратор, sweeper |
+| Attempt → Workspace | один пишущий Attempt на worktree; quarantine не отдаётся другому | модуль workspace, sweeper |
 | Candidate → CheckRun, Verdict | допуск действует только для своего (rev, gen, base, tree) | интегратор перед эффектом |
 | Candidate → IntegrationStep | шаг записан до эффекта; unknown решается чтением origin | интегратор, сверка |
 | Task → Gate | открытый Gate старой ревизии или кандидата становится superseded | task controller |
 | Envelope → Delivery → Attempt | доставка старому gen отвергается; полномочия из соединения | Store, runtime |
 | Hold → Route | route с действующим Hold не выбирается | планировщик |
+
+Route — запись в routes.toml, не строка Store; в число 16 сущностей не входит.
 
 ### Крейты: целевой граф
 
@@ -118,6 +122,7 @@ graph BT
   client["eliot-client: протокол клиента, client_call"] --> core
   daemon["eliot-daemon: акторы, контроллеры, интегратор"] --> store
   daemon --> plugin
+  daemon --> client
   plugins["plugins: codex, claude, opencode, muse, antigravity"] --> plugin
   desktop["apps/swarm-desktop"] --> client
   swarm["бинарник swarm: корень сборки"] --> daemon
@@ -128,19 +133,19 @@ graph BT
 Правила:
 
 - eliot-core ни от чего внутреннего не зависит и не делает IO.
-- rusqlite есть только в eliot-store. Сейчас eliot-daemon объявляет rusqlite в dev-dependencies, но ни в коде, ни в тестах его не использует: строка удаляется, и правило deps.py распространяется на dev-dependencies.
-- CLI, MCP и desktop ходят в демон только через eliot-client. Это новый маленький крейт: туда переезжают client\_call, client\_call\_typed и разбор кадров RPC.
+- rusqlite есть только в eliot-store. Сейчас eliot-daemon объявляет rusqlite в dev-dependencies, но ни в коде, ни в тестах его не использует: строка удаляется пунктом этапа 0 в backlog.md, и исключение снимается из ratchet.toml. deps.py проверяет dev-зависимость только для внешнего крейта rusqlite; рёбра между крейтами из dev-dependencies он не видит.
+- CLI, MCP и desktop ходят в демон только через eliot-client. Это новый маленький крейт: туда переезжают семейство client\_call\* и клиентская половина каталога данных. Демон берёт эту половину из eliot-client (ребро eliot-daemon → eliot-client), чтобы проверки безопасности каталога были в одной копии; серверная половина (создание каталога и ACL, блокировка, слушатель, custody) остаётся в демоне. IpcStream с LocalPeer (platform/ipc.rs:17) остаётся в демоне, потому что проверка пира делается на стороне сервера; eliot-client подключается к сокету или каналу своим кодом без LocalPeer. Запуск демона (startup.rs: ensure\_running, reachable, retryable, ожидание готовности, порождение процесса `swarm daemon`) тоже переезжает в eliot-client, а не в бинарник swarm: desktop вызывает его, но не зависит от крейта eliot после этапа 1 (решение аудита 01.12.2026, backlog.md, этап 0).
 - Бинарник swarm — единственный корень сборки: он связывает демон, плагины и клиент и поэтому может зависеть от всех.
 
-Нынешнее состояние (541507c4), измерено скриптами из приложения В [↗](tools/README.md):
+Нынешнее состояние (HEAD 45c45d8, замер 01.12.2026), измерено скриптами из приложения В [↗](tools/README.md):
 
 | Что | Сейчас | Цель |
 | --- | --- | --- |
 | Запрещённые рёбра крейтов | 3: eliot-daemon → rusqlite (dev, не используется); swarm-desktop → eliot-daemon (desktop берёт из демона VendorLoginConsole, prepare\_vendor\_login\_console, stored\_settings\_section, save\_settings\_for\_repair, read\_settings\_for\_repair, client\_call\_typed); swarm-desktop → eliot в цели Windows (profile\_vocabulary, register\_harness\_capabilities) | 0: строка rusqlite удалена; client\_call\_typed в eliot-client, настройки, консоль входа и словарь профилей — методы API из реестра |
 | Самый большой цикл модулей в eliot-daemon | 32 из 41 модуля, 238 рёбер (в 2.5 скрипт не видел use crate::{…} и super:: и насчитал 31 и 192) | без циклов между слоями; храповик: число только уменьшается |
 | Циклы в других крейтах | eliot-core: цикл из 4 (api, context, presentation, routing); eliot-plugin: из 5 (native\_cli, native\_lifecycle, native\_stdio, native\_transport, session); eliot-store: из 4 (agent\_lifecycle, cleanup, coordination, provider\_holds), 117 рёбер | 0 |
-| router | 55 914 непустых строк в 65 файлах; 30 исходящих зависимостей, 13 модулей лезут внутрь (daemon.rs → router::discovery, automation.rs → router::launch\_queue, git\_integration.rs → router::project\_checks и т.д.) | распиливается по срезам; никто, кроме слоя API, не импортирует router |
-| Таблицы, которые пишут 2+ модулей Store | 41 из 96 (грубый подсчёт по SQL в коде) | 0: у каждой таблицы модуль-владелец |
+| router | 55 914 непустых строк в 78 файлах (router.rs и 77 в router/); 30 исходящих зависимостей, 13 модулей лезут внутрь (daemon.rs → router::discovery, automation.rs → router::launch\_queue, git\_integration.rs → router::project\_checks и т.д.) | распиливается по срезам; никто, кроме слоя API, не импортирует router |
+| Таблицы, которые пишут 2+ модулей Store | 43 из 87 (замер 01.12.2026: INSERT, UPDATE, DELETE по CREATE TABLE в crates/eliot-store/src; с schema.rs; без schema.rs и по модулям верхнего уровня — 29 из 85) | 0: у каждой таблицы модуль-владелец |
 
 ### Слои внутри демона
 
@@ -159,11 +164,11 @@ graph TD
 
 | Правило | Механизм | Этап | Сейчас |
 | --- | --- | --- | --- |
-| Крейты только по целевому графу | deps.py по Cargo.toml (приложение В [↗](tools/README.md)) в CI; при желании дублируется cargo-deny bans с wrappers (синтаксис сверить с версией cargo-deny) | 0 | 2 нарушения: desktop → daemon, desktop → eliot (Windows) |
+| Крейты только по целевому графу | deps.py по Cargo.toml: обычные и build-зависимости, dev-зависимости только для внешних крейтов (приложение В [↗](tools/README.md)) в CI; при желании дублируется cargo-deny bans с wrappers (синтаксис сверить с версией cargo-deny) | 0 | 2 нарушения: desktop → daemon, desktop → eliot (Windows) |
 | rusqlite только в eliot-store | то же правило deps.py для внешнего крейта | 0 | 1: dev-зависимость в eliot-daemon |
 | Циклы модулей не растут | scc.py с порогом: порог = текущему размеру, при уменьшении порог в CI тоже уменьшается | 0 | daemon 32, core 4, plugin 5, store 4 |
 | Автоматы без тупиков | check.py по таблице переходов, которую генерирует reducer | 1 | v2.6: 0 проблем по таблицам раздела 14 [↗](INDEX.md#карта-разделов) |
-| Таблицу пишет один модуль | тест в eliot-store: INSERT, UPDATE и DELETE по таблице встречаются только в модуле-владельце; список исключений только сокращается | 1 | 41 таблица |
+| Таблицу пишет один модуль | тест в eliot-store: INSERT, UPDATE и DELETE по таблице встречаются только в модуле-владельце; исключение — пара таблица × модуль; список исключений только сокращается | 1 | 43 таблицы из 87 (замер 01.12.2026) |
 | Процессы запускают только runtime и раннеры | clippy disallowed-methods на std::process::Command::new и tokio::process::Command::new; исключение — #[expect(clippy::disallowed\_methods, reason = …)] на месте вызова и только в runtime, check runner, службе swarm-forge (запуск forge-push) и git-раннере | 1 | не мерили |
 | Старые имена не возвращаются | grep в CI по новому коду: auditing, paused, stuck, accepted, awaiting\_owner, blocked\_ttl, swarm-cloud, kind = signal, Goal как тип | 2 | — |
 
