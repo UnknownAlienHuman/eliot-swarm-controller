@@ -257,6 +257,13 @@ async fn run_with_update(
     agent_mcp_url: Option<String>,
 ) -> Result<()> {
     eliot_core::api::HarnessCapabilities::require_registered()?;
+    // Refuse before any state is created: process birth identity, custody
+    // signals and the socket length limit exist only for Linux and Windows.
+    #[cfg(not(any(windows, target_os = "linux")))]
+    return Err(Error::new(
+        "unsupported_platform",
+        "the Swarm daemon runs on Linux and Windows only; macOS is not supported yet (backlog stage 6, docs/swarm/STATUS.md)",
+    ));
 
     // Daemon-private files carry explicit current-user-only creation modes
     // (0600 files, 0700 directories) at each creation site; the process umask

@@ -45,7 +45,7 @@
 | [STATUS.md](STATUS.md) | Что проверено и что гипотеза | 20 |
 | [backlog.md](backlog.md) | Бэклог реализации | 17 |
 | [RULES.md](RULES.md) | Правила agent-development-automation: где покрыты, куда приняты, что отклонено | 32 |
-| [code-map.toml](code-map.toml) | Судьба каждого файла старого кода: keep, donor, rewrite, delete и этап | 120 |
+| [code-map.toml](code-map.toml) | Судьба каждого файла старого кода: keep, donor, rewrite, delete и этап | 147 |
 | [implementation/automata.md](implementation/automata.md) | Контракты задачи и автоматы | 35 |
 | [implementation/cli-mcp.md](implementation/cli-mcp.md) | CLI-маршрутизатор, реестр, малый MCP, eliot-client | 13 |
 | [implementation/config.md](implementation/config.md) | Конфигурация конвейера: workflow.toml, routes.toml, triggers.toml | 8 |

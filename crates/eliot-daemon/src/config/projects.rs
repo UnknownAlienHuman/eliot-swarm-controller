@@ -119,24 +119,33 @@ fn project_policy_false(value: &bool) -> bool {
     !value
 }
 
+/// The account home: USERPROFILE on Windows; HOME, else the passwd entry,
+/// on Unix (cron and system units may start without HOME).
+fn user_home() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    #[cfg(unix)]
+    let home = home.or_else(|| crate::platform::unix::account_home().ok());
+    home
+}
+
 fn owner_chats_root() -> core::Result<std::path::PathBuf> {
-    let home =
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok_or_else(|| {
-            core::Error::new("profile_error", "user home is unavailable for chats_root")
-        })?;
-    Ok(std::path::PathBuf::from(home).join("Eliot").join("chats"))
+    let home = user_home().ok_or_else(|| {
+        core::Error::new("profile_error", "user home is unavailable for chats_root")
+    })?;
+    Ok(home.join("Eliot").join("chats"))
 }
 
 /// Deterministic per-data-dir fallback beside (never under) the owner's
 /// chats tree, for data dirs whose sibling would overlap a protected root.
 fn home_namespaced_chats_root(data_root: &Path) -> core::Result<std::path::PathBuf> {
-    let home =
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok_or_else(|| {
-            core::Error::new(
-                "profile_error",
-                "data dir needs an explicit disjoint daemon.chats_root",
-            )
-        })?;
+    let home = user_home().ok_or_else(|| {
+        core::Error::new(
+            "profile_error",
+            "data dir needs an explicit disjoint daemon.chats_root",
+        )
+    })?;
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in core::display_path(&data_root.to_string_lossy()).bytes() {
         hash ^= u64::from(byte);
@@ -160,7 +169,7 @@ fn home_namespaced_chats_root(data_root: &Path) -> core::Result<std::path::PathB
     if sanitized.is_empty() {
         sanitized.push_str("data");
     }
-    Ok(std::path::PathBuf::from(home)
+    Ok(home
         .join("Eliot")
         .join(format!("chats-{sanitized}-{hash:016x}")))
 }
@@ -173,7 +182,21 @@ fn sibling_chats_root(data_root: &Path) -> Option<std::path::PathBuf> {
     let parent = data_root
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())?;
-    Some(parent.join(format!("{name}-chats")))
+    let sibling = parent.join(format!("{name}-chats"));
+    // The chat root is created later; a parent this account cannot write
+    // (Docker ELIOT_HOME=/data puts the sibling at /data-chats) would fail
+    // there with no fallback, so choose the namespaced root instead.
+    (sibling.exists() || parent_accepts_new_directory(parent)).then_some(sibling)
+}
+
+#[cfg(unix)]
+fn parent_accepts_new_directory(parent: &Path) -> bool {
+    crate::platform::unix::can_create_in(parent)
+}
+
+#[cfg(not(unix))]
+fn parent_accepts_new_directory(parent: &Path) -> bool {
+    parent.is_dir()
 }
 
 /// Resolve an explicit chat root, or choose the Owner's usual root for the

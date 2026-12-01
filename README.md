@@ -92,6 +92,8 @@ Material is frozen until full native support and an explicit Owner decision reop
 
 ## Quick start
 
+Swarm runs on Linux and Windows. macOS is not supported yet: the daemon refuses to start with `unsupported_platform` (backlog stage 6).
+
 From the repository root, build the binary and replace the workspace, data-directory, and
 Agent placeholders with your values:
 

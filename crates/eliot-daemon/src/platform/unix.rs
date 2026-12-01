@@ -27,6 +27,17 @@ pub(crate) fn check_execute_access(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether the current account may create an entry in `dir`
+/// (`access(W_OK | X_OK)`), without creating anything.
+pub(crate) fn can_create_in(dir: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(native) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: native is a NUL-terminated C string valid for this call.
+    unsafe { libc::access(native.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
 /// The current account's home directory from the password database. The
 /// process environment (`HOME`, `XDG_*`) cannot redirect it.
 pub(crate) fn account_home() -> Result<PathBuf> {
@@ -134,7 +145,11 @@ pub(crate) fn validate_private_root(path: &Path) -> Result<()> {
     if metadata.permissions().mode() & 0o077 != 0 {
         return Err(Error::new(
             "unsafe_data_dir",
-            "data directory grants access to group or other users",
+            format!(
+                "data directory {} grants access to group or other users (mode {:o}); run `chmod 700` on it, and on a filesystem without POSIX modes (WSL /mnt/c, vfat, some CIFS mounts) put the data directory on a native Linux filesystem",
+                path.display(),
+                metadata.permissions().mode() & 0o777
+            ),
         ));
     }
     Ok(())
@@ -1228,7 +1243,10 @@ fn check_path_components(path: &Path) -> Result<()> {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Error::new(
                     "unsafe_data_dir",
-                    "data directory path may not pass through a symlink",
+                    format!(
+                        "data directory path may not pass through a symlink: {} is a link; pass the resolved path (`realpath`) with --data-dir or ELIOT_HOME",
+                        current.display()
+                    ),
                 ));
             }
             Ok(metadata) if !metadata.is_dir() => {

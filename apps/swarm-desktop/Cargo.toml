@@ -18,6 +18,9 @@ workspace = true
 # chrono already resolves with `clock` (no new crate in the lockfile).
 chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
+# Profile vocabulary (profile_vocabulary) is used by profiles.rs on every
+# platform; the edge goes away when the vocabulary moves into METHODS (stage 1).
+eliot = { path = "../../crates/eliot" }
 eliot-core.workspace = true
 eliot-daemon.workspace = true
 futures-util.workspace = true
@@ -36,7 +39,6 @@ ulid.workspace = true
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-eliot = { path = "../../crates/eliot" }
 # windows-reactor tracks the default branch of the official Microsoft
 # windows-rs repository (https://github.com/microsoft/windows-rs) with no
 # version, tag or rev pin; Cargo.lock records the resolved commit and

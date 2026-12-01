@@ -16,7 +16,7 @@
 
 **Зависит от.** [core.md](core.md) (сущности). Читают: [task-controller.md](task-controller.md), [runtime.md](runtime.md), [integrator.md](integrator.md).
 
-**Статус.** Проверено скриптом: Task 10 состояний / 82 строки / 0 проблем; Attempt 6/13/0; Delivery 6/6/0; IntegrationStep 6/8/0; Gate 4/3/0. Скрипт не проверяет смысл условий.
+**Статус.** Проверено скриптом: Task 10 состояний / 86 строк / 0 проблем; Attempt 6/13/0; Delivery 6/6/0; IntegrationStep 6/8/0; Gate 4/3/0. Скрипт не проверяет смысл условий.
 
 ---
 
@@ -69,7 +69,7 @@ branch = "swarm/T-42-g3"
 candidate = { rev = 5, gen = 3, base = "c3d4...", tree = "e5f6...", commit = "a1b2...", source = "local" }
 hard = false
 budget = { attempts_left = 2, wall_left_min = 180, usd_left = "unknown" }   # usd_left = число или "unknown" (подписка)
-counters = { false_done = 0, review_rejects = 0, stop_blocks = 0, replacements = 0, no_progress = 0, silence = 0, restarts_10min = 0, cant = 0 }
+counters = { false_done = 0, review_rejects = 0, stop_blocks = 0, replacements = 0, no_progress = 0, silence = 0, restarts_10min = 0, cant = 0, turn_deadlines = 0, tool_deadlines = 0 }
 merged_oid = ""
 ```
 
@@ -130,17 +130,18 @@ merged_oid = ""
 
 | Из | Событие | Условие | В | Gate | Что пишется |
 | --- | --- | --- | --- | --- | --- |
-| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n+1 в starting с gen = 0, admission запуска, workflow\_rev; точное поколение ставит транзакция dispatch ([task-controller.md](task-controller.md), «Запуск Task») |
+| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n = gen+1 в starting, Task.gen = n, ветка swarm/\<task>-g\<n>, admission запуска, workflow\_rev; поле generation строки агента в нынешнем коде (0 → 1 в dispatch) — фенс нативной сессии, не поколение задачи ([task-controller.md](task-controller.md), «Запуск Task») |
 | claimed | `launch_ok` | — | running | — | Attempt → running |
 | claimed | `launch_failed` | — | ready | — | Attempt → lost; n использован, attempts\_left не списан (хода не было); Hold на route только при ошибке класса route (auth, quota) |
 | claimed | `claim_ttl` | — | ready | — | Attempt → stopping; runtime, поднявшийся позже, получает отказ по gen |
 | running | `result_change` | есть новый коммит на ветке поколения | checking | — | Candidate {rev, gen, base = merge-base с origin/main, tree, commit}; пишет task controller |
-| running | `result_change` | нового коммита нет | = | — | Stop false\_done, steer «коммита нет»; false\_done+1 |
+| running | `result_change` | нового коммита нет, false\_done < 2 после этого | = | — | Stop false\_done, steer «коммита нет»; false\_done+1 |
+| running | `result_change` | нового коммита нет, false\_done = 2 после этого | held(analysis) | — | Stop false\_done, action = analysis; ход прерывается, Attempt parked |
 | running | `result_no_change` | — | review | — | ревью обязательно для no\_change при любом review |
 | running | `result_report` | review = true | review | — | Candidate не создаётся; ревью читает отчёт |
 | running | `result_report` | review = false | done | accept\_review | приёмка по gate |
 | checking | `checks_red` | false\_done < 2 после этого | running | — | Stop false\_done; false\_done+1; агент получает вывод проверок без секретов |
-| checking | `checks_red` | false\_done = 2 после этого | held(analysis) | — | Stop false\_done, action = analysis; Attempt → stopping |
+| checking | `checks_red` | false\_done = 2 после этого | held(analysis) | — | Stop false\_done, action = analysis; ход прерывается, Attempt parked |
 | checking | `checks_green` | review = true | review | — | CheckRun passed на candidate.commit |
 | checking | `checks_green` | review = false | queued | — | то же |
 | checking | `check_infra` | первая ошибка на кандидате | = | — | новый CheckRun |
@@ -148,7 +149,7 @@ merged_oid = ""
 | review | `review_accept` | kind = change | queued | accept\_review | Verdict review на этом кандидате |
 | review | `review_accept` | kind = report или result = no\_change | done | accept\_review | Verdict review |
 | review | `review_reject` | review\_rejects < 3 после этого | running | — | Stop review\_rejected; замечания уходят агенту |
-| review | `review_reject` | review\_rejects = 3 после этого | held(analysis) | — | Stop review\_rejected, action = analysis; Attempt → stopping |
+| review | `review_reject` | review\_rejects = 3 после этого | held(analysis) | — | Stop review\_rejected, action = analysis; Attempt parked |
 | review | `review_ttl` | — | = | — | другой ревьюер |
 | queued | `queue_turn` | candidate.base = origin/main или merge-tree без конфликта и проверки результата зелёные | integrating | merge | IntegrationStep planned |
 | integrating | `step_merged` | pending пуст | done | — | merged\_oid |
@@ -172,10 +173,10 @@ merged_oid = ""
 | held | `edit` | held\_reason = blocked:unclear | prev | — | rev+1; если prev — checking, review или queued, то running |
 | held | `edit` | held\_reason = gate:\<вид> | prev | — | rev+1; открытые Gate superseded; если prev — checking, review или queued, то running |
 | held | `edit` | другие причины | = | — | rev+1; причина остаётся |
-| ready, claimed, running, checking, review, queued, held | `cancel` | — | cancelled | — | Attempt → stopping (из starting тоже), ветка в archive-ref |
+| ready, claimed, running, checking, review, queued, held | `cancel` | — | cancelled | — | Attempt → stopping (из starting и parked тоже), ветка в archive-ref; открытые дочерние Task получают cancel; Hold-резерв, остаток бюджета и открытые Gate освобождаются безусловно |
 | integrating | `cancel` | — | = | — | pending += cancel; применяется после исхода шага |
 | running | `blocked` | не «не могу» второй раз подряд | held(blocked:\<тип>) | — | Stop blocked:\<тип>; сессия сохраняется для resume, Attempt parked |
-| running | `blocked` | «не могу» второй раз подряд | held(analysis) | — | Stop blocked:cant, action = analysis; Attempt → stopping |
+| running | `blocked` | «не могу» второй раз подряд | held(analysis) | — | Stop blocked:cant, action = analysis; Attempt parked |
 | claimed, running, checking, review, queued | `budget_exhausted` | — | held(budget) | — | Stop budget; для running ход доигрывается до конца или до дедлайна хода, затем Attempt parked (сессия сохранена) |
 | integrating | `budget_exhausted` | — | = | — | pending += budget; после исхода шага — held(budget) с prev = running, только если исход вернул задачу в running; иначе pending budget снимается |
 | ready | `dep_cancelled` | — | held(dependency) | — | Gate dependency владельцу |
@@ -183,27 +184,30 @@ merged_oid = ""
 | claimed | `provider_hold` | — | ready | — | Attempt → stopping; n использован |
 | running | `provider_hold` | — | held(provider) | — | ход прерывается, сессия сохраняется, Attempt parked; другой аккаунт сам не выбирается (раздел 7 [↗](routing.md)) |
 | claimed | `runtime_died` | — | ready | — | как launch\_failed |
-| running | `runtime_died` | restarts\_10min < 3 после этого | = | — | Stop runtime\_died с кодом выхода; resume той же сессии тем же Attempt (lost → running), новый Runtime |
-| running | `runtime_died` | restarts\_10min = 3 после этого | held(analysis) | — | Stop restart\_limit; route получает Hold cooldown |
+| running | `runtime_died` | restarts\_10min < 3 после этого | = | — | Stop harness\_died с кодом выхода; resume той же сессии тем же Attempt (lost → running), новый Runtime |
+| running | `runtime_died` | restarts\_10min = 3 после этого | held(analysis) | — | Stop restart\_limit; route получает Hold cooldown; Attempt остаётся lost до вердикта |
 | checking, review, queued, integrating, held | `runtime_died` | — | игнор | — | агент в этом состоянии не нужен; Attempt восстанавливается при возврате в running |
 | running | `silence` | silence < 2 после этого | = | — | Stop silence, action = ping |
 | running | `silence` | silence = 2 после этого | = | — | Stop silence, action = interrupt, затем resume |
-| running | `silence` | silence = 3 после этого | held(analysis) | — | Stop silence, action = analysis |
+| running | `silence` | silence = 3 после этого | held(analysis) | — | Stop silence, action = analysis; ход прерывается, Attempt parked |
 | running | `no_progress` | no\_progress < 2 после этого | = | — | Stop no\_progress, action = steer |
-| running | `no_progress` | no\_progress = 2 после этого | held(analysis) | — | Stop no\_progress, action = analysis |
-| running | `turn_deadline` | — | = | — | Stop turn\_deadline, action = interrupt, затем resume с сообщением |
-| running | `tool_deadline` | — | = | — | Stop tool\_deadline: группа процессов инструмента снимается, агент получает сообщение |
+| running | `no_progress` | no\_progress = 2 после этого | held(analysis) | — | Stop no\_progress, action = analysis; ход прерывается, Attempt parked |
+| running | `turn_deadline` | turn\_deadlines < 2 после этого | = | — | Stop turn\_deadline, action = interrupt, затем resume с сообщением |
+| running | `turn_deadline` | turn\_deadlines = 2 после этого | held(analysis) | — | Stop turn\_deadline, action = analysis; ход прерывается, Attempt parked |
+| running | `tool_deadline` | tool\_deadlines < 2 после этого | = | — | Stop tool\_deadline: группа процессов инструмента снимается, агент получает сообщение |
+| running | `tool_deadline` | tool\_deadlines = 2 после этого | held(analysis) | — | Stop tool\_deadline, action = analysis; ход прерывается, Attempt parked |
 | held | `gate_approved` | held\_reason = gate:\<вид> | gate\_wait | — | выполняется записанный переход; для replace\_executor — gen+1 через протокол остановки |
 | held | `gate_rejected` | вид claim или budget\_extend | cancelled | — | причина владельца в Stop |
 | held | `gate_rejected` | вид accept\_review или merge | running | — | причина агенту; Candidate снят |
-| held | `gate_rejected` | вид replace\_executor | running | — | тот же gen, resume; причина в Stop |
+| held | `gate_rejected` | вид replace\_executor | running | — | тот же gen: Attempt parked → starting или lost → resumed; причина в Stop |
+| held | `gate_rejected` | вид dependency | = | — | причина владельца в Stop; задача ждёт dep\_resolved или cancel |
 | held | `gate_rejected` | вид analysis\_verdict | held(analysis) | — | вердикт отклонён, нужен другой разборщик |
 | held | `unblocked` | held\_reason = blocked:\<тип> | prev | — | ответ владельца доставляется агенту |
 | held | `budget_extended` | held\_reason = budget | prev | — | budget += порция; prev = running — Attempt parked → starting (resume\_requested) |
 | held | `dep_resolved` | held\_reason = dependency | ready | — | depends исправлены; если была правка — rev+1 |
 | held | `hold_lifted` | held\_reason = provider | prev | — | resume на том же route |
 | held | `infra_fixed` | held\_reason = infra | checking | — | новый CheckRun |
-| held | `verdict` | Verdict = continue, edit, mark\_hard | running | analysis\_verdict | continue: steer с подсказкой; edit: rev+1; mark\_hard: hard = true |
+| held | `verdict` | Verdict = continue, edit, mark\_hard | running | analysis\_verdict | тот же gen: Attempt parked → starting (resume\_requested) или lost → resumed; continue: steer с подсказкой; edit: rev+1; mark\_hard: hard = true |
 | held | `verdict` | Verdict = replace или restart\_clean | running | replace\_executor | gen+1 через протокол остановки; restart\_clean — новая ветка от main, старая в archive-ref |
 | held | `verdict` | Verdict = split | held(children) | analysis\_verdict | дочерние задачи с parent; Attempt → stopping |
 | held | `verdict` | Verdict = cancel | cancelled | analysis\_verdict | ветка в archive-ref |
@@ -217,11 +221,11 @@ merged_oid = ""
 
 done ставят три пути, и других нет: интегратор по доказательству достижимости OID (kind = change), приёмка по gate accept\_review (kind = report и no\_change), task controller для родителя, у которого все дочерние done. Разборщик done не ставит.
 
-Разбор всегда идёт через held(analysis): исполнитель останавливается до вердикта, поэтому в worktree во время разбора нет второго писателя.
+Разбор всегда идёт через held(analysis): ход исполнителя прерывается и Attempt паркуется до вердикта (сессия и Workspace сохранены, процессов нет), поэтому в worktree во время разбора нет второго писателя. continue, edit и mark\_hard продолжают ту же сессию; replace, restart\_clean и split переводят parked Attempt в stopping. Если attempts\_left = 0 до запуска разборщика, причина held меняется на budget (prev сохраняется), разборщик не запускается.
 
 Зависимости. depends проверяются на циклы при task.create и task.edit. Зависимость в held — просто ожидание. Правка задачи в done не допускается: продолжение — новая Task с parent.
 
-Виды Gate — закрытый список: claim, accept\_review, merge, replace\_executor, budget\_extend, dependency, analysis\_verdict, cleanup, deploy. Добавление вида — правка спецификации и check.py.
+Виды Gate — закрытый список: claim, accept\_review, merge, replace\_executor, budget\_extend, dependency, analysis\_verdict, cleanup, deploy. Добавление вида — правка спецификации и check.py. cleanup и deploy не ведут задачу через held: cleanup — Gate перед переходом Workspace archived → removed после done (отказ оставляет Workspace archived), deploy — зарезервирован до плагина deploy, переходов в первой волне нет.
 
 Смена workflow. Task при claim фиксирует workflow\_rev. Правка workflow.toml идёт через swarm workflow edit: демон пишет новую ревизию в work-truth.git; открытые Gate пересчитываются по новому режиму (auto ↔ owner), задача получает новый workflow\_rev на следующем переходе. Прямая правка файла в work-truth.git не читается.
 
@@ -229,7 +233,7 @@ Verdict → переход (одна таблица вместо двух сло
 
 ### Жизненные циклы остальных сущностей
 
-Живой Attempt — в состоянии starting или running. parked — не живой и не финальный: ход закончен или прерван по held(budget|provider|blocked:\*), процессы вышли, id нативной сессии и Workspace сохранены; в max\_live не считается, Workspace не отдаётся другому Attempt. Для remote parked — провайдер вернул waiting\_input или терминальное состояние и сообщения ему не шлются; такая сессия считается в лимите сессий аккаунта (routing.md), пока провайдер её держит. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
+Живой Attempt — в состоянии starting или running. parked — не живой и не финальный: ход закончен или прерван по held(budget|provider|analysis|blocked:\*), процессы вышли, id нативной сессии и Workspace сохранены; в max\_live не считается, Workspace не отдаётся другому Attempt. Для remote parked — провайдер вернул waiting\_input или терминальное состояние и сообщения ему не шлются; такая сессия считается в лимите сессий аккаунта (routing.md), пока провайдер её держит. stopping не живой: он не мешает создать gen+1, но Workspace не отдаётся новому Attempt, пока старый не stopped или Workspace не ушёл в quarantine. Инвариант: не больше одного Runtime в running на Workspace.
 
 #### Переходы Attempt
 
@@ -241,7 +245,7 @@ Verdict → переход (одна таблица вместо двух сло
 | running | `runtime_restarted` | — | = | — | новый Runtime того же Attempt после resume |
 | running | `stop_requested` | — | stopping | — | отзыв разрешения записан до запроса |
 | running | `runtime_unreachable` | — | lost | — | local: runtime не отвечает; remote: опрос провайдера не удаётся N раз |
-| running | `park_confirmed` | Task ушла в held(budget, provider или blocked:\*); ход закончен или прерван, процессы вышли | parked | — | id нативной сессии; Runtime закрыт |
+| running | `park_confirmed` | Task ушла в held(budget, provider, analysis или blocked:\*); ход закончен или прерван, процессы вышли | parked | — | id нативной сессии; Runtime закрыт |
 | stopping | `stop_confirmed` | — | stopped | — | ход закончен, процессы вышли, поток дочитан; remote: провайдер вернул терминальное состояние |
 | stopping | `stop_timeout` | — | lost | — | Workspace → quarantine; remote без отмены — сессия помечена orphan |
 | parked | `resume_requested` | Task вернулась в running из held, gen не отозван | starting | — | новый Runtime, тот же n, запуск харнесса с resume сессии |
@@ -258,7 +262,7 @@ Verdict → переход (одна таблица вместо двух сло
 | stored | `deadline` | у сообщения есть deadline, и он прошёл | expired | — | — |
 | sending | `harness_ack` | — | applied | — | id хода или ответ RPC; для облака — «провайдер принял» |
 | sending | `ack_lost` | — | unknown | — | — |
-| sending | `runtime_restarted` | — | unknown | — | после рестарта нельзя знать, ушла ли запись; повтор — новая Delivery с тем же id envelope, и только если протокол харнесса идемпотентен по id |
+| sending | `runtime_restarted` | — | unknown | — | после рестарта нельзя знать, ушла ли запись; повтор — новая Delivery с тем же id envelope и следующим номером попытки (ключ — envelope, получатель, попытка), и только если протокол харнесса идемпотентен по id |
 
 Ephemeral-сообщения (прогресс, подсказки) в Delivery не входят: они живут в памяти runtime, при переполнении отбрасываются, в Store не пишутся.
 
@@ -287,7 +291,7 @@ Ephemeral-сообщения (прогресс, подсказки) в Delivery 
 
 | Сущность | Состояния | Переходы | Финальные |
 | --- | --- | --- | --- |
-| CheckRun | queued, running, passed, failed, error | error (раннер упал или вышел check\_ttl) даёт один новый CheckRun; failed после одного повтора — красная проверка; source = local или ci | passed, failed, error |
+| CheckRun | queued, running, passed, failed, error, superseded | error (раннер упал или вышел check\_ttl) даёт один новый CheckRun; failed после одного повтора — красная проверка; passed только при исполненной проверке: skipped, 0 собранных тестов, пропуск из-за отсутствующего ключа или зависимости — error; superseded (новая ревизия, кандидат или gen) — процесс раннера снимается, запоздалый результат пишется в Event и не влияет на Task; source = local или ci | passed, failed, error, superseded |
 | Workspace | active, quarantine, archived, removed | active → archived (archive-ref) → removed; active → quarantine (остановка не подтверждена); quarantine → archived после сверки; kind = local (worktree) или remote (ветка провайдера, заморожена по OID) | removed |
 
 ### Проверка автоматов
@@ -315,7 +319,7 @@ attempt = 3
 reason = "false_done"  # закрытый список ниже
 value = 2
 action = "analysis"    # ping | steer | interrupt | resume | analysis | hold
-origin = "detector"    # detector | agent | owner | runtime | integrator | reconcile | provider
+origin = "detector"    # detector | agent | owner | runtime | supervisor | task_controller | check_runner | integrator | reconcile | provider
 evidence = "красные проверки после swarm done, кандидат a1b2"
 stderr_tail = ""       # последние 4 КиБ stderr харнесса, если причина в процессе
 ```
@@ -326,8 +330,8 @@ stderr_tail = ""       # последние 4 КиБ stderr харнесса, е
 | review\_rejected | ревью | steer; на 3-й раз analysis | running или held(analysis) |
 | no\_progress | детектор | steer; на 2-й раз analysis | = или held(analysis) |
 | silence | детектор | ping, interrupt, на 3-й раз analysis | = или held(analysis) |
-| turn\_deadline | runtime или демон | interrupt, resume | = |
-| tool\_deadline | runtime или демон | interrupt инструмента | = |
+| turn\_deadline | runtime или демон | interrupt, resume; на 2-й раз analysis | = или held(analysis) |
+| tool\_deadline | runtime или демон | interrupt инструмента; на 2-й раз analysis | = или held(analysis) |
 | harness\_died | supervisor | resume | = (тот же gen) |
 | restart\_limit | supervisor: 3 падения за 10 минут | analysis | held(analysis) |
 | blocked:\<тип> | агент; blocked:permission и blocked:owner\_stop — Swarm | hold | held(blocked:\<тип>) |
@@ -337,7 +341,7 @@ stderr_tail = ""       # последние 4 КиБ stderr харнесса, е
 | infra | check runner: две ошибки раннера | hold | held(infra) |
 | gate:\<вид> | task controller | hold | held(gate:\<вид>) |
 | children | task controller после split | hold | held(children) |
-| integration\_unknown | интегратор | hold | held(integration\_unknown) |
+| integration\_unknown | интегратор | hold: сверка с origin; не решилась за held\_ttl — analysis | held(integration\_unknown) |
 | integration\_unexpected | интегратор | analysis | held(integration\_unexpected) |
 | hook\_timeout | runtime | — | =, только запись |
 
