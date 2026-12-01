@@ -6,6 +6,7 @@
 mod data_acl;
 
 use super::data_dir::{DATA_DIR_ACL_UNREPAIRABLE_LOCATION, DATA_DIR_OWNER_LOCATION};
+use super::data_owner;
 use super::io_error;
 use super::process_observation::{
     CommandClass, MAX_PROCESS_SAMPLES, exited_sample, same_identity, unknown_sample,
@@ -37,9 +38,9 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
-    DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl, GetTokenInformation,
+    DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, TokenGroups, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
@@ -2260,47 +2261,39 @@ fn ensure_current_owner(path: &Path, directory: bool) -> Result<()> {
             std::io::Error::from_raw_os_error(status as i32),
         ));
     }
-
-    let result = match current_user_sid() {
-        // SAFETY: both SID pointers remain valid until descriptor/buffer drop.
-        Ok(user_sid)
-            if !owner.is_null() && unsafe { EqualSid(owner, sid_pointer(&user_sid)) } != 0 =>
-        {
-            Ok(())
-        }
-        Ok(user_sid) => Err(foreign_owner(path, owner, &user_sid, directory)),
-        Err(error) => Err(error),
-    };
-    // SAFETY: GetNamedSecurityInfoW allocated this descriptor for the caller.
-    unsafe { windows_sys::Win32::Foundation::LocalFree(descriptor as HLOCAL) };
-    result
+    let _descriptor = LocalSecurityDescriptor(descriptor);
+    check_owner(path, owner, &current_user_sid()?, directory)
 }
 
-/// Name the object and both SIDs: Windows CI runners intermittently report
-/// this mismatch, and the bare message did not say which file or owner.
+/// Accept the current user or, for a member, Administrators (security.md).
 /// `owner` must point into a live security descriptor.
-fn foreign_owner(path: &Path, owner: *mut c_void, user_sid: &[usize], directory: bool) -> Error {
+fn check_owner(path: &Path, owner: *mut c_void, user_sid: &[usize], directory: bool) -> Result<()> {
     let owner = if owner.is_null() {
-        "none".to_owned()
+        None
     } else {
-        sid_text(owner).unwrap_or_else(|_| "unreadable".to_owned())
+        Some(sid_text(owner).unwrap_or_else(|_| "unreadable".to_owned()))
     };
-    let user = sid_to_string(user_sid).unwrap_or_else(|_| "unreadable".to_owned());
+    let user = sid_to_string(user_sid)?;
+    // Read the token groups only when they can change the answer.
+    let admin = owner.as_deref() == Some(data_owner::ADMINISTRATORS_SID)
+        && current_user_is_administrator()?;
+    if data_owner::owner_accepted(owner.as_deref(), &user, admin) {
+        return Ok(());
+    }
     let path = eliot_core::display_path(&path.to_string_lossy());
-    if directory {
+    let owner = owner.as_deref().unwrap_or("none");
+    Err(if directory {
         Error::new(
             "unsafe_data_dir",
-            format!("data directory {path} has owner SID {owner}, expected SID {user}"),
+            data_owner::foreign_owner_message("data directory", &path, owner, &user, true),
         )
         .with_where(DATA_DIR_OWNER_LOCATION)
     } else {
         Error::new(
             "unsafe_private_file",
-            format!(
-                "private data file {path} has owner SID {owner}, expected SID {user} with rights 0x{FILE_ALL_ACCESS:08x}"
-            ),
+            data_owner::foreign_owner_message("private data file", &path, owner, &user, false),
         )
-    }
+    })
 }
 
 fn set_current_user_acl(path: &Path, directory: bool) -> Result<()> {
@@ -2390,6 +2383,32 @@ fn write_protected_dacl(
 }
 
 fn current_user_sid() -> Result<Vec<usize>> {
+    token_information(TokenUser, "current user")
+}
+
+/// The current token lists Administrators, enabled or deny-only.
+fn current_user_is_administrator() -> Result<bool> {
+    let buffer = token_information(TokenGroups, "current user groups")?;
+    // SAFETY: GetTokenInformation filled buffer with one TOKEN_GROUPS whose
+    // GroupCount entries follow it inside the same allocation.
+    let groups = unsafe {
+        let groups = buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        slice::from_raw_parts((*groups).Groups.as_ptr(), (*groups).GroupCount as usize)
+    };
+    let mut named = Vec::with_capacity(groups.len());
+    for group in groups {
+        named.push((sid_text(group.Sid)?, group.Attributes));
+    }
+    Ok(data_owner::token_groups_include_administrators(
+        named
+            .iter()
+            .map(|(sid, attributes)| (sid.as_str(), *attributes)),
+    ))
+}
+
+/// One token information class of the current process, in
+/// `usize`-aligned storage that keeps embedded SID pointers valid.
+fn token_information(class: TOKEN_INFORMATION_CLASS, what: &str) -> Result<Vec<usize>> {
     let mut token: HANDLE = null_mut();
     // SAFETY: token points to writable storage and the current-process pseudo-
     // handle is valid for OpenProcessToken.
@@ -2404,33 +2423,26 @@ fn current_user_sid() -> Result<Vec<usize>> {
     // The first call obtains the required output size; a false return is expected.
     // SAFETY: null buffer with length zero is the documented size-query form.
     unsafe {
-        GetTokenInformation(token, TokenUser, null_mut(), 0, &mut bytes);
+        GetTokenInformation(token, class, null_mut(), 0, &mut bytes);
     }
     if bytes == 0 {
         let error = std::io::Error::last_os_error();
         // SAFETY: token was opened above and is uniquely owned here.
         unsafe { CloseHandle(token) };
-        return Err(io_error("size current user token information", error));
+        return Err(io_error(&format!("size {what} token information"), error));
     }
 
     let words = (bytes as usize).div_ceil(std::mem::size_of::<usize>());
     let mut buffer = vec![0usize; words];
     // SAFETY: buffer is aligned storage large enough for `bytes` and remains
     // valid through GetTokenInformation.
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.as_mut_ptr().cast(),
-            bytes,
-            &mut bytes,
-        )
-    };
+    let ok =
+        unsafe { GetTokenInformation(token, class, buffer.as_mut_ptr().cast(), bytes, &mut bytes) };
     // SAFETY: token was opened above and is uniquely owned here.
     unsafe { CloseHandle(token) };
     if ok == 0 {
         return Err(io_error(
-            "read current user token information",
+            &format!("read {what} token information"),
             std::io::Error::last_os_error(),
         ));
     }

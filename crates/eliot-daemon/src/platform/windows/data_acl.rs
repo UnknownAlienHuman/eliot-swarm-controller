@@ -2,7 +2,7 @@
 
 use super::{
     DATA_DIR_ACL_UNREPAIRABLE_LOCATION, DATA_DIR_OWNER_LOCATION, LocalSecurityDescriptor,
-    SecurityHandle, check_no_reparse_components, current_user_sid, foreign_owner, io_error,
+    SecurityHandle, check_no_reparse_components, check_owner, current_user_sid, io_error,
     open_security_handle, security_handle_identity, sid_pointer, sid_text, sid_to_string,
     write_protected_dacl,
 };
@@ -265,10 +265,9 @@ fn inspect_current_user_acl(
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
     let user_sid = current_user_sid()?;
-    // SAFETY: both SIDs remain live during the call.
-    if require_owner && (owner.is_null() || unsafe { EqualSid(owner, sid_pointer(&user_sid)) } == 0)
-    {
-        return Err(foreign_owner(path, owner, &user_sid, directory));
+    if require_owner {
+        // owner stays backed by the descriptor guard above.
+        check_owner(path, owner, &user_sid, directory)?;
     }
     let mut control = 0u16;
     let mut revision = 0u32;

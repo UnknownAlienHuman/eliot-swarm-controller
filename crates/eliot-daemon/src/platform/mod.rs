@@ -7,6 +7,8 @@ use std::path::Path;
 
 pub mod custody;
 pub mod data_dir;
+#[cfg(any(windows, test))]
+mod data_owner;
 pub mod ipc;
 mod process_observation;
 pub(crate) mod script_file;
