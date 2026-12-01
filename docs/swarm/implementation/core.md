@@ -4,7 +4,7 @@
 
 **Зачем.** Одна модель задачи и один язык сообщений для CLI, runtime, Store и контроллеров.
 
-**Владеет.** Типы шестнадцати сущностей, Envelope, чистые reducer переходов, Checked, METHODS, ErrorCode и общая классификация ошибок провайдера. eliot-core не делает IO и не зависит от других внутренних крейтов.
+**Владеет.** Общие типы состояния и определений, Envelope, чистые reducer переходов, Checked, METHODS, ErrorCode и общая классификация ошибок провайдера. eliot-core не делает IO и не зависит от других внутренних крейтов.
 
 **Вход.** Типизированная команда, аутентифицированный principal, снимок состояния и факты для условий перехода.
 
@@ -18,7 +18,7 @@
 
 Донор: типы и чистые функции `crates/eliot-core/src/`, семантический digest `crates/eliot-store/src/admission.rs`, ограниченный вывод `crates/eliot-daemon/src/router/turn_preview.rs`; конкретная судьба и проверка вызывающих — [code-map.toml](../code-map.toml).
 
-## Шестнадцать сущностей
+## Состояние и его владельцы
 
 Физический писатель SQLite один. Колонка «Владелец» называет логического владельца, который вызывает соответствующий модуль Store. Grant — определение в конфигурации и проверяемая проекция; новая самостоятельная база Grant не нужна.
 
@@ -28,12 +28,12 @@
 | Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с attempt_id; resume не создаёт новую попытку |
 | Runtime | runtime_id | harness supervisor | Один Attempt; local определяется PID, временем старта и boot id, remote — external_ref |
 | Envelope | id клиента, ULID | admission Store | Неизменяемый смысл, principal и digest; kind = message или command |
-| Delivery | envelope, адресат, номер доставки | Store по фактам runtime | Адресат фиксируется при первой отправке; sending после сбоя становится unknown |
+| Delivery | envelope, адресат, номер доставки | Store по квитанции адресата | Адресат фиксируется при первой отправке; sending после сбоя становится unknown; квитанция различает native accepted и owner seen |
 | Event | seq | Store | Неизменяемый факт в одной транзакции с переходом; wake не заменяет журнал |
 | Candidate | task, rev, gen, base, tree | task controller | Неизменяемый commit и source; проверки и допуски относятся к этому кандидату |
-| CheckRun | candidate, check, n | интегратор | passed, failed, error или superseded; пропуск и отсутствие результата не равны passed |
+| CheckRun | subject_key, check, n | интегратор | Проверяет Candidate либо базу no_change; passed, failed, error или superseded; пропуск и отсутствие результата не равны passed |
 | Verdict | id, subject, author_attempt_id | task controller | review или analysis; ReviewSubject связывает точный Candidate либо неизменяемое свидетельство report/no_change; AnalysisSubject — пакет разбора; оба содержат task/rev/gen; поздний ответ снятого Attempt не меняет задачу |
-| Gate | id, task, rev, kind, candidate при наличии | task controller | Решение auto или owner; изменение основания делает старое решение неприменимым |
+| Gate | id, task, rev, gen, kind, subject, workflow_rev, policy_rev | task controller | Решение auto или owner; изменение основания или политики делает старое решение неприменимым |
 | Stop | id | task controller | Неизменяемая причина и evidence; классификация разбора записывается отдельным фактом |
 | IntegrationStep | task, rev, gen, step, n | интегратор | Намерение до эффекта, sending до вызова, unknown разрешается чтением источника |
 | Workspace | id, путь | workspace | Один пишущий Attempt; quarantine не выдаётся повторно до сверки |
@@ -41,7 +41,17 @@
 | Grant | principal, rev | владелец через конфигурацию | projects, methods, expires; доступ только к разрешённым remote-методам |
 | Note | task, n | Store по команде note | Источник, применимость, SHA и статус; секреты отсекаются до записи |
 
-Полные поля и переходы Task, Attempt, Delivery, IntegrationStep и Gate определены **только в [automata.md](automata.md)**. Здесь нет второй копии таблиц переходов. Route, workflow и инструкции — определения с ревизиями, а не дополнительные сущности жизненного цикла.
+Канонические переходы Task, Attempt, Delivery, IntegrationStep и Gate определены **только в [automata.md](automata.md)**; формат данных журнала IntegrationStep — в [integrator.md](integrator.md#журнал-интегратора-1), Task revision/subjects — в automata. Здесь нет второй копии таблиц переходов. Число строк не является ограничением предметной модели: определения тоже имеют идентичность и владельца, но не получают отдельного автомата без необходимости.
+
+| Определение или проекция | Источник и владелец | Как используется |
+| --- | --- | --- |
+| Project: id, common-dir, remote, main, workflow | Версионированная регистрация config; владелец через API | Workspace проверяет путь; интегратор один на common-dir. Очередь — выборка queued Task/IntegrationStep, не вторая таблица очереди |
+| Account: id, max_live, reserve | routes.toml; владелец через config API | Занятость выводится из зарезервированных Attempt и неосвобождённых Runtime, проверяется в claim той же транзакцией; отдельного счётчика квоты нет |
+| Route, workflow, инструкции, ProcessProfile, ProjectPolicy, SecretRef | Принятые ревизии config/work-truth; [config.md](config.md) | Definition задаёт запуск и политику; SecretRef — ссылка, не значение секрета в Git |
+| Trigger: id, rev, расписание/фильтр, действие | triggers.toml; владелец через config API | Срабатывание — обычная команда с устойчивым id; повтор подавляет admission, собственного журнала исполнения триггеров нет |
+| Уведомление и inbox | Envelope(to=owner) и Delivery; Store | Owner ACK относится к тому же id. Плагин уведомляет о нём; Notice и второй автомат уведомлений не вводятся |
+
+Envelope отвечает «что и кому поручено», Delivery — «подтвердил ли конкретный адресат приём», Event — «что уже произошло», Note — «какое предметное знание сохранено». Stop хранит наблюдение, Verdict — решение уполномоченной роли, Gate — разрешение действия, Hold — состояние маршрута. Они ссылаются друг на друга по id и не копируют чужой статус. Runtime может меняться при resume одного Attempt; Workspace может пережить оба процесса и хранит право записи, а не состояние Task.
 
 Цель верхнего уровня — Task с менеджером; нативная сессия — ссылка в Attempt; ожидание владельца — held(gate), а карантин — состояние Workspace. Пакет передачи собирается по id из существующих записей, отдельной синхронизируемой копии нет.
 
@@ -77,6 +87,7 @@ Digest строится из нормализованного смысла за�
 | in_progress | Операция с этим id ещё выполняется либо её запись временно занята; ждать и читать тот же id |
 | id_expired | Id старше окна дедупликации; сверить исход, не создавать новый эффект автоматически |
 | backlog_full(retry_after) | Очередь не приняла новую работу; повтор возможен с тем же id |
+| unavailable(retry_after, degraded) | Store либо резервный вход управления не может принять команду; долговечный результат не подтверждён, клиент сверяет тот же id |
 
 Окно дедупликации — 7 дней, стартовая политика. Истечение TTL доставки и окна id — разные события. Клиентский timeout не отменяет принятую операцию.
 
@@ -90,6 +101,7 @@ Store дедуплицирует события runtime по источнику,
 
 - Акторы используют ограниченные ящики. Ephemeral (вывод, прогресс, телеметрия) живёт в памяти; при переполнении удаляется самое старое.
 - Durable ограничен числом и байтами на адресата и на весь Store; журнал runtime также имеет предел по байтам. Переполнение возвращает backlog_full, а не ложный успех.
+- Owner `task.cancel/stop/resume/unblock` имеют отдельный ограниченный резерв admission и приоритет перед новой работой в том же writer. Заполненная очередь агентов не даёт им backlog_full. Резерв также конечен: занятый резерв или неисправность Store дают unavailable с повтором того же id, без обещания принятия. При невозможности записи stop дополнительно пытается физически остановить известные local runtimes; это аварийный эффект, а не durable ACK ([store.md](store.md)).
 - Отправитель не держит транзакцию, ожидая агента. Ответ приходит событием с исходным id.
 - Условие допуска новой Task с учётом очереди проверок и интегратора определено в [task-controller.md](task-controller.md#ход-работы).
 

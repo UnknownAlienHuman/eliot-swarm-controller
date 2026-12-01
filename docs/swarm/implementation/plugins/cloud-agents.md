@@ -20,12 +20,14 @@
 
 - describe: kind = remote; согласованные capability — create, follow_up, poll, cancel, webhook и max_session_min. Capability отсутствует — явный unsupported; запуск для Task, где она обязательна, запрещён.
 - start: для каждого Attempt создаёт intent с op_id и stable LaunchMarker, сначала Store COMMIT-ит intent, затем пишет sending с fsync и зовёт API.
-- send/follow_up: каждая durable Envelope имеет собственный id и Delivery, привязанные к текущему Attempt; provider idempotency/readback ключом служит именно Envelope.id. applied означает «провайдер принял запрос», не «модель выполнила его».
+- send/follow_up для нетерминального Attempt: каждая durable Envelope имеет собственный id и Delivery, привязанные к текущему Attempt; provider idempotency/readback ключом служит именно Envelope.id. applied означает «провайдер принял запрос», не «модель выполнила его».
 - create с потерянным ответом даёт unknown. Плагин ищет сессию по полному LaunchMarker; использовать найденную сессию или повторить create можно лишь после надёжного устранения неопределённости, иначе автоматического повтора нет.
 - follow_up с потерянным ответом тоже даёт unknown, но наличие session по LaunchMarker не доказывает применение сообщения. Нужен provider command id/receipt или readback конкретного сообщения с тем же Envelope.id. Если API не даёт проверяемого readback/deduplication — Delivery остаётся unknown и автоматически не отправляется повторно.
-- poll переводит внешнее состояние в ProviderStateClass. waiting_input переводит Task в held(blocked:owner); terminal state может подтвердить stopping или завершение обработки результата.
+- poll переводит внешнее состояние в ProviderStateClass. waiting_input переводит Task в held(blocked:owner). Подтверждённый terminal закрывает Attempt и освобождает его активный слот независимо от успеха импорта результата; failure/cancel без команды владельца не объявляет Task выполненной.
 - Результат получают fetch ветки/PR провайдера в refs/swarm/cloud/<task-id>-g<generation>, немедленно запускают SecretScan, затем замораживают Candidate по OID. Проверки, review и merge выполняет наша система на этом OID.
-- Пока сессия не terminal, новый push провайдера создаёт новый Candidate и новые проверки; задача не уходит в queued до terminal. Push после terminal не меняет уже замороженный OID и игнорируется.
+- Пока сессия не terminal, изменения ветки — наблюдения для диагностики; первый допущенный Candidate создаётся после terminal и успешного импорта. Это не дополнительный автомат промежуточных кандидатов. Push после terminal не меняет уже замороженный OID и не принимается как новая работа текущего Attempt.
+- В terminal Attempt сообщения не отправляются. Первый cloud slice не реактивирует terminal session: terminal без commit/no_change сразу идёт на анализ (при исчерпанном бюджете — held(budget)) и увеличивает false_done один раз по terminal id. Следующий запуск использует обычный analysis/Gate/budget/claim и новый Attempt. Возможность реактивации прежней terminal session отложена до отдельной квалификации provider receipt/readback; nonterminal follow_up сохраняется. Ссылка на прежнюю сессию остаётся в пакете передачи, но не доказывает приём нового prompt.
+- Ошибка fetch/readback либо SecretScan имеет отдельный результат импорта в существующем cloud_result/held протоколе [automata.md](../automata.md). Она не оставляет running без исполнителя и не означает успешный Candidate. Повтор импорта читает уже известную terminal session; новый remote job из-за сетевой ошибки не создаётся.
 
 ## Инварианты
 
@@ -34,7 +36,7 @@
 - Отмена, отзыв gen и состояние orphan не освобождают сессионную ёмкость аккаунта. max_live и reserve общие для всех Route с одним account; parked, waiting_input и orphan занимают слот, пока провайдер не подтвердит, что сессия больше не удерживается.
 - Квотный Hold появляется только по структурированному ответу (например, HTTP 429 и retry-after). Текст ошибки создаёт Stop reason = provider_hint; он не ставит Hold и не меняет аккаунт.
 - Облачный агент недоверенный. Его ветка проходит gitleaks, локальные обязательные проверки и review; только интегратор может изменить main.
-- Облачный плагин не включается, пока GitHub ruleset на main не даёт обход только GitHub App Swarm и запрещает force-push/delete всем остальным. Ruleset перепроверяется при включении и не реже раза в сутки.
+- Local mode допускает явно выбранного облачного исполнителя с настроенным владельцем доступом и предупреждением о фактических правах внешней среды; App/ruleset не являются общим prerequisite. Swarm импортирует результат в свой обычный Candidate/check/review путь и сам не выдаёт cloud adapter токен публикации main. Если проект требует предотвращать прямой внешний push, включается и квалифицируется соответствующая hardened forge-policy; неподтверждённая защита не объявляется работающей.
 - Ключи облачных провайдеров доступны плагину по SecretRef; секреты в Store/task.md не попадают. Секреты, установленные самим провайдером в удалённой среде, видны агенту и остаются остаточным риском.
 
 ## Пределы и отказы
@@ -42,7 +44,7 @@
 - unreachable_polls стартует с 3 как гипотеза настройки, не внешний факт. Жёсткий лимит провайдера задаёт route turn_max_min и не превышает общий limits.turn_max_min.
 - Для Copilot первоначальный turn_max_min = 55 минут — консервативная целевая настройка только для отдельно квалифицированного режима. GitHub документирует максимум 59 минут для GitHub Actions-based session; это ограничение не переносится на cloud sandbox. Перед включением закрепить execution mode и подтвердить реальный timeout.
 - При неизвестном state плагин не принимает Candidate и продолжает безопасный polling; слишком долгое отсутствие изменения ловит детектор тишины.
-- SecretScan finding: Candidate отбрасывается, ветка провайдера удаляется, ключ считается скомпрометированным, владельцу отправляется уведомление без значения ключа.
+- SecretScan finding: Candidate не допускается, результат помещается в карантин, владелец получает уведомление без значения секрета и указание проверить/отозвать затронутый ключ. Удаление remote-ветки — только если это подтверждённая собственная ветка Swarm и пройден gate cleanup; чужая ветка/PR не удаляется автоматически.
 - Неоднозначный fetch, потерянный API ответ или отмена без подтверждения остаются unknown/orphan; положительный ответ без OID не считается Candidate.
 
 ## Провайдеры и проверенность
@@ -53,18 +55,20 @@
 | GitHub Copilot coding agent | REST agent tasks public preview: start/list/get; отдельный task-message endpoint в перечисленном REST API не найден; follow-up через issue/PR comment требует отдельной квалификации | Статус cancelled есть, но отдельный cancel endpoint не подтверждён; task response включает artifacts/session data | Public preview; только user-to-server token, GitHub App installation token не поддерживается; auth и ruleset не квалифицированы |
 | Claude Code on the web | CLI запускает cloud session; follow-up через cloud session id | Отмена/terminal state и поиск по marker не подтверждены | Не входит в этап 11 acceptance |
 | OpenAI Codex cloud | Codex cloud CLI и OpenAI Agents API — разные интерфейсы. Agents API предоставляет managed Codex harness и sessions API | Agents API документирует input idempotency key, cancellation event, streaming events и immutable session artifacts; Git ref/PR Candidate handoff не квалифицирован | Отдельный потенциальный адаптер; не включать без OID import, auth, recovery и cancellation qualification |
+| Cursor / Cloud Agents API | Отдельный потенциальный адаптер; официальный прежний URL перенаправляет на новую документацию Cloud Agents | Версия API, auth, create/readback/cancel и выдача Git OID должны быть закреплены одним согласованным контрактом | Deferred: наличие названия в backlog не означает готовность; не prerequisite первого облачного среза |
 | Muse hosting | Нет пользовательского API задачи | — | Не поддерживается; Muse Code local описан в [muse-code.md](muse-code.md) |
 | Cloudflare Sandbox | Потенциальный способ запускать local harness удалённо | Жизненный цикл продукта и доставка не проверены | Позже, за пределами этого этапа |
 
 ### Предварительная таблица Jules
 
-Это предварительная целевая map по официальной схеме Jules API v1alpha, сверенной 2026-12-01; live API не запускался. API является alpha и может измениться. Текущая схема перечисляет STATE_UNSPECIFIED, QUEUED, PLANNING, AWAITING_PLAN_APPROVAL, IN_PROGRESS, PAUSED, FAILED и COMPLETED; AWAITING_USER_FEEDBACK в текущем enum не указан. sessions.list возвращает nextPageToken; pageSize ограничен 1–100. Перед подключением повторно сверить схему и подтвердить поведение API.
+Это предварительная целевая map по официальной схеме Jules API v1alpha, повторно сверенной 2026-12-01; live API не запускался. API является alpha и может измениться. Схема перечисляет STATE_UNSPECIFIED, QUEUED, PLANNING, AWAITING_PLAN_APPROVAL, **AWAITING_USER_FEEDBACK**, IN_PROGRESS, PAUSED, FAILED и COMPLETED. Прежнее утверждение об отсутствии AWAITING_USER_FEEDBACK неверно. sessions.list возвращает nextPageToken; pageSize ограничен 1–100. Перед подключением закрепить схему установленного адаптера и проверить API.
 
 | Состояние API | Класс | Примечание |
 | --- | --- | --- |
 | COMPLETED | terminal_ok | Выход ещё нужно импортировать и заморозить как Candidate по OID |
 | FAILED | terminal_fail | Candidate не принимается |
 | AWAITING_PLAN_APPROVAL | waiting_input | Task held(blocked:owner) |
+| AWAITING_USER_FEEDBACK | waiting_input | Task held(blocked:owner); не считать активным ходом без конца и не объявлять completed |
 | QUEUED, PLANNING, IN_PROGRESS, PAUSED | active | PAUSED не раскрывает причину; продолжать ограниченный polling, Candidate не принимать |
 | STATE_UNSPECIFIED или неизвестное | active + provider_state_unmapped | Не считать сессию завершённой |
 
@@ -89,6 +93,7 @@ API states queued, in_progress, completed, failed, idle, waiting_for_user, timed
 - Claude Code on the web CLI: https://code.claude.com/docs/en/claude-code-on-the-web; источник сверялся 2026-12-01. Маркеры, поиск сессии, terminal state и cancel operation не проверены.
 - GitHub Copilot cloud agent API: https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/use-cloud-agent-via-the-api и https://docs.github.com/en/rest/agent-tasks/agent-tasks?apiVersion=2026-03-10; просмотрено 2026-12-01. REST task API — public preview; описаны start/list/get, user-to-server tokens (PAT, OAuth app, GitHub App user token) и состояния queued, in_progress, completed, failed, idle, waiting_for_user, timed_out, cancelled. GitHub App installation access tokens не поддерживаются. Максимум 59 минут документирован для GitHub Actions-based session; он не приписывается cloud sandbox. Request idempotency, cancellation endpoint и поиск по LaunchMarker не квалифицированы.
 - Jules API v1alpha: https://developers.google.com/jules/api/reference/rest/v1alpha/sessions, https://developers.google.com/jules/api/reference/rest/v1alpha/sessions/list и https://developers.google.com/jules/api/reference/rest; сверено 2026-12-01. Текущие state enum, session fields, outputs and pagination описаны выше; live поведение, duplicate-create recovery и фактический PR OID не проверены.
+- Cursor: https://cursor.com/docs/cloud-agent/api/endpoints, открыт 2026-12-01; наблюдён redirect на https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints с новым публичным beta v1 и отдельным legacy v0. Смешивать схемы запрещено; адаптер остаётся отложенным до выбора и квалификации одной версии.
 - OpenAI Agents API: https://developers.openai.com/api/docs/guides/agents-api/overview, https://developers.openai.com/api/docs/guides/agents-api/architecture, https://developers.openai.com/api/docs/guides/agents-api/sessions и https://developers.openai.com/api/reference/typescript/resources/beta/subresources/agents/subresources/sessions; сверено 2026-12-01. Документация описывает OpenAI-managed Codex harness, durable sessions, input idempotency key, cancellation event, streaming events and immutable session artifacts. Она не определяет для этого проекта Git ref, PR merge base или Candidate OID handoff; это остаётся адаптерным контрактом для квалификации.
 - Отсутствие метода в перечисленных документах означает «не найден в проверенной документации», а не универсальное утверждение об отсутствии функции у всех интерфейсов или будущих версий.
 
@@ -98,7 +103,7 @@ API states queued, in_progress, completed, failed, idle, waiting_for_user, timed
 - Отображение состояний сверено с официальной текущей схемой; неизвестное состояние удерживает Candidate, а COMPLETED само по себе не принимается без импорта и OID snapshot результата.
 - Provider ветка получает secret scan до review и Candidate checks; Candidate фиксирует OID, а не mutable branch name.
 - При отмене без API stop внешняя сессия остаётся занятым orphan слотом до provider terminal confirmation; Task cancel при этом немедленно записана.
-- GitHub ruleset допускает bypass только App Swarm; облачный push в main отклоняется. Copilot запускается только после отдельного auth/RBAC решения и version-qualified прогона выбранного environment mode, timeout, fetch и immutable OID.
+- Первый срез квалифицирует один выбранный доступный адаптер с его способом входа и immutable OID; остальные не блокируют его выпуск. Copilot требует своего поддержанного user-token пути, не притворяется совместимым с installation token. Hardened дополнительно доказывает реальные ограничения cloud push; local явно показывает фактические права и не требует App для старта.
 
 **Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [integrator.md](../integrator.md), [github.md](github.md), [security.md](../security.md), [notify.md](notify.md), [remote-mcp.md](../remote-mcp.md).
 

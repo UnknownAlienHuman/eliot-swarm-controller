@@ -1,8 +1,8 @@
 # План до старта этапа 0
 
-Состояние на 01.12.2026, main `60d90ee` (#1263). Свежая проверка `60d90ee` нашла 8 существенных пунктов: два в этапе 0, четыре в автоматах, два в сквозных текстах (разделы 1–8). Пункты 1–3 сверены по коду. Ревью архитектуры того же main добавило раздел 9; чтение архитектуры на `96d1aec` — раздел 10; план изучения сути архитектуры — раздел 11.
+Исходные находки на `60d90ee` (#1263) и `96d1aec` сохранены в разделах 1–10. Текущая доработка выполнена от main `c50e7c21` (#1267), 01.12.2026. Ниже отдельно указаны решения смысловой проверки и границы доказанного. Этап 0 ещё не реализован: исправленные инструкции не равны исправленному Rust-коду.
 
-Порядок сверху вниз. Каждая правка делается одним исполнителем и проходит одну независимую проверку, без широких раундов. Всё, что нужно исполнителю, написано в этом файле и в документах репозитория. Другие источники не нужны.
+Порядок реализации — backlog.md. Этот файл хранит причины решений; актуальные поля и переходы определены в implementation/automata.md, распределение модулей — в GRAPH.md, конкретные переносы — в code-map.toml. Приведённые здесь номера строк относятся к указанному исходному SHA и уточняются при открытии этапа. Для изменяемых внешних API нужны закреплённая версия и первоисточник, указанные в документе адаптера.
 
 ## 1. Этап 0: проверка входа Antigravity читает keyring
 
@@ -19,7 +19,7 @@
 В backlog.md (строки 21 и 40) убрать «сохранить metadata-only» и «keyring metadata». В code-map.toml записи трёх названных файлов и `crates/eliot-core/src/api/harness.rs` получают правку этапа 0 с этими refs.
 
 **Приёмка.**
-- `rg -n "CredReadW|CredEnumerateW|Keyring" crates plugins apps` пуст.
+- Перечисленные helpers и варианты NativeLoginRevision/ModelLoginSource удалены; quota/catalog/inference больше не вызывают CredReadW/CredEnumerateW для чтения native login. Проверка относится к этим путям, а не запрещает явно настроенный владельцем SecretRef credential provider другого назначения.
 - Затронутые пакеты проходят clippy с `-D warnings`.
 - `codemap.py --open-stage 0` даёт 0.
 
@@ -48,7 +48,7 @@
 - Импорт `BoundedReadError` (`plugins/opencode/src/native/auth.rs:43`) нужен только удаляемым `quota_credential*` и удаляется с ними. Иначе clippy `-D warnings` падает.
 
 **Приёмка.**
-- Тест: маршрут Claude с непустым `ANTHROPIC_API_KEY` и маршрут Antigravity с непустым `GEMINI_API_KEY` дают `harness_auth_applies = false` и не создают auth-hold. Маршрут без маркеров даёт `true`.
+- Ожидаемое поведение: маршрут Claude с непустым `ANTHROPIC_API_KEY` и маршрут Antigravity с непустым `GEMINI_API_KEY` дают `harness_auth_applies = false` и не создают auth-hold. Маршрут без маркеров даёт `true`. Новые тестовые наборы отложены по политике владельца.
 - Предпроверка квоты Codex и Muse отказывает внешнему маршруту, как раньше.
 - clippy с `-D warnings` чистый.
 - `codemap.py --open-stage 0` даёт 0.
@@ -65,9 +65,9 @@
   - Порог 3.
 - **Переходы.** Строки claimed для этих трёх событий делятся по условию, в принятой форме «после этого».
   - `launch_failures < 3 после этого` → ready. Attempt как сейчас: lost для `launch_failed` и `runtime_died`, stopping для `claim_ttl`. `launch_failures + 1`.
-  - `launch_failures = 3 после этого` → held(infra). prev = ready, тот же Attempt, Stop launch_failed, уведомление владельцу.
+  - `launch_failures ≥ 3 после этого` → held(infra). prev = ready, тот же Attempt, Stop launch_failed, уведомление владельцу.
   - gen не трогать: его уже ставит claim.
-  - Класс route счётчик не увеличивает.
+  - Класс route счётчик не увеличивает: сохраняется структурный Hold и held(provider), затем тот же явный fallback через Gate замены. Возврат в ready без этого пути создавал бы цикл отказов первого запуска.
 - **Причина Stop.** `launch_failed` (ставит supervisor, action hold, переход held(infra)) добавить в таблицу причин Stop. Строку причины `infra` расширить: две ошибки раннера или три сбоя запуска.
 - **Выход из held(infra)** делится по prev:
   - prev = checking → checking, новый CheckRun (как сейчас);
@@ -88,7 +88,7 @@
   - ready → held(blocked:owner_stop), prev = ready.
   - claimed → held(blocked:owner_stop), prev = ready. Attempt → stopping.
   - running, checking, review, queued → held(blocked:owner_stop), prev = исходное состояние. Исполнитель паркуется, ревьюер останавливается, CheckRun получает superseded. После рестарта демон работу не продолжает.
-  - integrating → состояние не меняется, `pending += stop`. После исхода шага задача уходит в held(blocked:owner_stop) с prev = состоянием, куда её вернул исход.
+  - integrating → состояние не меняется, `pending += owner_stop`. После установленного исхода пауза применяется только к нефинальному продолжению; подтверждённый merge остаётся done, unknown сохраняет pending до авторитетной сверки.
   - held(blocked:owner_stop) → событие игнорируется.
   - held с любой другой причиной → held(blocked:owner_stop). prev не меняется, прежняя причина сохраняется в поле `held_reason_before_stop`, открытые Gate остаются открытыми, живой разборщик останавливается.
 - **Возобновление.** `task.resume` даёт событие `unblocked` для причины owner_stop. Если `held_reason_before_stop` не пусто, задача возвращается в held с прежней причиной. Иначе уходит в prev, и там создаётся то, что было остановлено:
@@ -117,8 +117,8 @@
   - Метод порождает существующие события `review_accept` / `review_reject` и `verdict`.
 - **Облачный результат.** Добавить в таблицу «События Task» `cloud_result`. Порождает плагин облака, когда сессия провайдера терминальна, ветка провайдера забрана в `refs/swarm/cloud/<task>-g<n>` и прошла gitleaks. Приходит в running. Строки:
   - новый коммит есть → checking: result = change, Candidate с source = vendor по OID ветки провайдера, CheckRun;
-  - нового коммита нет, `false_done < 2 после этого` → состояние не меняется: Stop false_done, провайдеру follow-up «коммита нет», если он его поддерживает;
-  - нового коммита нет, `false_done = 2 после этого` → held(analysis).
+  - terminal всегда завершает Attempt и освобождает подтверждённо завершённый слот; отсутствие результата без квалифицированного продолжения сразу ведёт в held(analysis), а не в running без исполнителя;
+  - follow-up в terminal Attempt запрещён. Если провайдер квалифицированно поддерживает возобновление с receipt/readback, оно оформляется новым Attempt через обычные budget/Gate/генерацию; иначе анализ и новое назначение. Два ложных завершения используют порог ≥ 2.
 - **Ревью.** no_change и report облачного исполнителя всегда идут через ревью. Change без обязательных проверок тоже.
 
 **Приёмка.**
@@ -136,14 +136,14 @@
 **Решение.**
 - **Событие `held_ttl`.** Добавить в таблицу «События Task»: порождает таймер held_ttl, приходит в held. Строка без смены состояния:
   - всегда напоминание владельцу;
-  - для integration_*: заново сверка с origin и, если разборщик ещё не запущен, запуск разборщика с указанием шага.
+  - для integration_*: сверка источника конкретного шага с backoff; недоступность сети сама по себе не запускает платный разбор. Только readback, а не вердикт LLM, устанавливает выполненный/отсутствующий эффект.
   - task-controller.md и integrator.md ссылаются на эту строку, а не пересказывают её.
 - **Событие `aux_died`.** Добавить в таблицу «События Task»: порождает supervisor, когда runtime ревьюера или разборщика умер. Приходит в review и held.
-- **Счётчик `aux_restarts`.** Растёт на `aux_died`. Сбрасывается на входе в review, на входе в held(analysis) и на `infra_fixed`. Строки:
+- **Счётчик `aux_restarts`.** Растёт на смерть/TTL/отказ запуска auxiliary Attempt. Сбрасывается при новом subject и `infra_fixed`, но не при повторном назначении на тот же subject. Строки:
   - review, `aux_restarts < 3 после этого`: новый Attempt ревьюера;
-  - review, `aux_restarts = 3 после этого`: held(infra), prev = review;
-  - held(analysis или integration_*), `aux_restarts < 3 после этого`: новый разборщик;
-  - held, `aux_restarts = 3 после этого`: состояние не меняется, разборщик больше не запускается, владелец получает уведомление. integration_* продолжает сверку.
+  - review, `aux_restarts ≥ 3 после этого`: held(infra), prev = review;
+  - held(analysis), `aux_restarts < 3 после этого`: новый разборщик;
+  - held, `aux_restarts ≥ 3 после этого`: разборщик больше не запускается автоматически, владелец получает уведомление. integration_* продолжает независимую сверку.
 
 **Приёмка.**
 - check.py даёт 0.
@@ -172,11 +172,11 @@
 
 **Решение.**
 - Команды управления владельца (`task.cancel`, `task.stop`, `task.resume`, `task.unblock`) идут в отдельную ограниченную полосу с зарезервированной ёмкостью и `backlog_full` не получают.
-- Отказ для них возможен только при недоступном Store, это `unavailable(retry_after)`.
+- При недоступном Store или заполненном резерве управления — `unavailable(retry_after, degraded)`, без ложного durable ACK. Полный диск не позволяет обещать fsync; физическая best-effort остановка сохраняет явный неподтверждённый исход команды.
 - Остальные запросы обслуживаются как раньше.
 - Решение записать в core.md и store.md до реестра этапа 1.
 
-**Приёмка.** Тест этапа 1: при заполненном durable-ящике `task.cancel` принимается, `task.create` получает `backlog_full`.
+**Приёмка.** Сценарий этапа 1 после реализации: при заполненном durable-ящике и доступном резерве `task.cancel` принимается, `task.create` получает `backlog_full`. Полный резерв/диск проверяются отдельно; это не требование писать новый тестовый harness сейчас.
 
 ## 9. Находки ревью архитектуры 2026-12-01
 
@@ -194,7 +194,7 @@
   - Исправление: условие на kind в строках результата и строка отказа: результат чужого kind даёт steer «нужен результат вида <kind>», состояние не меняется.
 - **A3. edit из held(budget, provider, infra, analysis).**
   - Проблема: prev сохраняется, а старые Candidate, CheckRun и Verdict не получают superseded. В held(analysis) edit останавливает разборщика и оставляет задачу в тупике.
-  - Исправление: edit из этих причин переводит в running. Candidate, CheckRun и Verdict прежней rev помечаются superseded в той же транзакции.
+  - Исправление: edit делает прежние Candidate/CheckRun/Verdict/Gate superseded, но не снимает auth, budget, infra, dependency или owner stop. Held(analysis) перестраивает актуальный AnalysisSubject; возобновление требует обычного допуска и scoped resume/launch intent. Безусловный переход в running отвергнут как обход ограничения и источник ghost-running.
 - **A4. budget_extended без перезапуска.**
   - Где: 204, 230, 213, 175, 233.
   - Проблема: возврат в review, checking или claimed ничего не перезапускает, задача висит.
@@ -204,11 +204,11 @@
   - Проблема 2: requeue не читает origin.
   - Проблема 3: pending cancel и edit теряются на step_unknown, step_unexpected и integrate_ttl (189–190).
   - Проблема 4: нет исхода empty_squash (integrator.md:62).
-  - Исправление: в integration_* допустимы только вердикты reconcile_*. pending применяется после сверки. Исход empty_squash добавляется в события и переходы.
+  - Исправление: integration_* разрешает только факты reconcile_* от интегратора, не утверждение LLM об исходе Git. Pending применяется после сверки. Empty_squash завершает задачу лишь по совпавшему проверенному дереву, актуальным допускам и фактическому head; новый коммит не выдумывается.
 - **A6. Условие queue_turn.**
   - Где: automata.md:176.
   - Проблема: queue_turn требует зелёных проверок слитого дерева до integrating, а это противоречит integrator.md:119. Конфликтующая голова очереди блокирует всю очередь репозитория.
-  - Исправление: queue_turn всегда ведёт в integrating. Конфликт или красная проверка дают step_rejected.
+  - Исправление: queue_turn требует актуальный исходный Candidate и его допуски, но не проверки ещё не построенного merge-tree. Конфликт или красная проверка дают step_rejected с доставкой причины/новой базы и scoped resume исполнителя. Пересобранное дерево требует checks, а при включённом review — нового Verdict.
 - **A7. Нет события resume_failed для Attempt в parked и lost.**
   - Где: 324, 326.
   - Исправление: добавить resume_failed с переходом по классу, как у launch_failed (пункт 3 этого плана).
@@ -233,7 +233,7 @@
   - Исправление: честная формулировка правила, список исключений, проверка в doctor.
 - **B2. ProcessProfile, env_allowlist, ProjectPolicy и SecretRef не входят ни в один этап.**
   - Проблема: этап 2 запускает настоящий харнесс с полным окружением владельца.
-  - Исправление: в этапе 2 минимальное чистое окружение по списку, ProcessProfile в этапе 6.
+  - Исправление: в этапе 2 явное окружение платформы и выбранного native harness, включая согласованный способ входа; ProcessProfile расширяется в этапе 6. Это предотвращает случайное наследование служебных секретов, но не объявляется sandbox для процессов одного пользователя.
 - **B3. Аутентификация Attempt и выдача учётных данных хукам не входят ни в один этап.**
   - Проблема: правило этапа 3 «done только от текущего Attempt» ничем не обеспечено.
   - Исправление: включить механизм в этап 3.
@@ -253,10 +253,10 @@
 - **B7. Check runner без сети.**
   - Где: этап 5, security.md:44.
   - Проблема: «без сети, иначе отказ» на Windows может быть невыполнимо.
-  - Исправление: назвать механизм. Либо завести профиль без изоляции, который владелец явно подтверждает.
+  - Исправление: local по умолчанию сохраняет сеть и toolchain владельца. Дополнительная изоляция — явно выбираемый hardened-профиль с отдельной квалификацией; локальный запуск не требует нового подтверждения.
 - **B8. Токен владельца и Grant в config.toml.**
   - Проблема: агенты могут их читать и писать.
-  - Исправление: DPAPI или keyring и запрет доступа агентов в профиле.
+  - Исправление: owner credential не хранится значением в config/Git, Grant — owner-only определение. DPAPI/keyring под тем же SID не защищают от same-user shell; такой защиты local не обещает. Реальная ОС-изоляция относится к hardened, а не к обязательному доступу к проекту.
 - **B9. Владельцы конфигурации.**
   - У Grant нет места в конфигурации.
   - У Project и Account нет владельца в «кто пишет что» (config.md:37, GRAPH.md:16).
@@ -268,10 +268,10 @@
   - daemon.md:26 (выход) противоречит store.md:57 (откат), и это даёт цикл падений.
   - Аварийной остановке нужен fsync в control.log.
   - У журналов нет кадрирования, CRC и обрезки хвоста.
-  - Исправление: одно поведение при полном диске, формат журнала с кадром, CRC и обрезкой повреждённого хвоста.
+  - Исправление: degraded/unavailable без ложного fsync ACK, остановка нового dispatch и best-effort физическая остановка. Обрезается только структурно незавершённый хвост. Полный кадр с неверным CRC/sequence — corruption, даже последний; перепрыгивать через него нельзя.
 - **B12. Потерянный Stop-хук или автообновление харнесса.**
   - Проблема: барьер молча исчезает.
-  - Исправление: turn_end без Stop даёт hook_missing и Hold(version). Версия перепроверяется при attach и resume.
+  - Исправление: отсутствие необязательного Stop hook даёт диагностическое наблюдение и сверку, но не ложный Hold. Task всё равно закрывает controller по evidence. Неподдержанная обязательная capability/версия проверяется при attach/resume отдельно. Второй persisted Stop-counter FSM не вводится.
 - **B13. Версии и обновление.**
   - Нет proto_version между runtime и демоном.
   - swarm.exe нельзя заменить на Windows, пока он запущен.
@@ -291,7 +291,7 @@
   - Исправление: в приёмку этапа 0 добавить clippy под Windows-таргет или прогон на Windows.
 - **C3. Маскирование в логах.**
   - Проблема: удаление чтения токенов в router/inference.rs:354–362 убирает эти токены и из маскирования логов, а проверка на :361 становится тавтологией.
-  - Исправление: принять решение о маскировании и добавить тест на формы sk-ant-oat и sk-ant-ort.
+  - Исправление: оставить распознавание форм sk-ant-oat/sk-ant-ort общим redactor без чтения credential content. Поведенческие проверки после реализации; новый тестовый набор сейчас не требуется.
 - **C4. Остатки OpenCode.** capabilities.rs:88–92, quota.rs:139, quota.rs:47 удаляются вместе с веткой opencode-go.
 - **C5. rusqlite.** При удалении rusqlite из dev-dependencies удалить и запись tools/ratchet.toml:8.
 - **C6. Cursor.** backlog.md:268 называет Cursor, а в cloud-agents.md строки Cursor нет. Нужно добавить строку или убрать Cursor из этапа.
@@ -317,11 +317,11 @@
   - plugins/README.md и runtime.md требуют CommandScope {op_id, task, rev, gen, attempt_id} на каждой команде и событии, delivery.applied/unknown, error с effect none/applied/unknown.
   - В коде этого нет: поиск attempt_id, CommandScope и delivery.unknown в plugins/ и crates/eliot-plugin даёт 0 вхождений.
   - code-map.toml при этом помечает plugins/codex/src/, plugins/claude/src/, plugins/opencode/src/ и crates/eliot-plugin/src/ как keep, этап 0, без правок. Ни один пункт backlog не вводит протокол.
-  - Исправить: в этапе 6 завести пункт, который переводит eliot-plugin и каждый адаптер на CommandScope; эти записи code-map перевести на edit с этим этапом.
+  - Исправить: минимальные principal/Attempt/rev/gen проверки появляются до первого эффекта на этапах 2–3; этап 6 переносит тот же контракт в отдельный Runtime и native adapters. Handshake/describe до Task не получают фиктивного task id. Записи карты содержат оба места применения.
 - **N2. checks.md против config.md.**
   - checks.md использует `run = "... {crate} ..."` и `artifact = "candidate"`.
   - config.md отклоняет неописанные подстановки вроде `{crate}` и пишет `artifact = "candidate.commit"`.
-  - Исправить: выбрать одну форму и привести к ней оба документа.
+  - Решение: полная команда без подстановок и `artifact = "subject.commit"` в обоих документах. Для change это Candidate.commit, для no_change — frozen base_oid; обязательные проверки не требуют фиктивного Candidate.
 - **N3. «16 сущностей» неточно.**
   - Notice (notify.md) — отдельная сущность со своим состоянием.
   - Account (max_live, reserve, занятые слоты), Project/репозиторий (очередь интегратора, область Grant) и срабатывание Trigger (ключ идемпотентности) хранят состояние, но объявлены не сущностями или не имеют владельца.
@@ -361,14 +361,70 @@
 
 Этап 0 открывается только после того, как на шаги 1, 2, 4, 5 и 8 (для этапа 0) даны ответы и их исправления внесены в документы.
 
+### Результат смысловой проверки на базе c50e7c21
+
+Это чтение контрактов, исходников и первоисточников, а не запуск будущей системы. Независимый проход одиннадцати путей обнаружил дополнительные разрывы, поэтому прежнее заключение «существенных замечаний нет» не используется как основание начала реализации.
+
+| Шаг | Решение и внесённое исправление |
+| --- | --- |
+| 1. Сквозные пути | Уточнены bounded launch/aux retries, stop/resume, initial provider refusal → explicit fallback, scoped resume после конфликта, no_change с проверками базы, terminal cloud без ghost-running, parent → независимый review. Unknown push решает интегратор по факту; старый head до завершения отправителя не доказывает отсутствие эффекта. Gate фиксирует workflow/policy revision и cutoff sending публикации. Подготовка не требует ещё не полученных checks/review; успешный вспомогательный IntegrationStep не закрывает Task. Pending после rebase выбирается атомарно; поздний analyst Verdict не снимает owner pause. Автоматы — единственный источник переходов |
+| 2. Единая модель | Notice исключён: уведомление — Envelope(to=owner) + Delivery. Очередь интегратора и занятость Account — проекции Task/Attempt/Runtime. Project/Route/Account/ProcessProfile/ProjectPolicy/SecretRef/Trigger — версионированные определения с владельцами, без дополнительных runtime FSM. Stop — факт причины, Verdict — решение роли, Gate — допуск, Hold — состояние route. Число «16» больше не подменяет модель |
+| 3. OTP | Это локальные акторы с ограниченными mailbox, супервизией и восстановлением из Store, не распределённая Erlang VM. Актор сериализует решение, Store атомарно сохраняет состояние/намерение/событие, OS supervisor владеет процессами. Ожидаемая ошибка проходит типизированный исход; crash перезапускает ограниченную область. Нет второго оркестратора или actor framework поверх этого |
+| 4. Цели владельца | «Готово» от исполнителя не закрывает change: нужны checks/review по политике и подтверждённый merge. Два false_done требуют разбора; структурный отказ разрешает заранее указанный fallback без повторного разрешения. Stop владельца, исчерпанный бюджет, недоступный вход/ресурс и неизвестный внешний эффект сохраняют цель с причиной, а не стирают её. Aggregate parent report проходит независимый review. Auto gates остаются умолчанием; конечные бюджеты не скрываются за обещанием бесконечного продолжения |
+| 5. Работа на Windows | Local по умолчанию использует native login, MCP/инструменты и сеть владельца, без App, второго OS account или обязательного jail. Same-user не выдаётся за sandbox. Жёсткие отказы оставлены для несогласованного scope/ревизии, неподтверждённого эффекта, повреждённой durable записи и явно выбранного неподдержанного hardened режима. 5% диска — предупреждение; порог admission задаётся резервом в МиБ. Сон не расходует локальный активный wall budget. Обновление Windows сначала освобождает старый exe, обычный рестарт демона не убивает Runtime |
+| 6. Первая версия | Один Store и один publish pipeline, в том числе к локальному bare remote. Без publish target работают report/чат, change до claim возвращает понятную причину. Перенос между машинами, actor frameworks, отдельная Notice FSM, второй persisted hook-counter, универсальный workflow engine, бэтчи merge, speculative executors и контракт Runtime B отложены. На этапе 11 достаточно одного квалифицированного cloud provider; список брендов не является gate |
+| 7. Переиспользование | Уточнены конкретные fates и вызывающие, включая 48 ранее inferred путей. Полезные native source handoff/receipts, process custody, Git identity/readback, bounded preview, transport и redaction сохраняются. Чтение значений keyring ради «метаданных» и quota эвристики не переносятся. Предел проверки legacy-кода указан ниже; инвентаризация не названа source-аудитом |
+| 8. Агент-исполнитель | Свежий агент составил план этапов 0 и 1 без чтения Rust и запуска скриптов. Он нашёл три пробела: контракт deps/SCC baseline, формат Store owners и динамические ErrorCode. После правок он адресно подтвердил, что решения достаточны для реализации. Уточнён и предел неизвестного wire-code: 128 Unicode scalar values, как у нынешних собственных кодов. Инвентаризация Store owners — явная работа этапа 1, не обещание уже существующего реестра |
+
+Повторное review после пересборки на новой базе сохраняет существующий FIFO ticket до первого review_ttl. Held, owner gate, отказ/смерть reviewer или edit освобождают место; повторный queued получает новый ticket в хвосте. Это устраняет starvation от более поздних публикаций без новой сущности очереди; чужой внешний push всё равно требует повторной сверки базы.
+
+### Что переносится из нынешней системы
+
+| Блок | Сохраняем и адаптируем | Переписываем или исключаем |
+| --- | --- | --- |
+| Core | DTO, Checked/валидацию, ErrorCode, SecretPolicy/redaction, canonical digest и limits | Размытые Goal/Rule зависимости заменяются Task/Attempt; IO не переезжает в core |
+| Store | SQLite writer, admission/dedup, receipts, cursors, commit-before-ACK, существующие миграции и доказательства владения | Новые Task/Attempt/IntegrationStep записываются модулями владельцев; таблица очереди или альтернативная «правда» в Git не добавляются |
+| Daemon | Клиентский транспорт, lock/listener, native auth applicability, выбранные наблюдения tool incidents/repeat failures, resource accounting | Политика Goal/Rule/settle раскладывается по task controller, scheduler и supervisor; весь router не переносится под другим именем |
+| Runtime | Custody/Job, bounded process I/O, source handoff, generation и producer identity, native session resume | Жизнь процесса отделяется от демона, а Task outcome — от turn_end; новый протокол вводится с его вызывающими, не объявляется уже существующим |
+| Integrator/workspace | Frozen artifact, Git-write guard, common-dir/checkout identity, lease/readback, archive/quarantine | Публикация получает Candidate/IntegrationStep, не пересобирает смысл из грязного workspace; пересоздание отсутствующего checkout без доказательства запрещено |
+| CLI/MCP/desktop | UX, Fluent views и прикладные данные; один eliot-client и один METHODS | Повторные диспетчеры/ролевые проверки и прямое подключение UI к daemon/Store снимаются на этапе 1 |
+| Codex/Claude/OpenCode | Родные транспорты, session handles, events/receipts, approved native tools/MCP и внешние route classifiers | Недоказанные квоты, неструктурные auth-holds, ложный cancel=process-stopped; CommandScope и effect outcomes внедряются через общий протокол |
+| ACP/Antigravity/Muse | Общая ACP библиотека, видимые native причины и разрешённый способ входа | Неподтверждённые metadata-only keyring чтения, shared vendor binary dependency и генерация собственного заменителя native session |
+| GitHub/checks/notify/cloud | Ограниченный Git/API helper, process runner, Envelope/Delivery, Slot/Attempt accounting | Обязательный App для local, Notice FSM, terminal cloud как ещё живой исполнитель, слепой повтор внешнего эффекта |
+
+Per-file решение находится в code-map.toml, а не в этой сводке. Карта теперь содержит 525 записей и покрывает 610 `.rs` файлов в области codemap; `src = inferred` не осталось: для прежних 48 таких путей прочитаны релевантные символы и выбранные вызывающие. `checked` указывает на проверенный механизм и границы чтения в take/why, а не на построчное чтение большого файла.
+
+Выборка файлов, ранее покрытых только записью каталога, пересчитана на этой базе: 187 (историческая оценка N4 — 191). У 53 desktop-файлов проверены импорты, UI ownership и client/config/feed boundaries; sign-in, quota, scripts, reparent/handoff/worktrees/configure разобраны глубже с выбранными вызывающими. У остальных 95 невендорных файлов (47 core, 23 plugin common, 15 Store, 10 CLI) просмотрены объявления/импорты и выбранные вызовы; подробно прочитаны отмеченные в карте механизмы, но не все тела и caller graphs. Ещё 39 vendor-файлов получили отдельные решения по прочитанным transport/lifecycle/session/request/usage участкам. Это целевой аудит переиспользования, а не утверждение «все 368 тыс. строк проверены».
+
+Перед delete/donor/rewrite агент этапа обязан проверить полное затронутое поведение и вызывающих и реализовать замену в том же срезе; карта не разрешает удаление по одному названию каталога. Сохраняемый UI и обычный чат не переписываются ради нового числа сущностей. Store stage1 явно добавляет ownership inventory по действующим production writers; не начинает полный rewrite schema/Store.
+
+### Доноры: идея, подтверждение, предел
+
+Повторно прочитаны следующие закреплённые исходники; переносится подход, не чужой framework:
+
+| Донор и источник | Что берём | Чего не приписываем |
+| --- | --- | --- |
+| [OTP e0a69e74c0, supervisor.erl](https://github.com/erlang/otp/blob/e0a69e74c0/lib/stdlib/src/supervisor.erl) | Скользящее окно перезапусков и ограниченную область супервизии | OTP не даёт автоматически custody внешнего OS process или durable Task |
+| [containerd 59228e1, shim.go](https://github.com/containerd/containerd/blob/59228e1/core/runtime/v2/shim.go), task_manager.go | Переподключение демона к уже живому Runtime; identity/readback перед новым запуском | Контейнерный daemon, shim framework и OCI API не нужны |
+| [kandev 5fbc6dbe, resume_safety.go](https://github.com/kdlbs/kandev/blob/5fbc6dbe/apps/backend/internal/task/models/resume_safety.go) | Unknown не равен Dead; сохранять незавершённую работу и её provenance | Процесс нельзя объявить умершим по таймауту; process-local mutex не становится durable lease |
+| [bors e151373, merge_queue.rs](https://github.com/rust-lang/bors/blob/e151373/src/bors/merge_queue.rs) | Продвигать main на проверенный commit без force; отказ требует новой сверки | Автоматическое доказательство актуального review перед каждым push, rollup или универсальную транзакцию Git+SQLite |
+| [Symphony be10a1b, SPEC.md](https://github.com/openai/symphony/blob/be10a1b/SPEC.md) | Версионированный workflow и чтение состояния одной задачи после хода; native continuity | Нормальный выход агента не доказывает done; трекер и его polling engine не становятся вторым Store |
+
+Остальные доноры из archive/DONORS.md рассмотрены как **архивные основания**, не как заново выполненный source-аудит всех 61 утверждений. Их судьба в этой архитектуре: NATS/Kafka/Redpanda/Restate — ACK после durable commit, без брокера; client-go/controller-runtime — reconcile одного ключа с backoff, без Kubernetes; OpenHands/SWE-agent/Aider — bounded signals, типизированный Stop и проверка Git, без второго агента-оркестратора; agent-orchestrator/Paseo/acpx/cccc/A2A — сверка, cursor/receipt и общий конверт, без второго Task/message store. Sandbox-driver даёт generation/no-blind-replay, conmon — процесс мониторинга; это уже обязанности Runtime. Temporal history bounds остаются пределом/пакетом передачи, не Temporal runtime. Rust actor crates, Dolt из beads/Gas Town, bors-ng и mini-swe-agent не добавляют нужной зависимости. Claude-squad/crystal — примеры для проверки допущений, не заготовки целевого кода.
+
+Для native plugins повторно сверены официальные Codex/Claude/OpenCode/Jules/Cloudflare/GitHub документы и указанные pins. В частности, официальный Codex URL действительно перенаправляет на learn.chatgpt.com; OpenCode /api/session/.../prompt и /interrupt подтверждены текущей документацией; PostToolBatch — native Claude hook; Jules имеет AWAITING_USER_FEEDBACK. Cursor legacy URL перенаправляет на другой API и оставлен без заявления о квалифицированной поддержке. Версии и ссылки находятся в документах адаптеров. Архив не переопределяет эти актуальные контракты.
+
 ## 12. Не проверено свежей проверкой
 
-Эти места остаются открытыми. Каждое проверяется при открытии этапа, к которому относится:
-- сборка и clippy на текущем main;
-- пути Windows;
-- решения 13г об исходах внутри integrating, Gate claim/merge и смене route против main;
-- смысловая верность всех 118 строк пяти автоматов (check.py проверяет форму, а не смысл);
-- документы runtime, hooks, integrator, config, daemon и plugins.
+Чтение архитектуры и разбор сценариев выполнены; это не доказательство работающей реализации. Открыты:
+- реализация и компиляция этапа 0, минимальный Clippy изменённых Rust-пакетов;
+- фактический Windows путь, приватный Memory CLI, Job/pipe/custody и обновление бинарника;
+- новые Task/Attempt/reducer/runtime/CheckRun/интегратор и их восстановление после реального сбоя;
+- live qualification каждой версии native/cloud adapter, remote MCP и выбранного hardened режима;
+- пофайловый source-аудит оставшихся каталоговых назначений перед их изменением/удалением;
+- измерение throughput, качества, budgets и времени review на машине владельца.
+
+check.py проверяет структуру таблиц и ограниченный набор связей. Успех check.py/codemap/ratchet не означает, что все произвольные guards доказаны, все исходники прочитаны или API проверен запуском. Новые тестовые наборы и широкий test-run отложены до готовности продукта по указанию владельца; существующие тесты сохраняются.
 
 ## 13. Открытие и закрытие этапа
 

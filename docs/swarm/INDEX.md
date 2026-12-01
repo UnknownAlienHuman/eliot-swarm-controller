@@ -7,7 +7,7 @@
 1. Читай [ARCHITECTURE.md](ARCHITECTURE.md) один раз в начале разговора: суть, роли, правила, модель. Это минимум контекста.
 2. Возьми рецепт для своего типа задачи ниже: 1–3 файла блока (контекст этапа в backlog.md — до 5). Каждый файл начинается со шапки (зачем, владеет, вход, выход, инварианты, зависит от, статус) и дальше описывает целевой контракт. Пути старого кода допустимы в строке «Донор:», карте и конкретике этапа 0.
 3. Ссылка «раздел N» в тексте — номер раздела v2.6; стрелка ↗ рядом ведёт туда, где он теперь. Раздел, разнесённый по нескольким файлам, — в карте разделов ниже.
-4. Добавляешь зависимость, таблицу или модуль — [GRAPH.md](GRAPH.md). Опираешься на механизм — метка в [STATUS.md](STATUS.md). Словарь целевых сущностей — [core.md](implementation/core.md#шестнадцать-сущностей).
+4. Добавляешь зависимость, таблицу или модуль — [GRAPH.md](GRAPH.md). Опираешься на механизм — метка в [STATUS.md](STATUS.md). Словарь целевых сущностей — [core.md](implementation/core.md#состояние-и-его-владельцы).
 5. Подготовка документов — [PLAN.md](PLAN.md). Следующая задача реализации — первый неотмеченный пункт [backlog.md](backlog.md); там же контекст этапа и решения по спецификации. Трогаешь старый код — его судьба и этап в [code-map.toml](code-map.toml). Откуда правило работы агента — [RULES.md](RULES.md) (трассировка agent-development-automation).
 6. [archive/](archive/HISTORY.md) — история версий, доноры, инвентаризация старой документации, полный текст спецификации v2.6 ([archive/spec-v2.6.md](archive/spec-v2.6.md)). Исполнителю не нужен.
 7. Остальное в `docs/` вне `docs/swarm/` (vision, architecture, roadmap, decisions, spec, harnesses, reference) описывает **текущий** код до миграции. Где оно расходится с этими документами, правы эти документы; отменённые решения отмечены в `docs/decisions.md`. Контракт desktop — `docs/design/fluent-design-system.md`, он действует.
@@ -99,7 +99,7 @@
 | Раздел v2.6 | Где теперь |
 | --- | --- |
 | 1. Суть: конвейер, а не память | [STATUS.md](STATUS.md), [implementation/decisions.md](implementation/decisions.md) (по нескольку строк: ARCHITECTURE, checks, README, notify, security) |
-| 1а. Единая модель: шестнадцать сущностей | [implementation/core.md](implementation/core.md) (по нескольку строк: routing, remote-mcp) |
+| 1а. Единая модель состояния и определений | [implementation/core.md](implementation/core.md) (по нескольку строк: routing, remote-mcp) |
 | 2. Ядро: передача сообщений | [implementation/core.md](implementation/core.md), [implementation/store.md](implementation/store.md) |
 | 3. Супервизия и восстановление | [implementation/daemon.md](implementation/daemon.md), [implementation/runtime.md](implementation/runtime.md) (по нескольку строк: notify, acp) |
 | 4. Хранение: что где лежит | [implementation/store.md](implementation/store.md), [implementation/security.md](implementation/security.md), [implementation/config.md](implementation/config.md), [implementation/task-controller.md](implementation/task-controller.md), [implementation/plugins/claude-code.md](implementation/plugins/claude-code.md) (по нескольку строк: github, codex, hooks, opencode, checks, cloud-agents) |

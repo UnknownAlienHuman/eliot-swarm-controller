@@ -15,13 +15,13 @@
 - describe сообщает фактическую версию ACP и только объявленные сервером возможности: resume, loadSession, hooks/steer, если они реально доступны.
 - start создаёт ACP session и возвращает session_id. Первый durable Envelope становится session/prompt.
 - send в ACP v1 добавляет сообщение следующим prompt. ACP v1 не имеет подтверждённого пути для ввода в уже работающий ход.
-- cancel отправляет session/cancel. В ACP v1 это уведомление; отмена подтверждена только результатом исходного prompt с stopReason = cancelled. Ответ уведомления сам по себе не переводит Attempt в stopped.
+- cancel отправляет session/cancel. В ACP v1 это уведомление; отмена хода подтверждена только результатом исходного prompt с stopReason = cancelled. Это turn_end(interrupted), а не смерть Runtime. При mode=stop дополнительно нужны завершение принадлежащего Swarm процесса/custody и дочитанный stream; только тогда выдаётся stopped и можно освобождать Workspace.
 - resume разрешён лишь при sessionCapabilities.resume. session/load разрешён лишь при loadSession. Отсутствие capability — явный unsupported и повод для doctor, если route требует продолжение.
 - ACP v2 может дать текущий ход, но его статус Preview, дата/метка Preview и поведение resume с replayFrom не подтверждены по доступной проверке 2026-12-01. До повторной сверки адаптер не объявляет эти возможности.
 
 ## Инварианты
 
-- Адаптер не обещает steer, interrupt или hook stop через ACP v1.
+- ACP v1 не обещает steer или hook stop. Interrupt текущего prompt выполняется session/cancel с описанным выше подтверждением; принудительная остановка локального процесса принадлежит runtime/custody.
 - Недоставленное сообщение остаётся durable в общей очереди; отсутствие текущего хода означает queue-next-turn, а не ложное applied.
 - Плагин использует собственный retry только для безопасного запроса API; повтор durable Envelope подчиняется автомату Delivery в [automata.md](../automata.md).
 - События Gemini CLI, когда они поддерживаются конкретной версией, адаптируются к общей схеме hook: AfterTool может дать additionalContext, BeforeModel — изменить вход, AfterAgent — вернуть причину продолжения. Это capability отдельного харнесса, не часть ACP.
@@ -41,7 +41,7 @@
 ## Приёмка
 
 - На установленном харнессе capability negotiation совпадает с фактическими операциями; unsupported не маскируется.
-- Отмена ACP v1 приводит к stopped только после stopReason = cancelled.
+- stopReason = cancelled подтверждает прерванный prompt; stopped локального Runtime требует также выхода процесса и его потомков.
 - Повторная отправка после неизвестного исхода не создаёт второй ход.
 - Для каждого поддерживаемого ACP-харнесса отдельно фиксируются версия, сценарии продолжения и фактический результат запуска.
 

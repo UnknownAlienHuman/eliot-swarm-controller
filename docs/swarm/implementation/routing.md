@@ -10,7 +10,7 @@
 
 **Выход.** Hold и события provider_hold/hold_lifted; выбранный разрешённый маршрут либо отказ claim с причиной.
 
-**Инварианты.** Текстовая ошибка даёт provider_hint, не Hold; effect=unknown сначала сверяется; fallback только из явного списка и разрешённого account; квота unknown не равна нулю или отсутствию ограничений.
+**Инварианты.** Текстовая ошибка даёт provider_hint, не Hold; effect=unknown сначала сверяется; fallback только из списка, явно разрешённого владельцем; квота unknown не равна нулю или отсутствию ограничений.
 
 **Зависит от.** [runtime.md](runtime.md), [config.md](config.md), [task-controller.md](task-controller.md), контракты [плагинов](plugins/README.md).
 
@@ -36,7 +36,11 @@
 
 Local parked освобождает слот процесса после подтверждённой остановки. Remote parked/waiting_input/orphan учитывается, пока провайдер реально держит сессию. Отзыв gen или отмена Task сами по себе слот не освобождают. Reserve не используется автоматическим fallback.
 
-Fallback задаётся списком route id, без циклов и неизвестных id. Автоматический переход возможен в пределах того же account; другой account требует явного решения владельца. Смена харнесса создаёт Attempt/gen через обычный протокол; тот же харнесс допускает resume лишь при подтверждённой совместимости сессии. Нет маршрута — held(provider), задача сохранена.
+Fallback задаётся списком route id, без циклов и неизвестных id. Указание владельцем route другого account в этом списке уже разрешает его использование; повторного ручного вопроса нет, если gate replace_executor=auto. Необъявленные аккаунты и их credentials не перебираются. Проверенный структурированный Hold и доступный fallback дают `fallback_available`: controller сохраняет Stop route_unavailable и пакет передачи, подтверждает остановку прежнего писателя, проходит обычный gate replace_executor и создаёт новый Attempt/gen. Инфраструктурный отказ не требует платного LLM-разбора. Низкое качество и ложное «готово» требуют analysis Verdict по [automata.md](automata.md).
+
+Resume того же Attempt разрешён лишь для той же совместимой native session, harness и account. Смена harness/account не маскируется как resume. Нет разрешённого маршрута — held(provider) с наблюдаемым условием возобновления; hold_lifted возвращает прежний путь. Unknown внешнего эффекта или неподтверждённый старый писатель запрещают fallback до сверки. Бюджет, scope, account capacity и owner stop перепроверяются перед новым claim.
+
+Классификация native/external route — самостоятельная capability, не поле результата квот. Настроенный API key/proxy должен продолжать работать при quota.read=unsupported; native auth Hold применяется только к действительно native login. Переход этапа 0 и конкретные маркеры — [backlog.md](../backlog.md).
 
 ## Hold и квота
 

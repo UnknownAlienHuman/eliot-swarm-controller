@@ -8,12 +8,13 @@
 
 **Выход.** HookReply в native формате адаптера: allow/continue, block с причиной, либо additionalContext; Event hook_timeout и журнал решения runtime, если демон недоступен.
 
-**Статус проверки.** Claude Code 2.1.332 локально подтвердил Stop response и PostToolUse additionalContext; другие харнессы сверены только по документации/исследованию и не запускались.
+**Статус проверки.** Claude Code 2.1.332 локально подтвердил Stop response и PostToolUse additionalContext; другие харнессы сверены только по официальной документации и не запускались. Текущая официальная документация Claude Code описывает native `PostToolBatch`, но локальная проверка 2.1.332 не покрывала его, а минимальную поддерживаемую версию нужно закрепить отдельной квалификацией. В документации Codex этого события нет.
 
 ## Внутренняя схема
 
 - HookRequest = {event_id, event, native_session_id?, native_turn_id?, native_payload}. native_payload ограничен необходимыми полями; он не задаёт Task, principal или generation.
 - HookReply = {event_id, action: allow | block, reason?, additional_context?, task_md_rev?, evidence_ref?}. Адаптер переводит этот ответ в точный native schema закреплённой версии.
+- `tool_batch_complete` — внутреннее имя Swarm для завершённой группы tool calls, если конкретный runtime способен надёжно определить её границы. Claude adapter может отобразить его в native `PostToolBatch` только для закреплённой и квалифицированной версии; у Codex такое native событие не заявляется. Claude `tool_calls` содержит вход и ответ каждого инструмента, а ответ может быть большим: адаптер выбирает нужные поля и применяет лимит до передачи runtime.
 - RuntimeBinding = {attempt_id, task_id, gen, runtime_id, socket}. Handshake с выданным данному Attempt credential аутентифицирует вызов; Task/gen, пришедшие аргументами CLI или из payload, игнорируются.
 - Счётчик stop_blocks, отпечаток F и ключ исхода K принадлежат Task. Писатель Store один — task controller. Их определения и обновление F/K заданы в [task-controller.md](task-controller.md); переходы Task/Attempt — в [automata.md](automata.md).
 
@@ -35,32 +36,34 @@
 
 ## Socket, сроки и отказы
 
-- Unix socket имеет права 0600 в каталоге данных; Windows named pipe имеет ACL только для пользователя. Вызов не доверяет SWARM_TASK/SWARM_GEN, переданным харнессом.
+- Unix socket имеет права 0600 в каталоге данных; Windows named pipe имеет DACL текущего пользователя и `PIPE_REJECT_REMOTE_CLIENTS`. Это ограничивает другие ОС-учётки и удалённых клиентов, но не различает владельца, runtime, hook и agent shell под той же Windows-учёткой. Attempt credential и handshake не являются sandbox от hostile same-user кода.
 - Hook timeout — проектные 2 секунды на ответ runtime; настройки native hook выставляются явно и должны покрыть timeout плюс запуск процесса. Общий runtime frame предел остаётся 8 МиБ от плагина и 1 МиБ от демона.
-- Если демон жив, task controller пишет Stop counter/decision в Store до подтверждения hook. Если демон временно недоступен, runtime использует последний snapshot stop_blocks/F/K и ведёт локальную последовательность решений; каждое решение записывает с runtime sequence и fsync до ответа native hook. После reconnect Store принимает события идемпотентно, затем task controller сворачивает счётчик.
+- Если демон и Store доступны, task controller фиксирует Stop counter/decision в Store до ответа hook. При недоступном Store runtime не продвигает локальную копию stop_blocks/F/K и не создаёт второй автомат Task: adapter применяет только явно описанный outage fallback харнесса, а runtime journal может сохранить факт invocation/ответа для reconciliation. Такой ответ не является durable решением Stop; результат хода остаётся под обычными gate после восстановления Store.
 - Если демон недоступен дольше daemon_lost_min, runtime останавливает харнесс по [runtime.md](runtime.md); хуки больше не вызываются.
-- Если сокет не найден, runtime не отвечает или таймаут истёк, hook fail-open: native allow/continue, redacted причина в stderr и Event hook_timeout, когда его можно записать. Durable Envelope остаётся pending, обязательный эффект затем подбирает reconcile/detector.
+- Если сокет не найден, runtime не отвечает или timeout истёк, адаптер следует реальному поведению закреплённого харнесса и записывает `hook_timeout`; отсутствие решения не считается успешным Stop или подтверждением Envelope. Результат хода остаётся под обычными reducer/check/review gates. Claude документирует, что `onFailure:block` не меняет поведение `Stop`, поэтому этот параметр сам по себе не делает Stop fail-closed. Envelope остаётся pending.
+- При attach/resume адаптер заново проверяет поддерживаемую версию харнесса, установленный Stop hook и его ожидаемую конфигурацию. Версия или hook config изменились без квалификации — Hold(version), новые ходы не начинаются.
+- Если ожидаемый Stop callback отсутствует, а runtime получает `turn_end` для этого хода без соответствующего hook invocation/valid reply, он записывает `hook_missing` и ставит Hold(version) до явного восстановления hook/версии. Это обнаруживает потерю барьера после факта; само по себе не доказывает, что харнесс не завершил ход. Если vendor fail-open завершил ход, результат всё равно проходит обычный reducer/checker и не получает дополнительного доверия.
 - Любое подтверждение от hook означает только ответ адаптера. Hook не снимает Hold, не одобряет permission request и не разрешает работу в чужом проекте.
 
 ## onFailure и поведение продуктов
 
-Нативные форматы/события не унифицируются. Каждый plugin adapter сообщает capability и переводит HookReply отдельно. Claude документирует onFailure для поддерживаемых hook types/version; это поле задаётся только после проверки закреплённой версии и реальной реакции на ошибку/timeout. Оно не заменяет runtime authority, не подтверждает Stop, и не действует на все события. Если конкретная связка не поддерживает это поле, используется явный fallback (обычно allow/continue) и диагностическая запись.
+Нативные форматы/события не унифицируются. Каждый plugin adapter сообщает capability и переводит HookReply отдельно. Claude документирует `onFailure:block` для command/HTTP hooks начиная с 2.1.295 и `mcp_tool` hooks начиная с 2.1.328. Поле не меняет поведение `Stop`, `SubagentStop`, `TaskCompleted`, `TeammateIdle` и background hooks. На Windows без Git Bash shell-form `PreToolUse`, `PermissionRequest` или `PreSkillShellCommand` может блокировать действие при ошибке, если `onFailure` не задан. Поэтому generated config явно задаёт `onFailure: continue` optional hook, когда сбой должен только оставить диагностику; для действительно блокирующей проверки задаётся `onFailure: block` и shell/exit-code путь проверяется на поддерживаемой версии. `continue` не ставится на guard, от которого зависит решение. Это поле не заменяет runtime authority и не подтверждает Stop; если связка не поддерживает ожидаемое поведение, capability не включается.
 
 | Харнесс | Подтверждённый путь | Неопределённость на 2026-12-01 |
 | --- | --- | --- |
-| Claude Code | Документация описывает additionalContext, Stop decision и SessionStart source=compact; onFailure поддержан для command/HTTP начиная с 2.1.295 и mcp_tool с 2.1.328; пример блокировки — PreToolUse | При onFailure:block failure/timeout действует как exit code 2 для конкретного события; исключение PermissionRequest — deny. Поле не действует на Stop/SubagentStop/TaskCompleted/TeammateIdle и async hooks. Локальный запуск 2.1.332 подтвердил PostToolUse additionalContext и Stop response, но не failure/timeout policy |
-| Codex app-server | Stop и SessionStart/PostCompact перечислены в документации; turn/steer требует expectedTurnId | onFailure semantics и compaction source mapping не проверены запуском |
+| Claude Code | Официальная документация описывает `PostToolBatch` с полным `tool_calls` batch перед следующим model request, Stop decision и SessionStart source=compact; `onFailure:block` поддержан для command/HTTP с 2.1.295 и mcp_tool с 2.1.328 | Минимальная версия `PostToolBatch` не установлена; локальный 2.1.332 запуском её не проверял. На Windows без Git Bash для shell-form `PreToolUse`, `PermissionRequest` и `PreSkillShellCommand` ошибка без явного `onFailure` может блокировать. `onFailure` не применим к Stop и ряду async/background событий |
+| Codex | Официальная документация описывает Stop, SessionStart и PreCompact; `turn_id` используется как turn-scoped поле для подходящих hooks | `onFailure` semantics и связь `PreCompact` с compaction lifecycle не проверены запуском. В документации Codex native `PostToolBatch` не перечислен; capability Swarm не заявляет |
 | ACP v1 | session/cancel notification, cancel подтверждается итогом исходного prompt | Нет current-turn input в v1; ACP v2 Preview status/replayFrom не подтверждены |
 | Antigravity CLI | Документация Stop: decision=continue возвращает в цикл; default hook timeout 30 секунд | onFailure не найдено; error response в реальном CLI не проверен |
-| OpenCode | HTTP interrupt endpoint документирован | session.idle/experimental.idle не найден в документированном plugin event list; не используется для Stop |
+| OpenCode | Официальный Server API документирует prompt и interrupt endpoints и перечисляет `session.idle` среди server events | Это API управления/наблюдения, не синхронный native Stop decision. Их версия и реакция процесса требуют отдельного запуска; они не считаются Stop hook |
 | Muse Code | Только локальный harness target | MSP hook operations не проверены; capabilities не объявляются |
 
 ## Внешние источники и неопределённость
 
-- Claude hooks: https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails; версия/схема сверены 2026-12-01. Документация поддерживает onFailure:block для command/HTTP hooks с 2.1.295 и mcp_tool hooks с 2.1.328, приводит пример PreToolUse и указывает, что failure с block действует как exit code 2 для конкретного события; PermissionRequest отдельно получает deny. Поле не действует на Stop, SubagentStop, TaskCompleted, TeammateIdle и async hooks. Документационный контракт; каждый реальный failure/timeout всё равно квалифицируется на закреплённой версии.
-- Codex hooks/app-server: https://learn.chatgpt.com/docs/hooks.md и https://learn.chatgpt.com/docs/app-server.md, сверено 2026-12-01; поведение Codex не запускалось в доступной среде.
-- OpenCode server/plugin docs: https://opencode.ai/docs/server/ и https://opencode.ai/docs/build/plugins/server/, сверено 2026-12-01; idle events в проверенном списке не найдены, это не доказывает отсутствия скрытой experimental capability.
-- Antigravity hooks: https://antigravity.google/docs/hooks?tab=cli, сверено 2026-12-01; default timeout 30 секунд и Stop decision описаны, failure semantics неизвестны.
+- Claude hooks: [официальная документация](https://code.claude.com/docs/en/hooks#posttoolbatch), схема сверена 2026-12-01. Она описывает native `PostToolBatch` после разрешения всего параллельного batch до следующего model request, с `tool_calls` и `additionalContext`; фактическая минимальная версия и запуск 2.1.332 не квалифицированы. [Поведение onFailure](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails) документирует версии 2.1.295/2.1.328 и исключения Stop/background; [отдельный раздел Windows без Git Bash](https://code.claude.com/docs/en/hooks#failed-hooks-on-windows-without-git-bash) говорит, что ошибка shell-form PreToolUse, PermissionRequest и PreSkillShellCommand без явного поля может блокировать действие. Локальный запуск Claude Code 2.1.332 подтвердил PostToolUse additionalContext и Stop response, но не PostToolBatch или failure/timeout policy.
+- Codex hooks: [официальная документация](https://developers.openai.com/codex/hooks/) перенаправляет на актуальную страницу Learn. В ней перечислены нативные Stop, SessionStart и PreCompact; `PostToolBatch` не перечислен. Поведение не запускалось в доступной среде.
+- OpenCode: [официальный Server API](https://opencode.ai/docs/api) документирует prompt/interrupt и `session.idle`; этот event не является synchronous Stop hook. Документация сверена 2026-12-01; поведение не проверено запуском.
+- Antigravity hooks: [официальная документация](https://antigravity.google/docs/hooks) описывает Stop decision и timeout по умолчанию 30 секунд; failure semantics и реальный CLI не проверены запуском.
 
 ## Приёмка
 
@@ -68,6 +71,8 @@
 - На настоящем Claude Code красные проверки/отсутствующая Note возвращают исполнителя до трёх Stop-блокировок, четвёртый вызов отпускает его detector-у; F/K progress сбрасывает счётчик по контракту task-controller.
 - Проверены delivery next-turn, current-turn capability, ACK boundary, lost reply и fallback; потерянный ACK не выдаётся за applied и не создаёт дубликат.
 - SessionStart(compact) отдаёт текущую ревизию и остаток работы; для остальных адаптеров capability включается только после version-specific прогона.
+- Если Stop hook пропал, его config/version изменился или `turn_end` не имеет соответствующей hook invocation, runtime пишет `hook_missing`, ставит Hold(version) и не делает вид, что барьер продолжает работать.
+- `PostToolBatch` включается только для Claude версии, отдельно закреплённой и проверенной по `tool_calls` payload и размерным ограничениям; для Codex он не объявляется native capability.
 - Поведение failure/timeout проверено на версии каждого включённого hook. Неподтверждённая onFailure capability не записывается в конфиг и не считается барьером.
 - На стенде с 10 одновременно работающими агентами измеряются задержка и потеря/очередь событий hook относительно записанного baseline этапа 8. Десятикратный прирост throughput не является критерием; оптимизацию постоянным соединением выбирают по измеренному bottleneck.
 

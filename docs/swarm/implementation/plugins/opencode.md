@@ -23,10 +23,11 @@
 - Только ответ HTTP/RPC с проверенным структурным статусом может поставить Hold. Ошибка только текстом может дать Stop reason = provider_hint, не Hold.
 - Сессия и очередь prompt принадлежат server API. Поведение при рестарте сервера не предполагается; после reconnect адаптер сначала читает status/session state.
 - Общие пределы кадров и runtime deadlines: [runtime.md](../runtime.md). Hook timeout и его fail-open путь: [hooks.md](../hooks.md).
+- Local provider сохраняет проверку provider/model id, явного URL и имён передаваемого env; config headers сравниваются по digest без экспорта значений. Permission/form replies привязаны к session/turn и предложенным choices, применяются один раз. Неизвестный MCP status не равен connected, неизвестный context limit не равен нулю. Владельческие native approvals и tools проходят обычный native путь без второго Swarm разрешения.
 
 ## Внешние факты и проверка
 
-- В документации OpenCode server описаны POST /api/session/{sessionID}/prompt и POST /api/session/{sessionID}/interrupt; в проверенном перечне interrupt, а не abort. Источник: https://opencode.ai/docs/server/, сверено 2026-12-01; документация частично прочитана, запросы не запускались.
+- Официальный адрес [server](https://opencode.ai/docs/server/) перенаправляет на [API](https://opencode.ai/docs/api), где 2026-12-01 повторно проверены POST /api/session/{sessionID}/prompt и POST /api/session/{sessionID}/interrupt. Prompt возвращается после постановки ввода в очередь; завершение читается по session.execution events/wait и сообщениям сессии. Названия старого v1 /message или /abort нельзя смешивать с этой экспериментальной схемой. Версия установленного server и схема закрепляются при квалификации; запросы здесь не запускались.
 - В документации plugin server не найден idle/session.idle/experimental.idle event. Источник: https://opencode.ai/docs/build/plugins/server/, сверено 2026-12-01; отсутствие в перечне не доказывает отсутствие экспериментального API.
 - Маршруты сервера экспериментальны; фактическое продолжение осиротевшего хода и restart recovery не подтверждены настоящим сервером.
 
@@ -41,4 +42,4 @@
 
 **Этапы.** [Этап 6: Runtime агента и служба ОС](../../backlog.md#этап-6-runtime-агента-и-служба-ос); [этап 8: хуки](../../backlog.md#этап-8-хуки).
 
-**Донор:** сверить текущие API mapping, prompt inbox, experimental hook и server restart logic перед переносом: plugins/opencode/src/{host.rs,session-inbox.ts,plugin/goal.ts,session/execution/restart.ts}; последнее поведение не считать стабильным контрактом без проверки установленной версии.
+**Донор:** текущие локальные API mapping и SSE живут в plugins/opencode/src/{host.rs,native/client.rs,native/requests.rs,native/server.rs,native/sse.rs,native/eliot-context.ts}. Переносить проверенные transport/receipt механизмы после сверки установленной схемы. Внутренние TypeScript-модули upstream OpenCode не являются файлами этого репозитория или стабильным публичным контрактом; server restart recovery требует отдельной квалификации.
