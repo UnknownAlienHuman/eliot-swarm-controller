@@ -55,7 +55,7 @@ graph LR
 | daemon, task-controller, integrator, routing, operations | eliot-daemon (акторы и супервизор, task controller, scheduler, интегратор, reconcile, API) |
 | runtime, plugins/* | agent runtime, eliot-plugin, plugins/codex, claude, opencode, muse, antigravity |
 | cli-mcp, remote-mcp | бинарник swarm (CLI), eliot-client, API демона, cloud_mcp.rs |
-| integrator (forge-push, check runner) | короткие процессы интегратора |
+| integrator (check runner; forge-push — через службу swarm-forge) | короткие процессы интегратора; forge-push запускает служба swarm-forge под отдельной учётной записью |
 
 ---
 
@@ -70,7 +70,7 @@ graph LR
 | swarm (CLI) | разбор команды, swarm hook | ручной разбор; вызов через сгенерированный диспетчер |
 | eliot-plugin | общий Peer, PendingCalls, EarlyEventBuffer, native\_lifecycle, retry | нынешний eliot-plugin/1 |
 | eliot-client | протокол клиента, client\_call и client\_call\_typed, разбор кадров RPC; единственный путь CLI, MCP и desktop в демон | выносится из eliot-daemon на этапе 0 |
-| forge-push, check runner | короткие процессы интегратора | git-раннер git\_monitor.rs, scripts/process.rs, publication.rs |
+| forge-push (служба swarm-forge), check runner | check runner — короткий процесс интегратора; forge-push запускает служба swarm-forge по запросу интегратора | git-раннер git\_monitor.rs, scripts/process.rs, publication.rs |
 
 ## 14а. Граф: сущности, модули и правила против распада
 

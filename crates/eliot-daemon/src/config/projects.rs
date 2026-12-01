@@ -122,12 +122,20 @@ fn project_policy_false(value: &bool) -> bool {
 /// The account home: USERPROFILE on Windows; HOME, else the passwd entry,
 /// on Unix (cron and system units may start without HOME).
 fn user_home() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from);
-    #[cfg(unix)]
-    let home = home.or_else(|| crate::platform::unix::account_home().ok());
-    home
+        .map(std::path::PathBuf::from)
+        .or_else(fallback_home)
+}
+
+#[cfg(unix)]
+fn fallback_home() -> Option<std::path::PathBuf> {
+    crate::platform::unix::account_home().ok()
+}
+
+#[cfg(not(unix))]
+fn fallback_home() -> Option<std::path::PathBuf> {
+    None
 }
 
 fn owner_chats_root() -> core::Result<std::path::PathBuf> {

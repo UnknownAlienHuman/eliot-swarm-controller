@@ -130,7 +130,7 @@ merged_oid = ""
 
 | Из | Событие | Условие | В | Gate | Что пишется |
 | --- | --- | --- | --- | --- | --- |
-| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n = gen+1 в starting, Task.gen = n, ветка swarm/\<task>-g\<n>, admission запуска, workflow\_rev; поле generation строки агента в нынешнем коде (0 → 1 в dispatch) — фенс нативной сессии, не поколение задачи ([task-controller.md](task-controller.md), «Запуск Task») |
+| ready | `claim` | все depends в done; область не пересекается с идущими; есть route без Hold и в пределах max\_live; при числовом usd\_left у route известна цена; attempts\_left > 0; обратное давление в норме | claimed | claim | одна транзакция: Task, Attempt n = gen+1 в starting, Task.gen = n, ветка swarm/\<task>-g\<n> (у облачного исполнителя — ветка провайдера, забираемая в refs/swarm/cloud/\<task>-g\<n>, cloud-agents.md), admission запуска, workflow\_rev; поле generation строки агента в нынешнем коде (0 → 1 в dispatch) — фенс нативной сессии, не поколение задачи ([task-controller.md](task-controller.md), «Запуск Task») |
 | claimed | `launch_ok` | — | running | — | Attempt → running |
 | claimed | `launch_failed` | — | ready | — | Attempt → lost; n использован, attempts\_left не списан (хода не было); Hold на route только при ошибке класса route (auth, quota) |
 | claimed | `claim_ttl` | — | ready | — | Attempt → stopping; runtime, поднявшийся позже, получает отказ по gen |
@@ -221,7 +221,7 @@ merged_oid = ""
 
 done ставят три пути, и других нет: интегратор по доказательству достижимости OID (kind = change), приёмка по gate accept\_review (kind = report и no\_change), task controller для родителя, у которого все дочерние done. Разборщик done не ставит.
 
-Разбор всегда идёт через held(analysis): ход исполнителя прерывается и Attempt паркуется до вердикта (сессия и Workspace сохранены, процессов нет), поэтому в worktree во время разбора нет второго писателя. continue, edit и mark\_hard продолжают ту же сессию; replace, restart\_clean и split переводят parked Attempt в stopping. Если attempts\_left = 0 до запуска разборщика, причина held меняется на budget (prev сохраняется), разборщик не запускается.
+Разбор всегда идёт через held(analysis): ход исполнителя прерывается и Attempt паркуется до вердикта (после restart\_limit Attempt уже lost и остаётся lost) (сессия и Workspace сохранены, процессов нет), поэтому в worktree во время разбора нет второго писателя. continue, edit и mark\_hard продолжают ту же сессию; replace, restart\_clean и split переводят parked Attempt в stopping. Если attempts\_left = 0 до запуска разборщика, причина held меняется на budget (prev сохраняется), разборщик не запускается.
 
 Зависимости. depends проверяются на циклы при task.create и task.edit. Зависимость в held — просто ожидание. Правка задачи в done не допускается: продолжение — новая Task с parent.
 
@@ -300,7 +300,7 @@ Ephemeral-сообщения (прогресс, подсказки) в Delivery 
 
 | Автомат | Состояний | Строк | Проблем |
 | --- | --- | --- | --- |
-| Task v2.6 | 10 | 82 | 0 |
+| Task | 10 | 86 | 0 |
 | Attempt v2.6 | 6 | 13 | 0 |
 | Delivery v2.6 | 6 | 6 | 0 |
 | IntegrationStep v2.6 | 6 | 8 | 0 |

@@ -76,7 +76,7 @@ impl IpcListener {
                 return Err(Error::new(
                     "invalid_endpoint",
                     format!(
-                        "Unix socket path {endpoint} is {} bytes, over the 107-byte platform limit; choose a shorter --data-dir or ELIOT_HOME",
+                        "Unix socket path {endpoint} is {} bytes, over the 107-byte Linux limit; choose a shorter --data-dir or ELIOT_HOME",
                         endpoint.len()
                     ),
                 ));

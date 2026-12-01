@@ -58,6 +58,7 @@ cleanup = "auto"               # удаление веток и worktree
 deploy = "owner"
 analysis_verdict = "auto"      # вердикт разбора
 budget_extend = "auto"         # продление бюджета задачи на одну порцию
+dependency = "auto"            # отказ зависимости: auto ждёт dep_resolved, owner решает сам
 
 [budget]                       # на задачу, все роли и попытки вместе
 attempts = 6
