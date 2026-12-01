@@ -167,7 +167,7 @@ graph TD
 | Крейты только по целевому графу | deps.py по Cargo.toml: обычные и build-зависимости, dev-зависимости только для внешних крейтов (приложение В [↗](tools/README.md)) в CI; при желании дублируется cargo-deny bans с wrappers (синтаксис сверить с версией cargo-deny) | 0 | 2 нарушения: desktop → daemon, desktop → eliot (Windows) |
 | rusqlite только в eliot-store | то же правило deps.py для внешнего крейта | 0 | 1: dev-зависимость в eliot-daemon |
 | Циклы модулей не растут | scc.py с порогом: порог = текущему размеру, при уменьшении порог в CI тоже уменьшается | 0 | daemon 32, core 4, plugin 5, store 4 |
-| Автоматы без тупиков | check.py по таблице переходов, которую генерирует reducer | 1 | v2.6: 0 проблем по таблицам раздела 14 [↗](INDEX.md#карта-разделов) |
+| Автоматы без тупиков | check.py по таблице переходов, которую генерирует reducer | 2 | v2.6: 0 проблем по таблицам раздела 14 [↗](INDEX.md#карта-разделов) |
 | Таблицу пишет один модуль | тест в eliot-store: INSERT, UPDATE и DELETE по таблице встречаются только в модуле-владельце; исключение — пара таблица × модуль; список исключений только сокращается | 1 | 43 таблицы из 87 (замер 01.12.2026) |
 | Процессы запускают только runtime и раннеры | clippy disallowed-methods на std::process::Command::new и tokio::process::Command::new; исключение — #[expect(clippy::disallowed\_methods, reason = …)] на месте вызова и только в runtime, check runner, службе swarm-forge (запуск forge-push) и git-раннере | 1 | не мерили |
 | Старые имена не возвращаются | grep в CI по новому коду: auditing, paused, stuck, accepted, awaiting\_owner, blocked\_ttl, swarm-cloud, kind = signal, Goal как тип | 2 | — |

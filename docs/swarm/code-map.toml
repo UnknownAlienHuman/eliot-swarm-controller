@@ -13,7 +13,7 @@
 [[entry]]
 path = "apps/swarm-desktop/build.rs"
 fate = "keep"
-stage = 0
+stage = 1
 target = "cli-mcp.md"
 take = "сборочный скрипт без изменений; зависимость от eliot-daemon снимается в apps/swarm-desktop/Cargo.toml на этапе 1 (backlog.md, этап 1)"
 why = "сборка десктопа меняется только через Cargo.toml на этапе 1"
