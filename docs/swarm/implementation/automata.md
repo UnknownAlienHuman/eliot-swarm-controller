@@ -116,7 +116,7 @@ merged_oid = ""
 | `gate_approved` | владелец или auto | held |
 | `gate_rejected` | владелец | held |
 | `unblocked` | владелец или событие: причина blocked снята | held |
-| `budget_extended` | Gate budget\_extend | held |
+| `budget_extended` | Gate budget\_extend; до этапа 7 при budget\_extend = "auto" — task controller | held |
 | `dep_resolved` | Gate dependency: зависимость убрана или задача поправлена | held |
 | `hold_lifted` | supervisor: Hold снят | held |
 | `verdict` | разборщик (Verdict kind = analysis) | held |
@@ -297,7 +297,7 @@ Ephemeral-сообщения (прогресс, подсказки) в Delivery 
 | Автомат | Состояний | Строк | Проблем |
 | --- | --- | --- | --- |
 | Task v2.6 | 10 | 82 | 0 |
-| Attempt v2.6 | 5 | 10 | 0 |
+| Attempt v2.6 | 6 | 13 | 0 |
 | Delivery v2.6 | 6 | 6 | 0 |
 | IntegrationStep v2.6 | 6 | 8 | 0 |
 | Gate | 4 | 3 | 0 |

@@ -6,18 +6,20 @@
 
 **Отметка.** Сделанный пункт отмечается [x] в том же PR, где он сделан; этот файл — единственный список статуса.
 
+Этап закрыт, только когда в дереве не осталось файлов с fate delete и donor этого этапа из [code-map.toml](code-map.toml): доноров разбирают, удаления исполняют в пунктах этапа, codemap.py проверяет это в храповике.
+
 ## Этап 0. Правила, тесты, опасное
 
-Контекст: [security.md](implementation/security.md), [claude-code.md](implementation/plugins/claude-code.md), [migration.md](implementation/migration.md), [GRAPH.md](GRAPH.md).
+Контекст: [security.md](implementation/security.md), [claude-code.md](implementation/plugins/claude-code.md), [migration.md](implementation/migration.md), [GRAPH.md](GRAPH.md); для тестов — [automata.md](implementation/automata.md) и [store.md](implementation/store.md); для desktop — [cli-mcp.md](implementation/cli-mcp.md).
 
 - [ ] удалить plugins/claude/src/quota.rs (читает учётные данные Claude) — первым, до остального
-- [ ] убрать чтение файлов авторизации: вызовы quota.rs Claude (host.rs:561, capabilities.rs:112), ветка opencode-go в plugins/opencode/src/quota.rs (opencode auth export, native/auth.rs), plugins/claude/src/inference.rs, crates/eliot-plugin text\_inference.rs, ModelLoginSource::Files (capabilities.rs, router/catalog.rs); Memory API ходит через вход самого CLI
+- [ ] убрать чтение файлов авторизации: вызовы quota.rs Claude (plugins/claude/src/host.rs:561, plugins/claude/src/capabilities.rs:112) — квота Claude до этапа 8 неизвестна (quota.read отвечает unsupported), её источник rate\_limit\_event (plugins/claude/src/events.rs:1406-1450) подключается к Hold вместе с хуками; ветка opencode-go в plugins/opencode/src/quota.rs (opencode auth export); Memory API: crates/eliot-daemon/src/router/inference.rs:354-357, plugins/claude/src/inference.rs, crates/eliot-plugin/src/text\_inference.rs — вызов через вход самого CLI. ModelLoginSource::Files не трогать: смотрит только метаданные файла входа
 - [x] AGENTS.md под правила раздела 1
 - [ ] узкие тесты: reducer переходов eliot-core и Store на временном SQLite
 - [ ] desktop перестаёт запускать и держать демон
 - [x] в CI — deps.py, scc.py и check.py из приложения В с порогами по текущим числам (храповик)
-- [ ] храповик сравнивает состав циклов модулей, а не только размер; у каждого скрипта храповика пара образцов «принять / отклонить», которую ratchet.py прогоняет (ADA SYS-D58, SYS-D61)
-- [ ] desktop ходит в демон через новый крейт eliot-client
+- [ ] храповик сравнивает состав циклов модулей, а не только размер; у каждого скрипта храповика пара образцов «принять / отклонить» в docs/swarm/tools/samples/<скрипт>/{accept,reject}/, ratchet.py прогоняет обе и ждёт код 0 и 1 (ADA SYS-D58, SYS-D61)
+- [ ] desktop ходит в демон через новый крейт eliot-client: client\_call\_typed, wait\_command, wait\_terminal и типы, которые desktop берёт из eliot-daemon, переезжают туда как есть; переход на методы реестра — этап 1
 
 **Удаляется в этом этапе.** plugins/claude/src/quota.rs (читает учётные данные Claude) — первым; запрет тестов; отменённые D-12, D-14, D-18, D-21, D-28, D-34
 
@@ -53,7 +55,7 @@
 
 ## Этап 3. Task controller для этого сценария
 
-Контекст: [task-controller.md](implementation/task-controller.md), [automata.md](implementation/automata.md), [config.md](implementation/config.md).
+Контекст: [task-controller.md](implementation/task-controller.md), [automata.md](implementation/automata.md), [config.md](implementation/config.md); для запуска разбора — [routing.md](implementation/routing.md) и [runtime.md](implementation/runtime.md); для swarm done и blocked — [cli-mcp.md](implementation/cli-mcp.md).
 
 - [ ] контроллер с ключом по задаче на событиях Store (приём run\_goal\_driver)
 - [ ] result kinds change, no\_change, report
@@ -108,7 +110,7 @@
 - [ ] владение Windows Job в runtime
 - [ ] переподключение по PID и времени старта
 - [ ] остановка поколения: отзыв, запрос, подтверждение, карантин
-- [ ] второй харнесс
+- [ ] второй харнесс (Codex): убрать plugins/codex/src/events/warnings.rs и native/store\_policy.rs
 - [ ] SIGTERM и закрытие консоли: демон закрывается штатно, runtime не трогает
 - [ ] Windows: служба SCM или задача Планировщика — выбрать; уведомление swarm notify при исчерпании лимита
 - [ ] macOS: время старта процесса и boot id, сигналы процессам (custody), путь сокета не длиннее 104 байт, launchd; до этого macOS не поддерживается

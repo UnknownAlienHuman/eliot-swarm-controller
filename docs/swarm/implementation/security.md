@@ -14,7 +14,7 @@
 - Харнесс запускается с env_clear и явным списком переменных.
 - Ключ App у отдельной учётной записи ОС; токен установки GitHub App на один репозиторий, 1 час.
 - Права нового исполнителя не шире прежних.
-- Swarm не читает файлы учётных данных харнессов. Сейчас это правило нарушают четыре места: quota.rs и inference.rs плагина Claude, text\_inference.rs в eliot-plugin (берут accessToken из .credentials.json) и ModelLoginSource::Files (следит за ревизией файла входа, router/catalog.rs). Все четыре убираются на этапе 0; Memory API (D-38) ходит через вход самого CLI.
+- Swarm не читает файлы учётных данных харнессов. Сейчас его нарушают: plugins/claude/src/quota.rs; Memory API — crates/eliot-daemon/src/router/inference.rs:354-357 открывает .credentials.json, plugins/claude/src/inference.rs берёт из него accessToken, crates/eliot-plugin/src/text\_inference.rs передаёт путь к файлу; ветка opencode-go в plugins/opencode/src/quota.rs получает ключ через `opencode auth export`. Всё это убирается на этапе 0; Memory API (D-38) ходит через вход самого CLI. ModelLoginSource::Files (router/catalog.rs:1976-2010) смотрит только время изменения и размер файла входа, чтобы заметить смену входа, содержимое не читает — это разрешено.
 - Личность владельца агентам не передаётся.
 
 **Зависит от.** [integrator.md](integrator.md) (check runner, forge-push), [claude-code.md](plugins/claude-code.md) (маска), [github.md](plugins/github.md) (ruleset, push protection), [cloud-agents.md](plugins/cloud-agents.md) (исключения правила 10).

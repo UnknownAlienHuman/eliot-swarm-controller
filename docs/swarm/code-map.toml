@@ -557,7 +557,7 @@ fate = "rewrite"
 stage = 3
 target = "task-controller.md"
 take = "снимок глобальных правил и объединение wake-подсказок; таймерные ветки (80, 97-98) убрать"
-why = "этап 3 удаляет правила таймера и завершения (reload.rs:80, 97-98)"
+why = "файл живёт, на этапе 3 из него убираются ветки правил таймера и завершения (reload.rs:80, 97-98)"
 src = "migration"
 
 [[entry]]
@@ -1421,12 +1421,12 @@ src = "inferred"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/inference.rs"
-fate = "keep"
+fate = "rewrite"
 stage = 0
-target = "daemon.md"
-take = "без изменений: Memory API остаётся вне ядра (D-38)"
-why = "решение migration: Memory API сохраняется"
-src = "migration"
+target = "security.md"
+take = "Memory API (D-38) остаётся; убрать открытие .credentials.json (354-357), вызов через вход самого CLI"
+why = "файл читает учётные данные Claude, это нарушает критерий этапа 0 (security.md, «Секреты»)"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/insertion_facts.rs"
@@ -2693,7 +2693,7 @@ path = "crates/eliot-store/src/schema.rs"
 fate = "rewrite"
 stage = 7
 target = "store.md"
-why = "migration.md:29 (этап 2) ничего не удаляет («—»), а store.md:129 и operations.md:41 говорят, что схема сокращается по мере срезов; «одна базовая схема после импорта» нигде в docs не описана, поэтому переписывание переносится на этап 7 (завершение миграции, когда у старых таблиц не осталось вызывающих)"
+why = "схема сокращается по мере срезов (store.md, operations.md): на этапе 3 уходят таблицы assignment_busy (schema.rs:1232-1318), остальное переписывается на этапе 7, когда у старых таблиц не осталось вызывающих"
 src = "checked"
 
 [[entry]]
@@ -3173,8 +3173,8 @@ src = "reuse-map"
 [[entry]]
 path = "plugins/codex/src/events/warnings.rs"
 fate = "delete"
-stage = 3
-why = "reuse-map: warnings удаляется в Codex"
+stage = 6
+why = "убирается при подключении Codex вторым харнессом (этап 6, backlog)"
 src = "checked"
 
 [[entry]]
@@ -3205,8 +3205,8 @@ src = "checked"
 [[entry]]
 path = "plugins/codex/src/native/store_policy.rs"
 fate = "delete"
-stage = 3
-why = "reuse-map: store_policy удаляется; чтение чужого хранилища Codex уходит"
+stage = 6
+why = "чтение чужого хранилища Codex уходит при подключении Codex вторым харнессом (этап 6, backlog)"
 src = "checked"
 
 [[entry]]
