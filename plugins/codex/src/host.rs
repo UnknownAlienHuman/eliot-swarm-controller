@@ -3321,16 +3321,14 @@ async fn read_owned_thread(client: &NativeClient, thread_id: &str) -> Result<Val
     Ok(response.thread)
 }
 
-async fn read_owned_turn(
+pub(super) async fn find_owned_turn(
     client: &NativeClient,
     thread_id: &str,
     turn_id: &str,
-    command_id: &str,
-    secrets: &[String],
-) -> Result<Option<TurnFacts>> {
+    deadline: Instant,
+) -> Result<Option<Value>> {
     let mut cursor: Option<String> = None;
     let mut seen_cursors = HashSet::new();
-    let mut found: Option<Value> = None;
     for _ in 0..MAX_TURN_PAGES {
         let mut params = json!({
             "threadId": thread_id,
@@ -3341,9 +3339,7 @@ async fn read_owned_turn(
         if let Some(cursor) = &cursor {
             params["cursor"] = Value::String(cursor.clone());
         }
-        let response = client
-            .call("thread/turns/list", params, Instant::now() + RPC_TIMEOUT)
-            .await?;
+        let response = client.call("thread/turns/list", params, deadline).await?;
         let data = response
             .get("data")
             .and_then(Value::as_array)
@@ -3352,8 +3348,7 @@ async fn read_owned_turn(
             .iter()
             .find(|turn| turn.get("id").and_then(Value::as_str) == Some(turn_id))
         {
-            found = Some(turn.clone());
-            break;
+            return Ok(Some(turn.clone()));
         }
         match response.get("nextCursor").and_then(Value::as_str) {
             Some(next) if !next.is_empty() && seen_cursors.insert(next.to_owned()) => {
@@ -3363,7 +3358,21 @@ async fn read_owned_turn(
             None => break,
         }
     }
-    let Some(turn) = found else { return Ok(None) };
+    Ok(None)
+}
+
+async fn read_owned_turn(
+    client: &NativeClient,
+    thread_id: &str,
+    turn_id: &str,
+    command_id: &str,
+    secrets: &[String],
+) -> Result<Option<TurnFacts>> {
+    let Some(turn) =
+        find_owned_turn(client, thread_id, turn_id, Instant::now() + RPC_TIMEOUT).await?
+    else {
+        return Ok(None);
+    };
     let status = turn
         .get("status")
         .and_then(Value::as_str)

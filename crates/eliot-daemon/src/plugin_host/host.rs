@@ -2879,7 +2879,7 @@ async fn record_source_gap(
             };
         let result = match subject {
             Some(subject) => store.record_observed_source_gap(gap, subject, now_ms()),
-            None => store.record_source_gap(gap, now_ms()),
+            None => store.record_controlled_source_gap(gap, can_continue, now_ms()),
         };
         if let Ok(change) = &result {
             bus.publish(&change.events);

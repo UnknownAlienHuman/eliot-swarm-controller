@@ -6,6 +6,73 @@ use eliot_core::limits::{
 use std::borrow::Cow;
 
 const NATIVE_FIELD_REFUSED: &str = "source.native_field_refused";
+const UNCONFIRMED_STREAM: &str = "The native event source could not confirm event delivery";
+
+pub(super) fn require_stream_input(
+    connection: &Connection,
+    agent: &Agent,
+    agent_num: i64,
+) -> Result<()> {
+    if core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input
+        && let Some(refusal) = stream_input_refusal(connection, agent_num, agent.generation)?
+    {
+        return Err(refusal);
+    }
+    Ok(())
+}
+
+pub(super) fn stream_input_refusal(
+    connection: &Connection,
+    agent: i64,
+    generation: i64,
+) -> Result<Option<Error>> {
+    let reason = connection
+        .query_row(
+            "SELECT COALESCE(json_extract(e.data, '$.reason'), ?3)
+         FROM source_state s LEFT JOIN events e ON e.seq = s.gap_seq
+         WHERE s.agent = ?1 AND s.generation = ?2 AND s.source = 'stream'
+           AND s.state = 'open' AND s.health = 'error'",
+            params![agent, generation, UNCONFIRMED_STREAM],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    Ok(reason.map(|reason| {
+        Error::new(
+            "native_not_dispatched",
+            stream_input_message(agent, &reason),
+        )
+    }))
+}
+
+fn stream_input_message(agent: i64, reason: &str) -> String {
+    let id = format_agent_id(agent);
+    format!(
+        "Agent {id} is not accepting input. {reason}. Reconcile any unknown command by its ID, then run `swarm stop {id}` and `swarm resume {id} \"<new input>\"`."
+    )
+}
+
+pub(super) fn stream_input_notice(
+    tx: &Transaction<'_>,
+    agent: i64,
+    generation: i64,
+    now: i64,
+) -> Result<Event> {
+    let message = stream_input_refusal(tx, agent, generation)?
+        .ok_or_else(|| Error::new("source_integrity", "input closed without a source error"))?
+        .message;
+    insert_daemon_event(
+        tx,
+        now,
+        "x.user.notify",
+        "daemon",
+        Some(agent),
+        Some(generation),
+        json!({
+            "title": "Agent input unavailable", "message": message.as_str(),
+        }),
+    )
+}
 
 /// Warning singleton batch identity: the deterministic per-warning batch,
 /// or one per-notice submission nonce minted by the producer. The nonce is
@@ -309,6 +376,31 @@ pub(super) fn provider_response_route_event_tx(
 }
 
 impl Store {
+    /// Project the current stream gate without changing native turn state.
+    pub fn agent_input_state(&self, agent: &Agent) -> Result<AgentState> {
+        self.input_state(
+            agent.state,
+            &agent.harness,
+            parse_agent_id(&agent.id)?,
+            agent.generation,
+        )
+    }
+
+    pub(super) fn input_state(
+        &self,
+        state: AgentState,
+        harness: &str,
+        agent: i64,
+        generation: i64,
+    ) -> Result<AgentState> {
+        if state == AgentState::Idle
+            && core::api::HarnessCapabilities::of(harness).stream_failure_closes_input
+            && stream_input_refusal(&self.connection, agent, generation)?.is_some()
+        {
+            return Ok(AgentState::Waiting);
+        }
+        Ok(state)
+    }
     /// Validate an exact stream sample. Active-turn samples remain in the
     /// Monitor cache; only an idle sample can refresh the retained projection.
     pub fn put_session_usage_sample(
@@ -582,7 +674,25 @@ impl Store {
     /// Commit one source-loss boundary and its retained acknowledgement.
     pub fn record_source_gap(&mut self, gap: SourceGap, now: i64) -> Result<Change<SourceGapAck>> {
         self.ensure_writer_healthy()?;
-        let result = self.record_source_gap_inner(gap, None, None, false, now);
+        let result = self.record_source_gap_inner(gap, None, None, false, false, now);
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    /// Commit a gap from the controlled adapter and close input when it has
+    /// lost its full control stream and no continuation was proved.
+    pub fn record_controlled_source_gap(
+        &mut self,
+        gap: SourceGap,
+        can_continue: bool,
+        now: i64,
+    ) -> Result<Change<SourceGapAck>> {
+        self.ensure_writer_healthy()?;
+        let full_control_gap = !can_continue
+            && ["session", "turn", "message", "tool", "request"]
+                .iter()
+                .all(|family| gap.families.iter().any(|name| name == family));
+        let result = self.record_source_gap_inner(gap, None, None, false, full_control_gap, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -594,7 +704,8 @@ impl Store {
         now: i64,
     ) -> Result<Change<SourceGapAck>> {
         self.ensure_writer_healthy()?;
-        let result = self.record_source_gap_inner(gap, Some(expected_subject), None, false, now);
+        let result =
+            self.record_source_gap_inner(gap, Some(expected_subject), None, false, false, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -611,6 +722,7 @@ impl Store {
             gap,
             None,
             Some((producer, producer_generation)),
+            false,
             false,
             now,
         );
@@ -637,7 +749,7 @@ impl Store {
             ));
         }
         let result =
-            self.record_source_gap_inner(gap, expected_subject, native_producer, true, now);
+            self.record_source_gap_inner(gap, expected_subject, native_producer, true, false, now);
         self.fault_on_persistence_error(&result);
         result
     }
@@ -648,6 +760,7 @@ impl Store {
         expected_subject: Option<(&str, &str)>,
         native_producer: Option<(&str, i64)>,
         mark_stale: bool,
+        block_input: bool,
         now: i64,
     ) -> Result<Change<SourceGapAck>> {
         require_nonempty(&gap.gap_id, "gap_id")?;
@@ -796,6 +909,9 @@ impl Store {
             return Err(Error::new("source_integrity", "source is closed"));
         }
 
+        let stream_gate = gap.source == "stream"
+            && core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input;
+        let closes_input = block_input && stream_gate;
         let event = insert_daemon_event(
             &tx,
             now,
@@ -835,7 +951,20 @@ impl Store {
             seq: event.seq,
         };
         let mut events = vec![event];
-        if mark_stale && source_state.health != "stale" {
+        if closes_input && source_state.health != "error" {
+            events.push(observer_live::update_open_source_health(
+                &tx,
+                agent_num,
+                gap.generation,
+                &gap.source,
+                "error",
+                now,
+            )?);
+            events.push(stream_input_notice(&tx, agent_num, gap.generation, now)?);
+        } else if mark_stale
+            && source_state.health != "stale"
+            && !(stream_gate && source_state.health == "error")
+        {
             events.push(observer_live::update_open_source_health(
                 &tx,
                 agent_num,

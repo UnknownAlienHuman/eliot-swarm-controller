@@ -347,6 +347,16 @@ impl Store {
                 "health cannot reopen a closed source",
             ));
         }
+        let input_gate = expected_subject.is_none()
+            && update.source == "stream"
+            && core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input;
+        // This adapter must start another generation to reopen input.
+        if input_gate && state.health == "error" && update.health != "error" {
+            return Err(Error::new(
+                "bad_state",
+                "source input is closed for this generation",
+            ));
+        }
         let mut events = Vec::new();
         if state.health != update.health {
             events.push(update_open_source_health(
@@ -357,6 +367,14 @@ impl Store {
                 &update.health,
                 now,
             )?);
+            if input_gate && update.health == "error" {
+                events.push(source_batches::stream_input_notice(
+                    &tx,
+                    id,
+                    update.generation,
+                    now,
+                )?);
+            }
         }
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change {

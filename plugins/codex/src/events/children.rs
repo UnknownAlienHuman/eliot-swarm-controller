@@ -377,6 +377,97 @@ impl ChildThreads {
     }
 }
 impl EventProcessor {
+    pub(super) async fn handle_late_sub_agent_activity(
+        &mut self,
+        method: &str,
+        params: &Value,
+    ) -> bool {
+        let site = match method {
+            "item/started" => "codex.native_rpc.late_subagent.item_started",
+            "item/completed" => "codex.native_rpc.late_subagent.item_completed",
+            _ => return false,
+        };
+        let (Some(producer), Some(turn)) = (params["threadId"].as_str(), params["turnId"].as_str())
+        else {
+            return false;
+        };
+        if !self.status.ready
+            || self.status.thread_id.as_deref() != Some(producer)
+            || self.status.active_turn_id.as_deref() == Some(turn)
+            || turn.trim().is_empty()
+        {
+            return false;
+        }
+        let item = &params["item"];
+        let (Some((child, kind)), Some(item_id)) = (sub_agent_activity(item), item["id"].as_str())
+        else {
+            return false;
+        };
+        if child == producer
+            || !matches!(kind, "started" | "interacted" | "interrupted" | "completed")
+            || item_id.trim().is_empty()
+        {
+            return false;
+        }
+        let terminal = self
+            .status
+            .last_turn
+            .as_ref()
+            .is_some_and(|last| last.turn_id == turn && last.terminal);
+        if !terminal
+            && !crate::host::find_owned_turn(
+                &self.native,
+                producer,
+                turn,
+                Instant::now() + EVENT_DEADLINE,
+            )
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|turn| {
+                matches!(
+                    turn["status"].as_str(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+            })
+        {
+            return false;
+        }
+
+        if kind == "started" && self.children.confirm(producer, child).is_ok() {
+            let _ = self
+                .bind_sub_agent_activity(producer, child, Some(turn), true)
+                .await;
+        }
+        // The item names a child thread. Its own turn/completed carries the
+        // exact child turn and outcome. Keep this additional observation on
+        // that child's source when registered, without settling any turn.
+        if let Ok(native_id) = event_id(child, turn, item_id, site) {
+            let data = unclassified(site, kind);
+            if let Some(state) = self
+                .child_states
+                .get_mut(child)
+                .filter(|state| state.ready_committed)
+            {
+                let _ = state
+                    .commit_event(
+                        &mut self.sink,
+                        &self.host,
+                        &self.credential,
+                        UNCLASSIFIED_NATIVE_EVENT,
+                        native_id,
+                        data,
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .commit_event(UNCLASSIFIED_NATIVE_EVENT, native_id, data)
+                    .await;
+            }
+        }
+        true
+    }
+
     pub(super) fn settle_spawn_window(&mut self) {
         self.settle_spawn_window_for(self.status.thread_id.clone().unwrap_or_default().as_str());
     }
@@ -552,6 +643,17 @@ impl EventProcessor {
         if let Err(reason) = self.children.confirm(&owned, agent_thread) {
             return self.record_child_spawn_gap(producer, reason).await;
         }
+        self.bind_sub_agent_activity(producer, agent_thread, turn, false)
+            .await
+    }
+
+    async fn bind_sub_agent_activity(
+        &mut self,
+        producer: &str,
+        agent_thread: &str,
+        turn: Option<&str>,
+        late: bool,
+    ) -> Result<()> {
         self.children
             .parents
             .insert(agent_thread.to_owned(), producer.to_owned());
@@ -566,7 +668,7 @@ impl EventProcessor {
         // path, and registration flushes buffered child frames back through
         // the child path, so the future needs the same indirection the
         // nested spawn path uses.
-        Box::pin(self.ensure_child_registered(agent_thread)).await
+        Box::pin(self.ensure_child_registered_inner(agent_thread, late)).await
     }
 
     async fn ensure_receivers_registered(&mut self, receivers: &[String]) -> Result<()> {
@@ -843,6 +945,15 @@ impl EventProcessor {
     }
 
     pub(super) async fn ensure_child_registered(&mut self, child_thread: &str) -> Result<()> {
+        self.ensure_child_registered_inner(child_thread, false)
+            .await
+    }
+
+    async fn ensure_child_registered_inner(
+        &mut self,
+        child_thread: &str,
+        late: bool,
+    ) -> Result<()> {
         if self.child_states.contains_key(child_thread) {
             return Ok(());
         }
@@ -853,12 +964,16 @@ impl EventProcessor {
             ));
         }
         if let Some(retained) = self.child_pending.get(child_thread).cloned() {
-            return self.register_pending_child(child_thread, retained).await;
+            return self
+                .register_pending_child(child_thread, retained, late)
+                .await;
         }
         let registration = self.child_registration_for(child_thread)?;
         if self.child_pending.len() >= MAX_CHILD_THREADS {
-            self.record_gap("Codex pending child registrations exceeded their bound")
-                .await?;
+            if !late {
+                self.record_gap("Codex pending child registrations exceeded their bound")
+                    .await?;
+            }
             return Err(Error::new(
                 "unknown",
                 "Codex child registration is unresolved",
@@ -866,7 +981,7 @@ impl EventProcessor {
         }
         self.child_pending
             .insert(child_thread.to_owned(), registration.clone());
-        self.register_pending_child(child_thread, registration)
+        self.register_pending_child(child_thread, registration, late)
             .await
     }
 
@@ -915,6 +1030,7 @@ impl EventProcessor {
         &mut self,
         child_thread: &str,
         registration: ChildRegistration,
+        late: bool,
     ) -> Result<()> {
         let ack = match register_child(
             &self.host,
@@ -931,8 +1047,10 @@ impl EventProcessor {
                 self.release_child_buffer(child_thread);
                 self.child_early_lost.remove(child_thread);
                 self.child_unknown.insert(child_thread.to_owned());
-                self.record_gap("Codex child registration was rejected")
-                    .await?;
+                if !late {
+                    self.record_gap("Codex child registration was rejected")
+                        .await?;
+                }
                 return Err(error);
             }
             Err(error) => {

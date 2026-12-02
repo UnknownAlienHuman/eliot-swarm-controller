@@ -382,7 +382,12 @@ impl Store {
         status: AgentStatusProjection,
         facts: FleetPageFacts,
     ) -> Result<AgentSummary> {
-        let state: AgentState = parse_enum(&record.state, "Agent state")?;
+        let state = self.input_state(
+            parse_enum(&record.state, "Agent state")?,
+            &record.harness,
+            record.id,
+            record.generation,
+        )?;
         let id = format_agent_id(record.id);
         let activity = if record.origin == "native" && record.observe_only {
             Some(native_children::activity_from_facts(
