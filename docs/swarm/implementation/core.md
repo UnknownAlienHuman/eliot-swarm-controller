@@ -25,7 +25,7 @@
 | Сущность | Идентичность | Владелец | Обязательное свойство |
 | --- | --- | --- | --- |
 | Task | id, rev | task controller | Один актуальный запрос, scope, бюджет, статус и gen; дерево parent/children, depends без циклов |
-| Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с attempt_id; resume не создаёт новую попытку |
+| Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с attempt_id; immutable route_binding; budget_charge учитывает резерв/расход; resume не создаёт новую попытку |
 | Runtime | runtime_id | harness supervisor | Один Attempt; local определяется PID, временем старта и boot id, remote — external_ref |
 | Envelope | id клиента, ULID | admission Store | Неизменяемый смысл, principal и digest; kind = message или command |
 | Delivery | envelope, адресат, номер доставки | Store по квитанции адресата | Адресат фиксируется при первой отправке; sending после сбоя становится unknown; квитанция различает native accepted и owner seen |
@@ -33,7 +33,7 @@
 | Candidate | task, rev, gen, base, tree | task controller | Неизменяемый commit и source; проверки и допуски относятся к этому кандидату |
 | CheckRun | subject_key, check, n | интегратор | Проверяет Candidate либо базу no_change; passed, failed, error или superseded; пропуск и отсутствие результата не равны passed |
 | Verdict | id, subject, author_attempt_id | task controller | review или analysis; ReviewSubject связывает точный Candidate либо неизменяемое свидетельство report/no_change; AnalysisSubject — пакет разбора; оба содержат task/rev/gen; поздний ответ снятого Attempt не меняет задачу |
-| Gate | id, task, rev, gen, kind, subject, workflow_rev, policy_rev | task controller | Решение auto или owner; изменение основания или политики делает старое решение неприменимым |
+| Gate | id, task, rev, gen, kind, subject, workflow_rev, policy_rev; route_binding для claim/replace | task controller | Решение auto или owner; проверяет условия своего вида; изменение применимого основания или политики снимает допуск |
 | Stop | id | task controller | Неизменяемая причина и evidence; классификация разбора записывается отдельным фактом |
 | IntegrationStep | task, rev, gen, step, n | интегратор | Намерение до эффекта, sending до вызова, unknown разрешается чтением источника |
 | Workspace | id, путь | workspace | Один пишущий Attempt; quarantine не выдаётся повторно до сверки |
@@ -71,7 +71,7 @@ ttl_s = 3600              # TTL сообщения; не разрешение п
 body = "текст"
 ```
 
-Команда содержит типизированные method и params; текст сообщения не интерпретируется как stop, approve или cancel. Сервер выводит principal, task и attempt_id из аутентифицированного соединения и сверяет метки. gen отличает исполнителей; attempt_id дополнительно отличает ревьюеров и разборщиков одного поколения. Старый credential и поздний ответ отвергаются до reducer. Внешний текст передаётся как цитируемые данные, а не как новое поручение владельца.
+Команда содержит типизированные method и params; текст сообщения не интерпретируется как stop, approve или cancel. Сервер выводит principal, task и attempt_id из аутентифицированного соединения и сверяет метки. gen отличает исполнителей; attempt_id дополнительно отличает ревьюеров и разборщиков одного поколения. Старый credential и поздний бизнес-ответ отвергаются до Task reducer. Аутентифицированный runtime/адаптер может подтвердить уже записанный эффект по его исходному scope: остановку процесса, receipt существующей Delivery или фактический расход исходного Attempt. Такой факт уточняет прежнюю операцию и её учёт, но не авторизует новую работу и не принимает Task.result старой ревизии. Внешний текст передаётся как цитируемые данные, а не как новое поручение владельца.
 
 Адрес task или role разрешается при первой попытке доставки и сохраняется. Повтор той же Delivery не отправляется другому исполнителю. Переназначение требует нового решения контроллера и новой доставки с явной связью с исходным Envelope.
 
@@ -107,4 +107,4 @@ Store дедуплицирует события runtime по источнику,
 
 ## Приёмка
 
-Повтор запроса с тем же id даёт один переход; изменённый повтор получает id_conflict; старые rev/gen/attempt_id не меняют состояние. Сбой между COMMIT и ACK не теряет принятую команду. Сбой между нативной отправкой и подтверждением оставляет unknown. Сценарии [1–5, 12, 16–17, 26](scenarios.md); проверка таблиц не заменяет эти прогоны.
+Повтор запроса с тем же id даёт один переход; изменённый повтор получает id_conflict; старые rev/gen/attempt_id не меняют бизнес-состояние Task. Поздняя квитанция уже отправленной Delivery закрывает именно её по frozen scope, без нового send. Сбой между COMMIT и ACK не теряет принятую команду. Сбой между нативной отправкой и подтверждением оставляет unknown. Сценарии [1–5, 12, 16–17, 26](scenarios.md); проверка таблиц не заменяет эти прогоны.

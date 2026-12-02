@@ -8,14 +8,14 @@
 
 **Вход.** Candidate {rev, gen, base, tree, commit, source} в состоянии queued; команда swarm merge (только ставит в очередь); события Store.
 
-**Выход.** События Task: step_merged, step_empty_squash, step_rebased, step_rejected, step_lease_lost, step_cancelled, step_unknown, step_unexpected; CheckRun; push ветки и main через forge-процесс; чистка.
+**Выход.** События Task для незавершённой публикации: step_merged, step_empty_squash, step_rebased, step_rejected, step_lease_lost, step_cancelled, step_unknown, step_unexpected; CheckRun; push ветки и main через forge-процесс. Cleanup обновляет только IntegrationStep и Workspace даже после terminal Task.
 
 **Инварианты.**
 - Шаг пишется в Store до эффекта, sending — до вызова remote; в одной транзакции с переходом Task.
 - Доказательство merge — достижимость IntegrationStep.new_oid (фактически отправленного squash-коммита) из origin/main (merge-base --is-ancestor); трейлеры Swarm-Task/Swarm-Gen — только индекс.
 - Push main — только fast-forward на проверенный OID, без force; rev, gen и запрет владельца перепроверяются непосредственно перед push main.
 - Непроверенное дерево в main не уходит; пересборка на свежий main — проверки заново.
-- Unknown решается только чтением origin; remote не читается — очередь встаёт, агенты работают.
+- Unknown решается по авторитетному источнику именно этого шага: origin для push, CheckRun для checks, локальный Git для squash, forge для PR, Workspace для cleanup. Нечитаемый origin блокирует очередь публикации этого репозитория; cleanup сверяется отдельно и не меняет terminal Task.
 - Один пишущий Attempt на worktree; карантин не удаляется до сверки.
 - Команды проверок берутся из main и work-truth.git, а не из ветки агента.
 
@@ -43,7 +43,7 @@ Publish target — выбранный в Project Git remote и main ref; `origin
 
 swarm merge только ставит кандидата в очередь. Перед `queue_turn` проверяются допуски существующего Candidate, текущие rev/gen, scope и запреты. Проверки ещё не построенного дерева на свежем main не являются предусловием входа: интегратор строит его в integrating. Конфликт или красный результат дают step_rejected с конкретным наблюдением и освобождают очередь. До sending push проверяются gitleaks, обязательные checks, требуемый Verdict/Gate на фактически публикуемом основании и текущая политика.
 
-Выбор события после rebase и переход Task выполняются одной Store-транзакцией: если push ещё не начинался и текущие pending содержат cancel/edit/owner_stop, применяется step_cancelled; только иначе — step_rebased. Проверка pending до транзакции недостаточна. Завершённый локальный merge_test остаётся done, даже если Task получает step_cancelled. После sending публикации сначала устанавливается её исход, и уже он определяет продолжение.
+Выбор события после rebase и переход Task выполняются одной Store-транзакцией: если push ещё не начинался и текущие pending содержат cancel/edit/owner_stop, применяется step_cancelled; только иначе — step_rebased. Проверка pending до транзакции недостаточна. Завершённый локальный merge_test остаётся done, даже если Task получает step_cancelled. После sending публикации сначала устанавливается её исход, и уже он определяет продолжение. При успешном push сохраняются done и фактический `merged_oid`; pending cancel подавляет создание follow-up из pending edit. Содержимое и admission pending edit задаёт [контракт отложенной правки](automata.md#отложенная-правка-определения); здесь оно не дублируется. То же правило cancel действует для `step_empty_squash`.
 
 Очередь последовательная, FIFO по Task.queue_ticket (seq события первой постановки). Обычный review до первого queued места не занимает. Только `step_rebased → review` сохраняет ticket и временно удерживает голову публикации данного репозитория: иначе каждый чужой merge снова менял бы base и мог бесконечно отбрасывать успешное ревью. `review_accept` возвращает queued с тем же ticket. Первый review_ttl, смерть reviewer, held/owner gate, edit, reject или cancel снимает резерв и ticket; следующее queued идёт в хвост. Это проекция Task/IntegrationStep, без отдельного планировщика или долговечной очереди. Другие репозитории и работа исполнителей не ждут.
 
@@ -61,9 +61,9 @@ Rev, gen, Candidate, текущая политика и действующий �
 - Красная проверка — один повтор от нестабильного теста, затем задача возвращается исполнителю.
 - Push не fast-forward — не ошибка, а новый круг от свежего main.
 - Исход неизвестен — интегратор читает origin и проверяет достижимость нового OID из целевой ветки (git merge-base --is-ancestor). Пока отправитель ещё может выполнить запрос, чтение старого head не доказывает отсутствия эффекта. Вершина ветки не годится: следующая задача могла уже продвинуть main. Достижим IntegrationStep.new_oid — push выполнен, сохранить его в Task.merged_oid и отметить done. Candidate.commit исполнителя после squash может быть недостижим; это не ошибка интеграции. Целевая ветка всё ещё на ожидаемом старом OID и исходный отправитель достоверно завершён без остающегося запроса — шаг не выполнен (failed, класс not\_sent): сначала атомарно применяются pending cancel/edit/owner_stop, и лишь если продолжение ещё разрешено, интегратор ставит новый IntegrationStep planned для того же кандидата и ожидаемого OID; второй not\_sent подряд — step\_unexpected. origin не читается — очередь стоит; через integrate\_ttl — step\_unknown и held(integration\_unknown). Иначе — задача уходит в held(integration\_unknown). Трейлеры Swarm-Task и Swarm-Gen помогают найти коммит, но доказательством не считаются.
-- Неожиданное (исключение, непонятный ответ) — задача уходит в held(integration\_unexpected) без повтора.
+- Неожиданный исход шага публикации (исключение, непонятный ответ) — незавершённая Task уходит в held(integration\_unexpected) без повтора. Для cleanup после terminal Task неизвестный исход удерживает Workspace в archived/quarantine и сверяется отдельно.
 
-Задача в held(integration\_\*) выходит из активного шага; integration\_unknown продолжает ограниченную сверку источника с backoff. Held\_ttl даёт уведомление владельцу, но не запускает платного разборщика только из-за недоступной сети. Ни время, ни мнение LLM не доказывают исход push. Следующая задача пересчитывается от фактического origin/main лишь когда remote прочитан и нет неизвестного ещё выполняющегося эффекта. Иначе очередь merge репозитория ждёт сверки; агенты и другие репозитории работают. Разбор конкретной неожиданной ошибки может предложить исправление, но переходы reconcile остаются результатом авторитетного readback интегратора.
+Незавершённая Task в held(integration\_\*) выходит из активного шага; integration\_unknown продолжает ограниченную сверку источника с backoff. Held\_ttl даёт уведомление владельцу, но не запускает платного разборщика только из-за недоступной сети. Ни время, ни мнение LLM не доказывают исход push. Следующая публикация пересчитывается от фактического origin/main лишь когда remote прочитан и нет неизвестного ещё выполняющегося эффекта; иначе очередь публикации этого репозитория ждёт сверки, агенты и другие репозитории работают. Reconcile cleanup не участвует в этой блокировке: он продвигает только IntegrationStep/Workspace, сохраняя terminal Task. Разбор конкретной неожиданной ошибки может предложить исправление, но переходы reconcile остаются результатом авторитетного readback интегратора.
 
 Причина выхода кандидата из очереди (красная проверка, конфликт, правка задачи или отмена) пишется в журнал интегратора вместе с исходом шага. GitHub merge queue устроена так же по сути: упавший PR удаляется из очереди, а стоящие за ним перестраиваются без него (исследование 2026-12-01-r3, https://docs.github.com/en/enterprise-server@3.19/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue). Бисекции там не описано; наша очередь последовательная, поэтому разбиение пакета, как в Mergify (https://docs.mergify.com/merge-queue/batches.md), не нужно.
 
@@ -79,7 +79,7 @@ Rev, gen, Candidate, текущая политика и действующий �
 
 - push ветки: --force-with-lease=<ветка>:<ожидаемый SHA>; перед повтором ls-remote.
 - push main: только fast-forward на проверенный OID; после потери ответа — проверка достижимости.
-- PR: перед созданием ищем PR по head-ветке и устойчивому маркеру операции; потерянный ответ сначала сверяется.
+- PR: операция и frozen snapshot кандидата записываются до вызова; marker операции входит в тело PR. После потерянного ответа адаптер подтверждает точный repository, head/base refs, marker и snapshot, затем сохраняет native PR identity. PR с тем же head, но другим marker/snapshot, не считается результатом операции: его обновление — отдельный явно записанный шаг; второй PR вслепую не создаётся.
 - merge: доказательство — достижимость new_oid записанного шага из origin/main.
 - deploy: только через плагин с ключом (задача, OID); плагин сначала читает версию на цели; компенсация — предыдущая версия.
 - API без ключа идемпотентности: маркер в теле объекта, поиск по маркеру перед повтором (предложение, поведение поиска GitHub под нагрузкой не проверено).
@@ -103,7 +103,7 @@ Squash: принятый кандидат пересобирается на св
 
 ### Чистка
 
-После подтверждённого merge и gate cleanup модуль workspace удаляет только свою ветку/worktree и выполняет prune. Несмёрженная работа сначала сохраняется в `refs/swarm/archive/<task>-g<n>`. Проверяется отсутствие живого/неподтверждённого писателя, принадлежность пути и сохранность archive-ref. Quarantine sweeper не трогает до сверки. Периодический backup ветки проходит gitleaks и тот же forge-push. Перенос прежних archive-ref выполняется при открытии этапа без удаления единственной копии работы.
+Cleanup — операция над принадлежащим Task Workspace после того, как Task стал terminal (done или cancelled). Gate cleanup разрешает переход Workspace `archived → removed`; отказ Gate оставляет Workspace archived, а неизвестный исход — в archived/quarantine, не переоткрывая Task. Перед удалением workspace-модуль проверяет свою Workspace.id, отсутствие живого/неподтверждённого writer, принадлежность пути и сохранность нужного archive-ref; затем удаляет только свою ветку/worktree и выполняет prune. Не смёрженную работу сначала сохраняют в `refs/swarm/archive/<task>-g<n>`. Потерянный ответ сверяется по состоянию именно этой Workspace и её refs; если readback не решает исход, Workspace остаётся сохранённой и удаление не повторяется вслепую. Reconcile cleanup продолжает IntegrationStep/Workspace независимо от Task, который остаётся done/cancelled. Quarantine sweeper не трогает до сверки. Периодический backup ветки проходит gitleaks и тот же forge-push. Перенос прежних archive-ref выполняется при открытии этапа без удаления единственной копии работы.
 
 ## Контракт: журнал интегратора (раздел 14)
 
@@ -114,6 +114,9 @@ task = "T-42"
 rev = 5
 gen = 3
 step = "push_main"     # merge_test | checks | squash | push_branch | push_main | pr | cleanup
+workspace = ""         # Workspace.id для cleanup
+pr_action = ""         # create | update для step = pr
+operation_marker = ""  # PR: stable IntegrationStep identity + frozen candidate snapshot digest
 remote = "origin"
 ref = "refs/heads/main"
 expected_old_oid = "c3d4..."
@@ -134,7 +137,7 @@ squash строит коммит из candidate.tree поверх origin/main т
 
 Переходы IntegrationStep, queued/integrating, pending edit/cancel/budget/owner_stop и Gate определены только в [automata.md](automata.md). Последняя транзакция перед публикацией проверяет текущую политику, основание Gate и запреты и записывает sending шага push с разрешённым OID. Sending шага подготовки этого разрешения не даёт. Это граница допуска эффекта; команда владельца после неё записывается как pending и ждёт установления исхода. Не обещается атомарность SQLite и удалённого Git. Подтверждённый push не откатывается из-за запоздалой отмены/паузы; unknown сохраняет pending и продолжает только сверку.
 
-В таблице исходов выше чтение origin относится к push_branch/push_main. Для других шагов источник свой: CheckRun у check runner, созданный OID в локальном Git для squash, PR по head/маркеру у forge, состояние пути и archive-ref у workspace. Достижимость коммита не доказывает создание PR или завершение cleanup. Если unknown такого не-main шага удерживал Task, подтверждённый done/failed порождает reconcile_step: pending сохраняются и применяются в той же транзакции до нового send, затем продолжается обычный pipeline. Само создание PR или завершение CheckRun не закрывает Task. Неизвестный необратимый шаг без авторитетного чтения остаётся held с уведомлением и без повтора; мнение analyst не заменяет receipt.
+В таблице исходов выше чтение origin относится к push_branch/push_main. Для других шагов источник свой: CheckRun у check runner, созданный OID в локальном Git для squash, точный PR receipt у forge, состояние пути и refs у Workspace. Достижимость коммита не доказывает создание PR или завершение cleanup. Unknown cleanup оставляет terminal Task неизменным; только IntegrationStep и Workspace сверяются и продвигаются к `removed` после доказанного исхода. Для unknown не-main шага, который ещё удерживает незавершённый Task, подтверждённый done/failed порождает reconcile_step: pending сохраняются и применяются в той же транзакции до нового send, затем продолжается обычный pipeline. Само создание PR или завершение CheckRun не закрывает Task. Неизвестный необратимый шаг без авторитетного чтения не повторяется: незавершённая публикация сохраняет Task held, а cleanup — только неизвестный Step и сохранённый Workspace. Мнение analyst не заменяет receipt.
 
 ## Приёмка
 

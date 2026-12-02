@@ -79,10 +79,11 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 
 ### Управление Task и вердикты ролей
 
-Все мутации несут устойчивый `id` и `task_id`; owner-команды — `expected_rev`, команды роли также `gen`, `attempt_id` и subject. Principal и назначенная роль берутся из соединения. CLI лишь отображает эти поля; MCP не получает расширенный путь.
+Все мутации несут устойчивый `id` и ожидаемую ревизию изменяемого объекта. Команды Task добавляют `task_id`; owner-команды Task — `expected_rev`, команды роли также `gen`, `attempt_id` и subject. Config/routes/workflow edit используют expected_rev своего определения и не требуют фиктивной Task. Principal и назначенная роль берутся из соединения. CLI лишь отображает эти поля; MCP не получает расширенный путь.
 
 | Метод | Допуск и аргументы | Результат |
 | --- | --- | --- |
+| task.edit | owner либо назначенный manager в пределах parent scope/бюджета; expected_rev, полная проверенная definition | Применённая rev+1 либо accepted_pending с pending_edit_id; при уже ожидающей иной правке — edit_pending; её тело не перезаписывается |
 | task.cancel | owner; expected_rev, reason | Принятый cancel либо pending cancel во время уже отправленного эффекта; done-публикация не откатывается |
 | task.stop | owner; expected_rev, reason | Owner-пауза или pending owner_stop; сохраняет исходную причину hold |
 | task.resume | owner; expected_rev | Снимает только owner_stop, затем перепроверяет исходный hold/этап; не обещает немедленный запуск |
@@ -91,6 +92,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | config.edit / routes.edit / workflow.edit | owner; expected_rev, проверенное целое определение | Новая ревизия и export_pending; старое определение остаётся при отказе |
 
 Review допускает accept/reject; требование доработки — reject с конкретными замечаниями. Analysis допускает только решения для данного AnalysisSubject из [automata.md](automata.md). Verdict по integration_unknown может предложить сверку, но не объявить push успешным. Неверная роль, kind или subject возвращает соответственно `not_allowed`, `invalid` или `stale_subject` до reducer без изменения счётчиков. Повтор того же id возвращает прежний ответ; changed id digest — id_conflict; expected_rev не совпал — stale_revision. В ответе принятой команды есть текущие task/rev/state и pending, поэтому «записан stop» не путается с «процесс уже остановлен».
+
+Отложенный edit хранит полное тело в существующей admission-записи; Task ссылается на неё через pending_edit_id. Read result по исходному id различает accepted_pending, applied_revision, follow_up_task_id и suppressed_by_cancel. Конфликт второго edit не увеличивает rev и не теряет первую правку. Правила выбора исхода, бюджета follow-up и приоритета cancel — [automata.md](automata.md#отложенная-правка-определения).
 
 Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). При полном диске `task.stop` может сообщить best-effort физическую остановку отдельно, но durable-результат остаётся unavailable/unknown до сверки id. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
