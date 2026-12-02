@@ -9,15 +9,16 @@
 | Данные/эффект | Владелец | Контракт |
 | --- | --- | --- |
 | Task, Attempt, Candidate, Verdict, Gate, Stop | task controller через свои операции Store | [task-controller](implementation/task-controller.md), [automata](implementation/automata.md) |
-| Runtime, Hold | harness supervisor через свои операции Store | [daemon](implementation/daemon.md), [routing](implementation/routing.md) |
-| Envelope, Delivery, Event, Note; квитанции источников | admission/доставка Store; runtime сообщает нативный исход | [core](implementation/core.md), [store](implementation/store.md), [runtime](implementation/runtime.md) |
+| ProjectAssignment: manager, epoch, revision | владелец через project API; Store проверяет epoch на мутациях | [core](implementation/core.md), [store](implementation/store.md), [Fluent project contract](../design/fluent-design-system.md) |
+| Runtime, Hold | harness supervisor через свои операции Store; Runtime закреплён за immutable ExecutionScope | [daemon](implementation/daemon.md), [runtime](implementation/runtime.md), [routing](implementation/routing.md) |
+| Envelope, Delivery, Event, Note; квитанции источников | admission/доставка Store; runtime сообщает нативный исход, привязанный к исходному ExecutionScope | [core](implementation/core.md), [store](implementation/store.md), [runtime](implementation/runtime.md) |
 | CheckRun, IntegrationStep | интегратор; check runner сообщает результат | [integrator](implementation/integrator.md), [checks](implementation/plugins/checks.md) |
-| Workspace, резервирование, archive-ref, quarantine, cleanup | workspace; другие владельцы запрашивают операцию | [integrator](implementation/integrator.md), [daemon](implementation/daemon.md) |
+| Workspace, резервирование, archive-ref, quarantine, cleanup | workspace; один пишущий ExecutionScope, Task cleanup сохраняет свои quarantine fences | [integrator](implementation/integrator.md), [daemon](implementation/daemon.md) |
 | Grant | владелец через конфигурацию; admission читает актуальную проекцию | [remote-mcp](implementation/remote-mcp.md) |
 | Project, ProjectPolicy, ProcessProfile, SecretRef | владелец через config API; Store хранит принятую ревизию, секрет хранится отдельно | [config](implementation/config.md), [security](implementation/security.md) |
 | Account и Route | владелец через routes API; supervisor пишет только Hold, claim читает ёмкость | [routing](implementation/routing.md), [config](implementation/config.md) |
 | Trigger definition / checkpoint | config API принимает определение; scheduler пишет только cursor/pending/disabled через свой Store API | [config](implementation/config.md), [operations](implementation/operations.md) |
-| Занятость Account / очередь Project | проекции Attempt/Runtime и Task/IntegrationStep; отдельного владельца изменяемого счётчика или очереди нет | [core](implementation/core.md) |
+| Занятость Account / очередь Project | проекции TaskAttempt/Runtime и Task/IntegrationStep; обычный чат учитывается по Agent key; отдельного изменяемого счётчика нет | [core](implementation/core.md), [routing](implementation/routing.md) |
 | Уведомление owner / срабатывание Trigger | обычные Envelope/Delivery и admission receipt; новых Notice/TriggerRun нет | [notify](implementation/plugins/notify.md), [config](implementation/config.md) |
 | Определение Task/workflow/routes/triggers и его ревизия | API → Store; Git-экспортёр после COMMIT из export_pending | [store](implementation/store.md), [config](implementation/config.md) |
 | Команда runtime | controller записывает намерение в Store, runtime подтверждает по op_id | [automata](implementation/automata.md), [runtime](implementation/runtime.md) |
@@ -30,14 +31,16 @@ Outbox и export_pending — служебные записи атомарног�
 | Связь | Проверяемое условие | Где проверяется |
 | --- | --- | --- |
 | Task → Attempt | Не более одного текущего executor; его n = Task.gen | Claim/переход Store |
+| ProjectAssignment → мутация проекта | Текущий manager epoch обязателен; устаревший manager не может менять assignment/config | Project API и Store |
+| Project transfer → Task/session | Переносит назначение менеджера и групповую принадлежность; не удаляет Tasks и session links; receipt отозванной проектной операции уточняет только её исход/cleanup | Project API, Store |
 | Task → reviewer/analyst | Ответ принадлежит действующему attempt_id, rev и кандидату | Admission и controller |
-| Attempt → Runtime | Новый runtime только после доказанной смерти прежнего; remote — чтение external_ref | Harness supervisor |
-| Attempt → Workspace | Один пишущий Attempt; остановка/отзыв gen не равны освобождению места | Workspace и runtime |
+| ExecutionScope → Runtime | Одна immutable owner identity на Runtime: AgentGeneration либо TaskAttempt; Task rev и effect receipts имеют отдельные frozen fences и остаются привязаны к своему scope | Harness supervisor, runtime journal |
+| ExecutionScope → Workspace | Не более одного писателя; остановка/отзыв Task gen не равны освобождению Task workspace | Workspace и runtime |
 | Task → parent/depends | Нет циклов; глубина, scope и бюджет ограничены | Task API и Store |
 | Candidate → CheckRun/Verdict/Gate | Допуск по rev/gen/base/tree и текущей политике | Controller, интегратор перед эффектом |
 | Candidate → IntegrationStep | Source commit и отправляемый squash new_oid различимы | Журнал интегратора |
 | Task → done | Для change достижим new_oid шага; для no_change/report/родителя — своё основание | Автоматы и reconcile |
-| Envelope → Delivery → Attempt | Адресат фиксирован; rev/gen/attempt_id и credential совпадают | Admission, runtime |
+| Envelope → Delivery → ExecutionScope | Адресат и owner identity фиксированы; TaskAttempt дополнительно проверяет frozen rev/gen/attempt_id fence | Admission, runtime |
 | Hold → Route / Account | Hold исключает выбранную привязку либо все routes доказанно общего Account; область определена в routing. provider_hint сам Hold не создаёт | Scheduler |
 | Route → Account | Общая ёмкость, reserve и незавершённые remote-сессии учтены | Атомарный claim |
 | Grant → метод | Principal, remote-флаг, проект/метод Grant и срок разрешают вызов | Admission до handler |

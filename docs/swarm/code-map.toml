@@ -60,8 +60,8 @@ path = "apps/swarm-desktop/src/nav.rs"
 fate = "rewrite"
 stage = 7
 target = "cli-mcp.md"
-take = "группировка сайдбара по проектам из регистраций, без chat.organization (nav.rs:13–17, 546–590, 848–960); ветки и порядок оставить"
-why = "сайдбар строится из chat.organization-групп (nav.rs:13, 848); организация удаляется по списку владельца, экраны переезжают на Fluent на этапе 7 (migration.md 12, этап 7)"
+take = "preserve Fluent chat.organization grouping and local project registration grouping in the sidebar; retain branch and ordering behavior"
+why = "the sidebar consumes chat.organization groups as part of local chat UX; Task project grouping is a separate scope"
 src = "checked"
 
 [[entry]]
@@ -79,8 +79,8 @@ path = "apps/swarm-desktop/src/chat.rs"
 fate = "rewrite"
 stage = 7
 target = "task-controller.md"
-take = "сохранить группировку native Turn/Event и UI presentation; заменить Agent/generation authority на Task/rev/Attempt binding, сохранив source fact identity и поздние event fences"
-why = "модель содержит TurnStatus, ToolRow, Activity и TurnKey по нативному ходу; единственным входом отображения остаются typed feed/client readbacks, Task outcome не выводится из turn_end"
+take = "retain dual scopes: native chat Turn/Event remains Agent/generation-bound for ordinary noTask chat, while Task screens bind Task/rev/Attempt; preserve source fact identity and late-event fences"
+why = "TurnStatus, ToolRow, Activity and TurnKey describe native turns; ordinary chat has no Task, and Task outcome cannot be inferred from turn_end"
 src = "checked"
 
 [[entry]]
@@ -98,8 +98,8 @@ path = "apps/swarm-desktop/src/feed.rs"
 fate = "rewrite"
 stage = 7
 target = "runtime.md"
-take = "сохранить typed events/transcript snapshots, bounded paging, cancel/backoff и generation-bound reread; заменить Agent turn cursor на Task/rev/Attempt source identity"
-why = "feed.rs запрашивает chat_filter, events_bounds и TranscriptResults через crate::client; Runtime должен различать task result, native turn и потерю coverage"
+take = "retain typed events/transcript snapshots, bounded paging, cancel/backoff and generation-bound Agent reread for ordinary noTask chat; add Task/rev/Attempt source identity for Task feeds"
+why = "feed.rs serves ordinary chat_filter and native transcript readbacks as well as future Task feeds; Runtime distinguishes Task result, native turn and coverage loss"
 src = "checked"
 
 [[entry]]
@@ -181,8 +181,8 @@ path = "apps/swarm-desktop/src/ui/chat_ui/composer.rs"
 fate = "rewrite"
 stage = 7
 target = "task-controller.md"
-take = "bind composer inputs and configure requests to Task/rev/Attempt; preserve quota UI as optional supported-window readback and never use missing/unsupported quota as zero"
-why = "composer uses `quota::{plan,windows,tightest}` and Agent model/effort choices; Task launch authority comes from frozen workflow route, while quota support is a separate capability"
+take = "retain ordinary noTask chat composer and Agent configure/handoff/switch inputs; Task composer binds Task/rev/Attempt to frozen workflow route. Preserve optional supported quota readback and never treat missing/unsupported quota as zero"
+why = "composer serves ordinary chat without Task and new Task work; their authorities and identities differ while quota support remains a separate capability"
 src = "checked"
 
 [[entry]]
@@ -190,8 +190,8 @@ path = "apps/swarm-desktop/src/ui/configure_ui.rs"
 fate = "rewrite"
 stage = 7
 target = "config.md"
-take = "replace live Agent.configure overlay with a revision-bound workflow edit/readback; keep requested/effective distinction and reject stale result against selected Task revision"
-why = "configure_ui submits configure against one Agent and reads harness.models for the same live Agent; target route/profile is frozen by Task workflow revision"
+take = "preserve live Agent.configure overlay/readback for ordinary noTask chat; add revision-bound workflow configure/readback for Task, retaining requested/effective distinction and stale-result checks"
+why = "configure_ui currently targets one live Agent; Task route/profile is separately frozen by workflow revision"
 src = "checked"
 
 [[entry]]
@@ -254,8 +254,8 @@ path = "apps/swarm-desktop/src/ui.rs"
 fate = "keep"
 stage = 7
 target = "cli-mcp.md"
-take = "оставить одну WinUI/Reactor оболочку, весь RPC через crate::client/config_client/feed workers; убрать chat.organization/org-change state и старые owner inbox/mail/goal панели по судьбе их экранных контрактов. BoundAction, selection epoch и MutationLedger сохранить, чтобы поздний read/submit не перенаправлялся на новый экран"
-why = "ui.rs запрещает RPC на UI thread, readback и mutations идут через typed client workers; ответы сверяются с epoch, а click фиксирует Agent/gen/turn binding. Это дает UI-границу и stale-result fencing, но экранные модели остаются Agent/Organization и мигрируют на Task"
+take = "retain WinUI/Reactor shell and typed client/config_client/feed workers; preserve Fluent chat.organization/project overview, ordinary Agent/gen/turn chat and handoff/switch, while adding Task/rev/Attempt screens. Keep BoundAction, selection epoch and MutationLedger"
+why = "RPC stays off UI thread and epoch fences stale responses; ordinary noTask chat remains Agent-scoped while Task screens use Task identity"
 src = "checked"
 edits = [{ stage = 7, what = "mod inbox_ui; (ui.rs:50) убирается: экран owner inbox уходит на этапе 7" }, { stage = 12, what = "mod automation_ui; (ui.rs:41), mod scripts_ui; (ui.rs:62) и use eliot_core::api::{script_edit} (ui.rs:33) убираются на этапе 12 вместе с файлами" }]
 
@@ -524,8 +524,8 @@ path = "crates/eliot-core/src/api/project_assignment.rs"
 fate = "rewrite"
 stage = 2
 target = "task-controller.md"
-take = "replace folder-assignment manager and brief claim with Task creation/admission keyed by assignment key and immutable brief digest; preserve one-claim idempotency"
-why = "ProjectAssignment models a project manager, assignment state, and folder launch; target separates project registration from Task and creates one Task per (assignment key, brief)"
+take = "preserve the project-manager lease API, PROJECT_ASSIGNMENT_CLAIM_ACTION, manager identity/state and one-claim idempotency; Task folder assignment is a separate automation API"
+why = "ProjectAssignment is the project-scoped manager lease contract used by project_assignment router and Store; it does not represent folder assignment"
 src = "checked"
 
 [[entry]]
@@ -537,9 +537,11 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/api/project_transfer.rs"
-fate = "delete"
-stage = 7
-why = "the existing transfer request moves ProjectAssignment and Agent-owned work between project managers; project registration remains a config owner operation and Task scope uses its frozen workflow revision"
+fate = "keep"
+stage = 1
+target = "migration.md"
+take = "preserve local project-manager transfer and its Agent-owned work checks; this is distinct from deferred multi-machine Task transfer"
+why = "Fluent remains normative for local project and chat behavior; ProjectTransfer is an existing local manager operation, not the deferred cross-machine Task transfer"
 src = "checked"
 
 [[entry]]
@@ -670,9 +672,11 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/api/organization.rs"
-fate = "delete"
-stage = 7
-why = "организация чатов не возвращена (INVENTORY, приложение Г)"
+fate = "keep"
+stage = 1
+target = "migration.md"
+take = "preserve local chat organization and project overview contracts required by Fluent"
+why = "Fluent remains normative for the desktop; local chat organization is not the removed Task ownership model"
 src = "checked"
 
 [[entry]]
@@ -686,9 +690,11 @@ src = "migration"
 
 [[entry]]
 path = "crates/eliot-core/src/api/rule_edit.rs"
-fate = "delete"
+fate = "donor"
 stage = 12
-why = "правка файлов правил автоматизации уходит со старыми триггерами (этап 12)"
+target = "config.md"
+take = "reuse pure file/path/revision validation only where the new config API needs it; remove legacy Rule CRUD DTOs/endpoints with their final consumer at stage 12"
+why = "the file defines RuleRead/Save/Delete DTOs and validation, not an executor; legacy rule-file CRUD remains required until its consumers move, while new config editing has its own contract"
 src = "checked"
 
 [[entry]]
@@ -959,11 +965,12 @@ src = "migration"
 [[entry]]
 path = "crates/eliot-daemon/src/automation/rule_edit.rs"
 fate = "donor"
-stage = 2
+stage = 12
 target = "config.md"
-take = "перенести file-edit safety только если workflow definitions редактируются файлом: approved root, revision conflict, полного namespace validation до replace/publish, no-follow regular-file checks и secret rejection. Старые rule paths/actions не становятся workflow grammar"
-why = "save читает expected revision, проверяет целиком namespace через reload, отклоняет secret и атомарно публикует validated bytes; delete требует тот же revision. Сам endpoint пишет глобальные/project rules, которые заменяются Task workflow config"
+take = "stage 2 may extract reusable approved-root/revision/no-follow/secret checks; retain live Rule CRUD until stage 12, then remove legacy endpoints/module with their last consumer, keeping only helpers used by the new config API"
+why = "save/delete provide active owner configuration CRUD with expected revision, whole-namespace validation, secret rejection and atomic publication; this file is not wholly removed at stage 2"
 src = "checked"
+edits = [{ stage = 2, what = "extract reusable safe file-edit helper if workflow definitions need file editing; do not remove this module or its rule CRUD before stage 12", refs = ["crates/eliot-daemon/src/automation/rule_edit.rs:1-20", "crates/eliot-daemon/src/automation/rule_edit.rs:100-180"], symbols = ["rule_edit::save", "rule_edit::delete"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/automation/schedule.rs"
@@ -1062,8 +1069,8 @@ path = "crates/eliot-daemon/src/config/projects.rs"
 fate = "rewrite"
 stage = 3
 target = "config.md"
-take = "убрать действие project.assignment.claim (projects.rs:504) вместе с assignment_busy; регистрацию проекта оставить; одобренные run-гранты, interpreters и run_env (38, 403, 541–557) уйдут со скриптовым движком на этапе 12"
-why = "PROJECT_ASSIGNMENT_CLAIM_ACTION (core api/project_assignment.rs:5) и assignment_busy (store schema.rs:1235) убираются на этапе 3 (migration.md 12, backlog этап 3); скриптового движка в новой архитектуре нет (decisions.md)"
+take = "preserve ProjectAssignment manager claim/config and local project registration; migrate only folder-assignment automation to automation/assignment.rs and Store assignment.rs. Run grants and interpreters are removed with the legacy Run engine at stage 12"
+why = "the claim action is PROJECT_ASSIGNMENT_CLAIM_ACTION for the project-manager lease; it is not the folder-assignment contract or assignment_busy admission"
 src = "checked"
 
 [[entry]]
@@ -1916,9 +1923,11 @@ src = "migration"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/organization.rs"
-fate = "delete"
-stage = 7
-why = "организация чатов отменена (reuse-map)"
+fate = "keep"
+stage = 1
+target = "migration.md"
+take = "preserve local chat organization RPCs and their consumers under Fluent"
+why = "Fluent remains normative; this local chat organization API is separate from Task ownership"
 src = "checked"
 
 [[entry]]
@@ -1926,8 +1935,8 @@ path = "crates/eliot-daemon/src/router/overview.rs"
 fate = "rewrite"
 stage = 7
 target = "cli-mcp.md"
-take = "RPC project.overview на данных Task"
-why = "store/overview удаляется на этапе 7, обзору нужен новый источник"
+take = "preserve/rewrite project.overview for local chat and project registration views required by Fluent; add Task overview separately where needed"
+why = "existing local project/chat overview remains a desktop contract; Task overview must not replace it"
 src = "checked"
 
 [[entry]]
@@ -1985,9 +1994,9 @@ path = "crates/eliot-daemon/src/router/project_assignment.rs"
 fate = "rewrite"
 stage = 2
 target = "task-controller.md"
-take = "назначение по папке переписать на бриф Task"
-why = "первый срез миграции: назначение по папке (task-controller.md раздел 5)"
-src = "migration"
+take = "preserve manager claim/get/usage/release/launch and local project_transfer handlers; folder assignment moves through automation/assignment.rs"
+why = "router handlers operate on ProjectAssignment project-manager leases and local transfer, not folder assignment; registry/transport migration preserves these semantics"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/project_broadcast.rs"
@@ -2202,11 +2211,12 @@ edits = [{ stage = 6, what = "не передавать role/owner ambient autho
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/auth.rs"
 fate = "donor"
-stage = 7
+stage = 12
 target = "security.md"
-take = "random_256_bit_token переехать в нейтральный модуль (его берёт Memory API, router/inference.rs:175); RunCredentialRegistry и SavedRunPrincipal удалить вместе со старым движком Run"
-why = "RunCredentialRegistry обслуживает Run-путь router.rs:2818 и scripts.rs:39, а старый движок правил и скриптов не возвращается (decisions.md:85); keep с этапом 10 неверен, сохраняется только генератор токена"
+take = "move random_256_bit_token to a neutral module for Memory API; remove RunCredentialRegistry and SavedRunPrincipal only with the legacy Run engine, retaining registry/principal while Run executor remains"
+why = "auth.rs contains both the reusable token generator and credentials required by the active Run executor; only the generator can move before Run removal"
 src = "checked"
+edits = [{ stage = 7, what = "move random_256_bit_token to neutral module for Memory API while retaining RunCredentialRegistry and SavedRunPrincipal with the live Run executor", refs = ["crates/eliot-daemon/src/scripts/auth.rs:37-140"], symbols = ["RunCredentialRegistry", "SavedRunPrincipal", "random_256_bit_token"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/edit.rs"
@@ -2974,30 +2984,38 @@ src = "reuse-map"
 
 [[entry]]
 path = "crates/eliot-store/src/organization.rs"
-fate = "delete"
-stage = 7
-why = "организация чатов не возвращена (приложение Г инвентаризации)"
+fate = "keep"
+stage = 1
+target = "migration.md"
+take = "preserve Store ownership for local chat organization under Fluent"
+why = "local chat organization remains a product contract, distinct from Task project ownership"
 src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/organization/membership.rs"
-fate = "delete"
-stage = 7
-why = "организация чатов не возвращена (приложение Г инвентаризации)"
+fate = "keep"
+stage = 1
+target = "migration.md"
+take = "preserve local chat organization membership reads and writes under Fluent"
+why = "membership supports local chat grouping, not Task ownership"
 src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/overview.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 7
-why = "обзор проекта не возвращён (приложение Г инвентаризации); экраны Material заморожены"
+target = "cli-mcp.md"
+take = "preserve local project/chat overview projection required by Fluent; add Task overview separately"
+why = "the existing overview serves local project/chat consumers and cannot be replaced wholesale by Task overview"
 src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/overview/page.rs"
-fate = "delete"
+fate = "rewrite"
 stage = 7
-why = "обзор проекта не возвращён (приложение Г инвентаризации)"
+target = "cli-mcp.md"
+take = "preserve/rewrite local project/chat overview paging and add Task paging as a separate projection"
+why = "local overview remains required by Fluent consumers"
 src = "checked"
 
 [[entry]]
@@ -3047,8 +3065,9 @@ path = "crates/eliot-store/src/project_assignment.rs"
 fate = "rewrite"
 stage = 2
 target = "task-controller.md"
-why = "назначение по папке заменяется Task для брифа папки на этапе 2"
-src = "migration"
+take = "preserve Store ownership of project-manager assignment lease, claim, launch, release and replay; folder admission belongs to Store assignment.rs"
+why = "this module stores project_assignments and manager lease transitions, distinct from folder admission; any Task integration preserves the lease and existing local consumers"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/project_broadcast.rs"
@@ -3060,10 +3079,10 @@ src = "checked"
 [[entry]]
 path = "crates/eliot-store/src/project_transfer.rs"
 fate = "rewrite"
-stage = 7
+stage = 1
 target = "task-controller.md"
-take = "require_no_intent, check_automation_target, require_deletable"
-why = "Файл отложен (migration.md «перенос задачи между машинами отложен»), но не удаляется по 13б; его функции вызываются из goals.rs:2756 (цели с аудитом должны жить), agent_lifecycle.rs:192 и switch.rs:278, 3125, 3178; удалить можно только после переноса этих проверок на Task."
+take = "preserve/rewrite local project-manager transfer invariants and their consumers; do not conflate with deferred multi-machine Task transfer"
+why = "local project_transfer remains required by goals, agent lifecycle and switch callers under Fluent"
 src = "checked"
 
 [[entry]]

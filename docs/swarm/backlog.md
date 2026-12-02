@@ -71,7 +71,7 @@
 
 Контекст: [store.md](implementation/store.md), [automata.md](implementation/automata.md), [daemon.md](implementation/daemon.md), [task-controller.md](implementation/task-controller.md), [routing.md](implementation/routing.md).
 
-**Цель.** Бриф папки становится долговечной Task с одним исполнителем и восстановимым запуском.
+**Цель.** Только автоматический folder brief становится долговечной Task с одним исполнителем и восстановимым запуском; project-manager lease/claim остаётся отдельным контрактом.
 
 **Что появляется.** tasks, task_attempts, task_admissions и export_pending; Task reducer, ClaimFacts, task.create/edit и атомарный claim; начальные определения `workflow.toml` и `routes.toml` с зафиксированными ревизиями; маршрутные Hold, которые claim умеет читать; минимальная qualification/doctor выбранного route до первого claim. Поля и переходы — automata.
 
@@ -88,6 +88,8 @@
 
 **Критерии приёмки.** Два claim одной Task дают одного executor; изменённый повтор — id_conflict. Сбой после COMMIT до запуска/экспорта восстанавливает то же намерение и ревизию. Claim TTL не выдаёт живой Workspace повторно. Сценарии 1, 7, 12, 16, 26. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
 
+Project-manager `ProjectAssignment` claim/lease и локальный transfer не переписываются как folder assignment; миграция этапа касается только folder brief automation и её собственного Store admission.
+
 **Зависимости.** Этап 1; чистый reducer, единый API и владельцы Store. Поля `workflow_rev`, `route_id`, Hold и минимальный `CommandScope` определены здесь, до первого их использования.
 
 **На реальной машине.** Настоящий запуск первого харнесса и два одновременных клиента; без GitHub. До этапа 6 транспорт может быть промежуточным, но не ослабляет admission/fencing.
@@ -98,7 +100,7 @@
 
 **Цель.** Один controller ведёт Task от работы до проверенного кандидата и восстановления после отказа.
 
-**Что появляется.** Candidate, Stop, Verdict analysis, автоматические Gate; детектор F/K, typed blocked, бюджет, control.log и ограниченные дочерние Task.
+**Что появляется.** Candidate, Stop, Verdict analysis, автоматические Gate; детектор F/K, typed blocked, бюджет, control.log, обычное goal manager planning/replanning и ограниченные дочерние Task.
 
 - [ ] Запускать controller по Event/wake и ближайшим дедлайнам с ключом Task; потерянный wake восстанавливать из Store.
 - [ ] Сигнал done принимать только от актуального Attempt, запускать собственные проверки. Change без изменения — false_done; report хранит артефакт. До этапа 4 no_change явно unsupported, поскольку ему обязательно ревью.
@@ -106,10 +108,12 @@
 - [ ] Реализовать F/K и таблицу счётчиков automata: unknown не изображает прогресс; один steer после 15 завершённых ходов без прогресса, следующий неуспех — разбор.
 - [ ] Списывать attempts/wall/usd на все роли без сброса при resume/gen/split; неизвестную цену не считать нулём. Продлевать лишь разрешёнными порциями.
 - [ ] Сохранять команды владельца в control.log до ответа/эффекта; восстанавливать после backup до dispatch только при доказанной полноте и порядке replay tail. Child budget и scope не расширяются, отмена не освобождает живой Workspace. Расход всех ролей, включая analyst при held(analysis), считается по Attempt; unknown не возвращает зарезервированный бюджет.
+- [ ] Обычное goal создаёт bounded manager Attempt для планирования и перепланирования; это не analyst split. Менеджер сначала читает Task/Goal и формирует план, а затем атомарно фиксирует дочерний план после завершения/остановки manager Attempt. Родитель хранит `mode=aggregate` и результат report либо `held(children)`; дети остаются отдельными Task. Все роли расходуют общий parent budget.
+- [ ] Manager, включая replanning, допускается теми же общими ограничениями Attempt/бюджета и явными Gate; не создавать фиктивный Task или analyst Attempt только для планирования. Подробности переходов и полей остаются в controller/automata.
 
 **Что удаляется.** Для брифа папки — независимые таймеры продолжения/завершения и прежний владелец политики задачи. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 3`.
 
-**Критерии приёмки.** Дважды ложное done даёт разбор с фактом отказа; пропущенный Event не теряет задачу; resume не сбрасывает бюджет/счётчики. Исчерпанный бюджет после допустимых продлений сохраняет held(budget). Сценарии 4, 6, 9–11, 22, 24–26. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+**Критерии приёмки.** Дважды ложное done даёт разбор с фактом отказа; пропущенный Event не теряет задачу; resume не сбрасывает бюджет/счётчики. Исчерпанный бюджет после допустимых продлений сохраняет held(budget). Goal manager planning/replanning — bounded Attempt под общим parent budget; завершённый child plan создаётся атомарно после drain менеджера, а root агрегирует report либо held(children). Сценарии 4, 6, 9–11, 22, 24–26. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
 
 **Зависимости.** Этап 2. Контроллер потребляет закреплённые route/workflow revisions и минимальный CommandScope. До этапа 4 review=false, но нет обхода проверок; до owner-интерфейса этапа 7 исчерпанный бюджет не снимается скрытым авто-продлением.
 
@@ -166,17 +170,19 @@
 
 **Что появляется.** Полный протокол поверх минимального CommandScope этапов 2–3: delivery.applied/unknown, error.effect, журнал runtime и курсоры, attach/status/op_id, custody, монотонные дедлайны, ProcessProfile с явным окружением и SecretRef, квалифицированные Claude/Codex/OpenCode/ACP и notify. Local сохраняет нужные native login/MCP/tools/network владельца; hardened ограничения выбираются явно.
 
+Общий `ExecutionScope` — `AgentGeneration | TaskAttempt`. Он покрывает обычный чат без Task и Task runtime едиными runtime/custody/admission правилами, не создавая фиктивный Task для чата.
+
 - [ ] Отсоединить runtime от демона; повторно подключаться по полной identity. Повтор start/op_id не создаёт второй процесс.
 - [ ] Передавать Windows Job runtime; рестарт службы Linux сохраняет процессы runtime. Смерть runtime требует подтверждённой остановки семейства перед resume/новым Workspace.
 - [ ] Выполнить отзыв → cancel → подтверждение; при неизвестной остановке quarantine, WIP только после остановки и сканирования.
 - [ ] Во время простоя демона вести журнал и turn/tool/wall/daemon_lost-дедлайны; после adopt дедуплицировать по источнику/курсору. ACK Store не удаляет кадры, ещё не покрытые backup watermark; журнал сохраняется после выхода Runtime. Поздний Delivery receipt после edit/revoke закрывает только исходную доставку, без нового send и бизнес-полномочий.
 - [ ] Расширить минимальное чистое окружение этапа 2 до явного ProcessProfile: allowlist per harness/route, SecretRef с передачей только выбранному процессу, отдельные custody-права и видимые ограничения платформы. Полное окружение владельца дочернему процессу не передаётся.
 - [ ] Подключить квалифицированный второй харнесс и общий ACP; неподдержанные операции явно отвергать. macOS до отдельной квалификации не стартует с обещанием поддержки.
-- [ ] Сохранить effort overlay того же Attempt и монотонную config_revision по routing: initial launch capability отличается от mid-session configure; send закрепляет revision и ждёт preceding configure. Native setter только на safe boundary, потерянный ответ требует exact effort readback; при отсутствии proof исход unknown. Модель Task Attempt меняется только новым bounded Attempt; обычный чат сохраняет свои native настройки.
+- [ ] Сохранить effort/settings overlay и approval/admission в обоих `ExecutionScope`: Task Attempt держит монотонную config_revision и frozen route; обычный чат остаётся Agent-generation-bound со своими native settings и restart/custody. Initial launch capability отличается от mid-session configure; send закрепляет revision и ждёт preceding configure. Native setter только на safe boundary, потерянный ответ требует exact readback; при отсутствии proof исход unknown. Модель Task Attempt меняется только новым bounded Attempt.
 
 **Что удаляется.** Убийство агентов как побочный эффект рестарта демона, прежние недостоверные loss/restart пути, повторяемые детали транспорта и handoff после переноса в runtime. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 6`.
 
-**Критерии приёмки.** Kill демона и restart службы при трёх агентах сохраняют Attempt/gen; час простоя не даёт бесконечного хода; повтор start не запускает дубль; неподтверждённый писатель не получает повторно выданный worktree. Сценарии 1–2, 6, 12, 20, 23–24. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+**Критерии приёмки.** Kill демона и restart службы при трёх агентах сохраняют Task Attempt и ordinary chat AgentGeneration; custody и approval/admission сохраняют исходный scope и не создают fake Task для чата. Час простоя не даёт бесконечного хода; повтор start не запускает дубль; неподтверждённый писатель не получает повторно выданный worktree; settings/readback сохраняют requested/effective distinction для обоих scope. Сценарии 1–2, 6, 12, 20, 23–24. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
 
 **Зависимости.** Этап 5; сохранённые команды и эффекты уже имеют id и правила unknown. Этапы 2–3 уже закрепили CommandScope и admission, этап 6 добавляет полный runtime-протокол и custody.
 
@@ -186,16 +192,16 @@
 
 Контекст: [task-controller.md](implementation/task-controller.md), [cli-mcp.md](implementation/cli-mcp.md), [automata.md](implementation/automata.md).
 
-**Цель.** Все пользовательские поручения и решения переходят на Task/Gate, desktop показывает ту же правду.
+**Цель.** Мигрировать Task-owned поручения и решения на Task/Gate, сохранив локальный project/chat контракт и ordinary chat без Task; desktop показывает соответствующие источники истины.
 
 **Что появляется.** Owner gates, inbox/approve, workflow edit, steer/interrupt, Fluent список/карточка Task, пакетные решения и сообщения родителю.
 
 - [ ] Подключить owner-режим всех gate; проверять условия конкретного вида, без будущих checks перед claim или положительного бюджета перед budget_extend. Устаревшее решение отклонять после применимого edit/candidate/workflow/route change; посторонний route не требует нового owner approval.
-- [ ] Перенести оставшиеся брифы/цели, уведомление родителя и массовые решения на Task/Event/Gate без второго состояния ожидания.
-- [ ] Перевести экраны на [Fluent](../design/fluent-design-system.md); карточка показывает rev, Attempt, Stop, бюджет и Gate.
+- [ ] Перенести только Task-owned брифы/цели, уведомление родителя и массовые решения на Task/Event/Gate без второго состояния ожидания. Сохранить project assignment/transfer и их manager lease, `chat.organization`, project overview, Attach vs Continue и обычный Agent chat view по [Fluent](../design/fluent-design-system.md).
+- [ ] Перевести Task экраны на [Fluent](../design/fluent-design-system.md); карточка показывает rev, Attempt, Stop, бюджет и Gate. Сохранить отдельный ordinary chat view и handoff/switch; удалять только дублирующие Task owner экраны после подключения их замены.
 - [ ] Удалить эвристику роста нативной сессии вместе с её настройками и потребителями; процессные/версионные сигналы сохраняются. Наблюдение сессий не подменяет детектор Task.
 
-**Что удаляется.** Старые owner inbox, mail/digests, независимые Goal/attention/organization и флаги ожидания после переноса сценариев; экранные дубли; рост нативных сессий. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 7`.
+**Что удаляется.** Старые owner inbox, mail/digests, дублирующие Task owner экраны и флаги ожидания после переноса сценариев; рост нативных сессий. Сохраняются Fluent local chat organization/project overview, project-manager assignment/transfer и обычный чат. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 7`.
 
 **Критерии приёмки.** При gate=owner merge/cleanup не происходят без актуального approve; смена режима не переносит старое одобрение на новый кандидат. Отмена дочерней видна родителю, и живой слот не освобождается преждевременно. Сценарии 9–11, 17, 25–26. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
 
@@ -294,6 +300,8 @@
 **Цель.** Квалифицировать остальные харнессы и длительную эксплуатацию без потери задач.
 
 **Что появляется.** Muse/Antigravity адаптеры, triggers, discover/adopt, usage с источником, retention, upgrade/rollback, Docker, why/diagnose/doctor/who.
+
+Legacy rules/Run закрываются только после снятия последнего consumer. Rule-file CRUD/configuration и Run auth registry/principal остаются, пока работает соответствующий executor; перенос общего token generator допускается раньше и не означает снятие Run auth.
 
 - [ ] Квалифицировать Muse и Antigravity по тем же delivery/interrupt/resume/unknown-контрактам; неподдержанные функции явно показывать.
 - [ ] Исполнять cron/on_event через обычный admission и один scheduler checkpoint/pending id на trigger; временный отказ сохраняет firing, unknown сначала сверяется, только постоянный отказ отключает принятую ревизию. Trigger rev/enable проверяются в admission COMMIT; edit не повторяет старое действие. Наблюдать внешние сессии только на чтение, adopt создавать Task/Attempt без управления чужим процессом.

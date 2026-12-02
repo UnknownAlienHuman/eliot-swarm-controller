@@ -1,8 +1,8 @@
 # Ядро: модель и сообщения (eliot-core)
 
-> Целевой контракт v2.6, уточнён 01.12.2026. [Архитектура](../ARCHITECTURE.md), [владельцы и зависимости](../GRAPH.md), [автоматы](automata.md). Это требования к реализации; измерения и ограничения — в [STATUS.md](../STATUS.md).
+> Целевой контракт v2.6, уточнён 02.12.2026. [Архитектура](../ARCHITECTURE.md), [владельцы и зависимости](../GRAPH.md), [автоматы](automata.md). Это требования к реализации; измерения и ограничения — в [STATUS.md](../STATUS.md).
 
-**Зачем.** Одна модель задачи и один язык сообщений для CLI, runtime, Store и контроллеров.
+**Зачем.** Общие типы исполнения и один язык сообщений для CLI, runtime, Store и контроллеров; Task-специфичная политика остаётся Task-специфичной.
 
 **Владеет.** Общие типы состояния и определений, Envelope, чистые reducer переходов, Checked, METHODS, ErrorCode и общая классификация ошибок провайдера. eliot-core не делает IO и не зависит от других внутренних крейтов.
 
@@ -26,9 +26,12 @@
 | --- | --- | --- | --- |
 | Task | id, rev | task controller | Один актуальный запрос, scope, бюджет, статус и gen; дерево parent/children, depends без циклов |
 | Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с attempt_id; immutable route_binding; budget_charge учитывает резерв/расход; effort/config_revision — overlay по routing; resume не создаёт новую попытку |
-| Runtime | runtime_id | harness supervisor | Один Attempt; local определяется PID, временем старта и boot id, remote — external_ref |
+| ProjectAssignment | project_id, manager_agent_id, epoch, revision | project API / Store | Проектная manager lease/assignment не является brief admission, Task или manager Attempt; любая мутация проверяет текущие epoch и revision |
+| ExecutionScope | discriminated immutable owner identity | runtime supervisor | `AgentGeneration{agent_id,generation}` для обычного чата либо `TaskAttempt{task_id,gen,attempt_id}`; common custody, delivery, journal и capacity path |
+| Runtime authorization | ExecutionScope + current Task rev | harness supervisor | Task rev может обновиться на safe boundary без смены Attempt owner identity; каждый command, delivery и receipt фиксирует собственный frozen rev fence |
+| Runtime | runtime_id | harness supervisor | Один неизменяемый ExecutionScope; local определяется PID, временем старта и boot id, remote — external_ref |
 | Envelope | id клиента, ULID | admission Store | Неизменяемый смысл, principal и digest; kind = message или command |
-| Delivery | envelope, адресат, номер доставки | Store по квитанции адресата | Адресат фиксируется при первой отправке; sending после сбоя становится unknown; квитанция различает native accepted и owner seen |
+| Delivery | envelope, адресат, номер доставки, ExecutionScope, frozen fence | Store по квитанции адресата | Адресат, owner identity и применимая rev фиксируются при первой отправке; sending после сбоя становится unknown; квитанция закрывает только этот эффект и различает native accepted и owner seen |
 | Event | seq | Store | Неизменяемый факт в одной транзакции с переходом; wake не заменяет журнал |
 | Candidate | task, rev, gen, base, tree | task controller | Неизменяемый commit и source; проверки и допуски относятся к этому кандидату |
 | CheckRun | subject_key, check, n | интегратор | Проверяет Candidate либо базу no_change; passed, failed, error или superseded; пропуск и отсутствие результата не равны passed |
@@ -36,16 +39,16 @@
 | Gate | id, task, rev, gen, kind, subject, workflow_rev, policy_rev; route_binding для claim/replace | task controller | Решение auto или owner; проверяет условия своего вида; изменение применимого основания или политики снимает допуск |
 | Stop | id | task controller | Неизменяемая причина и evidence; классификация разбора записывается отдельным фактом |
 | IntegrationStep | task, rev, gen, step, n | интегратор | Намерение до эффекта, sending до вызова, unknown разрешается чтением источника |
-| Workspace | id, путь | workspace | Один пишущий Attempt; quarantine не выдаётся повторно до сверки |
+| Workspace | id, путь | workspace | Один пишущий ExecutionScope; Task Attempt сохраняет свои quarantine/cleanup fences и место не переиспользуется до сверки |
 | Hold | scope, reason | harness supervisor | Scope выбранной route binding либо доказанного общего Account; правила области и снятия — [routing.md](routing.md). Текстовый намёк не создаёт Hold |
 | Grant | principal, rev | владелец через конфигурацию | projects, methods, expires; доступ только к разрешённым remote-методам |
-| Note | task, n | Store по команде note | Источник, применимость, SHA и статус; секреты отсекаются до записи |
+| Note | task, n | Store по команде note | Task-specific; источник, применимость, SHA и статус; секреты отсекаются до записи |
 
-Канонические переходы Task, Attempt, Delivery, IntegrationStep и Gate определены **только в [automata.md](automata.md)**; формат данных журнала IntegrationStep — в [integrator.md](integrator.md#журнал-интегратора-1), Task revision/subjects — в automata. Здесь нет второй копии таблиц переходов. Число строк не является ограничением предметной модели: определения тоже имеют идентичность и владельца, но не получают отдельного автомата без необходимости.
+Канонические переходы Task, Attempt, Delivery, IntegrationStep и Gate определены **только в [automata.md](automata.md)**; Task-specific budget, gates, subjects, result и generation rules применяются только к `TaskAttempt`. Task revision может меняться в пределах той же Attempt owner identity после `revision.changed`; текущая rev авторизует новые эффекты, а уже созданные команды и receipts остаются привязаны к своему frozen rev и не переписываются. Обычный чат использует существующие agent commands и native harness settings/approvals и не создаёт фиктивный Task, Attempt, budget или gate. ProjectAssignment переходы и transfer — отдельный project API контракт; Manager epoch fencing запрещает новые проектные мутации по отозванному назначению; обычный чат сохраняет собственные полномочия. Перенос сохраняет существующие Tasks и session links; receipt отозванной проектной операции уточняет только её исход/cleanup и не возвращает прежнее полномочие. Здесь нет второй копии таблиц переходов.
 
 | Определение или проекция | Источник и владелец | Как используется |
 | --- | --- | --- |
-| Project: id, common-dir, remote, main, workflow | Версионированная регистрация config; владелец через API | Workspace проверяет путь; интегратор один на common-dir. Очередь — выборка queued Task/IntegrationStep, не вторая таблица очереди |
+| Project: id, common-dir, remote, main, workflow | Версионированная регистрация config; владелец через API | Workspace проверяет путь; интегратор один на common-dir. ProjectAssignment хранит manager assignment; Fluent transfer/grouping и Attach-vs-Continue остаются нормативными. Очередь — выборка queued Task/IntegrationStep |
 | Account: id, max_live, reserve | routes.toml; владелец через config API | Занятость — общая проекция резервов и неосвобождённых Runtime; один Attempt учитывается один раз, обычный чат без Task входит по своему Agent key. Claim и повторная проверка своего резерва — [routing.md](routing.md); отдельного счётчика квоты нет |
 | Route, workflow, инструкции, ProcessProfile, ProjectPolicy, SecretRef | Принятые ревизии config/work-truth; [config.md](config.md) | Definition задаёт запуск и политику; SecretRef — ссылка, не значение секрета в Git |
 | Trigger: id, rev, расписание/фильтр, действие | triggers.toml; владелец через config API | Срабатывание — обычная команда с устойчивым id; scheduler владеет Store checkpoint курсора/pending/disabled по config.md. Повтор подавляет admission, собственного журнала исполнения триггеров нет |
@@ -53,31 +56,33 @@
 
 Envelope отвечает «что и кому поручено», Delivery — «подтвердил ли конкретный адресат приём», Event — «что уже произошло», Note — «какое предметное знание сохранено». Stop хранит наблюдение, Verdict — решение уполномоченной роли, Gate — разрешение действия, Hold — доступность route или Account в своей области. Они ссылаются друг на друга по id и не копируют чужой статус. Runtime может меняться при resume одного Attempt; Workspace может пережить оба процесса и хранит право записи, а не состояние Task.
 
-Цель верхнего уровня — Task с менеджером; нативная сессия — ссылка в Attempt; ожидание владельца — held(gate), а карантин — состояние Workspace. Пакет передачи собирается по id из существующих записей, отдельной синхронизируемой копии нет.
+ProjectAssignment сохраняет менеджерскую ответственность за проект отдельно от Task admission. Его существующая agent conversation остаётся AgentGeneration; её нельзя молча переименовать в manager Attempt. Нативная Task-сессия ссылается из Attempt; обычная сессия адресуется AgentGeneration. Attach к проекту меняет только UI grouping; Continue запускает предусмотренное проектное продолжение и не переименовывает историю. Transfer сохраняет session links и задачи. Пакет Task handoff собирается по id из записей; отдельной синхронизируемой копии нет.
 
 ## Конверт и полномочия
+
+Ниже — пример durable Envelope для `TaskAttempt`. Поля `task`, `rev`, `gen` и `attempt_id` применяются только к этому scope. Обычный чат использует тот же Envelope/Delivery с `AgentGeneration` и существующей generation-bound адресацией/командами; поле Task ему не нужно.
 
 ```toml
 id = "01JD..."            # клиент сохраняет id до отправки
 kind = "message"          # message | command
 class = "durable"         # durable | ephemeral
 from = "agent:7"          # адресная метка, не доказательство полномочий
-to = "task:T-42"          # task:<id> | agent:<id> | role:<роль> | owner
+to = "task:T-42"          # TaskAttempt example; ordinary chat may use agent:<id>
 task = "T-42"
 rev = 5
-gen = 3
-attempt_id = "A-17"       # для вызова от Attempt, включая reviewer и analyst
+gen = 3                    # Task executor generation
+attempt_id = "A-17"       # для вызова от TaskAttempt, включая reviewer и analyst
 ttl_s = 3600              # TTL сообщения; не разрешение повторить неизвестный эффект
 body = "текст"
 ```
 
-Команда содержит типизированные method и params; текст сообщения не интерпретируется как stop, approve или cancel. Сервер выводит principal, task и attempt_id из аутентифицированного соединения и сверяет метки. gen отличает исполнителей; attempt_id дополнительно отличает ревьюеров и разборщиков одного поколения. Старый credential и поздний бизнес-ответ отвергаются до Task reducer. Аутентифицированный runtime/адаптер может подтвердить уже записанный эффект по его исходному scope: остановку процесса, receipt существующей Delivery или фактический расход исходного Attempt. Такой факт уточняет прежнюю операцию и её учёт, но не авторизует новую работу и не принимает Task.result старой ревизии. Внешний текст передаётся как цитируемые данные, а не как новое поручение владельца.
+Команда содержит типизированные method и params; текст сообщения не интерпретируется как stop, approve или cancel. Сервер выводит principal и ExecutionScope owner identity из аутентифицированного соединения. Для TaskAttempt он также сверяет текущую `rev` для нового эффекта и его frozen rev fence для receipt существующего op_id; `gen` отличает executor generation, а `attempt_id` — роли и конкретные Attempts. Для AgentGeneration действует существующая generation-bound chat authorization без Task полей или reducer. Старый credential и поздний бизнес-ответ не получают новых полномочий. Аутентифицированный runtime/адаптер может подтвердить уже записанный эффект только по его исходному scope, op_id и fence: например, остановку процесса или receipt существующей Delivery. Такой факт уточняет прежнюю операцию, но не авторизует новую работу и не принимает Task.result старой ревизии. Внешний текст передаётся как цитируемые данные, а не как новое поручение владельца.
 
-Адрес task или role разрешается при первой попытке доставки и сохраняется. Повтор той же Delivery не отправляется другому исполнителю. Переназначение требует нового решения контроллера и новой доставки с явной связью с исходным Envelope.
+Адресат разрешается при первой попытке доставки и сохраняется вместе с исходной ExecutionScope identity; для TaskAttempt также замораживается применимая rev fence. Повтор той же Delivery не отправляется другому исполнителю или поколению. Переназначение требует нового решения соответствующего владельца и новой Delivery с явной связью с исходным Envelope.
 
 ## Идемпотентность
 
-Digest строится из нормализованного смысла запроса: principal, method, цель, аргументы, ожидаемые rev/gen/attempt_id и привязки. Canonical JSON и SHA сохраняют эту проверку; хеш сырых транспортных байтов её не заменяет.
+Digest строится из нормализованного смысла запроса: principal, method, цель, аргументы, ExecutionScope owner identity и применимые к нему expected/frozen fences. Task rev/gen/attempt_id входят для TaskAttempt; обычный AgentGeneration использует свои generation-bound chat поля. Canonical JSON и SHA сохраняют эту проверку; хеш сырых транспортных байтов её не заменяет.
 
 | Ответ | Значение для клиента |
 | --- | --- |
