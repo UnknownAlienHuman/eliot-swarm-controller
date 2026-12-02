@@ -1,0 +1,458 @@
+use super::*;
+use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
+use eliot_store::TaskWorkspaceCustody;
+use std::io::Read as _;
+
+impl WorkspaceManager {
+    pub(crate) async fn reconcile_revoked_task_workspace(
+        &self,
+        stop: &CommandScope,
+        saved: &TaskWorkspaceCustody,
+    ) -> Result<()> {
+        if saved.ready || matches!(saved.state.as_str(), "not_reserved" | "removed") {
+            return Ok(());
+        }
+        let input = saved.preparation.clone().ok_or_else(|| {
+            problem(
+                ErrorCode::SourceIntegrity,
+                "Revoked Task Workspace preparation is missing",
+            )
+        })?;
+        prove_task_workspace_mutator_exit(&saved.scope, saved.workspace_process.as_ref()).await?;
+        let preparation = task_git_preparation(&saved.scope, input);
+        let outcome = WorkspaceGit::new()?.inspect(&preparation).await;
+        let present = match outcome {
+            WorkspaceCreationOutcome::Failed { code, .. } if code == "not_created" => false,
+            other => {
+                require_task_git_verified(other)?;
+                true
+            }
+        };
+        self.inner
+            .store
+            .lock()
+            .await
+            .confirm_revoked_task_workspace(
+                stop,
+                saved.workspace_process.as_ref(),
+                present,
+                now_ms(),
+            )
+    }
+
+    pub(crate) async fn prepare_task_workspace(
+        &self,
+        scope: &CommandScope,
+        registration: &ProjectRegistrationView,
+        saved: Option<TaskWorkspaceCustody>,
+        task_md: &str,
+    ) -> Result<PathBuf> {
+        scope.validate()?;
+        let git = WorkspaceGit::new()?;
+        let (input, git_scope, ready, prior_process) = if let Some(saved) = saved {
+            let input = saved.preparation.ok_or_else(|| {
+                problem(
+                    ErrorCode::SourceIntegrity,
+                    "Task Workspace preparation is missing",
+                )
+            })?;
+            if !saved.ready {
+                prove_task_workspace_mutator_exit(&saved.scope, saved.workspace_process.as_ref())
+                    .await?;
+            }
+            (input, saved.scope, saved.ready, saved.workspace_process)
+        } else {
+            let branch = format!("swarm/{}-g{}", scope.task, scope.r#gen);
+            let path = self.inner.data_root.join("worktrees").join(&branch);
+            let path = path.to_str().ok_or_else(|| {
+                problem(
+                    ErrorCode::Invalid,
+                    "managed Task workspace path is not UTF-8",
+                )
+            })?;
+            let frozen = git
+                .freeze(&registration.checkout, &branch, None, None, path, false)
+                .await?;
+            if eliot_core::workspace_path_key(&frozen.repo_common_dir)
+                != eliot_core::workspace_path_key(&registration.repo_common_dir)
+            {
+                return Err(problem(
+                    ErrorCode::IdentityChanged,
+                    "Task repository registration changed",
+                ));
+            }
+            let input = WorkspacePreparationInput {
+                project: registration.id.clone(),
+                repo_path: frozen.repo_path,
+                repo_common_dir: frozen.repo_common_dir,
+                requested_branch: frozen.requested_branch,
+                base_ref: None,
+                base_oid: frozen.base_oid,
+                worktree_path: frozen.worktree_path,
+                frozen_setup: Vec::new(),
+                generated: None,
+            };
+            self.inner
+                .store
+                .lock()
+                .await
+                .reserve_task_workspace(scope, &input, now_ms())?;
+            (input, scope.clone(), false, None)
+        };
+        if input.project != registration.id
+            || eliot_core::workspace_path_key(&input.repo_common_dir)
+                != eliot_core::workspace_path_key(&registration.repo_common_dir)
+        {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Task repository registration changed",
+            ));
+        }
+        let preparation = task_git_preparation(&git_scope, input);
+        if !ready {
+            match git.inspect(&preparation).await {
+                WorkspaceCreationOutcome::Failed { code, .. } if code == "not_created" => {
+                    if let Some(identity) = prior_process {
+                        self.inner.store.lock().await.clear_task_workspace_process(
+                            scope,
+                            &identity,
+                            now_ms(),
+                        )?;
+                    }
+                    self.create_task_worktree(&git, scope, &preparation).await?;
+                    require_task_git_verified(git.inspect(&preparation).await)?;
+                }
+                outcome => require_task_git_verified(outcome)?,
+            }
+            self.inner
+                .store
+                .lock()
+                .await
+                .confirm_task_workspace(scope, now_ms())?;
+        } else {
+            require_task_git_verified(git.inspect_retained(&preparation).await)?;
+        }
+        let path = PathBuf::from(&preparation.worktree_path);
+        let copy_path = path.clone();
+        let contents = task_md.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || copy_task_definition(&copy_path, &contents))
+            .await
+            .map_err(|_| problem(ErrorCode::Internal, "Task definition copy did not complete"))??;
+        Ok(path)
+    }
+
+    /// The caller has already committed cancellation and confirmed process
+    /// exit. Preserve the verified branch tip under the deterministic archive
+    /// ref. Dirty work remains in the Workspace for the Owner to inspect.
+    pub(crate) async fn archive_task_workspace(
+        &self,
+        saved: TaskWorkspaceCustody,
+    ) -> Result<String> {
+        use crate::git_monitor::{GitBinding, GitProbe};
+
+        let scope = saved.scope;
+        let input = saved.preparation.ok_or_else(|| {
+            problem(
+                ErrorCode::SourceIntegrity,
+                "Cancelled Task Workspace preparation is missing",
+            )
+        })?;
+        let expected_branch = format!("swarm/{}-g{}", scope.task, scope.r#gen);
+        let expected_path = self
+            .inner
+            .data_root
+            .join("worktrees")
+            .join(&expected_branch);
+        let expected_path = expected_path.to_str().ok_or_else(|| {
+            problem(
+                ErrorCode::Invalid,
+                "managed Task workspace path is not UTF-8",
+            )
+        })?;
+        if input.requested_branch != expected_branch
+            || eliot_core::workspace_path_key(&input.worktree_path)
+                != eliot_core::workspace_path_key(expected_path)
+            || !saved.ready
+            || saved.stop_proof.is_none()
+        {
+            return Err(problem(
+                ErrorCode::BadState,
+                "Task archive requires its prepared Workspace and confirmed exit",
+            ));
+        }
+        let preparation = task_git_preparation(&scope, input);
+        let WorkspaceCreationOutcome::Verified { head: tip, .. } =
+            WorkspaceGit::new()?.inspect_retained(&preparation).await
+        else {
+            return Err(problem(
+                ErrorCode::Unknown,
+                "Cancelled Task Workspace could not be verified for archival",
+            ));
+        };
+        let archive = format!("refs/swarm/archive/{}-g{}", scope.task, scope.r#gen);
+        let probe = GitProbe::new()?;
+        let repo = Path::new(&preparation.repo_path);
+        let common = Path::new(&preparation.repo_common_dir);
+        let binding = GitBinding {
+            git_dir: common,
+            common_dir: common,
+        };
+        let read = || async {
+            let found = probe
+                .workspace_command_bound(
+                    repo,
+                    &[
+                        "for-each-ref",
+                        "--format=%(refname)%00%(objectname)%00%(symref)",
+                        &archive,
+                    ],
+                    binding,
+                    Instant::now() + CLEANUP_TIME,
+                )
+                .await?;
+            if found.code != 0 {
+                return Err(problem(
+                    ErrorCode::Unknown,
+                    "Task archive ref could not be read",
+                ));
+            }
+            for line in found.stdout.split(|byte| *byte == b'\n') {
+                let mut fields = line
+                    .strip_suffix(b"\r")
+                    .unwrap_or(line)
+                    .split(|byte| *byte == 0);
+                if fields.next() == Some(archive.as_bytes()) {
+                    let exact = fields.next() == Some(tip.as_bytes()) && fields.next() == Some(b"");
+                    return if exact {
+                        Ok(true)
+                    } else {
+                        Err(problem(
+                            ErrorCode::ArchiveCollision,
+                            "Task archive ref has a different identity",
+                        ))
+                    };
+                }
+            }
+            Ok(false)
+        };
+        if !read().await? {
+            let transaction = format!(
+                "start\noption no-deref\nverify refs/heads/{expected_branch} {tip}\noption no-deref\ncreate {archive} {tip}\nprepare\ncommit\n"
+            );
+            #[expect(
+                clippy::disallowed_types,
+                reason = "Archival passes an exact prepared Git ref transaction to process custody."
+            )]
+            let command: Command = probe
+                .prepare_workspace_command(
+                    repo,
+                    &["update-ref", "--stdin"],
+                    binding,
+                    Instant::now() + CLEANUP_TIME,
+                )
+                .await?;
+            let (_cancellation, stop) = watch::channel(false);
+            let _ = crate::scripts::process::run_owned_process(
+                command,
+                transaction.into_bytes(),
+                CLEANUP_TIME,
+                Arc::new(SecretPolicy::default()),
+                stop,
+            )
+            .await;
+            if !read().await? {
+                return Err(problem(
+                    ErrorCode::Unknown,
+                    "Task archive ref has no confirmed readback",
+                ));
+            }
+        }
+        Ok(tip)
+    }
+
+    async fn create_task_worktree(
+        &self,
+        git: &WorkspaceGit,
+        scope: &CommandScope,
+        preparation: &WorkspacePreparation,
+    ) -> Result<()> {
+        crate::stand_cleanup::record_stand_worktree(&self.inner.data_root, preparation)?;
+        #[expect(
+            clippy::disallowed_types,
+            reason = "The Task workspace owner passes the prepared Git mutator to OS custody."
+        )]
+        let mut command: Command = git.prepare_create(preparation).await?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = {
+            let mut store = self.inner.store.lock().await;
+            store.require_task_workspace_creation(scope, now_ms())?;
+            #[cfg(windows)]
+            let child = OwnedChild::spawn_integration(command, &scope.op_id, |identity| {
+                store.record_task_workspace_process(scope, identity, now_ms())
+            });
+            #[cfg(not(windows))]
+            let child = OwnedChild::spawn_report(command);
+            let child = child.map_err(crate::platform::custody::AgentSpawnError::into_error)?;
+            #[cfg(target_os = "linux")]
+            {
+                let identity = child.linux_root_identity().ok_or_else(|| {
+                    problem(
+                        ErrorCode::Unknown,
+                        "Task workspace Git identity is unavailable",
+                    )
+                })?;
+                store.record_task_workspace_process(scope, &identity, now_ms())?;
+            }
+            child
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let exited = timeout_at(Instant::now() + GIT_TIME, child.wait_exit_unreaped()).await;
+            if !matches!(exited, Ok(Ok(()))) {
+                let _ = child.terminate();
+                return Err(problem(
+                    ErrorCode::Unknown,
+                    "Task workspace Git exit needs readback",
+                ));
+            }
+            if !child.wait_group_empty_except_leader(CLEANUP_TIME).await? {
+                return Err(problem(
+                    ErrorCode::Unknown,
+                    "Task workspace Git family is still live",
+                ));
+            }
+        }
+        match timeout_at(Instant::now() + GIT_TIME, child.wait()).await {
+            Ok(Ok(status)) if status.success() => {
+                #[cfg(windows)]
+                if !child.wait_family_empty(CLEANUP_TIME).await? {
+                    return Err(problem(
+                        ErrorCode::Unknown,
+                        "Task workspace Git family is still live",
+                    ));
+                }
+                Ok(())
+            }
+            Ok(_) => Err(problem(
+                ErrorCode::Unknown,
+                "Task workspace Git creation needs readback",
+            )),
+            Err(_) => {
+                let _ = child.terminate();
+                let _ = timeout_at(Instant::now() + CLEANUP_TIME, child.wait()).await;
+                Err(problem(
+                    ErrorCode::Unknown,
+                    "Task workspace Git creation timed out",
+                ))
+            }
+        }
+    }
+}
+
+fn task_git_preparation(
+    scope: &CommandScope,
+    input: WorkspacePreparationInput,
+) -> WorkspacePreparation {
+    WorkspacePreparation {
+        agent: scope.attempt_id.clone(),
+        target_generation: scope.r#gen,
+        start_command_id: scope.op_id.clone(),
+        project: input.project,
+        repo_path: input.repo_path,
+        repo_common_dir: input.repo_common_dir,
+        requested_branch: input.requested_branch,
+        base_ref: input.base_ref,
+        base_oid: input.base_oid,
+        worktree_path: input.worktree_path,
+        frozen_setup: input.frozen_setup,
+        phase: WorkspacePhase::Creating,
+        setup_index: 0,
+        outcome: None,
+        updated_at: now_ms(),
+    }
+}
+
+async fn prove_task_workspace_mutator_exit(
+    scope: &CommandScope,
+    identity: Option<&ProcessIdentity>,
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let job = crate::platform::custody::agent_custody_name("integration", &scope.op_id, 1);
+        let deadline = Instant::now() + CLEANUP_TIME;
+        loop {
+            if crate::platform::windows::named_job_closed(&job)?
+                && match identity {
+                    Some(identity) => !eliot_client::platform::windows::recorded_process_alive(
+                        identity.pid,
+                        identity.start_time,
+                    )?,
+                    None => true,
+                }
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            sleep_until((Instant::now() + Duration::from_millis(50)).min(deadline)).await;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(identity) = identity {
+        let _ = scope;
+        let boot = crate::platform::unix::host_boot_id()?;
+        if boot != identity.host_boot_id
+            || (!eliot_client::platform::linux_process::recorded_process_alive(
+                identity.pid,
+                identity.start_time,
+            )? && crate::platform::unix::recorded_process_group_empty(identity.pid)?)
+        {
+            return Ok(());
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = (scope, identity);
+    Err(problem(
+        ErrorCode::Unknown,
+        "Task workspace Git custody needs readback",
+    ))
+}
+
+fn require_task_git_verified(outcome: WorkspaceCreationOutcome) -> Result<()> {
+    match outcome {
+        WorkspaceCreationOutcome::Verified { .. } => Ok(()),
+        other => Err(workspace_creation_error(&other).unwrap_or_else(|| {
+            problem(
+                ErrorCode::Unknown,
+                "Task workspace Git identity is unconfirmed",
+            )
+        })),
+    }
+}
+
+fn copy_task_definition(path: &Path, bytes: &[u8]) -> Result<()> {
+    let root = crate::platform::script_file::Directory::open(path)?;
+    let directory = match root.create_directory(".swarm") {
+        Ok(directory) => directory,
+        Err(_) => crate::platform::script_file::Directory::open(&path.join(".swarm"))?,
+    };
+    if let Ok(file) = directory.file("task.md") {
+        let mut observed = Vec::new();
+        file.take(bytes.len() as u64 + 1)
+            .read_to_end(&mut observed)
+            .map_err(|_| problem(ErrorCode::Unavailable, "Workspace Task copy is unreadable"))?;
+        if observed == bytes {
+            return Ok(());
+        }
+        return Err(problem(
+            ErrorCode::IdentityChanged,
+            "Workspace Task copy has different contents",
+        ));
+    }
+    directory.publish_new("task.md", bytes)
+}

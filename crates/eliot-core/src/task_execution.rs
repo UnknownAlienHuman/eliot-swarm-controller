@@ -53,12 +53,16 @@ pub struct CommandScope {
 
 impl CommandScope {
     pub fn validate(&self) -> Result<()> {
-        if self.op_id.trim().is_empty()
-            || self.task.trim().is_empty()
-            || self.attempt_id.trim().is_empty()
-            || self.rev <= 0
-            || self.r#gen <= 0
-        {
+        for id in [&self.op_id, &self.task, &self.attempt_id] {
+            crate::validate_command_id(id)?;
+            if id.trim() != id || id.chars().any(char::is_control) {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "invalid Task command identity",
+                ));
+            }
+        }
+        if self.rev <= 0 || self.r#gen <= 0 {
             return Err(Error::new(ErrorCode::Invalid, "invalid Task command scope"));
         }
         Ok(())
@@ -207,6 +211,9 @@ pub enum TaskExecutionEvent {
         now_ms: i64,
         stop_op_id: String,
     },
+    ResumeApplied {
+        scope: CommandScope,
+    },
     LaunchRefused {
         scope: CommandScope,
         route_failure: bool,
@@ -260,6 +267,7 @@ pub enum TaskExecutionFact {
     Claimed { scope: CommandScope },
     ClaimRefused { blockers: Vec<ClaimBlocker> },
     LaunchApplied { scope: CommandScope },
+    Resumed { scope: CommandScope },
     LaunchFailed { scope: CommandScope },
     Cancelled { task_id: String },
     StopConfirmed { scope: CommandScope },
@@ -352,8 +360,39 @@ pub fn reduce_task_execution(
             now_ms,
             stop_op_id,
         } => {
+            if *native_work != NativeWorkEvidence::Observed {
+                return Err(invalid_transition(
+                    "launch_ok requires observed native work",
+                ));
+            }
             let cancelled = state.status == TaskStatus::Cancelled;
-            let deadline_ms = validate_current_attempt(&state, scope)?.deadline_ms;
+            let current = validate_current_attempt(&state, scope)?;
+            if matches!(
+                current.status,
+                AttemptStatus::Stopping | AttemptStatus::Stopped | AttemptStatus::Lost
+            ) {
+                let attempt = current_attempt_mut(&mut state, scope)?;
+                attempt.native_work = NativeWorkEvidence::Observed;
+                if attempt.budget_charge == BudgetCharge::Reserved {
+                    attempt.budget_charge = BudgetCharge::Spent;
+                }
+                if attempt.status == AttemptStatus::Lost {
+                    attempt.status = AttemptStatus::Stopping;
+                    intents.push(TaskExecutionIntent::Stop {
+                        scope: stop_scope(attempt, stop_op_id.clone())?,
+                        reason: "late_launch_receipt".to_owned(),
+                    });
+                }
+                facts.push(TaskExecutionFact::StopUnknown {
+                    scope: scope.clone(),
+                });
+                return Ok(TaskExecutionTransition {
+                    state,
+                    intents,
+                    facts,
+                });
+            }
+            let deadline_ms = current.deadline_ms;
             let late = state.status == TaskStatus::Claimed && *now_ms >= deadline_ms;
             let stop = {
                 let attempt = current_attempt_mut(&mut state, scope)?;
@@ -363,19 +402,14 @@ pub fn reduce_task_execution(
                     ));
                 }
                 attempt.native_work = *native_work;
+                if attempt.budget_charge == BudgetCharge::Reserved {
+                    attempt.budget_charge = BudgetCharge::Spent;
+                }
                 if late || cancelled {
                     attempt.status = AttemptStatus::Stopping;
                     Some(stop_scope(attempt, stop_op_id.clone())?)
                 } else {
-                    if *native_work != NativeWorkEvidence::Observed {
-                        return Err(invalid_transition(
-                            "launch_ok requires observed native work",
-                        ));
-                    }
                     attempt.status = AttemptStatus::Running;
-                    if attempt.budget_charge == BudgetCharge::Reserved {
-                        attempt.budget_charge = BudgetCharge::Spent;
-                    }
                     None
                 }
             };
@@ -397,6 +431,23 @@ pub fn reduce_task_execution(
                     scope: scope.clone(),
                 });
             }
+        }
+        TaskExecutionEvent::ResumeApplied { scope } => {
+            if state.status != TaskStatus::Running {
+                return Err(invalid_transition("Task resume requires running Task"));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.status != AttemptStatus::Starting
+                || attempt.budget_charge != BudgetCharge::Spent
+            {
+                return Err(invalid_transition(
+                    "Task resume requires the same spent starting Attempt",
+                ));
+            }
+            attempt.status = AttemptStatus::Running;
+            facts.push(TaskExecutionFact::Resumed {
+                scope: scope.clone(),
+            });
         }
         TaskExecutionEvent::LaunchRefused {
             scope,
@@ -512,11 +563,6 @@ pub fn reduce_task_execution(
             now_ms,
             retry_start_op_id,
         } => {
-            if *native_work == NativeWorkEvidence::Unknown {
-                return Err(invalid_transition(
-                    "unknown work evidence cannot confirm a stopped Attempt",
-                ));
-            }
             let retry = retry_start_op_id.is_some();
             let deadline_ms = validate_current_attempt(&state, scope)?.deadline_ms;
             let retry_allowed = state.status == TaskStatus::Running
@@ -528,18 +574,27 @@ pub fn reduce_task_execution(
             }
             let (refund, start_scope) = {
                 let attempt = current_attempt_mut(&mut state, scope)?;
-                if attempt.status != AttemptStatus::Stopping {
+                if !matches!(
+                    attempt.status,
+                    AttemptStatus::Stopping | AttemptStatus::Lost
+                ) {
                     return Err(invalid_transition(
                         "stop confirmation requires stopping Attempt",
                     ));
                 }
-                attempt.native_work = *native_work;
-                let refund = *native_work == NativeWorkEvidence::ConfirmedAbsent
+                // The Store has proven process exit. Native work evidence is
+                // a separate accounting fact and may still be unknown.
+                attempt.native_work = match (attempt.native_work, *native_work) {
+                    (NativeWorkEvidence::Observed, _) => NativeWorkEvidence::Observed,
+                    (previous, NativeWorkEvidence::NotObserved) => previous,
+                    (_, observed) => observed,
+                };
+                let refund = attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
                     && attempt.budget_charge == BudgetCharge::Reserved
                     && !retry;
                 if refund {
                     attempt.budget_charge = BudgetCharge::Released;
-                } else if *native_work == NativeWorkEvidence::Observed
+                } else if attempt.native_work == NativeWorkEvidence::Observed
                     && attempt.budget_charge == BudgetCharge::Reserved
                 {
                     attempt.budget_charge = BudgetCharge::Spent;
@@ -610,8 +665,13 @@ pub fn reduce_task_execution(
                 let stop_scope = {
                     let attempt = current_attempt_mut(&mut state, scope)?;
                     attempt.native_work = match evidence {
-                        RecoveryEvidence::Found => NativeWorkEvidence::Observed,
+                        RecoveryEvidence::Found => attempt.native_work,
                         RecoveryEvidence::ConfirmedAbsent => NativeWorkEvidence::ConfirmedAbsent,
+                        RecoveryEvidence::Unknown
+                            if attempt.native_work == NativeWorkEvidence::Observed =>
+                        {
+                            NativeWorkEvidence::Observed
+                        }
                         RecoveryEvidence::Unknown => NativeWorkEvidence::Unknown,
                     };
                     attempt.status = AttemptStatus::Stopping;
@@ -633,7 +693,6 @@ pub fn reduce_task_execution(
                 match evidence {
                     RecoveryEvidence::Found => {
                         let attempt = current_attempt_mut(&mut state, scope)?;
-                        attempt.native_work = NativeWorkEvidence::Observed;
                         attempt.status = AttemptStatus::Stopping;
                         let stop_scope = stop_scope(attempt, stop_op_id.clone())?;
                         intents.push(TaskExecutionIntent::Stop {

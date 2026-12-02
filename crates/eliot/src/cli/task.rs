@@ -3,20 +3,106 @@ use super::{
     support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
 use eliot_core::api::{
-    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest, TaskGetResponse,
-    TaskListRequest, TaskListResponse, TaskMutationResponse,
+    TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest,
+    TaskGetResponse, TaskListRequest, TaskListResponse, TaskMutationResponse,
 };
 use std::path::PathBuf;
 
-fn definition(path: Option<PathBuf>, json: Option<String>) -> Result<TaskDefinition, Failure> {
+fn definition_value(
+    path: Option<PathBuf>,
+    json: Option<String>,
+) -> Result<serde_json::Value, Failure> {
     let input = load_text(json, path.as_deref())?
         .ok_or_else(|| Failure::new(2, "--definition or --definition-json is required"))?;
-    serde_json::from_str(&input).map_err(|_| {
+    let value: serde_json::Value = serde_json::from_str(&input).map_err(|_| {
+        Failure::new(
+            2,
+            "--definition must contain a valid TaskDefinition JSON object",
+        )
+    })?;
+    if !value.is_object() {
+        return Err(Failure::new(
+            2,
+            "--definition must contain a valid TaskDefinition JSON object",
+        ));
+    }
+    Ok(value)
+}
+
+fn decode_definition(value: serde_json::Value) -> Result<TaskDefinition, Failure> {
+    serde_json::from_value(value).map_err(|_| {
         Failure::new(
             2,
             "--definition must contain a valid TaskDefinition JSON object",
         )
     })
+}
+
+fn definition_for_project(
+    path: Option<PathBuf>,
+    json: Option<String>,
+    project: &str,
+) -> Result<TaskDefinition, Failure> {
+    let mut value = definition_value(path, json)?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| Failure::new(2, "--definition must contain a valid JSON object"))?;
+    match object.get("project_id") {
+        Some(serde_json::Value::String(definition_project)) if definition_project == project => {}
+        Some(serde_json::Value::String(_)) => {
+            return Err(Failure::new(
+                2,
+                "definition project_id must match --project",
+            ));
+        }
+        Some(_) => {}
+        None => {
+            object.insert(
+                "project_id".to_owned(),
+                serde_json::Value::String(project.to_owned()),
+            );
+        }
+    }
+    decode_definition(value)
+}
+
+async fn edit_definition(
+    path: Option<PathBuf>,
+    json: Option<String>,
+    data_dir: &std::path::Path,
+    task_id: &str,
+) -> Result<TaskDefinition, Failure> {
+    let mut value = definition_value(path, json)?;
+    let project_is_present = value
+        .as_object()
+        .is_some_and(|object| object.contains_key("project_id"));
+    if !project_is_present {
+        let request = TaskGetRequest {
+            task_id: task_id.to_owned(),
+            section: "task.md".to_owned(),
+            rev: None,
+            content_digest: None,
+            offset: None,
+        };
+        request.validate().map_err(Failure::for_read)?;
+        let response: TaskGetResponse = super::support::call_typed(data_dir, "task.get", &request)
+            .await
+            .map_err(Failure::for_read)?;
+        request
+            .validate_response(&response)
+            .map_err(Failure::invalid_response)?;
+        let object = value.as_object_mut().ok_or_else(|| {
+            Failure::new(
+                2,
+                "--definition must contain a valid TaskDefinition JSON object",
+            )
+        })?;
+        object.insert(
+            "project_id".to_owned(),
+            serde_json::Value::String(response.task.project_id),
+        );
+    }
+    decode_definition(value)
 }
 
 pub(crate) async fn run(
@@ -51,12 +137,13 @@ async fn run_command(
     };
     match args.command {
         TaskCommand::Create {
+            project,
             definition: path,
             definition_json,
         } => {
             let request = TaskCreateRequest {
                 id: required_id()?,
-                definition: definition(path, definition_json)?,
+                definition: definition_for_project(path, definition_json, &project)?,
             };
             mutate_and_print!(
                 &data_dir,
@@ -72,16 +159,36 @@ async fn run_command(
             definition: path,
             definition_json,
         } => {
+            let definition = edit_definition(path, definition_json, &data_dir, &task_id).await?;
             let request = TaskEditRequest {
                 id: required_id()?,
                 task_id,
                 expected_rev,
-                definition: definition(path, definition_json)?,
+                definition,
             };
             mutate_and_print!(
                 &data_dir,
                 json_output,
                 "task.edit",
+                request,
+                TaskMutationResponse
+            )
+        }
+        TaskCommand::Cancel {
+            task_id,
+            expected_rev,
+            reason,
+        } => {
+            let request = TaskCancelRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+                reason,
+            };
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.cancel",
                 request,
                 TaskMutationResponse
             )

@@ -21,6 +21,51 @@ why = "Task lifecycle decisions are deterministic and run inside Store admission
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-core/src/agent_start.rs"
+fate = "keep"
+stage = 2
+target = "runtime.md"
+take = "Share typed plugin startup parameters for Task Attempts alongside the legacy Agent startup contract."
+why = "A scoped startup can record native session custody before sending the first Task business input."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs"
+fate = "keep"
+stage = 2
+target = "runtime.md"
+take = "Use the plugin host for Task Attempt startup, scoped receipts and exact process custody."
+why = "Durable Attempt identity lets the existing host dispatch Task effects while the Store owns Task state."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/router/command/task_execution.rs"
+fate = "keep"
+stage = 2
+target = "daemon.md"
+take = "Schedule direct Task claims and dispatch committed Attempt commands after qualification and custody readback."
+why = "The daemon owns scheduling and recovers prior start effects before it opens dispatch."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/workspaces/task.rs"
+fate = "keep"
+stage = 2
+target = "daemon.md"
+take = "Prepare one managed worktree per claimed Task Attempt and publish the frozen definition inside it."
+why = "The Workspace owner binds Git preparation to the committed Attempt and checks exact readback."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Own Task Attempt admission and custody and enforce the frozen scope of each runtime intent."
+why = "The same writer transaction owns claim, accounting, capacity and durable effect intents."
+src = "checked"
+
+[[entry]]
 path = "apps/swarm-desktop/build.rs"
 fate = "keep"
 stage = 1
@@ -1358,6 +1403,7 @@ target = "runtime.md"
 take = "перенести владение Agent Job и его handle в runtime; JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE сохранить; suspend-assign-resume и подтверждение выхода семейства сохранить"
 why = "контракт A сохраняет kill-on-close на runtime; удаление флага оставило бы бесхозных писателей worktree"
 src = "reuse-map"
+edits = [{ stage = 2, what = "Verify and terminate the exact recorded Task Attempt process family during recovery." }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/data_dir.rs"
@@ -1431,6 +1477,7 @@ target = "runtime.md"
 take = "без правок: process_group(0), starttime и boot id (358-374)"
 why = "Linux-агенты уже переживают демона (custody.rs:633)"
 src = "reuse-map"
+edits = [{ stage = 2, what = "Bind Task process-group recovery to the recorded leader and its process birth." }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/windows.rs"
@@ -1440,7 +1487,7 @@ target = "runtime.md"
 take = "KILL_ON_JOB_CLOSE сохранить; Agent Job принадлежит runtime этапа 6, не демону; start_background_daemon_executable и start_background_daemon выносятся в eliot-client на этапе 1"
 why = "рестарт убивает агентов на Windows (сверено)"
 src = "reuse-map"
-edits = [{ stage = 1, what = "Move Windows daemon process starters, the prepared console, and active desktop session checks to eliot-client. Retain the daemon peer admission call to the shared session check.", symbols = ["start_background_daemon", "start_background_daemon_executable", "interactive_session", "prepare_console", "PreparedConsole::start"] }]
+edits = [{ stage = 1, what = "Move Windows daemon process starters, the prepared console, and active desktop session checks to eliot-client. Retain the daemon peer admission call to the shared session check.", symbols = ["start_background_daemon", "start_background_daemon_executable", "interactive_session", "prepare_console", "PreparedConsole::start"] }, { stage = 2, what = "Verify the recorded Job root identity before Task process-family termination and require exact exit afterward." }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/windows/data_acl.rs"
@@ -2389,6 +2436,7 @@ target = "operations.md"
 take = "swarm stand up и stand down для приватного стенда"
 why = "стенд — принятый порядок проверки (AGENTS.md); удаляется только вместе с заменой (перепроверено 01.12.2026 слепой проверкой)"
 src = "inventory"
+edits = [{ stage = 2, what = "Include Task Attempt Workspace ownership and closed process custody in private stand teardown." }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/startup.rs"

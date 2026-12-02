@@ -210,6 +210,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | routes.get | Owner, no arguments | Accepted routes definition and `routes_rev`. Revision is 0 before first acceptance. |
 | workflow.get | Owner, no arguments | Accepted workflow definition and `workflow_rev`. Revision is 0 before first acceptance. |
 
+`task.create` requires `definition.project_id` to name a registered Project. The Project binding is part of the definition digest and exported `task.md`, is visible in `task.get`, and stays immutable through `task.edit`. The CLI takes the registered Project ID from `swarm task create --project`.
+
 `ProjectAssignment` остаётся отдельной project-manager lease/claim; он не является folder assignment и не превращается в Task manager Attempt. Обычный чат без Task сохраняет свои Agent команды, handoff/switch, project transfer и configure API; Task/Gate привилегии и бюджет применяются только к Task scope.
 
 Review допускает accept/reject; требование доработки — reject с конкретными замечаниями. Analysis допускает только решения для данного AnalysisSubject из [automata.md](automata.md). Verdict по integration_unknown может предложить сверку, но не объявить push успешным. Неверная роль, kind или subject возвращает соответственно `not_allowed`, `invalid` или `stale_subject` до reducer без изменения счётчиков. Повтор того же id возвращает прежний ответ; changed id digest — id_conflict; expected_rev не совпал — stale_revision. В ответе принятой команды есть текущие task/rev/state и pending, поэтому «записан stop» не путается с «процесс уже остановлен».

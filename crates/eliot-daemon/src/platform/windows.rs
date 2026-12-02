@@ -797,6 +797,106 @@ pub(crate) fn terminate_named_generation_job(name: &str) -> Result<bool> {
     terminate_named_job(name, None)
 }
 
+/// Terminate one recorded TaskAttempt Job only when its exact plugin root is
+/// still a member. Descendants may also be present; the Job name plus the
+/// exact root birth identity binds that whole contained family.
+pub(crate) fn terminate_named_task_job(
+    name: &str,
+    expected: &eliot_core::ProcessIdentity,
+) -> Result<bool> {
+    if expected.host_boot_id != host_boot_id()? {
+        return Ok(false);
+    }
+    let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
+    const TERMINATE_AND_QUERY: u32 = 0x0008 | 0x0004;
+    // SAFETY: `wide` is a NUL-terminated name that outlives the call.
+    let handle = unsafe { OpenJobObjectW(TERMINATE_AND_QUERY, 0, wide.as_ptr()) };
+    if handle.is_null() {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            Ok(false)
+        } else {
+            Err(io_error("open recorded Task custody Job Object", error))
+        };
+    }
+    let verified = job_members(handle).and_then(|(members, complete)| {
+        if !complete {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task Job membership is incomplete; no process was terminated",
+            ));
+        }
+        if members.is_empty() {
+            return Ok(false);
+        }
+        if !members.contains(&expected.pid)
+            || !recorded_process_alive(expected.pid, expected.start_time)?
+        {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task Job does not contain the exact recorded plugin root; no process was terminated",
+            ));
+        }
+        Ok(true)
+    });
+    if !matches!(verified, Ok(true)) {
+        // SAFETY: this function owns the handle and has not dispatched termination.
+        unsafe { CloseHandle(handle) };
+        return verified;
+    }
+    // SAFETY: handle was opened above and is not shared.
+    let terminated = unsafe { TerminateJobObject(handle, 1) } != 0;
+    let terminated_error = std::io::Error::last_os_error();
+    let mut empty = false;
+    if terminated {
+        for _ in 0..20 {
+            match job_members(handle) {
+                Ok((members, complete)) if complete && members.is_empty() => {
+                    empty = true;
+                    break;
+                }
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                Err(_) => break,
+            }
+        }
+    }
+    // SAFETY: this function owns the handle and has not shared it.
+    unsafe { CloseHandle(handle) };
+    if !terminated {
+        return Err(io_error(
+            "terminate recorded Task custody Job Object",
+            terminated_error,
+        ));
+    }
+    if !empty {
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "terminated Task Job did not confirm empty before its deadline",
+        ));
+    }
+    // Job membership may become empty just before the recorded root's
+    // process object finishes exiting. Require exact PID birth readback to
+    // close too; an empty Job alone does not prove the root is gone.
+    let mut root_closed = false;
+    for _ in 0..20 {
+        match recorded_process_alive(expected.pid, expected.start_time) {
+            Ok(false) => {
+                root_closed = true;
+                break;
+            }
+            Ok(true) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(error) => return Err(error),
+        }
+    }
+    if !root_closed {
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "Task Job closed but its exact plugin root exit is not yet confirmed",
+        ));
+    }
+    Ok(true)
+}
+
 pub(crate) fn terminate_named_restore_job(
     name: &str,
     expected: &eliot_core::ProcessIdentity,

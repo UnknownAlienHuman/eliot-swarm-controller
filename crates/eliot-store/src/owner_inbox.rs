@@ -27,6 +27,7 @@ pub(crate) const REPEATED_FAILURE_REASON: &str = "repeated_failure";
 /// reports it without a second liveness sample.
 pub(crate) const PROBE_RECOVERY_NEEDS_OWNER: &str = "provider_probe_artifact_unknown";
 const ARTIFACT_LEDGER_SUBJECT: &str = "artifact-ledger";
+const TASK_OWNER_WAIT_PAGE_SIZE: usize = 100;
 
 fn queued_sends_blocked_by(
     db: &Connection,
@@ -129,6 +130,7 @@ pub(super) fn project_into(
     project_resume_failures(connection, now, items, &mut liveness, &[])?;
     project_goals(connection, now, items, &mut liveness, &[])?;
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
+    project_task_owner_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
     project_timers(connection, now, items, &mut liveness, &[])?;
     project_handoffs(connection, now, items, &mut liveness, &[])?;
@@ -157,6 +159,16 @@ pub(crate) fn project_item(
     {
         let mut items = Vec::new();
         project_repeated_failures(db, now, &mut items, Some(cause))?;
+        return Ok(items.pop());
+    }
+    if kind == OwnerInboxKind::LaunchQueue
+        && let Some(task_subject) = subject.strip_prefix("task:")
+    {
+        let Some((project_id, task_id)) = task_subject.split_once(':') else {
+            return Ok(None);
+        };
+        let mut items = Vec::new();
+        project_task_owner_waits(db, now, &mut items, Some((project_id, task_id)))?;
         return Ok(items.pop());
     }
     type Projector = fn(
@@ -2464,6 +2476,135 @@ fn project_launch_intents(
                 vec![inspect],
             ));
         }
+    }
+    Ok(())
+}
+
+fn task_wait_label(value: &impl serde::Serialize) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn project_task_owner_waits(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    exact: Option<(&str, &str)>,
+) -> eliot_core::Result<()> {
+    let mut after: Option<String> = None;
+    loop {
+        let rows = if let Some((_, task_id)) = exact {
+            crate::task_attempts::owner_inbox_task_waits(db, None, Some(task_id), 1)?
+        } else {
+            crate::task_attempts::owner_inbox_task_waits(
+                db,
+                after.as_deref(),
+                None,
+                TASK_OWNER_WAIT_PAGE_SIZE,
+            )?
+        };
+        if rows.is_empty() {
+            break;
+        }
+        let page_len = rows.len();
+        let next_after = rows.last().map(|row| row.task_id.clone());
+        for row in rows {
+            if exact.is_some_and(|(project_id, task_id)| {
+                row.project_id != project_id || row.task_id != task_id
+            }) {
+                continue;
+            }
+
+            let intent_kind = row.intent_kind.as_ref().and_then(task_wait_label);
+            let dispatch_state = row.dispatch_state.as_ref().and_then(task_wait_label);
+            let outcome_unknown = dispatch_state.as_deref() == Some("unknown");
+            let reason = if let Some(kind) = intent_kind.as_deref().filter(|_| outcome_unknown) {
+                format!("task_{kind}_unknown")
+            } else if let Some(claim_reason) = &row.claim_reason {
+                let Some(reason) = task_wait_label(claim_reason) else {
+                    return Err(crate::Error::new(
+                        ErrorCode::Corrupt,
+                        "invalid Task claim blocker reason",
+                    ));
+                };
+                format!("task_claim_blocked_{reason}")
+            } else {
+                continue;
+            };
+            let subject = format!("task:{}:{}", row.project_id, row.task_id);
+            let transition = row.transition_key.as_deref().or(row.intent_id.as_deref());
+            let binding = json!([
+                &row.project_id,
+                &row.task_id,
+                row.rev,
+                &row.status,
+                &row.claim_reason,
+                &row.blocking_ids,
+                row.retry_at_ms,
+                transition,
+                &row.attempt_id,
+                row.r#gen,
+                &row.intent_kind,
+                &row.dispatch_state,
+                &row.detail,
+                &row.next_step,
+                &row.owner_action,
+            ]);
+            let mut projected = item(
+                OwnerInboxKind::LaunchQueue,
+                subject,
+                binding.to_string(),
+                now,
+                row.changed_at_ms,
+                &reason,
+                None,
+                vec![action(
+                    "inspect",
+                    "task.get",
+                    json!({"task_id": &row.task_id}),
+                )],
+            );
+            let mut detail = row
+                .detail
+                .clone()
+                .unwrap_or_else(|| format!("Task {} is waiting: {reason}.", row.task_id));
+            if !row.blocking_ids.is_empty() {
+                detail.push_str(" Blocking IDs: ");
+                detail.push_str(&row.blocking_ids.join(", "));
+                detail.push('.');
+            }
+            projected.detail = Some(detail);
+            let mut instructions = row.next_step;
+            if let Some(owner_action) = row.owner_action {
+                if !instructions.is_empty() {
+                    instructions.push_str(" Owner action: ");
+                } else {
+                    instructions.push_str("Owner action: ");
+                }
+                instructions.push_str(&owner_action);
+            } else if !instructions.is_empty() {
+                instructions.push_str(" No Owner action is required.");
+            }
+            if instructions.is_empty() {
+                instructions = "The scheduler will retry after this blocker changes. No Owner action is recorded.".to_owned();
+            }
+            projected.instructions = Some(instructions);
+            projected.blocks_work = true;
+            projected.outcome_unknown = outcome_unknown;
+            items.push(projected);
+        }
+        if exact.is_some() || page_len < TASK_OWNER_WAIT_PAGE_SIZE {
+            break;
+        }
+        let Some(next_after) = next_after else {
+            break;
+        };
+        if after.as_ref() == Some(&next_after) {
+            break;
+        }
+        after = Some(next_after);
     }
     Ok(())
 }

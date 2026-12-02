@@ -1921,7 +1921,7 @@ impl Store {
     /// An offline writable stand must also have settled its internal custody.
     /// Workspace phases are checked by the caller against stand-owned paths.
     pub fn stand_has_unsettled_cleanup_work(&self) -> Result<bool> {
-        self.connection.query_row(
+        let unsettled = self.connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM processes WHERE state IN ('running','unknown'))
               OR EXISTS(SELECT 1 FROM agents WHERE capacity_generation IS NOT NULL)
               OR EXISTS(SELECT 1 FROM source_state WHERE state='open'
@@ -1931,7 +1931,75 @@ impl Store {
               OR EXISTS(SELECT 1 FROM goal_markers)
               OR EXISTS(SELECT 1 FROM artifacts WHERE json_extract(body,'$.state')='unknown')",
             [], |r|r.get(0),
-        ).map_err(sql_error)
+        ).map_err(sql_error)?;
+        if unsettled {
+            return Ok(true);
+        }
+
+        // Task Attempts and their worktree/runtime effects live in the Task
+        // custody tables rather than Agent processes/workspaces. A private
+        // stand may be removed only after the Attempt is stopped, its native
+        // work has a settled readback, and no Task runtime intent remains in
+        // flight. Older Stores without Task execution tables have no such rows.
+        let task_tables: Vec<bool> = [
+            "task_attempts",
+            "task_attempt_custody",
+            "task_runtime_intents",
+        ]
+        .into_iter()
+        .map(|table| {
+            self.connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)
+        })
+        .collect::<Result<_>>()?;
+        if task_tables.iter().any(|exists| *exists) && task_tables.iter().any(|exists| !*exists) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task Attempt custody schema is incomplete",
+            ));
+        }
+        if task_tables.iter().all(|exists| *exists) {
+            return self
+                .connection
+                .query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM task_attempts a
+                       LEFT JOIN task_attempt_custody c
+                         ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+                       WHERE a.status <> 'stopped'
+                          OR a.native_work='unknown'
+                          OR (a.native_work='observed' AND c.stop_proof_json IS NULL)
+                          OR c.workspace_state IN ('reserved','unknown')
+                          OR (c.workspace_state='ready' AND c.workspace_ready=0)
+                          OR (c.workspace_process_json IS NOT NULL AND c.workspace_ready=0)
+                          OR EXISTS(
+                             SELECT 1 FROM task_runtime_intents i
+                             WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+                               AND i.state IN ('planned','sending','unknown'))
+                    )
+                      OR EXISTS(SELECT 1 FROM task_runtime_intents
+                                WHERE state IN ('planned','sending','unknown'))
+                      OR EXISTS(
+                         SELECT 1 FROM task_attempt_custody c
+                         LEFT JOIN task_attempts a
+                           ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
+                         WHERE a.task_id IS NULL
+                            OR c.workspace_state IN ('reserved','unknown')
+                            OR (c.workspace_state='ready'
+                                AND (c.workspace_ready=0 OR c.workspace_json IS NULL))
+                            OR (c.workspace_process_json IS NOT NULL AND c.workspace_ready=0)
+                      )",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error);
+        }
+        Ok(false)
     }
 
     pub fn settle_project_cleanup(

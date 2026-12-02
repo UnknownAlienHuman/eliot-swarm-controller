@@ -27,7 +27,8 @@ const TASK_SUMMARY_COLUMNS: &str = "
     (SELECT p.rev FROM export_pending p WHERE p.task_id=t.id AND p.exported_oid IS NOT NULL
        ORDER BY p.rev DESC LIMIT 1),
     (SELECT p.blocked_reason FROM export_pending p WHERE p.task_id=t.id AND p.blocked_reason IS NOT NULL
-       ORDER BY p.rev LIMIT 1)";
+       ORDER BY p.rev LIMIT 1),
+    t.project_id";
 
 impl Store {
     pub fn create_task(
@@ -47,6 +48,7 @@ impl Store {
             now,
             |tx| {
                 request.validate()?;
+                require_registered_task_project(tx, &request.definition.project_id)?;
                 let policy = policy?;
                 let budget_error = || {
                     Error::new(
@@ -75,15 +77,15 @@ impl Store {
                     "tool_deadlines":0, "auto_extends":0,
                 });
                 db!(tx.execute(
-                "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,
+                "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,project_id,
                    budget_root_id,creation_workflow_rev,attempts_left,wall_left_min,usd_left,
                    counters,created_at,updated_at)
-                 VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?1,?10,?11,?12,?13,?14,?15,?15)",
+                 VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?1,?11,?12,?13,?14,?15,?16,?16)",
                 params![request.id, enum_text(status)?, definition.source_request,
                     encode_json(&definition.scope)?, enum_text(definition.kind)?,
                     enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
-                    held_reason, policy.workflow_rev, attempts_left, wall_left_min,
-                    usd_left, encode_json(&counters)?, now],
+                    held_reason, definition.project_id, policy.workflow_rev, attempts_left,
+                    wall_left_min, usd_left, encode_json(&counters)?, now],
             ));
                 insert_revision(tx, &request.id, 1, None, &definition)?;
                 Ok(TaskMutationResponse {
@@ -135,6 +137,12 @@ impl Store {
                     return Err(Error::invalid_field(
                         "definition.mode",
                         "existing Task mode",
+                    ));
+                }
+                if request.definition.project_id != task.project_id {
+                    return Err(Error::invalid_field(
+                        "definition.project_id",
+                        "immutable registered Project ID",
                     ));
                 }
                 check_dependencies(tx, &task.task_id, &request.definition.depends)?;
@@ -272,7 +280,7 @@ impl Store {
         let (summary, definition): (_, String) = self
             .connection
             .query_row(&sql, [task_id], |row| {
-                Ok((read_summary(row)?, row.get(13)?))
+                Ok((read_summary(row)?, row.get(14)?))
             })
             .optional()
             .map_err(sql_error)?
@@ -367,7 +375,10 @@ impl Store {
         })
     }
 
-    fn task_write<T>(&mut self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    pub(super) fn task_write<T>(
+        &mut self,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         self.ensure_writer_healthy()?;
         let result = (|| {
             let tx = self
@@ -383,13 +394,13 @@ impl Store {
     }
 }
 
-fn replay(
+pub(super) fn replay<T: serde::de::DeserializeOwned>(
     conn: &Connection,
     id: &str,
     principal: &str,
     method: &str,
     digest: &[u8],
-) -> Result<Option<TaskMutationResponse>> {
+) -> Result<Option<T>> {
     let binding: Option<(String, String, Vec<u8>, String)> = conn
         .query_row(
             "SELECT principal,method,digest,receipt FROM task_admissions WHERE id=?1",
@@ -410,7 +421,106 @@ fn replay(
     Ok(Some(decode(&receipt)?))
 }
 
-fn task_summary(conn: &Connection, id: &str) -> Result<TaskSummary> {
+pub(super) fn require_registered_task_project(conn: &Connection, project_id: &str) -> Result<()> {
+    require_nonempty(project_id, "Task Project ID")?;
+    let registered: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_registrations WHERE id=?1)",
+        [project_id],
+        |row| row.get(0),
+    ));
+    if !registered {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "Task Project ID is not registered",
+        ));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Task admission records the exact command identity and receipt in its caller's transaction."
+)]
+pub(super) fn insert_task_admission_tx<T: serde::Serialize>(
+    tx: &Transaction<'_>,
+    id: &str,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    task_id: &str,
+    receipt: &T,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            id,
+            principal,
+            method,
+            digest,
+            task_id,
+            encode_json(receipt)?,
+            now
+        ],
+    ));
+    Ok(())
+}
+
+pub(super) fn apply_task_execution_state_tx(
+    tx: &Transaction<'_>,
+    state: &eliot_core::TaskExecutionState,
+    now: i64,
+) -> Result<()> {
+    let launch_failures = i64::from(state.launch_failures);
+    let current_attempt = state
+        .current_attempt
+        .as_ref()
+        .map(|attempt| attempt.id.as_str());
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET status=?2,gen=?3,attempts_left=?4,
+             counters=json_set(counters,'$.launch_failures',?5),held_reason=?6,
+             current_attempt_id=?7,updated_at=?8 WHERE id=?1 AND rev=?9",
+        params![
+            state.task_id,
+            enum_text(state.status)?,
+            state.r#gen,
+            state.attempts_left,
+            launch_failures,
+            state.held_reason,
+            current_attempt,
+            now,
+            state.rev,
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task execution state changed during transition",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn pin_task_workflow_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    workflow_rev: i64,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET workflow_rev=?2 WHERE id=?1 AND workflow_rev IS NOT ?2",
+        params![task_id, workflow_rev],
+    ));
+    if changed > 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task workflow pin is ambiguous",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn task_summary(conn: &Connection, id: &str) -> Result<TaskSummary> {
     let sql = format!("SELECT {TASK_SUMMARY_COLUMNS} FROM tasks t WHERE t.id=?1");
     conn.query_row(&sql, [id], read_summary)
         .optional()
@@ -433,6 +543,7 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSummary> {
         plan_ready: row.get(10)?,
         exported_rev: row.get(11)?,
         export_blocked_reason: row.get(12)?,
+        project_id: row.get(13)?,
     })
 }
 
@@ -450,7 +561,7 @@ fn read_enum<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn enum_text(value: impl serde::Serialize) -> Result<String> {
+pub(super) fn enum_text(value: impl serde::Serialize) -> Result<String> {
     match serde_json::to_value(value) {
         Ok(Value::String(name)) => Ok(name),
         _ => Err(Error::new(ErrorCode::Internal, "Task enum encoding failed")),

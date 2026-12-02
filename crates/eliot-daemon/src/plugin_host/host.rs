@@ -9,6 +9,7 @@ mod observation;
 mod reader;
 mod source_handoff;
 mod source_intake;
+mod task_runtime;
 use crate::bus::Bus;
 use crate::command_guard::CommandGuardPolicy;
 use crate::common::{now_ms, valid_environment_name};
@@ -55,6 +56,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use ulid::Ulid;
+
+pub(crate) use task_runtime::{TaskAttemptRuntime, TaskRuntimeState};
 
 const RPC_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const OWNER_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -382,6 +385,7 @@ struct HostState {
     late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     planned_restart_cutoff: Mutex<Option<String>>,
     running: Mutex<HashMap<AgentKey, RuntimeEntry>>,
+    task_plugins: Mutex<HashMap<String, task_runtime::TaskPluginRuntime>>,
     planned_stops: Mutex<HashMap<AgentKey, Arc<Mutex<Option<DeferredLoss>>>>>,
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
@@ -527,6 +531,7 @@ impl PluginHost {
                 late_batch_causes: Mutex::new(HashMap::new()),
                 planned_restart_cutoff: Mutex::new(None),
                 running: Mutex::new(HashMap::new()),
+                task_plugins: Mutex::new(HashMap::new()),
                 planned_stops: Mutex::new(HashMap::new()),
                 startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),

@@ -7,12 +7,15 @@ use eliot_core::api::{
     TaskSummary, inference::sha256_hex, is_git_oid, task_definition_source_index,
     task_source_index,
 };
+use eliot_core::{ClaimBlocker, TaskAttempt};
 
 const MAX_TASK_SECTION_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn read_task_definition_section(
     task: TaskSummary,
     definition: &TaskDefinition,
+    attempt: Option<TaskAttempt>,
+    claim_blocker: Option<ClaimBlocker>,
     request: &TaskGetRequest,
     policy: &SecretPolicy,
 ) -> Result<TaskGetResponse> {
@@ -62,6 +65,8 @@ pub(crate) fn read_task_definition_section(
         text_page(&text, offset, request.content_digest.as_deref())?;
     Ok(TaskGetResponse {
         task,
+        attempt,
+        claim_blocker,
         section: request.section.clone(),
         content_digest,
         offset,

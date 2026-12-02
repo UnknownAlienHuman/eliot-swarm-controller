@@ -1051,8 +1051,26 @@ pub(super) fn require_account_room(
         .map_err(sql_error)?
         .collect::<rusqlite::Result<HashSet<_>>>()
         .map_err(sql_error)?;
-    // Item 5 supplies its durable reservations and unreleased Runtime
-    // identities from the claim transaction. Both facts use the same key.
+    let mut task_statement = conn
+        .prepare(
+            "SELECT attempt_id FROM task_attempts
+         WHERE json_extract(route_binding_json,'$.account_id')=?1
+           AND status IN ('starting','running','stopping','lost')
+           AND NOT (budget_charge='released' AND native_work='confirmed_absent')",
+        )
+        .map_err(sql_error)?;
+    occupied.extend(
+        task_statement
+            .query_map([account], |row| {
+                Ok(CapacityIdentity::TaskAttempt(row.get(0)?))
+            })
+            .map_err(sql_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(sql_error)?,
+    );
+    // Callers may supply a same-transaction Task reservation not yet present
+    // in task_attempts. It uses the same Attempt identity and unions with any
+    // already committed slot.
     occupied.extend(task_occupancy);
     let allowance = if interactive_owner_launch {
         limits.max_live
@@ -1237,7 +1255,14 @@ pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usi
     if scope == "global:swarm" {
         return conn
             .query_row(
-                "SELECT COUNT(*) FROM agents WHERE capacity_generation IS NOT NULL",
+                "SELECT COUNT(*) FROM (
+                     SELECT 'agent:'||id||'#'||capacity_generation AS owner
+                       FROM agents WHERE capacity_generation IS NOT NULL
+                     UNION
+                     SELECT 'task:'||attempt_id FROM task_attempts
+                      WHERE status IN ('starting','running','stopping','lost')
+                        AND NOT (budget_charge='released' AND native_work='confirmed_absent')
+                 )",
                 [],
                 |row| Ok(row.get::<_, i64>(0)? as usize),
             )
@@ -1246,7 +1271,15 @@ pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usi
     if let Some(project) = scope.strip_prefix("project:") {
         return conn
             .query_row(
-                "SELECT COUNT(*) FROM agents WHERE project = ?1 AND capacity_generation IS NOT NULL",
+                "SELECT COUNT(*) FROM (
+                     SELECT 'agent:'||id||'#'||capacity_generation AS owner FROM agents
+                      WHERE project = ?1 AND capacity_generation IS NOT NULL
+                     UNION
+                     SELECT 'task:'||a.attempt_id FROM task_attempts a JOIN tasks t ON t.id=a.task_id
+                      WHERE t.project_id = ?1
+                        AND a.status IN ('starting','running','stopping','lost')
+                        AND NOT (a.budget_charge='released' AND a.native_work='confirmed_absent')
+                 )",
                 [project],
                 |row| Ok(row.get::<_, i64>(0)? as usize),
             )

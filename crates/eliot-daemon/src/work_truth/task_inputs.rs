@@ -10,6 +10,7 @@ pub(crate) fn render_task_definition(
     #[derive(Serialize)]
     struct Header<'a> {
         id: &'a str,
+        project_id: &'a str,
         rev: i64,
         goal: &'a str,
         kind: TaskKind,
@@ -23,6 +24,7 @@ pub(crate) fn render_task_definition(
     }
     let header = toml::to_string(&Header {
         id,
+        project_id: &definition.project_id,
         rev,
         goal: &definition.goal,
         kind: definition.kind,

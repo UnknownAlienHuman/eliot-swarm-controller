@@ -547,6 +547,22 @@ pub(crate) fn capture_process_group_identity(pid: u32) -> Result<ProcessGroupIde
     })
 }
 
+/// Terminate a recorded task process family only when the retained PID is
+/// still the exact leader of its birth-checked process group. This constructor
+/// deliberately remains inside `unix` so callers cannot invent a PGID from a
+/// bare PID and accidentally signal a reused group.
+#[cfg(target_os = "linux")]
+pub(crate) fn terminate_recorded_task_group(pid: u32, start_ticks: u64) -> Result<()> {
+    let current = capture_process_group_identity(pid)?;
+    if current.start_ticks != start_ticks {
+        return Err(Error::new(
+            ErrorCode::ProcessCustodyUnproven,
+            "Task plugin PID birth changed; no process group was signalled",
+        ));
+    }
+    terminate_process_group(&current)
+}
+
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn capture_process_group_identity(_pid: u32) -> Result<ProcessGroupIdentity> {
     Err(Error::new(
