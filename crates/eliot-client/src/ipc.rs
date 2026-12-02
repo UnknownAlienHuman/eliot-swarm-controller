@@ -1,9 +1,8 @@
 //! Connect without collecting the server-side LocalPeer.
 use crate::io_error;
-#[cfg(not(unix))]
-use eliot_core::Error;
-use eliot_core::ErrorCode;
 use eliot_core::Result;
+#[cfg(not(unix))]
+use eliot_core::{Error, ErrorCode};
 use tokio::time::Instant;
 
 #[cfg(unix)]

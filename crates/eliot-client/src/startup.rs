@@ -276,7 +276,7 @@ fn startup_guard(
 fn startup_guard(data_dir: &Path, _: Option<&Error>) -> Result<Option<std::fs::File>> {
     match DataDir::open_existing(data_dir) {
         Ok(root) => crate::data_dir::lock_unix_operator(root.path(), false).map(Some),
-        Err(error) if error.code == "data_dir_unavailable" => Ok(None),
+        Err(error) if error.code == ErrorCode::DataDirUnavailable => Ok(None),
         Err(error) => Err(error),
     }
 }
