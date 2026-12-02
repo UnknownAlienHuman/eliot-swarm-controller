@@ -344,10 +344,14 @@ impl Store {
         admin::attention(&self.connection, limit)
     }
 
-    /// Remove stale Antigravity quota holds that the retired text-warning
-    /// path could leave without a reset. Only an uninterrupted, attributable
-    /// hold with no outstanding or unresolved probe is eligible.
-    pub fn clear_legacy_antigravity_quota_holds(&mut self, now: i64) -> Result<Vec<core::Event>> {
+    /// Remove stale quota holds from a retired text-warning path. Only an
+    /// uninterrupted, attributable hold with no outstanding or unresolved
+    /// probe is eligible.
+    pub fn clear_retired_text_quota_holds(
+        &mut self,
+        harness: &str,
+        now: i64,
+    ) -> Result<Vec<core::Event>> {
         self.ensure_writer_healthy()?;
         let result = (|| {
             let tx = self
@@ -379,7 +383,13 @@ impl Store {
 
             let mut events = Vec::new();
             for (scope, held_since, source) in candidates {
-                if !is_antigravity_hold_attribution(&tx, &scope, held_since, source.as_deref())? {
+                if !is_retired_text_quota_hold_attribution(
+                    &tx,
+                    harness,
+                    &scope,
+                    held_since,
+                    source.as_deref(),
+                )? {
                     continue;
                 }
                 let changed = tx
@@ -402,9 +412,10 @@ impl Store {
                         None,
                         json!({
                             "scope": scope,
+                            "harness": harness,
                             "kind": "quota",
                             "held_since": held_since,
-                            "reason": "retired_antigravity_text_quota_warning",
+                            "reason": "retired_text_quota_warning",
                         }),
                     )?);
                 }
@@ -1768,8 +1779,9 @@ fn release_probe_claim_tx(tx: &Transaction<'_>, command_id: &str, now: i64) -> R
     Ok(changed == 1)
 }
 
-fn is_antigravity_hold_attribution(
+fn is_retired_text_quota_hold_attribution(
     tx: &Transaction<'_>,
+    expected_harness: &str,
     scope: &str,
     held_since: i64,
     source: Option<&str>,
@@ -1783,38 +1795,39 @@ fn is_antigravity_hold_attribution(
     };
     if source_harness
         .as_deref()
-        .is_some_and(|harness| harness != "antigravity")
+        .is_some_and(|harness| harness != expected_harness)
     {
         return Ok(false);
     }
     let history = retained_hold_sources(tx, scope, held_since)?;
     let history_harness = history.first().map(String::as_str);
-    let scope_harness = if source_harness.is_none() && history.is_empty() {
-        canonical_account_scope_harness(scope)
-    } else {
-        None
+    let Some(harness) = source_harness.as_deref().or(history_harness) else {
+        return Ok(history.is_empty()
+            && canonical_account_scope_matches_harness(scope, expected_harness));
     };
-    let Some(harness) = source_harness
-        .as_deref()
-        .or(history_harness)
-        .or(scope_harness)
-    else {
-        return Ok(false);
-    };
-    Ok(harness == "antigravity"
+    Ok(harness == expected_harness
         && !provider_scope_conflicts(scope, harness)
         && history.iter().all(|recorded| recorded == harness))
 }
 
-fn canonical_account_scope_harness(scope: &str) -> Option<&'static str> {
-    let account = scope.strip_prefix("account:")?;
-    let name = account.strip_suffix(".antigravity")?;
-    let valid_name = !name.is_empty()
+fn canonical_account_scope_matches_harness(scope: &str, harness: &str) -> bool {
+    let Some(account) = scope.strip_prefix("account:") else {
+        return false;
+    };
+    let Some((name, scoped_harness)) = account.split_once('.') else {
+        return false;
+    };
+    valid_hold_scope_name(name)
+        && core::api::is_supported_harness(scoped_harness)
+        && scoped_harness == harness
+}
+
+fn valid_hold_scope_name(name: &str) -> bool {
+    !name.is_empty()
         && name.len() <= 128
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    valid_name.then_some("antigravity")
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn retained_hold_sources(
@@ -1849,7 +1862,7 @@ fn provider_scope_conflicts(scope: &str, harness: &str) -> bool {
     };
     match account.split_once('.') {
         Some((name, scoped_harness)) => {
-            name.is_empty()
+            !valid_hold_scope_name(name)
                 || !core::api::is_supported_harness(scoped_harness)
                 || scoped_harness != harness
         }

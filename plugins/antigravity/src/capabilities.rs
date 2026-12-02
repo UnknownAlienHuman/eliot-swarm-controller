@@ -63,6 +63,7 @@ pub fn declaration() -> HarnessCapabilities {
                 "Antigravity profile selects external auth; native keyring quota would describe another route",
             )
         }),
+        retired_text_quota_holds: true,
         adhoc_launch: Some(AdhocLaunchDefaults {
             model: AdhocModel::Explicit,
             ..adhoc_launch(

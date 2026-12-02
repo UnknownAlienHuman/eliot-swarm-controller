@@ -531,6 +531,9 @@ pub struct HarnessCapabilities {
     pub model_login_source: Option<ModelLoginSource>,
     /// Refuses native-login operations when the frozen route is external or ambiguous.
     pub external_route: Option<QuotaRouteRefusal>,
+    /// Clears only retired text-only quota holds without a reset.
+    /// Disable before introducing structured quota data.
+    pub retired_text_quota_holds: bool,
     /// Preview each configured auth integration in its own native store.
     pub models_preview_auth_integrations: bool,
     /// The native model refusal permits cleanup before any initial turn work.

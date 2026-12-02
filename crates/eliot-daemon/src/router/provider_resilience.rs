@@ -175,11 +175,15 @@ impl Router {
             if !paused.is_empty() {
                 self.signal_progress();
             }
-            let cleared = store.clear_legacy_antigravity_quota_holds(now)?;
-            self.publish_locked(&cleared);
-            if !cleared.is_empty() {
-                self.signal_progress();
-                self.signal_launch_arbitration();
+            for (harness, capabilities) in HarnessCapabilities::declarations() {
+                if capabilities.retired_text_quota_holds {
+                    let cleared = store.clear_retired_text_quota_holds(harness, now)?;
+                    self.publish_locked(&cleared);
+                    if !cleared.is_empty() {
+                        self.signal_progress();
+                        self.signal_launch_arbitration();
+                    }
+                }
             }
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(Vec::new());
