@@ -1,6 +1,7 @@
 //! Detached startup and liveness for a published daemon identity.
 
 use crate::DaemonInfo;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::{
     ffi::OsString,
@@ -26,11 +27,15 @@ pub async fn sibling_helper<Request: serde::Serialize, Reply: serde::de::Deseria
     timeout: Duration,
 ) -> Result<Reply> {
     let executable = sibling_swarm_executable()?;
-    let input = serde_json::to_vec(request)
-        .map_err(|_| Error::new("invalid", format!("could not encode {subcommand} request")))?;
+    let input = serde_json::to_vec(request).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            format!("could not encode {subcommand} request"),
+        )
+    })?;
     if input.len() > frame_limit {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{subcommand} request exceeds its byte limit"),
         ));
     }
@@ -44,12 +49,16 @@ pub async fn sibling_helper<Request: serde::Serialize, Reply: serde::de::Deseria
     .await?;
     if !output.status.success() {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             format!("{subcommand} exited unsuccessfully"),
         ));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| Error::new("invalid_reply", format!("invalid {subcommand} reply")))
+    serde_json::from_slice(&output.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::InvalidReply,
+            format!("invalid {subcommand} reply"),
+        )
+    })
 }
 
 /// Capture one local command under a single deadline and a byte limit per stream.
@@ -67,7 +76,7 @@ pub async fn bounded_output(
 ) -> Result<Output> {
     if !executable.is_absolute() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "local executable path must be absolute",
         ));
     }
@@ -123,7 +132,7 @@ pub async fn bounded_output(
         })
     })
     .await
-    .map_err(|_| Error::new("timeout", "local child exceeded its deadline"))?
+    .map_err(|_| Error::new(ErrorCode::Timeout, "local child exceeded its deadline"))?
 }
 
 async fn read_child_stream(stream: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
@@ -135,7 +144,7 @@ async fn read_child_stream(stream: impl AsyncRead + Unpin, limit: usize) -> Resu
         .map_err(|error| crate::io_error("read local child output", error))?;
     if bytes.len() > limit {
         return Err(Error::new(
-            "output_too_large",
+            ErrorCode::OutputTooLarge,
             "local child exceeded its output limit",
         ));
     }
@@ -199,7 +208,7 @@ pub fn daemon_alive(info: &DaemonInfo) -> Result<bool> {
     {
         let _ = info;
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "cannot prove daemon process identity",
         ))
     }
@@ -238,7 +247,7 @@ pub fn birth_time(info: &DaemonInfo, prefix: &str) -> Result<u64> {
         .filter(|value| *value != 0)
         .ok_or_else(|| {
             Error::new(
-                "daemon_metadata",
+                ErrorCode::DaemonMetadata,
                 "daemon process birth identity is invalid",
             )
         })

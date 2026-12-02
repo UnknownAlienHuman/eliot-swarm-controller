@@ -3,6 +3,7 @@
     reason = "Unix private path verification reads the effective UID and account home."
 )]
 use crate::io_error;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -27,7 +28,7 @@ pub fn account_home() -> Result<PathBuf> {
     };
     if status != 0 || result.is_null() || entry.pw_dir.is_null() {
         return Err(Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             "the account home directory is unavailable",
         ));
     }
@@ -36,7 +37,7 @@ pub fn account_home() -> Result<PathBuf> {
     let home = PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes()));
     if !home.is_absolute() {
         return Err(Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             "the account home directory is not absolute",
         ));
     }
@@ -54,14 +55,14 @@ pub fn validate_private_root(path: &Path) -> Result<()> {
         .map_err(|error| io_error("inspect existing data directory", error))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             "data directory must be a real directory, not a symlink or file",
         ));
     }
     require_current_owner(&metadata, "data directory")?;
     if metadata.permissions().mode() & 0o077 != 0 {
         return Err(Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             format!(
                 "data directory {} grants access to group or other users (mode {:o}); run `chmod 700` on it, and on a filesystem without POSIX modes (WSL /mnt/c, vfat, some CIFS mounts) put the data directory on a native Linux filesystem",
                 path.display(),
@@ -77,14 +78,14 @@ pub(crate) fn validate_private_file(path: &Path) -> Result<()> {
         .map_err(|error| io_error("inspect existing private file", error))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(Error::new(
-            "unsafe_private_file",
+            ErrorCode::UnsafePrivateFile,
             "private data files must be regular files, not symlinks or devices",
         ));
     }
     require_current_owner(&metadata, "private data file")?;
     if metadata.permissions().mode() & 0o077 != 0 {
         return Err(Error::new(
-            "unsafe_private_file",
+            ErrorCode::UnsafePrivateFile,
             "private data file grants access to group or other users",
         ));
     }
@@ -96,7 +97,7 @@ pub fn require_current_owner(metadata: &fs::Metadata, description: &str) -> Resu
         Ok(())
     } else {
         Err(Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             format!(
                 "{description} is owned by another user (uid {}, current {}); a directory created with sudo or by another account is refused. Run `sudo chown -R \"$(id -un)\" <dir>` if it is yours, or choose another directory with --data-dir",
                 metadata.uid(),
@@ -115,7 +116,7 @@ pub fn check_path_components(path: &Path) -> Result<()> {
             Component::CurDir => continue,
             Component::ParentDir | Component::Prefix(_) => {
                 return Err(Error::new(
-                    "unsafe_data_dir",
+                    ErrorCode::UnsafeDataDir,
                     "data directory path contains an unsupported component",
                 ));
             }
@@ -123,7 +124,7 @@ pub fn check_path_components(path: &Path) -> Result<()> {
         match fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Error::new(
-                    "unsafe_data_dir",
+                    ErrorCode::UnsafeDataDir,
                     format!(
                         "data directory path may not pass through a symlink: {} is a link; pass the resolved path (`realpath`) with --data-dir or ELIOT_HOME",
                         current.display()
@@ -132,7 +133,7 @@ pub fn check_path_components(path: &Path) -> Result<()> {
             }
             Ok(metadata) if !metadata.is_dir() => {
                 return Err(Error::new(
-                    "unsafe_data_dir",
+                    ErrorCode::UnsafeDataDir,
                     "a data directory path component is not a directory",
                 ));
             }

@@ -18,6 +18,7 @@ pub use diagnostics::{
     DaemonStartupFailure, config_startup_evidence as startup_config_evidence, daemon_failure_since,
     last_daemon_phase,
 };
+use eliot_core::ErrorCode;
 pub use identity::{
     AGENT_DATA_DIR_ENV, AGENT_DATA_SCOPE_ENV, SHELL_IDENTITY_DISABLED_ENV, client_is_owner,
     identity_data_dirs_equal, identity_data_scope, inherited_non_owner_context,
@@ -35,5 +36,5 @@ pub use rpc::{
 };
 
 fn io_error(action: &str, error: std::io::Error) -> eliot_core::Error {
-    eliot_core::Error::new("platform_io", format!("{action}: {error}"))
+    eliot_core::Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))
 }

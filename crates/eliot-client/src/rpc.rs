@@ -2,6 +2,7 @@
 use crate::data_dir::{DaemonInfo, DataDir};
 use crate::diagnostics::with_connect_hint;
 use crate::identity::{ClientIdentity, caller_identity_for_target};
+use eliot_core::ErrorCode;
 use eliot_core::api::harness::HARNESS_UI_PROTOCOL_VERSION;
 use eliot_core::api::{
     CommandGetRequest, HarnessListRequest, HarnessListResponse, MAX_SWARM_WAIT_MS,
@@ -106,7 +107,10 @@ pub async fn client_call_with_agent_mcp_tool(
 ) -> Result<Value> {
     validate_client_call(method, &params)?;
     if Ulid::from_string(call_id).is_err() {
-        return Err(Error::new("invalid", "Swarm MCP call id is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Swarm MCP call id is invalid",
+        ));
     }
     let identity = required_agent_identity_for(path)?;
     client_call_with_identity_measured(path, method, params, identity, None, Some(call_id)).await
@@ -131,7 +135,7 @@ pub async fn client_call_with_explicit_agent_mcp_tool(
         || token.is_empty()
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "invalid Agent MCP request identity",
         ));
     }
@@ -152,7 +156,7 @@ pub async fn verify_explicit_agent_identity(
 ) -> Result<()> {
     if agent_id.trim().is_empty() || generation <= 0 || token.is_empty() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "invalid Agent MCP request identity",
         ));
     }
@@ -170,7 +174,7 @@ fn required_agent_identity_for(target: &Path) -> Result<ClientIdentity> {
     match caller_identity_for_target(target)? {
         identity @ ClientIdentity::Agent { .. } => Ok(identity),
         ClientIdentity::Owner | ClientIdentity::Run { .. } => Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "a complete Agent identity is required; Owner and Run contexts are rejected",
         )),
     }
@@ -193,7 +197,10 @@ async fn open_client_daemon_info(path: &Path) -> Result<(DataDir, DaemonInfo)> {
         .read_daemon_info()
         .map_err(|error| with_connect_hint(path, error))?
         .ok_or_else(|| {
-            with_connect_hint(path, Error::new("unavailable", "daemon is not running"))
+            with_connect_hint(
+                path,
+                Error::new(ErrorCode::Unavailable, "daemon is not running"),
+            )
         })?;
     Ok((data_dir, info))
 }
@@ -203,9 +210,12 @@ async fn open_client_daemon_info(path: &Path) -> Result<(DataDir, DaemonInfo)> {
 /// daemon identity is part of its key, and an in-flight read is discarded if
 /// that identity changes before publication.
 pub async fn harness_ui(path: &Path) -> Result<Arc<HarnessListResponse>> {
-    harness_ui_snapshot(path, true)
-        .await?
-        .ok_or_else(|| Error::new("unavailable", "harness UI projection is unavailable"))
+    harness_ui_snapshot(path, true).await?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "harness UI projection is unavailable",
+        )
+    })
 }
 
 /// Use only the projection loaded by the desktop, for this exact daemon.
@@ -217,7 +227,7 @@ async fn harness_ui_snapshot(path: &Path, fetch: bool) -> Result<Option<Arc<Harn
     let identity = caller_identity_for_target(path)?;
     if !matches!(identity, ClientIdentity::Owner) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "harness UI projection requires Owner authority",
         ));
     }
@@ -250,14 +260,14 @@ async fn harness_ui_snapshot(path: &Path, fetch: bool) -> Result<Option<Arc<Harn
     let value = load_harness_ui(path, &data_dir, &info, ClientIdentity::Owner).await?;
     let current_info = data_dir.read_daemon_info()?.ok_or_else(|| {
         Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "daemon stopped while reading harness UI projection",
         )
     })?;
     let current_key = harness_ui_cache_key(path, &data_dir, &current_info)?;
     if current_info != info || current_key != key {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "daemon identity changed while reading harness UI projection",
         ));
     }
@@ -277,7 +287,7 @@ fn harness_ui_cache_key(
         with_connect_hint(
             path,
             Error::new(
-                "data_dir_unavailable",
+                ErrorCode::DataDirUnavailable,
                 format!("canonicalize private daemon data directory: {error}"),
             ),
         )
@@ -362,7 +372,7 @@ async fn client_call_with_identity_measured(
 fn validate_client_call(method: &str, params: &Value) -> Result<()> {
     if method.trim().is_empty() || !params.is_object() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "daemon RPC requires a method and object params",
         ));
     }
@@ -401,7 +411,7 @@ pub async fn client_call_with_remote_context(
 ) -> Result<Value> {
     remote.validate()?;
     if method.trim().is_empty() || !params.is_object() {
-        return Err(Error::new("invalid", "invalid remote RPC"));
+        return Err(Error::new(ErrorCode::Invalid, "invalid remote RPC"));
     }
     let (data_dir, info) = open_client_daemon_info(path).await?;
     let token = data_dir
@@ -413,10 +423,17 @@ pub async fn client_call_with_remote_context(
         .await
         .map_err(|error| with_connect_hint(path, error))?;
     let echoed: eliot_core::RemoteCallContext =
-        serde_json::from_value(result["remote_call"].clone())
-            .map_err(|_| Error::new("unknown", "daemon omitted verified remote call binding"))?;
+        serde_json::from_value(result["remote_call"].clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "daemon omitted verified remote call binding",
+            )
+        })?;
     if &echoed != remote || result.get("result").is_none() {
-        return Err(Error::new("unknown", "daemon remote call binding differs"));
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "daemon remote call binding differs",
+        ));
     }
     Ok(result)
 }
@@ -431,10 +448,16 @@ pub async fn client_call_with_remote_mcp_tool(
 ) -> Result<Value> {
     remote.validate()?;
     if method.trim().is_empty() || !params.is_object() || remote.mcp_request_id.is_none() {
-        return Err(Error::new("invalid", "invalid remote Swarm MCP tool call"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid remote Swarm MCP tool call",
+        ));
     }
     if Ulid::from_string(&remote.call_id).is_err() {
-        return Err(Error::new("invalid", "Swarm MCP call id is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Swarm MCP call id is invalid",
+        ));
     }
     let (data_dir, info) = open_client_daemon_info(path).await?;
     let token = data_dir
@@ -447,10 +470,17 @@ pub async fn client_call_with_remote_mcp_tool(
         .await
         .map_err(|error| with_connect_hint(path, error))?;
     let echoed: eliot_core::RemoteCallContext =
-        serde_json::from_value(result["remote_call"].clone())
-            .map_err(|_| Error::new("unknown", "daemon omitted verified remote call binding"))?;
+        serde_json::from_value(result["remote_call"].clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "daemon omitted verified remote call binding",
+            )
+        })?;
     if &echoed != remote || result.get("result").is_none() {
-        return Err(Error::new("unknown", "daemon remote call binding differs"));
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "daemon remote call binding differs",
+        ));
     }
     Ok(result)
 }
@@ -492,7 +522,7 @@ async fn raw_client_call_measured(
         params: Value::Object(envelope),
     };
     let frame = serde_json::to_string(&request)
-        .map_err(|error| Error::new("internal", format!("encode daemon RPC: {error}")))?;
+        .map_err(|error| Error::new(ErrorCode::Internal, format!("encode daemon RPC: {error}")))?;
     check_frame_size(&frame)?;
 
     let timeout = call_timeout(method, &params);
@@ -508,7 +538,7 @@ async fn raw_client_call_measured(
             .await
             .map_err(|_| {
                 Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "daemon IPC connect deadline elapsed before any request was sent",
                 )
             })?
@@ -517,7 +547,7 @@ async fn raw_client_call_measured(
         biased;
         result = connect => result.map_err(before_send)?,
         () = &mut peer_exit => return Err(before_send(Error::new(
-            "unavailable", "daemon process exited before the request was sent",
+            ErrorCode::Unavailable, "daemon process exited before the request was sent",
         ))),
     };
     if let Some(timing) = timings.as_deref_mut() {
@@ -544,7 +574,7 @@ async fn raw_client_call_measured(
                 tokio_util::codec::LinesCodecError::Io(_) => {
                     ipc_closed(read_only, "daemon IPC read failed before replying")
                 }
-                _ => Error::new("unknown", "daemon response frame is invalid"),
+                _ => Error::new(ErrorCode::Unknown, "daemon response frame is invalid"),
             })
     };
     let line = tokio::select! {
@@ -557,7 +587,7 @@ async fn raw_client_call_measured(
     }
     if line.len().saturating_add(1) > MAX_RPC_FRAME_BYTES {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "daemon response exceeds the 4 MiB frame limit",
         ));
     }
@@ -571,7 +601,7 @@ async fn raw_client_call_measured(
     }
     let (response, handle_ns) = if timings.is_some() {
         let decoded: TimedResponse = serde_json::from_str(&line)
-            .map_err(|_| Error::new("unknown", "daemon response is malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "daemon response is malformed"))?;
         (
             decoded.response,
             decoded
@@ -581,7 +611,7 @@ async fn raw_client_call_measured(
     } else {
         (
             serde_json::from_str::<RpcResponse>(&line)
-                .map_err(|_| Error::new("unknown", "daemon response is malformed"))?,
+                .map_err(|_| Error::new(ErrorCode::Unknown, "daemon response is malformed"))?,
             None,
         )
     };
@@ -591,7 +621,7 @@ async fn raw_client_call_measured(
     }
     if response.jsonrpc != "2.0" || response.id != id {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "daemon response does not match the request",
         ));
     }
@@ -603,7 +633,7 @@ async fn raw_client_call_measured(
         // frame carried it before rejecting a resultless reply.
         (None, None) if frame_has_result(&line) => Ok(Value::Null),
         _ => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "daemon response must contain exactly one result or error",
         )),
     }
@@ -622,9 +652,12 @@ fn frame_has_result(line: &str) -> bool {
 
 fn ipc_closed(read_only_or_unsent: bool, message: &str) -> Error {
     if read_only_or_unsent {
-        Error::new("unavailable", message)
+        Error::new(ErrorCode::Unavailable, message)
     } else {
-        Error::new("unknown", format!("{message}; mutation outcome is unknown"))
+        Error::new(
+            ErrorCode::Unknown,
+            format!("{message}; mutation outcome is unknown"),
+        )
     }
     .with_where("client.ipc")
 }
@@ -638,7 +671,11 @@ fn before_send(error: Error) -> Error {
 }
 
 fn exchange_deadline(read_only: bool) -> Error {
-    Error::new("unknown", "daemon RPC exceeded its absolute deadline").with_where(if read_only {
+    Error::new(
+        ErrorCode::Unknown,
+        "daemon RPC exceeded its absolute deadline",
+    )
+    .with_where(if read_only {
         "client.rpc.read_deadline"
     } else {
         "client.rpc.reply_deadline"
@@ -654,8 +691,12 @@ pub async fn client_call_typed<P: Serialize + ?Sized, R: DeserializeOwned>(
     method: &str,
     params: &P,
 ) -> Result<R> {
-    let params = serde_json::to_value(params)
-        .map_err(|_| Error::new("invalid", "daemon RPC parameters could not be serialized"))?;
+    let params = serde_json::to_value(params).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "daemon RPC parameters could not be serialized",
+        )
+    })?;
     decode_client_result(method, client_call(data_dir, method, params).await)
 }
 
@@ -727,9 +768,9 @@ fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>
         _ => "daemon returned a malformed typed result",
     };
     if !result.is_object() && !result.is_null() {
-        return Err(Error::new("unknown", context));
+        return Err(Error::new(ErrorCode::Unknown, context));
     }
-    serde_json::from_value(result).map_err(|_| Error::new("unknown", context))
+    serde_json::from_value(result).map_err(|_| Error::new(ErrorCode::Unknown, context))
 }
 
 fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
@@ -792,7 +833,7 @@ fn call_timeout(method: &str, params: &Value) -> Duration {
 fn check_frame_size(frame: &str) -> Result<()> {
     if frame.len().saturating_add(1) > MAX_RPC_FRAME_BYTES {
         Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "daemon RPC frame exceeds 4 MiB",
         ))
     } else {

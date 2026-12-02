@@ -2,6 +2,7 @@
     unsafe_code,
     reason = "Read procfs identity and numeric process-independent sysconf values."
 )]
+use eliot_core::ErrorCode;
 use eliot_core::{Error, ProcessState, Result};
 use std::fs;
 
@@ -26,7 +27,7 @@ pub fn recorded_process_alive(pid: u32, start_ticks: u64) -> Result<bool> {
             Ok(false)
         }
         Err(error) => Err(Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             format!("read recorded process identity: {error}; no signal was sent"),
         )),
     }

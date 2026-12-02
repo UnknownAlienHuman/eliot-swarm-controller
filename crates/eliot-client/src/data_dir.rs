@@ -1,5 +1,6 @@
 //! Private data-root discovery and validated local reads.
 use crate::io_error;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -43,7 +44,10 @@ pub fn equivalent_chat_roots(left: &str, right: &str) -> bool {
 }
 
 pub fn chats_root_error(reason: &str) -> Error {
-    Error::new("profile_error", format!("daemon.chats_root {reason}"))
+    Error::new(
+        ErrorCode::ProfileError,
+        format!("daemon.chats_root {reason}"),
+    )
 }
 
 pub fn resolve_chat_directory(root: &Path) -> Result<PathBuf> {
@@ -199,7 +203,7 @@ impl DataDir {
             Ok(_) => {}
         }
         validate_private_root(&path).map_err(|error| {
-            if error.code == "unsafe_data_dir" {
+            if error.code == ErrorCode::UnsafeDataDir {
                 unsafe_data_dir_error(&path, error)
             } else {
                 error
@@ -232,7 +236,7 @@ impl DataDir {
         validate_private_file(&path)?;
         let bytes = fs::read(&path).map_err(|error| io_error("read daemon metadata", error))?;
         let info: DaemonInfo = serde_json::from_slice(&bytes)
-            .map_err(|error| Error::new("daemon_metadata", error.to_string()))?;
+            .map_err(|error| Error::new(ErrorCode::DaemonMetadata, error.to_string()))?;
         validate_daemon_info(&info)?;
         Ok(Some(info))
     }
@@ -244,7 +248,8 @@ pub fn daemon_info(path: &Path) -> Result<Option<DaemonInfo>> {
 }
 
 pub fn repairable_data_dir_acl(error: &Error) -> bool {
-    error.code == "unsafe_data_dir" && error.failure_where.as_deref() == Some(DATA_DIR_ACL_LOCATION)
+    error.code == ErrorCode::UnsafeDataDir
+        && error.failure_where.as_deref() == Some(DATA_DIR_ACL_LOCATION)
 }
 
 /// Confirm an existing unsafe target was initialized by Swarm without reading
@@ -252,7 +257,7 @@ pub fn repairable_data_dir_acl(error: &Error) -> bool {
 pub fn check_acl_repair_target(path: &Path, mut problem: Error) -> Result<()> {
     let token = path.join(OWNER_TOKEN_FILE);
     if let Err(error) = validate_private_file(&token) {
-        if error.code == "unsafe_private_file" {
+        if error.code == ErrorCode::UnsafePrivateFile {
             return Err(error);
         }
         let missing = fs::symlink_metadata(&token)
@@ -317,7 +322,7 @@ pub fn absolute_path(path: &Path) -> Result<PathBuf> {
         .any(|component| matches!(component, Component::ParentDir))
     {
         return Err(Error::new(
-            "invalid_data_dir",
+            ErrorCode::InvalidDataDir,
             "data directory paths may not contain parent traversal",
         ));
     }
@@ -346,7 +351,7 @@ fn validate_owner_token(token: &str) -> Result<()> {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
     {
         return Err(Error::new(
-            "invalid_owner_token",
+            ErrorCode::InvalidOwnerToken,
             "owner.token is malformed",
         ));
     }
@@ -355,7 +360,10 @@ fn validate_owner_token(token: &str) -> Result<()> {
 
 fn validate_daemon_info(info: &DaemonInfo) -> Result<()> {
     if info.pid == 0 {
-        return Err(Error::new("daemon_metadata", "daemon PID must be positive"));
+        return Err(Error::new(
+            ErrorCode::DaemonMetadata,
+            "daemon PID must be positive",
+        ));
     }
     validate_text("boot_id", &info.boot_id, 256)?;
     validate_text("process_birth", &info.process_birth, 256)?;
@@ -366,7 +374,7 @@ fn validate_daemon_info(info: &DaemonInfo) -> Result<()> {
 pub fn validate_text(field: &str, value: &str, max_bytes: usize) -> Result<()> {
     if value.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
         return Err(Error::new(
-            "invalid_daemon_metadata",
+            ErrorCode::InvalidDaemonMetadata,
             format!("{field} is empty or outside its supported boundary"),
         ));
     }
@@ -432,7 +440,7 @@ pub fn validate_private_root(path: &Path) -> Result<()> {
     {
         let _ = path;
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "private data-directory validation is unsupported on this platform",
         ))
     }
@@ -451,7 +459,7 @@ pub fn validate_private_file(path: &Path) -> Result<()> {
     {
         let _ = path;
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "private file validation is unsupported on this platform",
         ))
     }
@@ -486,7 +494,7 @@ pub fn read_private_bytes(path: &Path, max: usize) -> Result<Vec<u8>> {
         || metadata.len() > max as u64
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "invalid private inference artifact",
         ));
     }
@@ -496,7 +504,7 @@ pub fn read_private_bytes(path: &Path, max: usize) -> Result<Vec<u8>> {
         .map_err(|e| io_error("read private inference file", e))?;
     if bytes.len() > max {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private inference artifact exceeds bound",
         ));
     }
@@ -504,7 +512,7 @@ pub fn read_private_bytes(path: &Path, max: usize) -> Result<Vec<u8>> {
 }
 
 pub fn unavailable(message: &str) -> Error {
-    Error::new("data_dir_unavailable", message)
+    Error::new(ErrorCode::DataDirUnavailable, message)
 }
 /// Resolve the durable root selection, if the user has made one.
 fn resolve_selected_root() -> Result<Option<PathBuf>> {
@@ -525,20 +533,20 @@ fn resolve_selected_root_at(pointer_dir: &Path) -> Result<Option<PathBuf>> {
             validate_private_file(&pointer)?;
             let bytes = read_private_bytes(&pointer, MAX_SELECTED_ROOT_BYTES).map_err(|_| {
                 Error::new(
-                    "invalid_data_dir_selection",
+                    ErrorCode::InvalidDataDirSelection,
                     "selected-root pointer is unsafe or exceeds its size limit",
                 )
             })?;
             let text = std::str::from_utf8(&bytes).map_err(|_| {
                 Error::new(
-                    "invalid_data_dir_selection",
+                    ErrorCode::InvalidDataDirSelection,
                     "selected-root pointer is not UTF-8",
                 )
             })?;
             let path = PathBuf::from(text);
             if !path.is_absolute() || text.contains(['\n', '\r', '\0']) {
                 return Err(Error::new(
-                    "invalid_data_dir_selection",
+                    ErrorCode::InvalidDataDirSelection,
                     "selected-root pointer is not an absolute path",
                 ));
             }
@@ -624,7 +632,7 @@ pub fn default_data_dir() -> Result<PathBuf> {
             Some(path) if path.is_absolute() => Some(path.join("eliot")),
             Some(_) => {
                 return Err(Error::new(
-                    "data_dir_unavailable",
+                    ErrorCode::DataDirUnavailable,
                     "XDG_DATA_HOME must be absolute",
                 ));
             }
@@ -649,7 +657,7 @@ pub fn selected_root_pointer_dir() -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| Error::new("data_dir_unavailable", "LOCALAPPDATA is not set"))?;
+        .ok_or_else(|| Error::new(ErrorCode::DataDirUnavailable, "LOCALAPPDATA is not set"))?;
     #[cfg(unix)]
     let base = {
         let configured = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty());
@@ -658,7 +666,7 @@ pub fn selected_root_pointer_dir() -> Result<PathBuf> {
             Some(path) if path.is_absolute() => path,
             Some(_) => {
                 return Err(Error::new(
-                    "data_dir_unavailable",
+                    ErrorCode::DataDirUnavailable,
                     "XDG_CONFIG_HOME must be absolute",
                 ));
             }
@@ -671,7 +679,7 @@ pub fn selected_root_pointer_dir() -> Result<PathBuf> {
     };
     #[cfg(not(any(windows, unix)))]
     let base = return Err(Error::new(
-        "platform_unsupported",
+        ErrorCode::PlatformUnsupported,
         "selected data roots are unsupported on this platform",
     ));
     #[cfg(windows)]
@@ -703,7 +711,7 @@ pub fn lock_unix_operator(root: &Path, exclusive: bool) -> Result<fs::File> {
     {
         let _ = (root, exclusive);
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "operator locks are unsupported on this platform",
         ))
     }
@@ -720,7 +728,7 @@ pub fn lock_operator_file(file: fs::File, exclusive: bool) -> Result<fs::File> {
     match acquired {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
-            "operator_busy",
+            ErrorCode::OperatorBusy,
             "another local operator or daemon startup holds this data directory",
         )),
         Err(std::fs::TryLockError::Error(error)) => {

@@ -1,5 +1,6 @@
 //! Shared CLI/desktop startup using the same private daemon and readiness RPC.
 
+use eliot_core::ErrorCode;
 use std::path::Path;
 use std::time::Duration;
 
@@ -49,13 +50,13 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
     }
     if crate::data_dir::read_only_stand_exists(data_dir)? {
         return Err(Error::new(
-            "read_only_stand",
+            ErrorCode::ReadOnlyStand,
             "a read-only Store stand cannot start a daemon",
         ));
     }
     let _startup = match startup_guard(data_dir, acl_problem.as_ref()) {
         Ok(guard) => guard,
-        Err(error) if error.code == "operator_busy" => {
+        Err(error) if error.code == ErrorCode::OperatorBusy => {
             let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
             loop {
                 if daemon_ready(data_dir).await {
@@ -113,7 +114,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
                 return Err(current);
             }
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon did not become ready within 30 seconds",
             ));
         }
@@ -155,7 +156,7 @@ pub(crate) async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
 async fn probe(data_dir: &Path) -> Result<bool> {
     let data_dir = match open_client_data_dir(data_dir).await {
         Ok(data_dir) => data_dir,
-        Err(error) if error.code == "data_dir_unavailable" => return Ok(false),
+        Err(error) if error.code == ErrorCode::DataDirUnavailable => return Ok(false),
         Err(error) => return Err(error),
     };
     let Some(info) = data_dir.read_daemon_info()? else {
@@ -257,7 +258,7 @@ fn startup_guard(
     if let Some(problem) = acl_problem {
         check_acl_repair_target(data_dir, problem.clone())?;
     } else if let Err(error) = DataDir::open_existing(data_dir) {
-        if error.code == "data_dir_unavailable" {
+        if error.code == ErrorCode::DataDirUnavailable {
             return Ok(None);
         }
         return Err(error);
