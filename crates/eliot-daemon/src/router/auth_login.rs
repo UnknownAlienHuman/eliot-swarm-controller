@@ -165,12 +165,16 @@ impl Router {
     }
 
     pub(super) fn harness_auth_applies(&self, harness: &str, snapshot: &Value) -> bool {
-        let env = &snapshot["pass_env_values"];
+        let Ok(environment) = super::build_process_environment(snapshot) else {
+            // Invalid frozen environment is a launch error, not a native login request.
+            return false;
+        };
+        let environment = Value::Object(environment);
         let profile = HarnessCapabilities::of(harness).profile;
-        super::catalog::external_quota_route(harness, snapshot, env).is_none()
-            && env.as_object().is_none_or(|values| {
+        super::catalog::external_route(harness, snapshot, &environment).is_none()
+            && environment.as_object().is_none_or(|values| {
                 !values.iter().any(|(name, value)| {
-                    !value.is_null()
+                    value.as_str().is_some_and(|value| !value.is_empty())
                         && crate::config::profile_environments()
                             .flat_map(|profile| profile.auth_scope.iter())
                             .chain(profile.route_scope_secret_names)

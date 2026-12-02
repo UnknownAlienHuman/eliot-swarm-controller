@@ -2032,6 +2032,31 @@ fn freeze_profile_quota_policy(
     site: ProfileSite<'_>,
     entry: &ProfileEntry,
 ) -> core::Result<()> {
+    let has_hold_unknown = entry
+        .quota_unknown
+        .as_deref()
+        .is_some_and(|value| value.trim() == "hold");
+    let has_explicit_reserve = entry.quota_reserve_percent.is_some();
+    let no_quota_readback = core::api::HarnessCapabilities::for_harness(entry.harness.trim())
+        .is_some_and(|capabilities| capabilities.quota_readback.is_none());
+    if no_quota_readback && (has_hold_unknown || has_explicit_reserve) {
+        let field = if has_hold_unknown {
+            "quota_unknown"
+        } else {
+            "quota_reserve_percent"
+        };
+        let remove = match (has_hold_unknown, has_explicit_reserve) {
+            (true, true) => "remove `quota_unknown` and `quota_reserve_percent`",
+            (true, false) => "remove `quota_unknown`",
+            (false, true) => "remove `quota_reserve_percent`",
+            (false, false) => unreachable!(),
+        };
+        return Err(site.error(
+            field,
+            &format!("this harness does not provide read-only quota; {remove} from this profile"),
+            "profile_error",
+        ));
+    }
     let defaulted = entry.quota_reserve_percent.is_none()
         && ProfileCapabilities::of(entry.harness.trim()).owner_subscription_reserve;
     let reserve_percent = entry.quota_reserve_percent.unwrap_or(if defaulted {

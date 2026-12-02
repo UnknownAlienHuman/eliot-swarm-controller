@@ -18,8 +18,6 @@ pub struct TextInferenceAdapter {
     pub decode_route: fn(&[u8]) -> Option<PathBuf>,
     pub invalid_executable: &'static str,
     pub credentials_file: &'static str,
-    pub credentials_unavailable: &'static str,
-    pub credential_values: fn(&serde_json::Value) -> [Option<&str>; 2],
     pub arguments: fn() -> Vec<String>,
     pub environment: fn(&Path) -> Vec<(&'static str, OsString)>,
     pub result: fn(&[u8], usize) -> Result<TextResult>,

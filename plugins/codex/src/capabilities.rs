@@ -142,15 +142,15 @@ pub fn declaration() -> HarnessCapabilities {
             unsupported_note: Some(
                 "Installed Codex app-server does not support account/rateLimits/read",
             ),
-            route_refusal: Some(|profile, _| {
-                profile.get("route_binding").is_some_and(|value| !value.is_null()).then_some(
-                    "Codex profile routes through an adopted proxy; ChatGPT account limits would describe the direct route",
-                )
-            }),
             ..quota_readback(
                 crate::discovery::quota_evidence,
                 crate::discovery::quota_usage_windows,
                 |_| "Codex account/rateLimits/read; provider read-only values",
+            )
+        }),
+        external_route: Some(|profile, _| {
+            profile.get("route_binding").is_some_and(|value| !value.is_null()).then_some(
+                "Codex profile routes through an adopted proxy; ChatGPT account limits would describe the direct route",
             )
         }),
         adhoc_effort: Some(AdhocEffort::Freeform),

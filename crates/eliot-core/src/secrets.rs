@@ -110,6 +110,13 @@ impl SecretPolicy {
         }
     }
 
+    /// Check a Memory API payload for a literal known secret or a narrowly
+    /// scoped provider key. Scan every string key and value; broader native
+    /// shape matching remains available for redaction only.
+    pub fn contains_payload_secret(&self, value: &Value) -> bool {
+        self.contains_value(value) || contains_payload_provider(value)
+    }
+
     /// Recognize credentials in a structured input without changing its bindings.
     pub fn contains_native_value(&self, value: &Value) -> bool {
         self.contains_native_field(value, None)
@@ -195,5 +202,16 @@ impl SecretPolicy {
             }
         }
         (safe, consumed)
+    }
+}
+
+fn contains_payload_provider(value: &Value) -> bool {
+    match value {
+        Value::String(text) => credentials::contains_payload_provider(text),
+        Value::Array(values) => values.iter().any(contains_payload_provider),
+        Value::Object(values) => values.iter().any(|(key, value)| {
+            credentials::contains_payload_provider(key) || contains_payload_provider(value)
+        }),
+        _ => false,
     }
 }

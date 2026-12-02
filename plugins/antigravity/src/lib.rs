@@ -11,7 +11,6 @@ mod mcp;
 mod native;
 mod profile;
 mod profile_config;
-mod quota;
 mod session;
 
 pub async fn run() -> eliot_core::Result<()> {

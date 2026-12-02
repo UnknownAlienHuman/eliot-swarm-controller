@@ -14,8 +14,6 @@ pub const ADAPTER: TextInferenceAdapter = TextInferenceAdapter {
     decode_route,
     invalid_executable: "inference requires the installed absolute Claude executable",
     credentials_file: ".credentials.json",
-    credentials_unavailable: "private Claude login is unavailable",
-    credential_values,
     arguments,
     environment,
     result,
@@ -30,15 +28,6 @@ fn decode_route(bytes: &[u8]) -> Option<std::path::PathBuf> {
     serde_json::from_slice::<Route>(bytes)
         .ok()
         .map(|route| route.claude_executable)
-}
-
-fn credential_values(native: &serde_json::Value) -> [Option<&str>; 2] {
-    ["accessToken", "refreshToken"].map(|key| {
-        native
-            .get("claudeAiOauth")
-            .and_then(|oauth| oauth.get(key))
-            .and_then(serde_json::Value::as_str)
-    })
 }
 
 fn environment(native_home: &Path) -> Vec<(&'static str, OsString)> {

@@ -38,6 +38,7 @@ pub fn declaration() -> HarnessCapabilities {
             }),
         }),
         native_route: NativeRoute::AuthIntegration,
+        external_route: None,
         profile: ProfileCapabilities {
             named_profile: Some(crate::profile_config::MAPPING),
             launch_model_scope: eliot_core::api::harness::LaunchModelScope::Check(
@@ -81,17 +82,11 @@ pub fn declaration() -> HarnessCapabilities {
             ..ModelReaderOptions::default()
         },
         quota_readback: Some(NativeQuotaReadback {
-            adhoc_integration: Some("opencode-go"),
+            adhoc_integration: Some("opencode"),
             ..quota_readback(
                 crate::quota::quota_evidence,
                 eliot_plugin::quota::projection::account_usage_windows,
-                |details| {
-                    if details["integration"] == "opencode" {
-                        "OpenCode Console workspace budgets and Go allowance; provider read-only values"
-                    } else {
-                        "OpenCode Go account usage; provider read-only values"
-                    }
-                },
+                |_| "OpenCode Console workspace budgets and Go allowance; provider read-only values",
             )
         }),
         adhoc_effort: Some(AdhocEffort::Freeform),

@@ -558,7 +558,10 @@ impl ClaudePlugin {
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
         let result = match request.method.as_str() {
             "initialize" => self.initialize(&request.params),
-            "quota.read" => crate::quota::read(&request.params).await,
+            "quota.read" => Err(Error::new(
+                "unsupported",
+                "Claude does not provide read-only quota readback",
+            )),
             "model.list" => self.model_list(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => self.start(&request.params, client).await,

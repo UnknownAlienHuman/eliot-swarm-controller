@@ -52,6 +52,3 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
 ] }
-
-[dev-dependencies]
-rusqlite.workspace = true

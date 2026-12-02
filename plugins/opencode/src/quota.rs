@@ -1,5 +1,4 @@
-//! Read-only OpenCode provider quota: the Console sign-in path (`opencode`
-//! integration) and the legacy Go path (`opencode-go`).
+//! Read-only OpenCode provider quota through the Console sign-in integration.
 //!
 //! Vendor behavior (pinned v2.2.7, anomalyco/opencode `fedc6f2`):
 //! - `packages/protocol/src/groups/usage.ts`: `GET
@@ -37,42 +36,12 @@ pub(crate) async fn read(raw: &Value) -> Result<Value> {
             json!({"status":"unsupported","note":"The local OpenCode provider has no verified quota reader","details":{}}),
         );
     }
-    if selector == Some("opencode-go") {
-        return read_go_legacy(profile, &params.environment).await;
-    }
     if selector == Some("opencode") {
         return read_console(profile, &params.environment).await;
     }
     Ok(
-        json!({"status":"unsupported","note":"Selected OpenCode integration has no verified read-only quota path; supported selectors are opencode (Console sign-in) and opencode-go (Go credential)","details":{}}),
+        json!({"status":"unsupported","note":"Selected OpenCode integration has no verified read-only quota path; supported selector is opencode (Console sign-in)","details":{}}),
     )
-}
-
-/// The legacy Go-only path: the exported Go key authenticates the public Go
-/// usage URL. Unchanged behavior for the `opencode-go` selector.
-async fn read_go_legacy(profile: &Value, environment: &Value) -> Result<Value> {
-    let token = crate::native::auth::quota_credential(profile, Some(environment)).await?;
-    let body = q::read("https://opencode.ai/zen/go/v1/usage", &token, None, &[]).await?;
-    let mut windows = Vec::new();
-    for (key, label, minutes) in [
-        ("rolling", "5-hour", 300),
-        ("weekly", "Weekly", 10080),
-        ("monthly", "Monthly", 43200),
-    ] {
-        if let Some(bucket) = body.pointer(&format!("/usage/{key}"))
-            && let Some(window) = q::window(
-                label,
-                bucket.get("percent").and_then(Value::as_f64),
-                q::reset(bucket.get("resetsAt")),
-                Some(minutes),
-            )
-        {
-            windows.push(window);
-        }
-    }
-    let mut reply = q::result(windows, "OpenCode Go usage")?;
-    reply["details"]["integration"] = json!("opencode-go");
-    Ok(reply)
 }
 
 /// The Console sign-in path: the installed
@@ -135,20 +104,8 @@ async fn read_console(profile: &Value, environment: &Value) -> Result<Value> {
 pub(crate) fn quota_evidence(details: &Value, model: Option<&str>) -> Option<QuotaEvidence> {
     let model = model?;
     let (provider, _) = eliot_plugin::session::split_provider_model(model)?;
-    match (details.get("integration").and_then(Value::as_str), provider) {
-        (Some("opencode-go"), "opencode-go") => {
-            let windows = details.get("windows")?.as_array()?;
-            Some(QuotaEvidence::Windows {
-                applicable: windows
-                    .iter()
-                    .filter_map(|window| {
-                        q::projection::mapped_window(window, &[], &[], Some(model))
-                    })
-                    .collect(),
-                complete: true,
-            })
-        }
-        (Some("opencode"), _) => {
+    match details.get("integration").and_then(Value::as_str) {
+        Some("opencode") => {
             let applicable: Vec<_> = details
                 .get("consoleWindows")?
                 .as_array()?

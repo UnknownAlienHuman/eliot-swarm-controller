@@ -5,12 +5,11 @@ use eliot_core::McpPolicy;
 use eliot_core::api::harness::{
     AdhocEffort, AdhocLaunchDefaults, DocumentedModelCatalog, LegacyPreWriteRefusal,
     ModelReaderOptions, NativeAccessBounds, NativeAuthCapability, NativeAuthCheck,
-    NativeAuthCommand, NativeAuthInvocation, NativeAuthState, NativeQuotaReadback, NativeRoute,
-    ProfileCapabilities,
+    NativeAuthCommand, NativeAuthInvocation, NativeAuthState, NativeRoute, ProfileCapabilities,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting};
-use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
+use eliot_plugin::capabilities::{adhoc_launch, sandbox_permissions};
 use serde_json::Value;
 
 pub fn declaration() -> HarnessCapabilities {
@@ -100,19 +99,12 @@ pub fn declaration() -> HarnessCapabilities {
             interruption_code: Some("unknown"),
             ..ModelReaderOptions::default()
         },
+        external_route: Some(external_route),
         documented_models: Some(DocumentedModelCatalog {
             entries: crate::native::models::documented_models,
             note: "Claude native initialize inventory is unavailable for this scope. Entries are documented aliases and full model ids with unknown availability. The CLI default applies when no model is passed.",
             unverified_route: "Claude model catalogue route could not be verified",
             empty_native_inventory: "Claude model.list returned no usable ids in its projected inventory",
-        }),
-        quota_readback: Some(NativeQuotaReadback {
-            route_refusal: Some(external_quota_route),
-            ..quota_readback(
-                crate::quota::quota_evidence,
-                eliot_plugin::quota::projection::account_usage_windows,
-                |_| "Claude CLI OAuth usage; provider read-only values",
-            )
         }),
         adhoc_effort: Some(AdhocEffort::Choices {
             values: CLAUDE_EFFORT_LEVELS,
@@ -180,9 +172,14 @@ fn classify_auth_status(code: Option<i32>, stdout: &[u8], _: &[u8]) -> NativeAut
     }
 }
 
-fn external_quota_route(_: &Value, environment: &Value) -> Option<&'static str> {
-    crate::quota::uses_external_route(environment)
-        .then_some("Claude profile route is external or ambiguous; CLI OAuth quota would describe an unverified route")
+fn external_route(_: &Value, environment: &Value) -> Option<&'static str> {
+    uses_external_route(environment).then_some(
+        "Claude profile route is external or ambiguous; CLI OAuth quota would describe an unverified route",
+    )
+}
+
+fn uses_external_route(environment: &Value) -> bool {
+    eliot_plugin::quota::has_nonempty_env_marker(environment, EXTERNAL_ROUTE_MARKERS)
 }
 
 fn native_access_bounds(snapshot: &Value) -> Option<NativeAccessBounds> {
@@ -217,9 +214,7 @@ fn legacy_result_outcome(status: Option<&str>) -> eliot_core::TurnOutcome {
     }
 }
 
-/// Environment markers that select an external Claude route. The daemon
-/// refuses them from the frozen environment and the Claude quota reader
-/// refuses them from native `settings.json`; both share this one list.
+/// Environment markers that select an external Claude route.
 pub(crate) const EXTERNAL_ROUTE_MARKERS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",

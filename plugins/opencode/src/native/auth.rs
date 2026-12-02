@@ -40,7 +40,7 @@
 use std::{ffi::OsStr, ffi::OsString, path::Path, time::Duration};
 
 use eliot_core::{Error, Result};
-use eliot_plugin::native_cli::{BoundedReadError, BoundedReadLabels, run_bounded};
+use eliot_plugin::native_cli::{BoundedReadLabels, run_bounded};
 use eliot_plugin::native_lifecycle::kill_and_reap;
 use serde::Deserialize;
 #[expect(
@@ -669,102 +669,4 @@ async fn import_once(
         };
     }
     ImportAttempt::Applied
-}
-
-/// Read only the selected canonical credential using the native export schema.
-/// No import or write is performed; stderr and secret-bearing parse failures are discarded.
-/// The `integration` names one native integration id (`opencode` for the
-/// Console sign-in, `opencode-go` for the legacy Go credential); omitting
-/// the target would export every integration, so it is always explicit.
-pub(crate) async fn quota_credential_for(
-    profile: &serde_json::Value,
-    environment: Option<&serde_json::Value>,
-    integration: &str,
-) -> Result<String> {
-    let cmd = profile
-        .get("cmd")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            eliot_plugin::quota::environment("OpenCode native executable is unavailable")
-        })?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "This statement constructs a process owned by this module."
-    )]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "This command reads the OpenCode executable selected by the profile."
-    )]
-    let mut command = Command::new(cmd);
-    if let Some(environment) = environment.and_then(serde_json::Value::as_object) {
-        for (key, value) in environment {
-            if let Some(value) = value.as_str() {
-                command.env(key, value);
-            }
-        }
-    }
-    command
-        .args(["auth", "export", integration, "--standalone"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let deadline = Instant::now() + std::time::Duration::from_secs(8);
-    let bytes =
-        eliot_plugin::native_cli::read_bounded_stdout(command, MAX_AUTH_BYTES, deadline, false)
-            .await
-            .map_err(|error| {
-                let message = match error {
-                    BoundedReadError::Spawn(_) => "OpenCode credential reader could not start",
-                    BoundedReadError::Deadline
-                    | BoundedReadError::Unreadable
-                    | BoundedReadError::Status => {
-                        "OpenCode native credential read failed or exceeded its bound"
-                    }
-                };
-                eliot_plugin::quota::environment(message)
-            })?;
-    let rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).map_err(|_| {
-        eliot_plugin::quota::environment("OpenCode credential export schema is unavailable")
-    })?;
-    let mut active = rows.iter().filter(|row| {
-        row.get("integrationID").and_then(serde_json::Value::as_str) == Some(integration)
-            && row.get("active").and_then(serde_json::Value::as_bool) == Some(true)
-    });
-    let row = active.next().ok_or_else(|| {
-        eliot_plugin::quota::environment(
-            "OpenCode selected integration has no active native credential",
-        )
-    })?;
-    if active.next().is_some() {
-        return Err(eliot_plugin::quota::environment(
-            "OpenCode selected integration native credential is ambiguous",
-        ));
-    }
-    let value = row.get("value").ok_or_else(|| {
-        eliot_plugin::quota::environment("OpenCode native credential value is unavailable")
-    })?;
-    // The native credential value is OAuth (`access` token) or an API key
-    // (`key`); externally managed credentials carry no exportable secret.
-    let bearer = match value.get("type").and_then(serde_json::Value::as_str) {
-        Some("oauth") => value.get("access").and_then(serde_json::Value::as_str),
-        Some("key") => value.get("key").and_then(serde_json::Value::as_str),
-        _ => None,
-    }
-    .filter(|secret| !secret.is_empty())
-    .map(str::to_owned)
-    .ok_or_else(|| {
-        eliot_plugin::quota::environment(
-            "OpenCode selected integration native secret is unavailable",
-        )
-    })?;
-    Ok(bearer)
-}
-
-/// Read only the legacy Go credential's bearer material.
-pub(crate) async fn quota_credential(
-    profile: &serde_json::Value,
-    environment: Option<&serde_json::Value>,
-) -> Result<String> {
-    quota_credential_for(profile, environment, "opencode-go").await
 }

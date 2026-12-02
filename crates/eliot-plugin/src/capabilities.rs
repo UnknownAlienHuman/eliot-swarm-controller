@@ -23,7 +23,6 @@ pub const fn quota_readback(
         adhoc_integration: None,
         description,
         unsupported_note: None,
-        route_refusal: None,
         window_projection: None,
     }
 }

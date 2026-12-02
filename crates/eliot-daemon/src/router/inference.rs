@@ -1,12 +1,10 @@
 //! Narrow Memory authority and call-owned artifact lifecycle. Vendor protocol is
 //! in the Claude plugin; this module owns Store-before-effect and publication.
 
-use super::{MODE_OPEN, Principal, Router, contains_known_secret_including_keys, require_owner};
+use super::{MODE_OPEN, Principal, Router, require_owner};
 use crate::{
     common::{now_ms, secure_eq},
-    platform::data_dir::{
-        ensure_private_file, ensure_private_root, read_private_bytes, replace_private_file,
-    },
+    platform::data_dir::{ensure_private_root, read_private_bytes, replace_private_file},
     scripts::process::{ProcessOutcome, run_owned_process},
 };
 use eliot_core::{
@@ -57,6 +55,16 @@ fn unknown() -> Error {
     Error::new(
         "unknown",
         "private inference artifact could not be reconciled",
+    )
+}
+
+fn missing_native_login(native_home: &Path) -> Error {
+    let quoted_home = native_home.display().to_string().replace('\'', "''");
+    Error::new(
+        "not_allowed",
+        format!(
+            "private Claude login file is missing; run: $env:CLAUDE_CONFIG_DIR='{quoted_home}'; claude auth login"
+        ),
     )
 }
 
@@ -312,7 +320,10 @@ impl Router {
         let (client, version) = scope(principal)?;
         let request: InferenceTextRequest = decode_params(params.clone())?;
         request.validate()?;
-        if contains_known_secret_including_keys(params, &self.inner.secrets) {
+        if self
+            .secret_policy_snapshot()
+            .contains_payload_secret(params)
+        {
             return Err(Error::new(
                 "secret_in_payload",
                 "inference request contains a known credential",
@@ -349,20 +360,36 @@ impl Router {
         }
         let native_home = self.inner.data_root.join("inference-native");
         ensure_private_root(&native_home)?;
-        // A refresh may replace the file, inheriting the private directory ACL.
-        // Re-establish its protection before collecting secrets for redaction.
         let credentials = native_home.join(adapter.credentials_file);
-        ensure_private_file(&credentials)?;
-        let native: Value = serde_json::from_slice(&read_private_bytes(&credentials, 128 * 1024)?)
-            .map_err(|_| Error::new("not_allowed", adapter.credentials_unavailable))?;
-        for secret in (adapter.credential_values)(&native).into_iter().flatten() {
-            self.inner.secrets.lock_recover().insert(secret.to_owned());
-        }
-        if contains_known_secret_including_keys(params, &self.inner.secrets) {
-            return Err(Error::new(
-                "secret_in_payload",
-                "inference request contains a known credential",
-            ));
+        match std::fs::metadata(&credentials) {
+            Ok(metadata) if metadata.is_dir() => {
+                return Err(Error::new(
+                    "invalid",
+                    "private Claude login path is a directory",
+                ));
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(Error::new(
+                    "invalid",
+                    "private Claude login path is not a regular file",
+                ));
+            }
+            Ok(metadata) if metadata.len() == 0 => {
+                return Err(Error::new(
+                    "not_allowed",
+                    "private Claude login file is empty",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(missing_native_login(&native_home));
+            }
+            Err(_) => {
+                return Err(Error::new(
+                    "unavailable",
+                    "could not inspect private Claude login metadata",
+                ));
+            }
         }
         let frozen = serde_json::json!({(adapter.executable_key): encode(&executable)?});
         let mut store = self.inner.store.lock().await;

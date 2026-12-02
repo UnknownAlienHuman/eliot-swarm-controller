@@ -38,6 +38,9 @@ struct QuotaPolicy {
 
 impl QuotaPolicy {
     fn from_snapshot(snapshot: &Value) -> Self {
+        if known_no_quota_readback(snapshot) {
+            return Self::default();
+        }
         let reserve = profile_quota_reserve_percent(snapshot);
         let hold_unknown = profile_quota_unknown_policy(snapshot) == QuotaUnknownPolicy::Hold;
         Self {
@@ -65,6 +68,17 @@ impl QuotaPolicy {
             _ => None,
         }
     }
+}
+
+/// A stale frozen profile must not apply quota policy after its registered
+/// harness has lost readback support. Unknown harnesses are not classified
+/// here; profile resolution rejects them separately.
+fn known_no_quota_readback(snapshot: &Value) -> bool {
+    snapshot
+        .get("harness")
+        .and_then(Value::as_str)
+        .and_then(eliot_core::api::HarnessCapabilities::for_harness)
+        .is_some_and(|capabilities| capabilities.quota_readback.is_none())
 }
 
 pub(super) struct CandidateQuota {
@@ -1035,6 +1049,14 @@ impl Router {
         snapshot: &Value,
         deadline: std::time::Instant,
     ) -> CandidateQuota {
+        if known_no_quota_readback(snapshot) {
+            return CandidateQuota {
+                status: RouteQuotaStatus::Unsupported,
+                unmapped: false,
+                exhausted: false,
+                headroom: None,
+            };
+        }
         let evidence = self
             .quota_for_snapshot(
                 harness.to_owned(),
