@@ -1,0 +1,417 @@
+//! Owner admission and read contracts for durable Task definitions.
+
+use super::agent_lifecycle::validate_ulid;
+use super::{TASK_RECORD_TEXT_PAGE_BYTES, normalize_claim_glob};
+use crate::{Error, ErrorCode, Result};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const MAX_TASK_DEFINITION_BYTES: usize = crate::limits::MAX_FRAME_BYTES / 4;
+pub const MAX_TASK_LIST_ROWS: usize = 100;
+pub const MAX_TASK_DEFINITION_ITEMS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    Change,
+    Report,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskMode {
+    #[default]
+    Direct,
+    Aggregate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Ready,
+    Claimed,
+    Running,
+    Checking,
+    Review,
+    Queued,
+    Integrating,
+    Held,
+    Done,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDefinition {
+    pub source_request: String,
+    pub goal: String,
+    /// Each criterion starts with a unique identifier, followed by `: ` and its text.
+    pub criteria: Vec<String>,
+    pub scope: Vec<String>,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub required_sources: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<String>,
+    pub kind: TaskKind,
+    #[serde(default)]
+    pub mode: TaskMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<bool>,
+    #[serde(default)]
+    pub depends: Vec<String>,
+}
+
+impl TaskDefinition {
+    pub fn validate(&self) -> Result<()> {
+        for text in [&self.source_request, &self.goal] {
+            if !valid_text(text) {
+                return Err(Error::invalid_field(
+                    "definition",
+                    "nonblank request and goal",
+                ));
+            }
+        }
+        for items in [
+            &self.criteria,
+            &self.scope,
+            &self.constraints,
+            &self.required_sources,
+            &self.checks,
+            &self.depends,
+        ] {
+            if items.len() > MAX_TASK_DEFINITION_ITEMS || !items.iter().all(|item| valid_text(item))
+            {
+                return Err(Error::invalid_field(
+                    "definition",
+                    "bounded list of nonblank items",
+                ));
+            }
+        }
+        let mut criteria = BTreeSet::new();
+        if self.criteria.is_empty()
+            || !self.criteria.iter().all(|criterion| {
+                criterion.split_once(':').is_some_and(|(id, text)| {
+                    !id.is_empty()
+                        && id.len() <= 64
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                        && !text.trim().is_empty()
+                        && criteria.insert(id)
+                })
+            })
+        {
+            return Err(Error::invalid_field(
+                "definition.criteria",
+                "nonempty list of unique criterion IDs and text",
+            ));
+        }
+        if self.mode == TaskMode::Aggregate && self.kind != TaskKind::Report {
+            return Err(Error::invalid_field(
+                "definition.kind",
+                "aggregate Tasks require report kind",
+            ));
+        }
+        for glob in &self.scope {
+            normalize_claim_glob(glob)?;
+        }
+        for id in &self.depends {
+            validate_ulid(id)?;
+        }
+        if self.depends.iter().collect::<BTreeSet<_>>().len() != self.depends.len() {
+            return Err(Error::invalid_field(
+                "definition.depends",
+                "unique Task IDs",
+            ));
+        }
+        let encoded = serde_json::to_vec(self)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task definition encoding failed"))?;
+        if encoded.len() > MAX_TASK_DEFINITION_BYTES {
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Task definition exceeds the byte limit",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn valid_text(text: &str) -> bool {
+    !text.trim().is_empty() && !text.contains('\0')
+}
+
+#[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCreateRequest {
+    /// Caller-retained ULID, also the identity of the new standalone Task.
+    pub id: String,
+    pub definition: TaskDefinition,
+}
+
+#[derive(Clone, Debug, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEditRequest {
+    /// Caller-retained ULID for this edit.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub definition: TaskDefinition,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskMutationResponse {
+    pub id: String,
+    pub task_id: String,
+    pub rev: i64,
+    pub status: TaskStatus,
+    pub budget_root_id: String,
+    pub held_reason: Option<String>,
+    pub plan_ready: bool,
+}
+
+impl TaskCreateRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        self.definition.validate()
+    }
+
+    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
+        let aggregate = self.definition.mode == TaskMode::Aggregate;
+        if reply.id != self.id
+            || reply.task_id != self.id
+            || reply.budget_root_id != self.id
+            || reply.rev != 1
+            || reply.plan_ready
+            || (aggregate
+                && (reply.status != TaskStatus::Held
+                    || reply.held_reason.as_deref() != Some("children")))
+            || (!aggregate && (reply.status != TaskStatus::Ready || reply.held_reason.is_some()))
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+impl TaskEditRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        validate_ulid(&self.task_id)?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive Task revision",
+            ));
+        }
+        self.definition.validate()
+    }
+
+    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
+        if reply.id != self.id
+            || reply.task_id != self.task_id
+            || self.expected_rev.checked_add(1) != Some(reply.rev)
+            || reply.status != TaskStatus::Ready
+            || reply.held_reason.is_some()
+            || reply.plan_ready
+            || validate_ulid(&reply.budget_root_id).is_err()
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskListRequest {
+    #[serde(default = "default_list_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+const fn default_list_limit() -> usize {
+    50
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSummary {
+    pub task_id: String,
+    pub rev: i64,
+    pub r#gen: i64,
+    pub status: TaskStatus,
+    pub held_reason: Option<String>,
+    pub kind: TaskKind,
+    pub mode: TaskMode,
+    pub review: bool,
+    pub budget_root_id: String,
+    pub creation_workflow_rev: i64,
+    pub plan_ready: bool,
+    pub exported_rev: Option<i64>,
+    pub export_blocked_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskListResponse {
+    pub tasks: Vec<TaskSummary>,
+    pub next_after: Option<String>,
+}
+
+impl TaskSummary {
+    fn validate(&self) -> Result<()> {
+        if validate_ulid(&self.task_id).is_err()
+            || validate_ulid(&self.budget_root_id).is_err()
+            || self.rev < 1
+            || self.r#gen < 0
+            || self.creation_workflow_rev < 1
+            || self
+                .exported_rev
+                .is_some_and(|rev| rev < 1 || rev > self.rev)
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+impl TaskListRequest {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=MAX_TASK_LIST_ROWS).contains(&self.limit) {
+            return Err(Error::invalid_field(
+                "limit",
+                "Task list page size from 1 to 100",
+            ));
+        }
+        if let Some(after) = &self.after {
+            validate_ulid(after)?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskListResponse) -> Result<()> {
+        if reply.tasks.len() > self.limit
+            || !reply
+                .tasks
+                .windows(2)
+                .all(|pair| pair[0].task_id < pair[1].task_id)
+            || self
+                .after
+                .as_ref()
+                .is_some_and(|after| reply.tasks.first().is_some_and(|row| row.task_id <= *after))
+            || reply.next_after.as_ref().is_some_and(|after| {
+                reply.tasks.len() != self.limit
+                    || reply.tasks.last().is_none_or(|row| row.task_id != *after)
+            })
+        {
+            return Err(invalid_reply());
+        }
+        reply.tasks.iter().try_for_each(TaskSummary::validate)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGetRequest {
+    pub task_id: String,
+    #[serde(default = "default_task_section")]
+    pub section: String,
+    pub rev: Option<i64>,
+    pub content_digest: Option<String>,
+    pub offset: Option<usize>,
+}
+
+fn default_task_section() -> String {
+    "task.md".to_owned()
+}
+
+pub fn task_definition_source_index(section: &str) -> Option<usize> {
+    let index = section.strip_prefix("source:")?;
+    let number: usize = index.parse().ok()?;
+    (number < MAX_TASK_DEFINITION_ITEMS && index == number.to_string()).then_some(number)
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGetResponse {
+    pub task: TaskSummary,
+    pub section: String,
+    pub content_digest: String,
+    pub offset: usize,
+    pub text: String,
+    pub next_offset: Option<usize>,
+}
+
+impl TaskGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.task_id)?;
+        if !(matches!(
+            self.section.as_str(),
+            "task.md"
+                | "definition"
+                | "request"
+                | "goal"
+                | "criteria"
+                | "scope"
+                | "constraints"
+                | "checks"
+                | "sources"
+        ) || task_definition_source_index(&self.section).is_some() && self.rev.is_some())
+            || self.rev.is_some_and(|rev| rev < 1)
+            || self
+                .content_digest
+                .as_deref()
+                .is_some_and(|digest| !valid_digest(digest))
+            || self.offset.is_some_and(|offset| {
+                offset > crate::limits::MAX_FRAME_BYTES
+                    || offset > 0 && (self.rev.is_none() || self.content_digest.is_none())
+            })
+        {
+            return Err(Error::invalid_field(
+                "params",
+                "Task section and revision-bound UTF-8 page",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskGetResponse) -> Result<()> {
+        reply.task.validate()?;
+        if reply.task.task_id != self.task_id
+            || reply.section != self.section
+            || self.rev.is_some_and(|rev| rev != reply.task.rev)
+            || self
+                .content_digest
+                .as_ref()
+                .is_some_and(|digest| digest != &reply.content_digest)
+            || !valid_digest(&reply.content_digest)
+            || reply.offset != self.offset.unwrap_or(0)
+            || reply.text.len() > TASK_RECORD_TEXT_PAGE_BYTES
+            || reply.next_offset.is_some_and(|next| {
+                reply.offset.checked_add(reply.text.len()) != Some(next) || next <= reply.offset
+            })
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+fn invalid_reply() -> Error {
+    Error::new(
+        ErrorCode::Unknown,
+        "Task response does not match the request",
+    )
+}

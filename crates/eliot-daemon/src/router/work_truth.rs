@@ -98,6 +98,132 @@ pub(crate) async fn run_work_truth(
     }
 }
 
+pub(crate) async fn run_task_exports(
+    router: Router,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let mut events = router.inner.bus.subscribe();
+    let mut retry = tokio::time::interval(Duration::from_secs(2));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    router.note_worker_task_running("task_exports");
+    // At startup recheck a blocked ref once, in case the Owner restored its parent.
+    let mut retry_blocked = true;
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
+            _ = retry.tick() => {},
+            event = events.recv() => match event {
+                Ok(event) if matches!(event.kind.as_str(), "task.created" | "task.edited") => {},
+                Ok(_) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {},
+                Err(broadcast::error::RecvError::Closed) => return Err(Error::new(
+                    ErrorCode::Unavailable, "Task export event bus is closed",
+                )),
+            }
+        }
+        tokio::select! {
+            _ = shutdown.wait_for(|stopping| *stopping) => return Ok(()),
+            result = router.drain_task_exports(retry_blocked) => result?,
+        }
+        retry_blocked = false;
+    }
+}
+
+impl Router {
+    async fn drain_task_exports(&self, retry_blocked: bool) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let pending = self
+                .inner
+                .store
+                .lock()
+                .await
+                .next_task_export(&after, retry_blocked)?;
+            let Some(pending) = pending else { break };
+            let text = work_truth::render_task_definition(
+                &pending.task_id,
+                pending.rev,
+                &pending.definition,
+            )?;
+            let result = work_truth::export_task_revision(
+                &self.inner.data_root,
+                &pending.task_id,
+                pending.rev,
+                pending.parent_rev,
+                pending.parent_oid.as_deref(),
+                &text,
+            )
+            .await;
+            match result {
+                Ok(work_truth::TaskExportOutcome::Published(oid)) => {
+                    self.inner.store.lock().await.record_task_export(
+                        &pending.task_id,
+                        pending.rev,
+                        &oid,
+                    )?;
+                }
+                Ok(work_truth::TaskExportOutcome::Conflict(reason)) => {
+                    let id = ulid::Ulid::new().to_string();
+                    self.inner.store.lock().await.block_task_export(
+                        &pending.task_id,
+                        pending.rev,
+                        reason,
+                        &id,
+                    )?;
+                }
+                Err(error) => {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "daemon.task_export_failed",
+                        &[
+                            ("task_id", &pending.task_id),
+                            ("rev", &pending.rev.to_string()),
+                        ],
+                        Some(&error),
+                    );
+                }
+            }
+            after = pending.task_id;
+        }
+        self.deliver_task_export_notices().await
+    }
+
+    async fn deliver_task_export_notices(&self) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let notice = self
+                .inner
+                .store
+                .lock()
+                .await
+                .next_task_export_notice(&after)?;
+            let Some(notice) = notice else { return Ok(()) };
+            let message = format!(
+                "Git export paused for Task {} revision {}. {} The committed definition is still available from the Store. Restore the expected Task ref and restart the daemon to recheck it.",
+                notice.task_id, notice.rev, notice.reason,
+            );
+            match self
+                .report_daemon_attention_with_id(&notice.id, message)
+                .await
+            {
+                Ok(()) => self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .acknowledge_task_export_notice(&notice)?,
+                Err(error) => crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "daemon.task_export_notice_failed",
+                    &[("task_id", &notice.task_id)],
+                    Some(&error),
+                ),
+            }
+            after = notice.task_id;
+        }
+    }
+}
+
 /// A controlled Agent working in a project directory.
 fn records_work(agent: &Agent) -> bool {
     !agent.observe_only

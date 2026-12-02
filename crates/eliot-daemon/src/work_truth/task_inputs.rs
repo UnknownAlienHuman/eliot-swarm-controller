@@ -1,4 +1,56 @@
 use super::*;
+
+use eliot_core::api::{TaskDefinition, TaskKind, TaskMode};
+
+pub(crate) fn render_task_definition(
+    id: &str,
+    rev: i64,
+    definition: &TaskDefinition,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct Header<'a> {
+        id: &'a str,
+        rev: i64,
+        goal: &'a str,
+        kind: TaskKind,
+        mode: TaskMode,
+        scope: &'a [String],
+        checks: &'a [String],
+        review: Option<bool>,
+        depends: &'a [String],
+        constraints: &'a [String],
+        required_sources: &'a [String],
+    }
+    let header = toml::to_string(&Header {
+        id,
+        rev,
+        goal: &definition.goal,
+        kind: definition.kind,
+        mode: definition.mode,
+        scope: &definition.scope,
+        checks: &definition.checks,
+        review: definition.review,
+        depends: &definition.depends,
+        constraints: &definition.constraints,
+        required_sources: &definition.required_sources,
+    })
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Task Markdown header could not be encoded",
+        )
+    })?;
+    let mut text = format!(
+        "+++\n{header}+++\n# Original request\n{}\n\n# Goal\n{}\n\n# Criteria\n",
+        definition.source_request, definition.goal
+    );
+    for criterion in &definition.criteria {
+        text.push_str("- ");
+        text.push_str(criterion);
+        text.push('\n');
+    }
+    Ok(text)
+}
 use eliot_core::ErrorCode;
 use eliot_store::{
     BriefFacts, CompactedTaskOmissions, MAX_HANDOFF_TASK_BYTES, TaskInstruction,

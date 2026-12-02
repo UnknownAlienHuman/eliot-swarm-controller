@@ -415,6 +415,18 @@ macro_rules! swarm_methods {
             BindingGet: "binding.get", $crate::api::BindingGetRequest => $crate::api::BindingGetResponse,
                 false, [Owner, Agent], false, 30, direct binding_get(request, principal),
                 "Read one retained Agent-generation binding's task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
+            TaskCreate: "task.create", $crate::api::TaskCreateRequest => $crate::api::TaskMutationResponse,
+                true, [Owner], false, 30, direct task_create(request, principal),
+                "Commit a new Task definition. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+            TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
+                true, [Owner], false, 30, direct task_edit(request, principal),
+                "Replace a ready Task's complete definition at its expected revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+            TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
+                false, [Owner], false, 30, direct task_list(request),
+                "Page current durable Tasks and their Git export progress.", {"limit":10};
+            TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
+                false, [Owner], false, 30, direct task_get(request),
+                "Read a current Store Task section with revision and digest-bound paging.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
             OwnerInbox: "owner.inbox", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, current),
                 "Read the Owner decision queue and offered actions.", {};
@@ -957,6 +969,10 @@ checked_requests! {
     super::AgentStatsRequest => super::AgentStatsResponse, AgentStats;
     super::BindingListRequest => super::BindingListResponse, BindingList;
     super::BindingGetRequest => super::BindingGetResponse, BindingGet;
+    super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
+    super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
+    super::TaskListRequest => super::TaskListResponse, TaskList;
+    super::TaskGetRequest => super::TaskGetResponse, TaskGet;
     super::CheckpointListRequest => super::CheckpointListResponse, CheckpointList;
     super::CheckpointGetRequest => super::CheckpointGetResponse, CheckpointGet;
     super::ClaimListRequest => super::ClaimListResponse, ClaimList;

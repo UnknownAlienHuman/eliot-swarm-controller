@@ -81,7 +81,7 @@ pub(crate) use goals::{real_goal_check, run_goal_driver};
 pub(crate) use project_checks::run_project_checks;
 pub(crate) use tool_incident::run_tool_failure_attention;
 pub(crate) use wake::run_agent_wakes;
-pub(crate) use work_truth::run_work_truth;
+pub(crate) use work_truth::{run_task_exports, run_work_truth};
 
 use self::plugin_host::{AgentCredentials, PluginHost, PluginHostOptions, UnknownCommands};
 use crate::{

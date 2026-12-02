@@ -1,0 +1,508 @@
+//! Sole writer for durable Tasks, their admission receipts and Git export intents.
+
+use super::*;
+use eliot_core::api::{
+    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskListRequest, TaskListResponse,
+    TaskMode, TaskMutationResponse, TaskStatus, TaskSummary, is_git_oid,
+};
+
+pub struct TaskExport {
+    pub task_id: String,
+    pub rev: i64,
+    pub parent_rev: Option<i64>,
+    pub parent_oid: Option<String>,
+    pub definition: TaskDefinition,
+}
+
+pub struct TaskExportNotice {
+    pub task_id: String,
+    pub rev: i64,
+    pub id: String,
+    pub reason: String,
+}
+
+const TASK_SUMMARY_COLUMNS: &str = "
+    t.id,t.rev,t.gen,t.status,t.held_reason,t.kind,t.mode,t.review,t.budget_root_id,
+    t.creation_workflow_rev,t.plan_ready,
+    (SELECT p.rev FROM export_pending p WHERE p.task_id=t.id AND p.exported_oid IS NOT NULL
+       ORDER BY p.rev DESC LIMIT 1),
+    (SELECT p.blocked_reason FROM export_pending p WHERE p.task_id=t.id AND p.blocked_reason IS NOT NULL
+       ORDER BY p.rev LIMIT 1)";
+
+impl Store {
+    pub fn create_task(
+        &mut self,
+        principal: &str,
+        request: &TaskCreateRequest,
+        policy: Result<AcceptedWorkflowPolicy>,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        self.admit_task(
+            principal,
+            &request.id,
+            "task.create",
+            request,
+            secrets,
+            now,
+            |tx| {
+                request.validate()?;
+                let policy = policy?;
+                let budget_error = || {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Accepted workflow Task budget exceeds Store bounds",
+                    )
+                };
+                let attempts_left =
+                    i64::try_from(policy.budget.attempts).map_err(|_| budget_error())?;
+                let wall_left_min = i64::try_from(policy.budget.wall_hours)
+                    .ok()
+                    .and_then(|hours| hours.checked_mul(60))
+                    .ok_or_else(budget_error)?;
+                let usd_left = policy.budget.usd.as_f64();
+                check_dependencies(tx, &request.id, &request.definition.depends)?;
+                let mut definition = request.definition.clone();
+                let review = *definition.review.get_or_insert(policy.review.enabled);
+                let (status, held_reason) = match definition.mode {
+                    TaskMode::Direct => (TaskStatus::Ready, None),
+                    TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
+                };
+                let counters = json!({
+                    "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
+                    "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
+                    "silence":0, "restarts_10min":0, "cant":0, "turn_deadlines":0,
+                    "tool_deadlines":0, "auto_extends":0,
+                });
+                db!(tx.execute(
+                "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,
+                   budget_root_id,creation_workflow_rev,attempts_left,wall_left_min,usd_left,
+                   counters,created_at,updated_at)
+                 VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?1,?10,?11,?12,?13,?14,?15,?15)",
+                params![request.id, enum_text(status)?, definition.source_request,
+                    encode_json(&definition.scope)?, enum_text(definition.kind)?,
+                    enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
+                    held_reason, policy.workflow_rev, attempts_left, wall_left_min,
+                    usd_left, encode_json(&counters)?, now],
+            ));
+                insert_revision(tx, &request.id, 1, None, &definition)?;
+                Ok(TaskMutationResponse {
+                    id: request.id.clone(),
+                    task_id: request.id.clone(),
+                    rev: 1,
+                    status,
+                    budget_root_id: request.id.clone(),
+                    held_reason: held_reason.map(str::to_owned),
+                    plan_ready: false,
+                })
+            },
+        )
+    }
+
+    pub fn edit_task(
+        &mut self,
+        principal: &str,
+        request: &TaskEditRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        self.admit_task(
+            principal,
+            &request.id,
+            "task.edit",
+            request,
+            secrets,
+            now,
+            |tx| {
+                request.validate()?;
+                let task = task_summary(tx, &request.task_id)?;
+                if request.expected_rev != task.rev {
+                    return Err(Error::new(
+                        ErrorCode::StaleRevision,
+                        format!(
+                            "Task revision is {}; read the current definition before editing",
+                            task.rev
+                        ),
+                    ));
+                }
+                if task.status != TaskStatus::Ready {
+                    return Err(Error::new(
+                        ErrorCode::TransitionNotAllowed,
+                        "Only ready Tasks can be edited",
+                    ));
+                }
+                if request.definition.mode != task.mode {
+                    return Err(Error::invalid_field(
+                        "definition.mode",
+                        "existing Task mode",
+                    ));
+                }
+                check_dependencies(tx, &task.task_id, &request.definition.depends)?;
+                let rev = task.rev.checked_add(1).ok_or_else(|| {
+                    Error::new(ErrorCode::Unavailable, "Task revision limit reached")
+                })?;
+                let mut definition = request.definition.clone();
+                let review = *definition.review.get_or_insert(task.review);
+                db!(tx.execute(
+                    "UPDATE tasks SET rev=?2,request=?3,scope=?4,kind=?5,review=?6,depends=?7,
+                    gate_wait=NULL,updated_at=?8 WHERE id=?1",
+                    params![
+                        task.task_id,
+                        rev,
+                        definition.source_request,
+                        encode_json(&definition.scope)?,
+                        enum_text(definition.kind)?,
+                        review,
+                        encode_json(&definition.depends)?,
+                        now
+                    ],
+                ));
+                insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
+                Ok(TaskMutationResponse {
+                    id: request.id.clone(),
+                    task_id: task.task_id,
+                    rev,
+                    status: task.status,
+                    budget_root_id: task.budget_root_id,
+                    held_reason: task.held_reason,
+                    plan_ready: task.plan_ready,
+                })
+            },
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Task admission has one explicit identity, policy and transaction boundary"
+    )]
+    fn admit_task(
+        &mut self,
+        principal: &str,
+        id: &str,
+        method: &str,
+        request: &impl serde::Serialize,
+        secrets: &core::SecretPolicy,
+        now: i64,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
+    ) -> Result<Change<TaskMutationResponse>> {
+        validate_ulid(id)?;
+        require_nonempty(principal, "principal")?;
+        let payload = serde_json::to_value(request)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task request encoding failed"))?;
+        let digest = canonical::digest(&payload)?;
+        self.ensure_committed_reads()?;
+        if let Some(value) = replay(&self.connection, id, principal, method, &digest)? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        self.task_write(|tx| {
+            if let Some(value) = replay(tx, id, principal, method, &digest)? {
+                return Ok(Change {
+                    value,
+                    events: Vec::new(),
+                });
+            }
+            validate_id_age(id, now)?;
+            if secrets.contains_native_value(&payload) {
+                return Err(Error::new(
+                    ErrorCode::SecretInPayload,
+                    "Task definition contains a credential",
+                ));
+            }
+            let value = apply(tx)?;
+            db!(tx.execute(
+                "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    id,
+                    principal,
+                    method,
+                    digest,
+                    value.task_id,
+                    encode_json(&value)?,
+                    now
+                ],
+            ));
+            let kind = if method == "task.create" {
+                "task.created"
+            } else {
+                "task.edited"
+            };
+            let event = insert_daemon_event(tx, now, kind, "task", None, None, json!(value))?;
+            Ok(Change {
+                value,
+                events: vec![event],
+            })
+        })
+    }
+
+    pub fn list_tasks(&self, request: &TaskListRequest) -> Result<TaskListResponse> {
+        request.validate()?;
+        self.ensure_committed_reads()?;
+        let sql = format!(
+            "SELECT {TASK_SUMMARY_COLUMNS} FROM tasks t WHERE t.id > ?1 ORDER BY t.id LIMIT ?2"
+        );
+        let mut statement = db!(self.connection.prepare_cached(&sql));
+        let mut rows = db!(statement.query(params![
+            request.after.as_deref().unwrap_or(""),
+            request.limit as i64 + 1
+        ]));
+        let mut tasks = Vec::with_capacity(request.limit);
+        while let Some(row) = db!(rows.next()) {
+            if tasks.len() == request.limit {
+                let next_after = tasks.last().map(|task: &TaskSummary| task.task_id.clone());
+                return Ok(TaskListResponse { tasks, next_after });
+            }
+            tasks.push(db!(read_summary(row)));
+        }
+        Ok(TaskListResponse {
+            tasks,
+            next_after: None,
+        })
+    }
+
+    pub fn task_definition(&self, task_id: &str) -> Result<(TaskSummary, TaskDefinition)> {
+        self.ensure_committed_reads()?;
+        let sql = format!(
+            "SELECT {TASK_SUMMARY_COLUMNS},p.definition FROM tasks t
+            JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev WHERE t.id=?1"
+        );
+        let (summary, definition): (_, String) = self
+            .connection
+            .query_row(&sql, [task_id], |row| {
+                Ok((read_summary(row)?, row.get(13)?))
+            })
+            .optional()
+            .map_err(sql_error)?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))?;
+        Ok((summary, decode(&definition)?))
+    }
+
+    /// Fetch one oldest pending revision per Task. Advance the cursor even if
+    /// one repository operation fails, so it cannot starve other Tasks.
+    pub fn next_task_export(&self, after: &str, retry_blocked: bool) -> Result<Option<TaskExport>> {
+        self.ensure_committed_reads()?;
+        self.ensure_writer_healthy()?;
+        let row = self.connection.query_row(
+            "SELECT p.task_id,p.rev,p.parent_rev,parent.exported_oid,p.definition
+              FROM export_pending p
+              LEFT JOIN export_pending parent ON parent.task_id=p.task_id AND parent.rev=p.parent_rev
+              WHERE p.task_id>?1 AND p.exported_oid IS NULL
+                AND (p.parent_rev IS NULL OR parent.exported_oid IS NOT NULL)
+                AND (?2 OR p.blocked_reason IS NULL) ORDER BY p.task_id,p.rev LIMIT 1",
+            params![after,retry_blocked], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get::<_, String>(4)?)),
+        ).optional().map_err(sql_error)?;
+        row.map(|(task_id, rev, parent_rev, parent_oid, definition)| {
+            Ok(TaskExport {
+                task_id,
+                rev,
+                parent_rev,
+                parent_oid,
+                definition: decode(&definition)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub fn record_task_export(&mut self, task_id: &str, rev: i64, oid: &str) -> Result<()> {
+        if !is_git_oid(oid) {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task export returned an invalid commit ID",
+            ));
+        }
+        self.task_write(|tx| {
+            db!(tx.execute("UPDATE export_pending SET exported_oid=?3,blocked_reason=NULL,
+                notice_id=NULL,notice_applied=0 WHERE task_id=?1 AND rev=?2 AND exported_oid IS NULL",
+                params![task_id,rev,oid]));
+            Ok(())
+        })
+    }
+
+    pub fn block_task_export(
+        &mut self,
+        task_id: &str,
+        rev: i64,
+        reason: &str,
+        notice_id: &str,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE export_pending SET blocked_reason=?3,notice_id=?4
+                WHERE task_id=?1 AND rev=?2 AND exported_oid IS NULL AND blocked_reason IS NULL",
+                params![task_id, rev, reason, notice_id]
+            ));
+            Ok(())
+        })
+    }
+
+    pub fn next_task_export_notice(&self, after: &str) -> Result<Option<TaskExportNotice>> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT task_id,rev,notice_id,blocked_reason FROM export_pending
+             WHERE task_id>?1 AND blocked_reason IS NOT NULL AND notice_applied=0
+             ORDER BY task_id,rev LIMIT 1",
+                [after],
+                |row| {
+                    Ok(TaskExportNotice {
+                        task_id: row.get(0)?,
+                        rev: row.get(1)?,
+                        id: row.get(2)?,
+                        reason: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_error)
+    }
+
+    pub fn acknowledge_task_export_notice(&mut self, notice: &TaskExportNotice) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute("UPDATE export_pending SET notice_applied=1 WHERE task_id=?1 AND rev=?2 AND notice_id=?3",
+                params![notice.task_id,notice.rev,notice.id]));
+            Ok(())
+        })
+    }
+
+    fn task_write<T>(&mut self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            let result = apply(&tx)?;
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(result)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+}
+
+fn replay(
+    conn: &Connection,
+    id: &str,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+) -> Result<Option<TaskMutationResponse>> {
+    let binding: Option<(String, String, Vec<u8>, String)> = conn
+        .query_row(
+            "SELECT principal,method,digest,receipt FROM task_admissions WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let Some((bound_principal, bound_method, bound_digest, receipt)) = binding else {
+        return Ok(None);
+    };
+    if bound_principal != principal || bound_method != method || bound_digest != digest {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Task operation id is already bound to another principal, method or request",
+        ));
+    }
+    Ok(Some(decode(&receipt)?))
+}
+
+fn task_summary(conn: &Connection, id: &str) -> Result<TaskSummary> {
+    let sql = format!("SELECT {TASK_SUMMARY_COLUMNS} FROM tasks t WHERE t.id=?1");
+    conn.query_row(&sql, [id], read_summary)
+        .optional()
+        .map_err(sql_error)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task not found"))
+}
+
+fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSummary> {
+    Ok(TaskSummary {
+        task_id: row.get(0)?,
+        rev: row.get(1)?,
+        r#gen: row.get(2)?,
+        status: read_enum(row, 3)?,
+        held_reason: row.get(4)?,
+        kind: read_enum(row, 5)?,
+        mode: read_enum(row, 6)?,
+        review: row.get(7)?,
+        budget_root_id: row.get(8)?,
+        creation_workflow_rev: row.get(9)?,
+        plan_ready: row.get(10)?,
+        exported_rev: row.get(11)?,
+        export_blocked_reason: row.get(12)?,
+    })
+}
+
+fn read_enum<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    let name: String = row.get(column)?;
+    serde_json::from_value(Value::String(name)).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(err),
+        )
+    })
+}
+
+fn enum_text(value: impl serde::Serialize) -> Result<String> {
+    match serde_json::to_value(value) {
+        Ok(Value::String(name)) => Ok(name),
+        _ => Err(Error::new(ErrorCode::Internal, "Task enum encoding failed")),
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
+    serde_json::from_str(value)
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored Task data is invalid"))
+}
+
+fn insert_revision(
+    tx: &Transaction<'_>,
+    id: &str,
+    rev: i64,
+    parent_rev: Option<i64>,
+    definition: &TaskDefinition,
+) -> Result<()> {
+    db!(tx.execute(
+        "INSERT INTO export_pending(task_id,rev,parent_rev,definition) VALUES (?1,?2,?3,?4)",
+        params![id, rev, parent_rev, encode_json(definition)?],
+    ));
+    Ok(())
+}
+
+fn check_dependencies(tx: &Transaction<'_>, id: &str, depends: &[String]) -> Result<()> {
+    if depends.is_empty() {
+        return Ok(());
+    }
+    let depends = encode_json(&depends)?;
+    let cycle: bool = db!(tx.query_row(
+        "WITH RECURSIVE reachable(id) AS (
+             SELECT value FROM json_each(?1)
+             UNION SELECT dep.value FROM reachable r JOIN tasks t ON t.id=r.id JOIN json_each(t.depends) dep
+         ) SELECT EXISTS(SELECT 1 FROM reachable WHERE id=?2)",
+        params![depends,id], |row| row.get(0),
+    ));
+    if cycle {
+        return Err(Error::invalid_field(
+            "definition.depends",
+            "Task dependencies cannot form a cycle",
+        ));
+    }
+    let missing: Option<String> = tx.query_row(
+        "SELECT d.value FROM json_each(?1) d LEFT JOIN tasks t ON t.id=d.value WHERE t.id IS NULL LIMIT 1",
+        [&depends], |row| row.get(0),
+    ).optional().map_err(sql_error)?;
+    if let Some(missing) = missing {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            format!("Dependency Task {missing} does not exist"),
+        ));
+    }
+    Ok(())
+}

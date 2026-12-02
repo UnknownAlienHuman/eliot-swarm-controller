@@ -2,11 +2,73 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    BindingGetRequest, MAX_TASK_SOURCES, TASK_RECORD_TEXT_PAGE_BYTES, TaskSnapshotManifest,
-    TaskSnapshotOrigin, TaskSnapshotSource, inference::sha256_hex, is_git_oid, task_source_index,
+    BindingGetRequest, MAX_TASK_SOURCES, TASK_RECORD_TEXT_PAGE_BYTES, TaskDefinition,
+    TaskGetRequest, TaskGetResponse, TaskSnapshotManifest, TaskSnapshotOrigin, TaskSnapshotSource,
+    TaskSummary, inference::sha256_hex, is_git_oid, task_definition_source_index,
+    task_source_index,
 };
 
 const MAX_TASK_SECTION_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn read_task_definition_section(
+    task: TaskSummary,
+    definition: &TaskDefinition,
+    request: &TaskGetRequest,
+    policy: &SecretPolicy,
+) -> Result<TaskGetResponse> {
+    if request.rev.is_some_and(|rev| rev != task.rev) {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "The current Task revision changed",
+        ));
+    }
+    let section = request.section.as_str();
+    let text = match section {
+        "task.md" => redact_record(
+            &render_task_definition(&task.task_id, task.rev, definition)?,
+            policy,
+        ),
+        "request" => redact_record(&definition.source_request, policy),
+        "goal" => redact_record(&definition.goal, policy),
+        _ if task_definition_source_index(section).is_some() => {
+            let source = task_definition_source_index(section)
+                .and_then(|index| definition.required_sources.get(index))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "Task source is not in the current revision",
+                    )
+                })?;
+            redact_record(source, policy)
+        }
+        _ => {
+            let mut value = match section {
+                "definition" => serde_json::to_value(definition).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Task definition encoding failed")
+                })?,
+                "criteria" => serde_json::json!(definition.criteria),
+                "scope" => serde_json::json!(definition.scope),
+                "constraints" => serde_json::json!(definition.constraints),
+                "checks" => serde_json::json!(definition.checks),
+                "sources" => serde_json::json!(definition.required_sources),
+                _ => return Err(Error::invalid_field("section", "Task definition section")),
+            };
+            redact_record_value(&mut value, policy);
+            value.to_string()
+        }
+    };
+    let offset = request.offset.unwrap_or(0);
+    let (text, next_offset, content_digest) =
+        text_page(&text, offset, request.content_digest.as_deref())?;
+    Ok(TaskGetResponse {
+        task,
+        section: request.section.clone(),
+        content_digest,
+        offset,
+        text,
+        next_offset,
+    })
+}
 
 pub(crate) async fn read_task_record_section(
     data_root: &Path,
@@ -158,6 +220,15 @@ pub(crate) async fn read_task_record_section(
             "Git task record moved during read",
         ));
     }
+    let (text, next, digest) = text_page(&text, offset, request.content_digest.as_deref())?;
+    Ok((text, next, commit, digest))
+}
+
+fn text_page(
+    text: &str,
+    offset: usize,
+    expected_digest: Option<&str>,
+) -> Result<(String, Option<usize>, String)> {
     if text.len() > MAX_TASK_SECTION_BYTES {
         return Err(Error::new(
             ErrorCode::FrameTooLarge,
@@ -165,11 +236,7 @@ pub(crate) async fn read_task_record_section(
         ));
     }
     let digest = sha256_hex(text.as_bytes());
-    if request
-        .content_digest
-        .as_ref()
-        .is_some_and(|expected| expected != &digest)
-    {
+    if expected_digest.is_some_and(|expected| expected != digest) {
         return Err(Error::new(
             ErrorCode::StaleRevision,
             "rendered task section changed",
@@ -188,7 +255,7 @@ pub(crate) async fn read_task_record_section(
         end -= 1;
     }
     let next = (end < text.len()).then_some(end);
-    Ok((text[offset..end].to_owned(), next, commit, digest))
+    Ok((text[offset..end].to_owned(), next, digest))
 }
 
 async fn read_blob(git: &GitProbe, root: &Path, spec: &str, deadline: Instant) -> Result<String> {

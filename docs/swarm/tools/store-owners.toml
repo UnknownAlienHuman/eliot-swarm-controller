@@ -851,6 +851,24 @@ legacy_writers = []
 callers = ["src/monitor.rs", "src/plugin_host/host/source_intake.rs", "src/router/command_verbs.rs"]
 
 [[table]]
+name = "export_pending"
+owner = "src/tasks.rs"
+legacy_writers = []
+callers = ["src/router/task_records.rs", "src/router/work_truth.rs"]
+
+[[table]]
+name = "task_admissions"
+owner = "src/tasks.rs"
+legacy_writers = []
+callers = ["src/router/task_records.rs"]
+
+[[table]]
+name = "tasks"
+owner = "src/tasks.rs"
+legacy_writers = []
+callers = ["src/router/task_records.rs"]
+
+[[table]]
 name = "turns"
 owner = "src/lib.rs"
 legacy_writers = [
