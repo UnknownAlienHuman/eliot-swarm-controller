@@ -13,6 +13,12 @@ import subprocess
 import sys
 import tarfile
 
+# Вывод в UTF-8 независимо от локали: `-I` отключает PYTHONUTF8, а cp1251/cp1252 в Windows
+# не кодирует этот текст (в канале падает UnicodeEncodeError).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
 RAW_START = re.compile(r'(?:br|cr|r)(#{0,255})"')
 CHAR_LITERAL = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'")
 
@@ -26,11 +32,11 @@ def rust_sources(src, revision):
             for p in sorted(src.rglob("*.rs"))
         }
     root = pathlib.Path(subprocess.check_output(
-        ["git", "rev-parse", "--show-toplevel"], text=True).strip())
+        ["git", "rev-parse", "--show-toplevel"], text=True, encoding="utf-8").strip())
     rel = src.resolve().relative_to(root.resolve()).as_posix()
     commit = subprocess.check_output(
-        ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], text=True).strip()
-    tree = subprocess.check_output(["git", "cat-file", "-t", f"{commit}:{rel}"], text=True).strip()
+        ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"], text=True, encoding="utf-8").strip()
+    tree = subprocess.check_output(["git", "cat-file", "-t", f"{commit}:{rel}"], text=True, encoding="utf-8").strip()
     if tree != "tree":
         raise ValueError(f"src-dir в {revision} не является каталогом: {rel}")
     archive = subprocess.check_output(["git", "archive", "--format=tar", commit, "--", rel])

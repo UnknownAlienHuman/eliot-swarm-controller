@@ -35,7 +35,7 @@
 | Event | seq | Store | Неизменяемый факт в одной транзакции с переходом; wake не заменяет журнал |
 | Candidate | task, rev, gen, base, tree | task controller | Неизменяемый commit и source; проверки и допуски относятся к этому кандидату |
 | CheckRun | subject_key, check, n | интегратор | Проверяет Candidate либо базу no_change; passed, failed, error или superseded; пропуск и отсутствие результата не равны passed |
-| Verdict | id, subject, author_attempt_id | task controller | review или analysis; ReviewSubject связывает точный Candidate либо неизменяемое свидетельство report/no_change; AnalysisSubject — пакет разбора; оба содержат task/rev/gen; поздний ответ снятого Attempt не меняет задачу |
+| Verdict | id, subject, author_attempt_id | task controller | review или analysis; ReviewSubject связывает точный Candidate либо неизменяемое свидетельство report/no_change; AnalysisSubject — пакет разбора; оба содержат task/rev/gen; `independence` фиксирует, насколько модель автора вердикта независима от автора результата ([routing.md](routing.md#маршрут-ревьюера-и-разборщика)); поздний ответ снятого Attempt не меняет задачу |
 | Gate | id, task, rev, gen, kind, subject, workflow_rev, policy_rev; route_binding для claim/replace | task controller | Решение auto или owner; проверяет условия своего вида; изменение применимого основания или политики снимает допуск |
 | Stop | id | task controller | Неизменяемая причина и evidence; классификация разбора записывается отдельным фактом |
 | IntegrationStep | task, rev, gen, step, n | интегратор | Намерение до эффекта, sending до вызова, unknown разрешается чтением источника |

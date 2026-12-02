@@ -13,6 +13,12 @@ from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 
+# Вывод в UTF-8 независимо от локали: `-I` отключает PYTHONUTF8, а cp1251/cp1252 в Windows
+# не кодирует этот текст (в канале падает UnicodeEncodeError).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
 
 GROUPS = {
     "АГЕНТ": {"claimed", "running", "checking", "review", "queued"},
@@ -704,8 +710,8 @@ def check_transition_contracts(
             writes = clean(row.get("Что пишется", ""))
             if "attempt_id" not in guard and "attempt_id" not in writes:
                 problems.append(f"Attempt {event} не проверяет сохранённый, неотозванный attempt_id")
-    if "provider_hint" not in md or "только структурированный hold" not in md.lower():
-        problems.append("provider_hint должен оставаться информационным, а provider_hold — структурным событием")
+    if "provider_hint" not in md or "текст ошибки сам hold не создаёт" not in md.lower():
+        problems.append("provider_hint должен оставаться информационным: текст ошибки сам Hold не создаёт")
 
     for row in rows_as_dicts(integration_table):
         if clean(row.get("Событие", "")) == "ok":

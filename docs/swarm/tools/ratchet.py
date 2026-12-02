@@ -8,14 +8,20 @@
 import json, pathlib, re, subprocess, sys, tomllib
 import os
 
+# Вывод в UTF-8 независимо от локали: `-I` отключает PYTHONUTF8, а cp1251/cp1252 в Windows
+# не кодирует этот текст (в канале падает UnicodeEncodeError).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
 here = pathlib.Path(__file__).resolve().parent
 root = pathlib.Path.cwd()
 cfg = tomllib.loads((here / "ratchet.toml").read_text(encoding="utf-8"))
 fail, better = [], []
 
 def run(script, *args):
-    p = subprocess.run([sys.executable, "-I", str(here / script), *args],
-                       capture_output=True, text=True, cwd=root)
+    p = subprocess.run([sys.executable, "-I", "-X", "utf8", str(here / script), *args],
+                       capture_output=True, text=True, encoding="utf-8", cwd=root)
     print(f"$ {script} {' '.join(args)}\n{p.stdout.rstrip()}")
     if p.stderr.strip():
         print(p.stderr.rstrip())
@@ -26,7 +32,7 @@ def baseline_config():
     """Load ratchet.toml from the PR base (or local main) without relying on a worktree."""
     branch = os.environ.get("SWARM_RATCHET_BASE_REF") or os.environ.get("GITHUB_BASE_REF") or "main"
     valid = subprocess.run(["git", "check-ref-format", "--branch", branch],
-                           capture_output=True, text=True, cwd=root)
+                           capture_output=True, text=True, encoding="utf-8", cwd=root)
     if valid.returncode != 0:
         fail.append(f"неверная базовая ветка для ratchet: {branch!r}")
         return None, branch
@@ -34,7 +40,7 @@ def baseline_config():
     ref = None
     for candidate in candidates:
         p = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
-                           capture_output=True, text=True, cwd=root)
+                           capture_output=True, text=True, encoding="utf-8", cwd=root)
         if p.returncode == 0:
             ref = candidate
             break
@@ -42,7 +48,7 @@ def baseline_config():
         fail.append(f"не найдена базовая git-ссылка для ratchet ({branch}); нужен полный checkout истории")
         return None, branch
     p = subprocess.run(["git", "show", f"{ref}:docs/swarm/tools/ratchet.toml"],
-                       capture_output=True, text=True, cwd=root)
+                       capture_output=True, text=True, encoding="utf-8", cwd=root)
     if p.returncode != 0:
         fail.append(f"не удалось прочитать ratchet.toml из базовой ветки {branch}")
         return None, ref
