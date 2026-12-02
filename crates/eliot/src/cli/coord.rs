@@ -54,7 +54,7 @@ pub(crate) async fn run_cmd(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: eliot_core::api::FailedCustodyResolveResponse =
-                eliot_daemon::client_call_typed(&data_dir, "agent.custody.resolve", &request)
+                eliot_client::client_call_typed(&data_dir, "agent.custody.resolve", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if response.id != request.id
@@ -81,7 +81,7 @@ pub(crate) async fn run_cmd(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: SettleStoppedResponse =
-                eliot_daemon::client_call_typed(&data_dir, "command.settle_stopped", &request)
+                eliot_client::client_call_typed(&data_dir, "command.settle_stopped", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if response.id != request.id
@@ -162,7 +162,7 @@ pub(crate) async fn run_cmd(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: eliot_core::api::CommandCancelResponse =
-                eliot_daemon::client_call_typed(&data_dir, "command.cancel", &request)
+                eliot_client::client_call_typed(&data_dir, "command.cancel", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if response.command_id != request.command_id
@@ -181,7 +181,7 @@ pub(crate) async fn run_cmd(
             let params = CommandGetRequest::new(command_id);
             params.validate().map_err(Failure::for_read)?;
             let response: CoreCommand =
-                eliot_daemon::client_call_typed(&data_dir, "command.get", &params)
+                eliot_client::client_call_typed(&data_dir, "command.get", &params)
                     .await
                     .map_err(Failure::for_read)?;
             params
@@ -461,7 +461,7 @@ pub(crate) async fn run_inbox(
             "owner.inbox"
         };
         let response: OwnerInboxResponse =
-            eliot_daemon::client_call_typed(&data_dir, method, &request)
+            eliot_client::client_call_typed(&data_dir, method, &request)
                 .await
                 .map_err(Failure::for_read)?;
         return print_owner_inbox(&response, json_output);
@@ -524,7 +524,7 @@ async fn decide_inbox(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: OwnerDecideResponse =
-        eliot_daemon::client_call_typed(data_dir, "owner.decide", &request)
+        eliot_client::client_call_typed(data_dir, "owner.decide", &request)
             .await
             .map_err(Failure::for_mutation)?;
     let value = serde_json::to_value(response)
@@ -560,7 +560,7 @@ async fn bulk_decide_inbox(
                 };
                 request.effective_limit().map_err(Failure::for_read)?;
                 let response: OwnerInboxResponse =
-                    eliot_daemon::client_call_typed(data_dir, "owner.inbox", &request)
+                    eliot_client::client_call_typed(data_dir, "owner.inbox", &request)
                         .await
                         .map_err(Failure::for_read)?;
                 for item in response.items.into_iter().filter(|item| item.kind == kind) {
@@ -636,7 +636,7 @@ async fn bulk_decide_inbox(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: OwnerBulkDecideResponse =
-        eliot_daemon::client_call_typed(data_dir, "owner.decide.bulk", &request)
+        eliot_client::client_call_typed(data_dir, "owner.decide.bulk", &request)
             .await
             .map_err(Failure::for_mutation)?;
     print_owner_bulk_decisions(&response, json_output)
@@ -761,7 +761,7 @@ async fn run_mail_inbox(
             Some(end) => {
                 match timeout_at(
                     end,
-                    eliot_daemon::client_call_typed(&data_dir, "mail.inbox", &request),
+                    eliot_client::client_call_typed(&data_dir, "mail.inbox", &request),
                 )
                 .await
                 {
@@ -780,7 +780,7 @@ async fn run_mail_inbox(
                     }
                 }
             }
-            None => eliot_daemon::client_call_typed(&data_dir, "mail.inbox", &request)
+            None => eliot_client::client_call_typed(&data_dir, "mail.inbox", &request)
                 .await
                 .map_err(Failure::for_read)?,
         };
@@ -1009,7 +1009,7 @@ pub(crate) async fn run_var(
                     Some(end) => {
                         match timeout_at(
                             end,
-                            eliot_daemon::client_call_typed(&data_dir, "var.get", &request),
+                            eliot_client::client_call_typed(&data_dir, "var.get", &request),
                         )
                         .await
                         {
@@ -1030,7 +1030,7 @@ pub(crate) async fn run_var(
                             }
                         }
                     }
-                    None => eliot_daemon::client_call_typed(&data_dir, "var.get", &request)
+                    None => eliot_client::client_call_typed(&data_dir, "var.get", &request)
                         .await
                         .map_err(Failure::for_read)?,
                 };
@@ -1080,7 +1080,7 @@ pub(crate) async fn run_identity(data_dir: PathBuf, json_output: bool) -> Result
     let request = IdentityRequest {};
     request.validate().map_err(Failure::for_read)?;
     let response: IdentityResponse =
-        eliot_daemon::client_call_typed(&data_dir, "api.identity", &request)
+        eliot_client::client_call_typed(&data_dir, "api.identity", &request)
             .await
             .map_err(Failure::for_read)?;
     let value = serde_json::to_value(response)

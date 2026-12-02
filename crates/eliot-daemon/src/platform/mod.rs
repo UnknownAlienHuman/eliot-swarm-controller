@@ -7,8 +7,6 @@ use std::path::Path;
 
 pub mod custody;
 pub mod data_dir;
-#[cfg(any(windows, test))]
-mod data_owner;
 pub mod ipc;
 mod process_observation;
 pub(crate) mod script_file;
@@ -20,8 +18,10 @@ pub(crate) mod unix;
 pub(crate) mod windows;
 
 pub use custody::{CustodyGuarantee, OwnedChild, RestartCustody, restart_custody};
+pub use data_dir::DataDir;
 pub(crate) use data_dir::repair_managed_dir_acl;
-pub use data_dir::{DataDir, ForeignDataDirAce};
+pub(crate) use eliot_client::ForeignDataDirAce;
+pub(crate) use eliot_client::platform::is_reparse_point;
 pub use ipc::{IpcListener, IpcStream};
 pub(crate) use process_observation::CommandClass;
 pub use process_observation::CustodyObserver;
@@ -61,21 +61,6 @@ pub(crate) fn lock_owner_process_alive(pid: u32) -> bool {
     #[cfg(not(windows))]
     {
         unix::lock_owner_process_alive(pid)
-    }
-}
-
-pub(crate) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = metadata;
-        false
     }
 }
 
@@ -132,14 +117,17 @@ pub(crate) fn exact_process_alive(identity: &eliot_core::ProcessIdentity) -> Res
         if windows::host_boot_id()? != identity.host_boot_id {
             return Ok(false);
         }
-        windows::recorded_process_alive(identity.pid, identity.start_time)
+        eliot_client::platform::windows::recorded_process_alive(identity.pid, identity.start_time)
     }
     #[cfg(unix)]
     {
         if unix::host_boot_id()? != identity.host_boot_id {
             return Ok(false);
         }
-        unix::recorded_process_alive(identity.pid, identity.start_time)
+        eliot_client::platform::linux_process::recorded_process_alive(
+            identity.pid,
+            identity.start_time,
+        )
     }
     #[cfg(not(any(windows, unix)))]
     {

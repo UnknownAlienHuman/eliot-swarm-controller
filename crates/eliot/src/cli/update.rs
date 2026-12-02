@@ -1,14 +1,16 @@
 //! Replace a running daemon without replaying an Agent input.
 
+use eliot_client::{DaemonInfo, daemon_alive};
 mod health;
 
-use super::daemon::{STARTUP_WAIT, daemon_now_ms, shutdown_daemon};
+use super::daemon::shutdown_daemon;
 use super::operator::{
     agents, check_same_daemon, require_running, start_owned, start_update, status, wait_for_exit,
 };
 use super::support::{
     Failure, mutation_id, print_value_or_human, submit_command, submit_request, wait_for_command,
 };
+use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::api::discovery::{IdentityRequest, IdentityResponse, MethodHelpRequest};
 use eliot_core::api::{
     AgentGetRequest, AgentGetResponse, AgentSummary, DaemonRestartStatusRequest,
@@ -17,10 +19,10 @@ use eliot_core::api::{
 };
 use eliot_core::{Agent, AgentState, CommandState};
 use eliot_daemon::operator::{
-    DaemonInfo, RESTART_CONTINUATION_BRIEF_SCHEMA, binary_sha256, continue_after_restart,
-    copy_store_for_update_check, daemon_alive, discard_update_backup, lock_offline,
-    lock_transition, record_update_health_decision, replacement_data_dir, restore_update_backup,
-    running_binary, update_backup_path,
+    RESTART_CONTINUATION_BRIEF_SCHEMA, binary_sha256, continue_after_restart,
+    copy_store_for_update_check, discard_update_backup, lock_offline, lock_transition,
+    record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
+    update_backup_path,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -209,7 +211,7 @@ async fn run_update(
 ) -> Result<u8, Failure> {
     let (old, _) = require_running(&data_dir).await?;
     let identity: IdentityResponse =
-        eliot_daemon::client_call_typed(&data_dir, "api.identity", &IdentityRequest::default())
+        eliot_client::client_call_typed(&data_dir, "api.identity", &IdentityRequest::default())
             .await
             .map_err(Failure::for_read)?;
     if identity.principal != "owner" {
@@ -861,7 +863,7 @@ async fn drain_prepared(
         let blocker = if supports_progress {
             let progress = timeout(
                 Duration::from_secs(5),
-                eliot_daemon::client_call_typed::<_, DaemonRestartStatusResponse>(
+                eliot_client::client_call_typed::<_, DaemonRestartStatusResponse>(
                     path,
                     "daemon.restart_status",
                     &progress_request,
@@ -927,7 +929,7 @@ async fn require_lossless_restart_drain(path: &Path) -> Result<(), Failure> {
         method: String,
         request_schema: Option<Value>,
     }
-    let help: ShutdownHelp = eliot_daemon::client_call_typed(path, "api.help", &request)
+    let help: ShutdownHelp = eliot_client::client_call_typed(path, "api.help", &request)
         .await
         .map_err(Failure::for_read)?;
     let supports_drain = help.method == "daemon.shutdown"
@@ -970,7 +972,7 @@ async fn report_restart_progress(path: &Path) {
             let request =
                 TurnGetRequest::new(turn.agent.clone(), turn.generation, turn.turn_id.clone());
             let started =
-                eliot_daemon::client_call_typed::<_, eliot_core::Turn>(path, "turn.get", &request)
+                eliot_client::client_call_typed::<_, eliot_core::Turn>(path, "turn.get", &request)
                     .await
                     .ok()
                     .and_then(|turn| turn.started_at);
@@ -1020,7 +1022,7 @@ async fn stop_active_turns(
         let target = async {
             let request = AgentGetRequest::new(&summary.id);
             let details: AgentGetResponse =
-                eliot_daemon::client_call_typed(path, "agent.get", &request)
+                eliot_client::client_call_typed(path, "agent.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -1093,7 +1095,7 @@ async fn stop_active_turns(
                         );
                         match timeout_at(
                             deadline,
-                            eliot_daemon::client_call_typed(path, "turn.get", &request),
+                            eliot_client::client_call_typed(path, "turn.get", &request),
                         )
                         .await
                         {
@@ -1230,7 +1232,7 @@ async fn resume_stopped(
     // The daemon validates the applied Stop and renders the continuation
     // from the retained task and exact stopped turn.
     let request = AgentGetRequest::new(&agent.id);
-    let details: AgentGetResponse = eliot_daemon::client_call_typed(path, "agent.get", &request)
+    let details: AgentGetResponse = eliot_client::client_call_typed(path, "agent.get", &request)
         .await
         .map_err(Failure::for_read)?;
     request

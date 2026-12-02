@@ -1,0 +1,735 @@
+//! Authenticated client transport and command-result readback.
+use crate::data_dir::{DaemonInfo, DataDir};
+use crate::diagnostics::with_connect_hint;
+use crate::identity::{ClientIdentity, caller_identity_for_target};
+use eliot_core::api::{
+    CommandGetRequest, MAX_SWARM_WAIT_MS, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
+};
+use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
+use eliot_core::{
+    Command, CommandState, Error, MAX_STDERR_DIAGNOSTIC_BYTES, Result, SecretPolicy,
+    bound_stderr_diagnostics,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+use tokio::time::{Instant, timeout_at};
+use tokio_util::codec::{Framed, LinesCodec};
+use ulid::Ulid;
+
+pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Nonsemantic IPC timings. Handler time includes authentication, lock waits and
+/// Store work; the remaining round trip includes framing/serialization and I/O.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CallTimings {
+    pub connect_ns: u64,
+    pub round_trip_ns: u64,
+    pub decode_ns: u64,
+    pub handle_ns: Option<u64>,
+}
+
+/// Measure the same authenticated client path, with no retry after uncertain
+/// delivery. Timings are diagnostic metadata, never part of a durable result.
+pub async fn client_call_measured(
+    path: &Path,
+    method: &str,
+    params: Value,
+) -> Result<(Value, CallTimings)> {
+    validate_client_call(method, &params)?;
+    let identity = caller_identity_for_target(path)?;
+    let mut timings = CallTimings::default();
+    let value = client_call_with_identity_measured(
+        path,
+        method,
+        params,
+        identity,
+        Some(&mut timings),
+        None,
+    )
+    .await?;
+    Ok((value, timings))
+}
+fn nanos(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}
+
+/// Make one authenticated local JSON-RPC call. Clients open only an existing
+/// private root; reads never initialize credentials, a database, or a daemon.
+pub async fn client_call(path: &Path, method: &str, params: Value) -> Result<Value> {
+    validate_client_call(method, &params)?;
+    let identity = caller_identity_for_target(path)?;
+    client_call_with_identity(path, method, params, identity).await
+}
+
+/// Require the inherited identity to be a complete Agent identity scoped to
+/// `target`. This validates only local role context and never opens the data
+/// directory or reads the Owner token; the Router remains authoritative for
+/// generation. An Agent identity issued by another data directory is rejected
+/// here instead of falling back to Owner authority.
+pub fn require_agent_identity(target: &Path) -> Result<()> {
+    required_agent_identity_for(target).map(|_| ())
+}
+
+/// Make one Agent-authenticated daemon RPC from the shared Swarm MCP tool boundary.
+/// The call id is private provenance metadata; RPC params remain unchanged.
+pub async fn client_call_with_agent_mcp_tool(
+    path: &Path,
+    method: &str,
+    params: Value,
+    call_id: &str,
+) -> Result<Value> {
+    validate_client_call(method, &params)?;
+    if Ulid::from_string(call_id).is_err() {
+        return Err(Error::new("invalid", "Swarm MCP call id is invalid"));
+    }
+    let identity = required_agent_identity_for(path)?;
+    client_call_with_identity_measured(path, method, params, identity, None, Some(call_id)).await
+}
+
+/// Agent MCP HTTP request carrying its exact per-request authority. This
+/// accepts no Owner fallback and leaves live generation/token verification to
+/// the same authenticated local Router path used by Agent stdio calls.
+pub async fn client_call_with_explicit_agent_mcp_tool(
+    path: &Path,
+    method: &str,
+    params: Value,
+    call_id: &str,
+    agent_id: &str,
+    generation: i64,
+    token: &str,
+) -> Result<Value> {
+    validate_client_call(method, &params)?;
+    if Ulid::from_string(call_id).is_err()
+        || agent_id.trim().is_empty()
+        || generation <= 0
+        || token.is_empty()
+    {
+        return Err(Error::new(
+            "not_allowed",
+            "invalid Agent MCP request identity",
+        ));
+    }
+    let identity = ClientIdentity::Agent {
+        id: agent_id.to_owned(),
+        generation,
+        token: token.to_owned(),
+    };
+    client_call_with_identity_measured(path, method, params, identity, None, Some(call_id)).await
+}
+
+/// Verify an exact Agent HTTP request credential against the live daemon.
+pub async fn verify_explicit_agent_identity(
+    path: &Path,
+    agent_id: &str,
+    generation: i64,
+    token: &str,
+) -> Result<()> {
+    if agent_id.trim().is_empty() || generation <= 0 || token.is_empty() {
+        return Err(Error::new(
+            "not_allowed",
+            "invalid Agent MCP request identity",
+        ));
+    }
+    let identity = ClientIdentity::Agent {
+        id: agent_id.to_owned(),
+        generation,
+        token: token.to_owned(),
+    };
+    client_call_with_identity(path, "api.identity", json!({}), identity)
+        .await
+        .map(|_| ())
+}
+
+fn required_agent_identity_for(target: &Path) -> Result<ClientIdentity> {
+    match caller_identity_for_target(target)? {
+        identity @ ClientIdentity::Agent { .. } => Ok(identity),
+        ClientIdentity::Owner | ClientIdentity::Run { .. } => Err(Error::new(
+            "not_allowed",
+            "a complete Agent identity is required; Owner and Run contexts are rejected",
+        )),
+    }
+}
+
+async fn client_call_with_identity(
+    path: &Path,
+    method: &str,
+    params: Value,
+    identity: ClientIdentity,
+) -> Result<Value> {
+    client_call_with_identity_measured(path, method, params, identity, None, None).await
+}
+
+async fn open_client_daemon_info(path: &Path) -> Result<(DataDir, DaemonInfo)> {
+    let data_dir = crate::startup::open_client_data_dir(path)
+        .await
+        .map_err(|error| with_connect_hint(path, error))?;
+    let info = data_dir
+        .read_daemon_info()
+        .map_err(|error| with_connect_hint(path, error))?
+        .ok_or_else(|| {
+            with_connect_hint(path, Error::new("unavailable", "daemon is not running"))
+        })?;
+    Ok((data_dir, info))
+}
+
+async fn client_call_with_identity_measured(
+    path: &Path,
+    method: &str,
+    params: Value,
+    identity: ClientIdentity,
+    timings: Option<&mut CallTimings>,
+    swarm_mcp_call_id: Option<&str>,
+) -> Result<Value> {
+    let (data_dir, info) = open_client_daemon_info(path).await?;
+    let mut auth = match identity {
+        ClientIdentity::Owner => {
+            let token = data_dir.read_owner_token()?;
+            json!({
+                "kind": "owner",
+                "credential": token,
+            })
+        }
+        ClientIdentity::Agent {
+            id,
+            generation,
+            token,
+        } => json!({
+            "kind": "agent",
+            "agent_id": id,
+            "generation": generation,
+            "credential": token,
+        }),
+        ClientIdentity::Run {
+            run_command_id,
+            token,
+        } => json!({
+            "kind": "run",
+            "run_command_id": run_command_id,
+            "credential": token,
+        }),
+    };
+    if let Some(call_id) = swarm_mcp_call_id {
+        auth["swarm_mcp_call_id"] = json!(call_id);
+    }
+    let credential = auth["credential"].as_str().unwrap_or("");
+    let policy = SecretPolicy::new([credential]);
+    raw_client_call_measured(&info, method, params, auth, &policy, timings)
+        .await
+        .map_err(|error| with_connect_hint(path, error))
+}
+
+fn validate_client_call(method: &str, params: &Value) -> Result<()> {
+    if method.trim().is_empty() || !params.is_object() {
+        return Err(Error::new(
+            "invalid",
+            "daemon RPC requires a method and object params",
+        ));
+    }
+    Ok(())
+}
+
+/// Make one JSON-RPC call using an explicitly supplied owner credential.
+///
+/// Discovers the validated daemon endpoint without inspecting ambient role
+/// credentials or reading owner.token from disk.
+pub async fn client_call_with_owner_credential(
+    path: &Path,
+    method: &str,
+    params: Value,
+    owner_credential: &str,
+) -> Result<Value> {
+    validate_client_call(method, &params)?;
+    let (_data_dir, info) = open_client_daemon_info(path).await?;
+    let auth = json!({
+        "kind": "owner",
+        "credential": owner_credential,
+    });
+    let policy = SecretPolicy::new([owner_credential]);
+    raw_client_call(&info, method, params, auth, &policy)
+        .await
+        .map_err(|error| with_connect_hint(path, error))
+}
+
+/// HTTP bridge only: signed identity has already been checked at the origin.
+/// The private Owner credential authenticates this context to the local Router.
+pub async fn client_call_with_remote_context(
+    path: &Path,
+    method: &str,
+    params: Value,
+    remote: &eliot_core::RemoteCallContext,
+) -> Result<Value> {
+    remote.validate()?;
+    if method.trim().is_empty() || !params.is_object() {
+        return Err(Error::new("invalid", "invalid remote RPC"));
+    }
+    let (data_dir, info) = open_client_daemon_info(path).await?;
+    let token = data_dir
+        .read_owner_token()
+        .map_err(|error| with_connect_hint(path, error))?;
+    let policy = SecretPolicy::new([token.as_str()]);
+    let auth = json!({"kind":"owner", "credential": token, "remote_call": remote});
+    let result = raw_client_call(&info, method, params, auth, &policy)
+        .await
+        .map_err(|error| with_connect_hint(path, error))?;
+    let echoed: eliot_core::RemoteCallContext =
+        serde_json::from_value(result["remote_call"].clone())
+            .map_err(|_| Error::new("unknown", "daemon omitted verified remote call binding"))?;
+    if &echoed != remote || result.get("result").is_none() {
+        return Err(Error::new("unknown", "daemon remote call binding differs"));
+    }
+    Ok(result)
+}
+
+/// HTTP bridge variant for one authenticated Swarm MCP tools/call request.
+/// The signed remote request id is forwarded as private method-attribution context.
+pub async fn client_call_with_remote_mcp_tool(
+    path: &Path,
+    method: &str,
+    params: Value,
+    remote: &eliot_core::RemoteCallContext,
+) -> Result<Value> {
+    remote.validate()?;
+    if method.trim().is_empty() || !params.is_object() || remote.mcp_request_id.is_none() {
+        return Err(Error::new("invalid", "invalid remote Swarm MCP tool call"));
+    }
+    if Ulid::from_string(&remote.call_id).is_err() {
+        return Err(Error::new("invalid", "Swarm MCP call id is invalid"));
+    }
+    let (data_dir, info) = open_client_daemon_info(path).await?;
+    let token = data_dir
+        .read_owner_token()
+        .map_err(|error| with_connect_hint(path, error))?;
+    let policy = SecretPolicy::new([token.as_str()]);
+    let mut auth = json!({"kind":"owner", "credential": token, "remote_call": remote});
+    auth["swarm_mcp_call_id"] = json!(remote.call_id);
+    let result = raw_client_call(&info, method, params, auth, &policy)
+        .await
+        .map_err(|error| with_connect_hint(path, error))?;
+    let echoed: eliot_core::RemoteCallContext =
+        serde_json::from_value(result["remote_call"].clone())
+            .map_err(|_| Error::new("unknown", "daemon omitted verified remote call binding"))?;
+    if &echoed != remote || result.get("result").is_none() {
+        return Err(Error::new("unknown", "daemon remote call binding differs"));
+    }
+    Ok(result)
+}
+
+async fn raw_client_call(
+    daemon: &DaemonInfo,
+    method: &str,
+    params: Value,
+    auth: Value,
+    policy: &SecretPolicy,
+) -> Result<Value> {
+    raw_client_call_measured(daemon, method, params, auth, policy, None).await
+}
+
+async fn raw_client_call_measured(
+    daemon: &DaemonInfo,
+    method: &str,
+    params: Value,
+    auth: Value,
+    policy: &SecretPolicy,
+    mut timings: Option<&mut CallTimings>,
+) -> Result<Value> {
+    let mut envelope = serde_json::Map::new();
+    let id = auth
+        .get("remote_call")
+        .and_then(|remote| remote.get("call_id"))
+        .cloned()
+        .unwrap_or_else(|| Value::String(Ulid::new().to_string()));
+    envelope.insert("_auth".to_owned(), auth);
+    envelope.insert("_payload".to_owned(), params.clone());
+    if timings.is_some() {
+        envelope.insert("_timing".to_owned(), Value::Bool(true));
+    }
+
+    let request = RpcRequest {
+        jsonrpc: "2.0".to_owned(),
+        id: id.clone(),
+        method: method.to_owned(),
+        params: Value::Object(envelope),
+    };
+    let frame = serde_json::to_string(&request)
+        .map_err(|error| Error::new("internal", format!("encode daemon RPC: {error}")))?;
+    check_frame_size(&frame)?;
+
+    let timeout = call_timeout(method, &params);
+    let deadline = Instant::now() + timeout;
+    // Connect first, on its own: the handshake writes no request bytes, so a
+    // connect timeout or refusal positively establishes zero bytes written
+    // and stays a retryable `unavailable` — nothing was admitted.
+    let connect_started = Instant::now();
+    let peer_exit = crate::process::wait_for_daemon_exit(daemon);
+    tokio::pin!(peer_exit);
+    let connect = async {
+        timeout_at(deadline, crate::ipc::connect(&daemon.endpoint, deadline))
+            .await
+            .map_err(|_| {
+                Error::new(
+                    "unavailable",
+                    "daemon IPC connect deadline elapsed before any request was sent",
+                )
+            })?
+    };
+    let stream = tokio::select! {
+        biased;
+        result = connect => result?,
+        () = &mut peer_exit => return Err(ipc_closed(true, "daemon process exited before the request was sent")),
+    };
+    if let Some(timing) = timings.as_deref_mut() {
+        timing.connect_ns = nanos(connect_started.elapsed());
+    }
+    let mut framed = Framed::new(
+        stream,
+        LinesCodec::new_with_max_length(MAX_RPC_FRAME_BYTES.saturating_sub(1)),
+    );
+    let read_only = is_read_only(method);
+    // From the first possible write, a disconnected mutation can already be
+    // admitted. Fail the transport promptly and leave its outcome unresolved.
+    let round_trip_started = Instant::now();
+    let exchange = async {
+        timeout_at(deadline, framed.send(frame))
+            .await
+            .map_err(|_| Error::new("unknown", "daemon RPC exceeded its absolute deadline"))?
+            .map_err(|_| ipc_closed(read_only, "daemon IPC write failed"))?;
+        timeout_at(deadline, framed.next())
+            .await
+            .map_err(|_| Error::new("unknown", "daemon RPC exceeded its absolute deadline"))?
+            .ok_or_else(|| ipc_closed(read_only, "daemon IPC closed before replying"))?
+            .map_err(|error| match error {
+                tokio_util::codec::LinesCodecError::Io(_) => {
+                    ipc_closed(read_only, "daemon IPC read failed before replying")
+                }
+                _ => Error::new("unknown", "daemon response frame is invalid"),
+            })
+    };
+    let line = tokio::select! {
+        biased;
+        result = exchange => result?,
+        () = &mut peer_exit => return Err(ipc_closed(read_only, "daemon process exited before replying")),
+    };
+    if let Some(timing) = timings.as_deref_mut() {
+        timing.round_trip_ns = nanos(round_trip_started.elapsed());
+    }
+    if line.len().saturating_add(1) > MAX_RPC_FRAME_BYTES {
+        return Err(Error::new(
+            "unknown",
+            "daemon response exceeds the 4 MiB frame limit",
+        ));
+    }
+    let decode_started = Instant::now();
+    #[derive(Deserialize)]
+    struct TimedResponse {
+        #[serde(flatten)]
+        response: RpcResponse,
+        #[serde(default)]
+        _timing: Option<Value>,
+    }
+    let (response, handle_ns) = if timings.is_some() {
+        let decoded: TimedResponse = serde_json::from_str(&line)
+            .map_err(|_| Error::new("unknown", "daemon response is malformed"))?;
+        (
+            decoded.response,
+            decoded
+                ._timing
+                .and_then(|timing| timing.get("handle_ns").and_then(Value::as_u64)),
+        )
+    } else {
+        (
+            serde_json::from_str::<RpcResponse>(&line)
+                .map_err(|_| Error::new("unknown", "daemon response is malformed"))?,
+            None,
+        )
+    };
+    if let Some(timing) = timings {
+        timing.decode_ns = nanos(decode_started.elapsed());
+        timing.handle_ns = handle_ns;
+    }
+    if response.jsonrpc != "2.0" || response.id != id {
+        return Err(Error::new(
+            "unknown",
+            "daemon response does not match the request",
+        ));
+    }
+    match (response.result, response.error) {
+        (Some(value), None) => Ok(value),
+        (None, Some(error)) => Err(core_error(error, policy)),
+        // A `null` result is a real result (a read with nothing retained).
+        // `Option<Value>` decodes explicit null as absent, so confirm the
+        // frame carried it before rejecting a resultless reply.
+        (None, None) if frame_has_result(&line) => Ok(Value::Null),
+        _ => Err(Error::new(
+            "unknown",
+            "daemon response must contain exactly one result or error",
+        )),
+    }
+}
+
+/// Whether the raw reply frame explicitly carries a `result`, even when it
+/// is `null`. `RpcResponse` decodes explicit null as absent, so a missing
+/// Goal (`goal.get` reads none as null) needs the raw frame to tell an
+/// explicit null apart from a malformed resultless reply.
+fn frame_has_result(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .and_then(|frame| frame.get("result").cloned())
+        .is_some()
+}
+
+fn ipc_closed(read_only_or_unsent: bool, message: &str) -> Error {
+    if read_only_or_unsent {
+        Error::new("unavailable", message)
+    } else {
+        Error::new("unknown", format!("{message}; mutation outcome is unknown"))
+    }
+    .with_where("client.ipc")
+}
+
+/// Typed caller boundary over the existing authenticated client. Params are
+/// serialized once; transport/domain errors retain their original diagnostics.
+/// Current public RPC results are objects, never positional arrays or scalars;
+/// `null` is additionally accepted for reads that retain nothing.
+pub async fn client_call_typed<P: Serialize + ?Sized, R: DeserializeOwned>(
+    data_dir: &Path,
+    method: &str,
+    params: &P,
+) -> Result<R> {
+    let params = serde_json::to_value(params)
+        .map_err(|_| Error::new("invalid", "daemon RPC parameters could not be serialized"))?;
+    decode_client_result(method, client_call(data_dir, method, params).await)
+}
+
+/// Wait server-side (`swarm.wait`, mode `all`) until every listed command and
+/// turn is terminal, in slices of at most the server limit. Returns false when
+/// `deadline` passes first. A command bound to a turn waits for that turn, as
+/// `swarm.wait` defines. Callers read the record back themselves.
+pub async fn wait_terminal(
+    data_dir: &Path,
+    commands: Vec<String>,
+    turns: Vec<WaitTurnRef>,
+    deadline: Instant,
+) -> Result<bool> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let wait_ms = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .min(MAX_SWARM_WAIT_MS);
+        let request = SwarmWaitRequest::new(commands.clone(), turns.clone(), "all", wait_ms);
+        request.validate()?;
+        let reply: SwarmWaitResponse = client_call_typed(data_dir, "swarm.wait", &request).await?;
+        request.validate_response(&reply)?;
+        if reply.completed {
+            return Ok(true);
+        }
+    }
+}
+
+/// Pause before re-waiting when `swarm.wait` reported a turn-bound command
+/// complete by its turn while the command row itself still reads open.
+const SETTLE_LAG: Duration = Duration::from_millis(200);
+
+/// Wait server-side until one command is terminal (unknown included), then
+/// return its record; `None` when `deadline` passes first.
+pub async fn wait_command(
+    data_dir: &Path,
+    request: &CommandGetRequest,
+    deadline: Instant,
+) -> Result<Option<Command>> {
+    request.validate()?;
+    while wait_terminal(data_dir, vec![request.id.clone()], Vec::new(), deadline).await? {
+        let command: Command = client_call_typed(data_dir, "command.get", request).await?;
+        request.validate_response(&command)?;
+        if !matches!(
+            command.state,
+            CommandState::Accepted | CommandState::Queued | CommandState::Dispatched
+        ) {
+            return Ok(Some(command));
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "This bounded wait is owned by the surrounding operation."
+        )]
+        tokio::time::sleep(SETTLE_LAG.min(deadline.saturating_duration_since(Instant::now())))
+            .await;
+    }
+    Ok(None)
+}
+
+fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>) -> Result<R> {
+    let result = result?;
+    let context = match method {
+        "events.bounds" => "events.bounds returned a malformed typed result",
+        "events.read" => "events.read returned a malformed typed result",
+        "events.subscribe" => "events.subscribe returned a malformed typed result",
+        _ => "daemon returned a malformed typed result",
+    };
+    if !result.is_object() && !result.is_null() {
+        return Err(Error::new("unknown", context));
+    }
+    serde_json::from_value(result).map_err(|_| Error::new("unknown", context))
+}
+
+fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
+    let mut data = error.data.unwrap_or_else(|| json!({}));
+    let code = data
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or("internal")
+        .to_owned();
+    let message = policy.redact_text(&error.message);
+    for field in ["field", "expected"] {
+        if let Some(Value::String(value)) = data.get_mut("details").and_then(|d| d.get_mut(field)) {
+            *value = policy.redact_text(value);
+        }
+    }
+    if let Some(values) = data.get_mut("diagnostics").and_then(Value::as_array_mut) {
+        for diagnostic in values.iter_mut().take(2) {
+            if let Some(Value::String(text)) = diagnostic.pointer_mut("/snapshot/text") {
+                *text = policy.redact_text(text);
+            }
+        }
+    }
+    let Some(object) = data.as_object_mut() else {
+        return Error::new(code, message);
+    };
+    object.insert("code".to_owned(), json!(code));
+    object.insert("message".to_owned(), json!(message));
+    let mut result =
+        serde_json::from_value::<Error>(data).unwrap_or_else(|_| Error::new(code, message));
+    bound_stderr_diagnostics(&mut result.diagnostics, MAX_STDERR_DIAGNOSTIC_BYTES);
+    result
+}
+
+fn call_timeout(method: &str, params: &Value) -> Duration {
+    if method == "daemon.shutdown" && params.get("backup") == Some(&Value::Bool(true)) {
+        Duration::from_secs(150)
+    } else if matches!(method, "models.catalog" | "harness.list") {
+        // Leave time for IPC and encoding after the shared inventory deadline.
+        Duration::from_secs(95)
+    } else if method == "agent.discover" {
+        // Includes bounded reader shutdown/reaping after the read deadline.
+        Duration::from_secs(45)
+    } else if method == "events.subscribe" {
+        let wait_ms = params
+            .get("wait_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(30_000);
+        // One long-poll legitimately spans the server wait window plus store
+        // contention under sustained multi-hundred-events/s load. Bound the
+        // processing/connect slack by the standard RPC timeout instead of a
+        // fixed few seconds, so a transient stall delays one page instead of
+        // killing the stream with an absolute deadline.
+        Duration::from_millis(wait_ms).saturating_add(DEFAULT_CALL_TIMEOUT)
+    } else {
+        DEFAULT_CALL_TIMEOUT
+    }
+}
+
+fn check_frame_size(frame: &str) -> Result<()> {
+    if frame.len().saturating_add(1) > MAX_RPC_FRAME_BYTES {
+        Err(Error::new(
+            "frame_too_large",
+            "daemon RPC frame exceeds 4 MiB",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Bounded startup-failure record from the private daemon log. Only the
+/// sanitized `error_code`, timestamp and already-redacted diagnostics are
+/// exposed; no raw messages or request payloads are ever read here.
+/// A known local RPC that cannot admit a mutation before losing its reply.
+/// Unknown methods are classified conservatively by the transport.
+pub fn is_read_only(method: &str) -> bool {
+    matches!(
+        method,
+        "agent.diff"
+            | "agent.discover"
+            | "agent.edits"
+            | "agent.get"
+            | "agent.git"
+            | "agent.history"
+            | "agent.list"
+            | "agent.patch_digest"
+            | "agent.processes"
+            | "agent.result"
+            | "agent.stats"
+            | "api.help"
+            | "api.identity"
+            | "api.methods"
+            | "auth.desktop.poll"
+            | "autonomy.get"
+            | "chat.organization"
+            | "checkpoint.get"
+            | "checkpoint.list"
+            | "claim.list"
+            | "cleanup.plan"
+            | "cleanup.status"
+            | "client.identity"
+            | "command.children"
+            | "command.get"
+            | "daemon.panic_test"
+            | "daemon.restart_status"
+            | "daemon.sidebar"
+            | "daemon.status"
+            | "diagnose"
+            | "events.bounds"
+            | "events.read"
+            | "events.subscribe"
+            | "goal.get"
+            | "harness.doctor"
+            | "harness.list"
+            | "harness.models"
+            | "harness.quota"
+            | "inference.get"
+            | "inference.high_water"
+            | "inference.list"
+            | "inference.result.read"
+            | "inference.write.get"
+            | "inject.wait"
+            | "launch.intent.get"
+            | "launch.queue"
+            | "mail.inbox"
+            | "mail.read"
+            | "maintenance.run"
+            | "models.catalog"
+            | "models.catalog.watch"
+            | "observe.heavy"
+            | "owner.inbox"
+            | "owner.inbox.aged"
+            | "profile.list"
+            | "project.assignment.get"
+            | "project.assignment.usage"
+            | "project.get"
+            | "project.list"
+            | "project.overview"
+            | "provider.holds"
+            | "routing.preview"
+            | "rule.get"
+            | "rule.list"
+            | "rule.read"
+            | "script.list"
+            | "script.read"
+            | "settings.read"
+            | "swarm.wait"
+            | "task.get"
+            | "task.list"
+            | "timer.get"
+            | "turn.get"
+            | "turn.preview.watch"
+            | "usage.summary"
+            | "var.get"
+            | "var.list"
+            | "who"
+            | "workspace.list"
+    )
+}

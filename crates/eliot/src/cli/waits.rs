@@ -22,7 +22,7 @@ impl WaitClient<'_> {
         params: &P,
     ) -> eliot_core::Result<R> {
         match self {
-            Self::Caller(path) => eliot_daemon::client_call_typed(path, method, params).await,
+            Self::Caller(path) => eliot_client::client_call_typed(path, method, params).await,
             Self::StandOwner(path) => stand_owner_call_typed(path, method, params).await,
         }
     }

@@ -7,15 +7,24 @@ use super::io_error;
 use super::process_observation::unknown_sample;
 #[cfg(target_os = "linux")]
 use super::process_observation::{
-    CommandClass, LinuxProcessStat, MAX_PROCESS_SAMPLES, SweepEntry, exited_sample,
-    select_sweep_members,
+    CommandClass, MAX_PROCESS_SAMPLES, SweepEntry, exited_sample, select_sweep_members,
+};
+#[cfg(target_os = "linux")]
+use eliot_client::platform::unix::effective_uid;
+use eliot_client::platform::unix::{
+    check_path_components, require_current_owner, validate_private_root,
 };
 use eliot_core::{Error, ProcessSample, ProcessSnapshot, Result};
 #[cfg(target_os = "linux")]
 use eliot_core::{ProcessIdentity, ProcessRecord, ProcessState};
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+#[cfg(target_os = "linux")]
+use eliot_client::platform::linux_process::{
+    LinuxProcessStat, parse_linux_process_stat_bytes, read_linux_process_stat,
+};
 
 pub(crate) fn check_execute_access(path: &Path) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -36,42 +45,6 @@ pub(crate) fn can_create_in(dir: &Path) -> bool {
     };
     // SAFETY: native is a NUL-terminated C string valid for this call.
     unsafe { libc::access(native.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
-}
-
-/// The current account's home directory from the password database. The
-/// process environment (`HOME`, `XDG_*`) cannot redirect it.
-pub(crate) fn account_home() -> Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut buffer = vec![0_u8; 16 * 1024];
-    // SAFETY: zeroed passwd is a valid out-parameter for getpwuid_r.
-    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: all pointers are valid for the call; the buffer outlives `entry`.
-    let status = unsafe {
-        libc::getpwuid_r(
-            libc::getuid(),
-            &mut entry,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if status != 0 || result.is_null() || entry.pw_dir.is_null() {
-        return Err(Error::new(
-            "platform_io",
-            "the account home directory is unavailable",
-        ));
-    }
-    // SAFETY: getpwuid_r returned a NUL-terminated pw_dir inside `buffer`.
-    let home = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
-    let home = PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes()));
-    if !home.is_absolute() {
-        return Err(Error::new(
-            "platform_io",
-            "the account home directory is not absolute",
-        ));
-    }
-    Ok(home)
 }
 
 pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
@@ -129,49 +102,6 @@ pub(crate) fn ensure_private_file(path: &Path) -> Result<()> {
     require_current_owner(&metadata, "private data file")?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .map_err(|error| io_error("restrict private file", error))
-}
-
-pub(crate) fn validate_private_root(path: &Path) -> Result<()> {
-    check_path_components(path)?;
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| io_error("inspect existing data directory", error))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(Error::new(
-            "unsafe_data_dir",
-            "data directory must be a real directory, not a symlink or file",
-        ));
-    }
-    require_current_owner(&metadata, "data directory")?;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(Error::new(
-            "unsafe_data_dir",
-            format!(
-                "data directory {} grants access to group or other users (mode {:o}); run `chmod 700` on it, and on a filesystem without POSIX modes (WSL /mnt/c, vfat, some CIFS mounts) put the data directory on a native Linux filesystem",
-                path.display(),
-                metadata.permissions().mode() & 0o777
-            ),
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_private_file(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| io_error("inspect existing private file", error))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(Error::new(
-            "unsafe_private_file",
-            "private data files must be regular files, not symlinks or devices",
-        ));
-    }
-    require_current_owner(&metadata, "private data file")?;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(Error::new(
-            "unsafe_private_file",
-            "private data file grants access to group or other users",
-        ));
-    }
-    Ok(())
 }
 
 #[expect(
@@ -324,11 +254,6 @@ fn verify_unprivileged_leaf() -> std::io::Result<()> {
         return Err(std::io::Error::from_raw_os_error(libc::EPERM));
     }
     Ok(())
-}
-
-pub(crate) fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no pointer arguments or preconditions.
-    unsafe { libc::geteuid() }
 }
 
 #[cfg(target_os = "linux")]
@@ -780,29 +705,11 @@ fn read_linux_process_identity(pid: u32) -> std::io::Result<(i32, u64)> {
     Ok((stat.pgid, stat.start_ticks))
 }
 
-/// Whether a process identity recorded by an earlier daemon is still that
-/// running process. A zombie or a reused PID is not.
 #[cfg(target_os = "linux")]
 /// Handle deletion is unavailable off Windows: always keep a directory whose
 /// daemon lock file is present.
 pub(crate) fn lock_owner_process_alive(_pid: u32) -> bool {
     true
-}
-
-pub(crate) fn recorded_process_alive(pid: u32, start_ticks: u64) -> Result<bool> {
-    match read_linux_process_stat(pid) {
-        Ok(stat) => Ok(stat.start_ticks == start_ticks && stat.state != ProcessState::Exited),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ESRCH) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(unknown_process_identity(
-            "read recorded process identity",
-            error,
-        )),
-    }
 }
 
 /// Group probe for a leader recorded by an earlier daemon, after
@@ -843,109 +750,6 @@ fn process_group_empty(pgid: i32) -> Result<bool> {
             error,
         )),
     }
-}
-
-#[cfg(target_os = "linux")]
-fn read_linux_process_stat(pid: u32) -> std::io::Result<LinuxProcessStat> {
-    if pid == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "PID must be positive",
-        ));
-    }
-    // The record is read as bytes: a comm truncated mid-character is not
-    // valid UTF-8, but only the ASCII fields around it are ever decoded.
-    let stat = fs::read(format!("/proc/{pid}/stat"))?;
-    parse_linux_process_stat_bytes(pid, &stat)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_linux_process_stat_bytes(pid: u32, stat: &[u8]) -> std::io::Result<LinuxProcessStat> {
-    use std::io::{Error as IoError, ErrorKind};
-
-    // The comm field may hold any bytes (spaces, parentheses, truncated
-    // multibyte characters), so the PID is the ASCII run before the first
-    // '(' and the fixed fields follow the last ')'.
-    let open = stat
-        .iter()
-        .position(|byte| *byte == b'(')
-        .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "malformed process stat"))?;
-    let close = stat
-        .iter()
-        .rposition(|byte| *byte == b')')
-        .filter(|close| *close > open)
-        .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "malformed process stat"))?;
-    let reported_pid = std::str::from_utf8(&stat[..open])
-        .ok()
-        .and_then(|pid| pid.trim().parse::<u32>().ok())
-        .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "malformed process PID"))?;
-    if reported_pid != pid {
-        return Err(IoError::new(
-            ErrorKind::InvalidData,
-            "process stat PID did not match requested PID",
-        ));
-    }
-    // Fields after the final ')' start at field 3: pgrp is field 5 (index 2)
-    // and starttime is field 22 (index 19). The comm field may contain spaces.
-    let fields: Vec<_> = stat[close + 1..]
-        .split(|byte| byte.is_ascii_whitespace())
-        .filter(|field| !field.is_empty())
-        .collect();
-    let field = |index: usize| {
-        fields
-            .get(index)
-            .and_then(|value| std::str::from_utf8(value).ok())
-    };
-    let pgid = field(2)
-        .and_then(|value| value.parse::<i32>().ok())
-        // Generic procfs census includes tasks without a process group, which
-        // Linux represents as PGID 0. Owned group capture applies its own
-        // positive, birth-checked leader validation.
-        .filter(|value| *value >= 0)
-        .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "invalid process PGID"))?;
-    let parent = field(1)
-        .and_then(|value| value.parse::<u32>().ok())
-        .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "invalid process parent PID"))?;
-    let start_ticks = field(19)
-        .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "invalid process start time"))?;
-    let state = match field(0) {
-        Some("Z" | "X" | "x") => ProcessState::Exited,
-        Some(_) => ProcessState::Running,
-        None => {
-            return Err(IoError::new(
-                ErrorKind::InvalidData,
-                "missing process state",
-            ));
-        }
-    };
-    // SAFETY: sysconf only reads the two process-independent numeric limits.
-    let ticks_per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
-        .ok()
-        .filter(|n| *n > 0);
-    let page_size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
-        .ok()
-        .filter(|size| *size > 0);
-    let cpu_time_ns = field(11)
-        .and_then(|v| v.parse::<u64>().ok())
-        .zip(field(12).and_then(|v| v.parse::<u64>().ok()))
-        .and_then(|(user, system)| user.checked_add(system))
-        .zip(ticks_per_second)
-        .and_then(|(ticks, frequency)| {
-            u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(frequency)).ok()
-        });
-    let rss_bytes = field(21)
-        .and_then(|v| v.parse::<u64>().ok())
-        .zip(page_size)
-        .and_then(|(pages, size)| pages.checked_mul(size));
-    Ok(LinuxProcessStat {
-        parent,
-        pgid,
-        start_ticks,
-        state,
-        cpu_time_ns,
-        rss_bytes,
-    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1208,59 +1012,6 @@ fn unknown_process_identity(action: &str, error: std::io::Error) -> Error {
         "process_custody_unknown",
         format!("{action}: {error}; no signal was sent"),
     )
-}
-
-fn require_current_owner(metadata: &fs::Metadata, description: &str) -> Result<()> {
-    if metadata.uid() == effective_uid() {
-        Ok(())
-    } else {
-        Err(Error::new(
-            "unsafe_data_dir",
-            format!(
-                "{description} is owned by another user (uid {}, current {}); a directory created with sudo or by another account is refused. Run `sudo chown -R \"$(id -un)\" <dir>` if it is yours, or choose another directory with --data-dir",
-                metadata.uid(),
-                effective_uid()
-            ),
-        ))
-    }
-}
-
-fn check_path_components(path: &Path) -> Result<()> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => current.push(component.as_os_str()),
-            Component::Normal(name) => current.push(name),
-            Component::CurDir => continue,
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(Error::new(
-                    "unsafe_data_dir",
-                    "data directory path contains an unsupported component",
-                ));
-            }
-        }
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(Error::new(
-                    "unsafe_data_dir",
-                    format!(
-                        "data directory path may not pass through a symlink: {} is a link; pass the resolved path (`realpath`) with --data-dir or ELIOT_HOME",
-                        current.display()
-                    ),
-                ));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(Error::new(
-                    "unsafe_data_dir",
-                    "a data directory path component is not a directory",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(error) => return Err(io_error("inspect data directory path", error)),
-        }
-    }
-    Ok(())
 }
 
 /// Ancestor depth bound for heavy attribution: the harness wrapper, driver

@@ -10,7 +10,7 @@ pub(super) async fn run(args: AutonomyArgs, data_dir: &Path, json: bool) -> Resu
         since_ms: args.since.as_deref().map(parse_since).transpose()?,
     };
     let report: AutonomyResponse =
-        eliot_daemon::client_call_typed(data_dir, "autonomy.get", &request)
+        eliot_client::client_call_typed(data_dir, "autonomy.get", &request)
             .await
             .map_err(Failure::for_read)?;
     if json {

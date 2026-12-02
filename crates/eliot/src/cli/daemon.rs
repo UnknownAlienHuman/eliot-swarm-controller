@@ -6,6 +6,7 @@ use super::args::{
 };
 use super::support::{Failure, mutation_id, print_value, read_and_print, response_exit_code};
 use crate::mcp;
+use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::api::{
     AutomaticCleanupPolicy, DaemonShutdownRequest, DaemonShutdownResponse, DaemonStatusRequest,
     DaemonStatusResponse, MaintenancePurgeLegacyAttentionRequest,
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 
 pub(crate) async fn run_daemon(
     args: DaemonArgs,
@@ -259,9 +260,9 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
     };
     params.validate().map_err(Failure::for_read)?;
     #[cfg(windows)]
-    let acl_repair_was_pending = eliot_daemon::DataDir::open_existing(&data_dir)
-        .is_err_and(|error| eliot_daemon::startup::repairable_data_dir_acl(&error));
-    let status = eliot_daemon::client_call_typed(&data_dir, "daemon.status", &params).await;
+    let acl_repair_was_pending = eliot_client::DataDir::open_existing(&data_dir)
+        .is_err_and(|error| eliot_client::startup::repairable_data_dir_acl(&error));
+    let status = eliot_client::client_call_typed(&data_dir, "daemon.status", &params).await;
     let response: DaemonStatusResponse = match status {
         Err(error)
             if error.code == "invalid"
@@ -270,7 +271,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
                     .as_ref()
                     .is_some_and(|details| details.field == "params.<unknown-field>") =>
         {
-            eliot_daemon::client_call_typed(
+            eliot_client::client_call_typed(
                 &data_dir,
                 "daemon.status",
                 &DaemonStatusRequest::default(),
@@ -285,7 +286,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
         .map_err(Failure::invalid_response)?;
     let hold_request = ProviderHoldsRequest::default();
     let hold_page: ProviderHoldsResponse =
-        eliot_daemon::client_call_typed(&data_dir, "provider.holds", &hold_request)
+        eliot_client::client_call_typed(&data_dir, "provider.holds", &hold_request)
             .await
             .map_err(Failure::for_read)?;
     hold_request
@@ -698,24 +699,18 @@ fn disk_usage_line(usage: &eliot_core::api::DiskUsageView) -> String {
 pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u8, Failure> {
     let start_ms = daemon_now_ms();
     #[cfg(windows)]
-    let acl_problem = eliot_daemon::DataDir::open_existing(data_dir)
+    let acl_problem = eliot_client::DataDir::open_existing(data_dir)
         .err()
-        .filter(eliot_daemon::startup::repairable_data_dir_acl);
+        .filter(eliot_client::startup::repairable_data_dir_acl);
     #[cfg(windows)]
     if let Some(error) = acl_problem.as_ref() {
-        eliot_daemon::startup::check_acl_repair_target(data_dir, error.clone())
+        eliot_client::startup::check_acl_repair_target(data_dir, error.clone())
             .map_err(Failure::for_read)?;
     }
-    #[cfg(windows)]
-    eliot_daemon::start_background_daemon(data_dir)
+    let executable = std::env::current_exe()
+        .map_err(|error| Failure::new(1, format!("cannot locate Eliot executable: {error}")))?;
+    eliot_client::startup::start_daemon_process(&executable, data_dir)
         .map_err(|error| Failure::new(1, format!("cannot start daemon: {error}")))?;
-    #[cfg(not(windows))]
-    {
-        let executable = std::env::current_exe()
-            .map_err(|error| Failure::new(1, format!("cannot locate Eliot executable: {error}")))?;
-        eliot_daemon::operator::start_detached_daemon(&executable, data_dir)
-            .map_err(|error| Failure::new(1, format!("cannot start daemon: {error}")))?;
-    }
     let log_path = data_dir.join("logs").join("daemon.log");
     let data_dir_value = Value::String(data_dir.to_string_lossy().into_owned());
     if json_output {
@@ -742,15 +737,6 @@ pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u
     Ok(outcome)
 }
 
-pub(crate) fn daemon_now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0)
-}
-
-pub(crate) const STARTUP_WAIT: Duration = Duration::from_secs(30);
-
 /// Route the human previous-crash note for a ready daemon: the note plus a
 /// flag that is true when it belongs on stderr. JSON stdout must stay pure
 /// machine-readable output (the structured `previous_crash` field already
@@ -762,9 +748,6 @@ pub(crate) fn crash_note_stream(
 ) -> Option<(&str, bool)> {
     crash_note.map(|note| (note, json_output))
 }
-const STARTUP_POLL: Duration = Duration::from_millis(200);
-const STARTUP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
-
 pub(crate) async fn wait_for_daemon_ready(
     data_dir: &Path,
     log_path: &Path,
@@ -774,18 +757,12 @@ pub(crate) async fn wait_for_daemon_ready(
     let deadline = Instant::now() + STARTUP_WAIT;
     let mut last_probe: Option<String>;
     loop {
-        if let Some(failure) = eliot_daemon::daemon_failure_since(data_dir, start_ms) {
+        if let Some(failure) = eliot_client::daemon_failure_since(data_dir, start_ms)
+            .filter(|failure| failure.error_code != eliot_client::startup::ALREADY_RUNNING)
+        {
             return Err(startup_failure(failure, data_dir, log_path));
         }
-        let status = tokio::time::timeout(
-            STARTUP_RPC_TIMEOUT,
-            eliot_daemon::client_call_typed::<DaemonStatusRequest, DaemonStatusResponse>(
-                data_dir,
-                "daemon.status",
-                &DaemonStatusRequest::default(),
-            ),
-        )
-        .await;
+        let status = eliot_client::startup::probe_status(data_dir).await;
         match status {
             Ok(Ok(status)) => {
                 let boot_id = read_daemon_boot_id(data_dir);
@@ -829,9 +806,9 @@ pub(crate) async fn wait_for_daemon_ready(
             }
             Ok(Err(error))
                 if probe_rejection_is_final(&error.code)
-                    || eliot_daemon::startup::repairable_data_dir_acl(&error) =>
+                    || eliot_client::startup::repairable_data_dir_acl(&error) =>
             {
-                let repairable = eliot_daemon::startup::repairable_data_dir_acl(&error);
+                let repairable = eliot_client::startup::repairable_data_dir_acl(&error);
                 let failure = probe_rejection(
                     &error.code,
                     &error.message,
@@ -847,23 +824,21 @@ pub(crate) async fn wait_for_daemon_ready(
             Err(_) => {
                 last_probe = Some(format!(
                     "probe timed out after {}s",
-                    STARTUP_RPC_TIMEOUT.as_secs()
+                    eliot_client::startup::STARTUP_RPC_TIMEOUT.as_secs()
                 ));
             }
         }
         if Instant::now() >= deadline {
             break;
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "CLI daemon startup polls readiness within its caller's deadline"
-        )]
-        sleep(STARTUP_POLL.min(deadline.saturating_duration_since(Instant::now()))).await;
+        eliot_client::startup::pause_before_probe(deadline).await;
         if Instant::now() >= deadline {
             break;
         }
     }
-    if let Some(failure) = eliot_daemon::daemon_failure_since(data_dir, start_ms) {
+    if let Some(failure) = eliot_client::daemon_failure_since(data_dir, start_ms)
+        .filter(|failure| failure.error_code != eliot_client::startup::ALREADY_RUNNING)
+    {
         return Err(startup_failure(failure, data_dir, log_path));
     }
     Err(readiness_timeout(data_dir, log_path, last_probe.as_deref()))
@@ -915,7 +890,7 @@ fn probe_rejection(
         data_dir.display(),
         log_path.display()
     );
-    if let Some(phase) = eliot_daemon::last_daemon_phase(data_dir) {
+    if let Some(phase) = eliot_client::last_daemon_phase(data_dir) {
         text.push_str("; daemon log phase: ");
         text.push_str(&phase);
     }
@@ -935,7 +910,7 @@ fn readiness_timeout(data_dir: &Path, log_path: &Path, last_probe: Option<&str>)
         data_dir.display(),
         log_path.display()
     );
-    if let Some(phase) = eliot_daemon::last_daemon_phase(data_dir) {
+    if let Some(phase) = eliot_client::last_daemon_phase(data_dir) {
         text.push_str("; daemon log phase: ");
         text.push_str(&phase);
     }
@@ -947,17 +922,14 @@ fn readiness_timeout(data_dir: &Path, log_path: &Path, last_probe: Option<&str>)
 }
 
 pub(crate) fn read_daemon_boot_id(data_dir: &Path) -> Option<String> {
-    let bytes = std::fs::read(data_dir.join("daemon.json")).ok()?;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    value
-        .get("boot_id")
-        .and_then(Value::as_str)
-        .filter(|boot_id| !boot_id.is_empty() && boot_id.len() <= 256)
-        .map(str::to_owned)
+    eliot_client::daemon_info(data_dir)
+        .ok()
+        .flatten()
+        .map(|info| info.boot_id)
 }
 
 pub(crate) fn startup_failure(
-    failure: eliot_daemon::DaemonStartupFailure,
+    failure: eliot_client::DaemonStartupFailure,
     data_dir: &Path,
     log_path: &Path,
 ) -> Failure {
@@ -982,7 +954,7 @@ fn append_acl_report(mut failure: Failure, data_dir: &Path, repairable: bool) ->
     if !repairable {
         return failure;
     }
-    match eliot_daemon::data_dir_acl_report(data_dir) {
+    match eliot_client::data_dir_acl_report(data_dir) {
         Ok(entries) if !entries.is_empty() => {
             failure.message.push('\n');
             failure
@@ -1006,7 +978,7 @@ pub(crate) async fn shutdown_daemon(
 ) -> Result<DaemonShutdownResponse, Failure> {
     params.validate().map_err(Failure::for_mutation)?;
     let response: DaemonShutdownResponse =
-        eliot_daemon::client_call_typed(data_dir, "daemon.shutdown", params)
+        eliot_client::client_call_typed(data_dir, "daemon.shutdown", params)
             .await
             .map_err(Failure::for_mutation)?;
     params

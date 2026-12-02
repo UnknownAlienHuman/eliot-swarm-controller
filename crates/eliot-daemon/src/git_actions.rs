@@ -2455,11 +2455,11 @@ fn ensure_private_root(path: &Path) -> Result<()> {
 fn validate_private_root(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
-        crate::platform::windows::validate_private_root(path)
+        eliot_client::platform::windows::validate_private_root(path)
     }
     #[cfg(unix)]
     {
-        crate::platform::unix::validate_private_root(path)
+        eliot_client::platform::unix::validate_private_root(path)
     }
     #[cfg(not(any(windows, unix)))]
     {

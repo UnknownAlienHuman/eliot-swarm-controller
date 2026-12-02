@@ -247,7 +247,7 @@ pub(super) async fn uninstall(
 fn uninstall_data_root(data_dir: &Path) -> Result<PathBuf, Failure> {
     match fs::symlink_metadata(data_dir) {
         Ok(_) => {
-            let private_dir = DataDir::open_existing(data_dir).map_err(|error| {
+            let private_dir = eliot_client::DataDir::open_existing(data_dir).map_err(|error| {
                 Failure::new(
                     1,
                     format!(
@@ -329,7 +329,8 @@ fn canonical_action(
     } else {
         match fs::symlink_metadata(data_dir) {
             Ok(_) => {
-                let private_dir = DataDir::open_existing(data_dir).map_err(data_dir_failure)?;
+                let private_dir =
+                    eliot_client::DataDir::open_existing(data_dir).map_err(data_dir_failure)?;
                 canonical_path(private_dir.path(), "data directory")?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

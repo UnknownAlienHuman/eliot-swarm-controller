@@ -115,7 +115,7 @@ impl Router {
         } else {
             path.to_string()
         };
-        let key = crate::daemon::normalize_identity_data_dir(Path::new(&key));
+        let key = eliot_client::normalize_identity_data_dir(Path::new(&key));
         let mut locks = self.inner.workspace_check_locks.lock_recover();
         if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
             return lock;

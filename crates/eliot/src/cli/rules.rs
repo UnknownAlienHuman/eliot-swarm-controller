@@ -223,7 +223,7 @@ pub(crate) async fn run_project(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let reply: eliot_core::api::ManagerBudgetView =
-                eliot_daemon::client_call_typed(&data_dir, "project.budget.set", &request)
+                eliot_client::client_call_typed(&data_dir, "project.budget.set", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if reply.project != request.project {
@@ -236,7 +236,7 @@ pub(crate) async fn run_project(
             Ok(0)
         }
         ProjectCommand::List => {
-            let response = eliot_daemon::client_call(&data_dir, "project.list", json!({}))
+            let response = eliot_client::client_call(&data_dir, "project.list", json!({}))
                 .await
                 .map_err(Failure::for_read)?;
             let Some(projects) = response.as_array() else {
@@ -259,7 +259,7 @@ pub(crate) async fn run_project(
                 .validate()
                 .map_err(|error| Failure::from_core(error, true))?;
             let response: ProjectOverviewResponse =
-                eliot_daemon::client_call_typed(&data_dir, "project.overview", &request)
+                eliot_client::client_call_typed(&data_dir, "project.overview", &request)
                     .await
                     .map_err(|error| Failure::from_core(error, false))?;
             request
@@ -272,7 +272,7 @@ pub(crate) async fn run_project(
         }
         ProjectCommand::Show(ProjectShowArgs { id }) => {
             let response: ProjectRegistrationView =
-                eliot_daemon::client_call_typed(&data_dir, "project.get", &json!({"id":id}))
+                eliot_client::client_call_typed(&data_dir, "project.get", &json!({"id":id}))
                     .await
                     .map_err(Failure::for_read)?;
             if response.id != id || response.validate().is_err() {
@@ -351,7 +351,7 @@ pub(crate) async fn run_rule(
             };
             request.validate().map_err(Failure::for_read)?;
             let response: RuleListResponse =
-                eliot_daemon::client_call_typed(&data_dir, "rule.list", &request)
+                eliot_client::client_call_typed(&data_dir, "rule.list", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -369,7 +369,7 @@ pub(crate) async fn run_rule(
             };
             request.validate().map_err(Failure::for_read)?;
             let response: RuleShowView =
-                eliot_daemon::client_call_typed(&data_dir, "rule.get", &request)
+                eliot_client::client_call_typed(&data_dir, "rule.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -485,7 +485,7 @@ pub(crate) async fn run_rule(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: RuleDeleteResponse =
-                eliot_daemon::client_call_typed(&data_dir, "rule.delete", &request)
+                eliot_client::client_call_typed(&data_dir, "rule.delete", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -507,7 +507,7 @@ pub(crate) async fn run_rule(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: CoreCommand =
-                eliot_daemon::client_call_typed(&data_dir, "rule.catch_up", &request)
+                eliot_client::client_call_typed(&data_dir, "rule.catch_up", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -528,7 +528,7 @@ async fn save_rule(
 ) -> Result<u8, Failure> {
     request.validate().map_err(Failure::for_mutation)?;
     let response: RuleSaveResponse =
-        eliot_daemon::client_call_typed(data_dir, "rule.save", &request)
+        eliot_client::client_call_typed(data_dir, "rule.save", &request)
             .await
             .map_err(Failure::for_mutation)?;
     request
@@ -562,7 +562,7 @@ pub(crate) async fn run_timer(
             let mut timers = Vec::new();
             while timers.len() < limit {
                 let response: RuleListResponse =
-                    eliot_daemon::client_call_typed(&data_dir, "rule.list", &request)
+                    eliot_client::client_call_typed(&data_dir, "rule.list", &request)
                         .await
                         .map_err(Failure::for_read)?;
                 request
@@ -590,7 +590,7 @@ pub(crate) async fn run_timer(
             };
             request.validate().map_err(Failure::for_read)?;
             let timer: TimerStateView =
-                eliot_daemon::client_call_typed(&data_dir, "timer.get", &request)
+                eliot_client::client_call_typed(&data_dir, "timer.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -614,7 +614,7 @@ pub(crate) async fn run_timer(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: CoreCommand =
-                eliot_daemon::client_call_typed(&data_dir, "timer.run", &request)
+                eliot_client::client_call_typed(&data_dir, "timer.run", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -721,7 +721,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalView =
-                eliot_daemon::client_call_typed(&data_dir, "goal.set", &request)
+                eliot_client::client_call_typed(&data_dir, "goal.set", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -739,7 +739,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_read)?;
             let response: Option<GoalView> =
-                eliot_daemon::client_call_typed(&data_dir, "goal.get", &request)
+                eliot_client::client_call_typed(&data_dir, "goal.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -770,7 +770,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalView =
-                eliot_daemon::client_call_typed(&data_dir, "goal.pause", &request)
+                eliot_client::client_call_typed(&data_dir, "goal.pause", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -789,7 +789,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalView =
-                eliot_daemon::client_call_typed(&data_dir, "goal.clear", &request)
+                eliot_client::client_call_typed(&data_dir, "goal.clear", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -808,7 +808,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalView =
-                eliot_daemon::client_call_typed(&data_dir, "goal.resume", &request)
+                eliot_client::client_call_typed(&data_dir, "goal.resume", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -836,7 +836,7 @@ pub(crate) async fn run_goal(
                 };
                 request.validate().map_err(Failure::for_mutation)?;
                 let response: eliot_core::api::GoalRoundCloseResponse =
-                    eliot_daemon::client_call_typed(&data_dir, "goal.round.close", &request)
+                    eliot_client::client_call_typed(&data_dir, "goal.round.close", &request)
                         .await
                         .map_err(Failure::for_mutation)?;
                 request
@@ -863,7 +863,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalRoundResponse =
-                eliot_daemon::client_call_typed(&data_dir, "goal.round", &request)
+                eliot_client::client_call_typed(&data_dir, "goal.round", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request

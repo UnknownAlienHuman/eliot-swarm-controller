@@ -2,6 +2,7 @@
 
 use super::operator::{start_owned_stand, stop_and_drain_stand, verify_stand_daemon_exit};
 use super::support::{Failure, print_value};
+use eliot_client::{daemon_alive, daemon_info};
 use eliot_core::api::discovery::{IdentityRequest, IdentityResponse};
 use eliot_core::api::{
     ArtifactKind, ArtifactRegisterRequest, ArtifactView, DEFAULT_STAND_TTL_MS,
@@ -11,12 +12,11 @@ use eliot_daemon::operator::{
     PinnedStandRoot, STAND_MARKER, StandExternalCleanupReport, StandMarker, StandRegistration,
     StandRegistryScan, UnusableStandRegistration, add_former_registrations, bind_stand_owner_token,
     check_directory_chain, check_nested_roots, cleanup_stand_external_git, create_stand_root,
-    daemon_alive, daemon_info, data_dirs_match, ensure_registry_is_external,
-    inherited_agent_parent_data_dir, list_stand_registrations, locate_stand_registration,
-    lock_stand_removal, lock_transition, parse_stand_ttl_ms, read_stand_registration,
-    registry_name, remove_offline_stand_root, remove_stand_registration,
-    settle_former_registration, stand_base, stand_now_ms, stand_registry, verify_stand_marker,
-    verify_stand_target, write_stand_registration,
+    data_dirs_match, ensure_registry_is_external, inherited_agent_parent_data_dir,
+    list_stand_registrations, locate_stand_registration, lock_stand_removal, lock_transition,
+    parse_stand_ttl_ms, read_stand_registration, registry_name, remove_offline_stand_root,
+    remove_stand_registration, settle_former_registration, stand_base, stand_now_ms,
+    stand_registry, verify_stand_marker, verify_stand_target, write_stand_registration,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -234,7 +234,7 @@ pub(crate) async fn up(
             purpose: SWARM_STAND_ARTIFACT_PURPOSE.to_owned(),
             expires_at: Some(expires_at),
         };
-        let registered = eliot_daemon::client_call_typed::<_, ArtifactView>(
+        let registered = eliot_client::client_call_typed::<_, ArtifactView>(
             parent_dir,
             "artifact.register",
             &request,
@@ -337,7 +337,7 @@ struct DownOutcome {
 }
 
 fn read_only_copy_store(root: &Path) -> Result<bool, Failure> {
-    let path = root.join(eliot_daemon::operator::READ_ONLY_STAND_STORE);
+    let path = root.join(eliot_client::data_dir::READ_ONLY_STAND_STORE);
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => Ok(true),
         Ok(_) => Err(Failure::new(
@@ -637,7 +637,7 @@ async fn stand_prune_agent() -> Result<Option<StandPruneAgent>, Failure> {
         return Ok(None);
     };
     let identity: IdentityResponse =
-        eliot_daemon::client_call_typed(&parent, "api.identity", &IdentityRequest::default())
+        eliot_client::client_call_typed(&parent, "api.identity", &IdentityRequest::default())
             .await
             .map_err(Failure::for_read)?;
     match (
@@ -1022,7 +1022,7 @@ fn select_profiles(settings: Option<&Path>, names: &[String]) -> Result<Option<V
         None => {
             let root = match eliot_daemon::operator::inherited_agent_parent_data_dir() {
                 Some(root) => root,
-                None => eliot_daemon::resolve_data_dir(None).map_err(Failure::for_read)?,
+                None => eliot_client::resolve_data_dir(None).map_err(Failure::for_read)?,
             };
             root.join("config.toml")
         }

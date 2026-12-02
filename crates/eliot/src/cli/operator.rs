@@ -1,15 +1,16 @@
 //! The shared stop, drain and verified startup sequence for local operators.
 
-use super::daemon::{STARTUP_WAIT, daemon_now_ms, startup_failure};
+use super::daemon::startup_failure;
 use super::support::{Failure, command_state_result, mutation_id, submit_request};
 use super::waits::WaitClient;
+use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
+use eliot_client::{DaemonInfo, daemon_alive, daemon_info};
 use eliot_core::api::{
     AgentGetRequest, AgentGetResponse, AgentListRequest, AgentListResponse, AgentSummary,
     ArchivedFilter, CommandSubmitResponse, DaemonShutdownRequest, DaemonShutdownResponse,
     DaemonStatusRequest, DaemonStatusResponse, ShutdownMode,
 };
 use eliot_core::{Error as CoreError, SubmitCommand};
-use eliot_daemon::operator::{DaemonInfo, daemon_alive, daemon_info};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -60,7 +61,7 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
     let token = eliot_daemon::operator::verify_stand_target(&canonical, &registration)?
         .ok_or_else(|| CoreError::new("not_allowed", "stand has no live owner binding"))?;
     let value =
-        eliot_daemon::client_call_with_owner_credential(&canonical, method, payload, &token)
+        eliot_client::client_call_with_owner_credential(&canonical, method, payload, &token)
             .await?;
     if !value.is_object() {
         return Err(CoreError::new(
@@ -169,7 +170,7 @@ pub(super) fn verify_stand_daemon_exit(
     let current = daemon_info(data_dir).map_err(Failure::for_read)?;
     if current.as_ref() != Some(daemon)
         || daemon_alive(daemon).map_err(Failure::for_read)?
-        || eliot_daemon::last_daemon_phase(data_dir).as_deref() != Some("daemon.stopped")
+        || eliot_client::last_daemon_phase(data_dir).as_deref() != Some("daemon.stopped")
     {
         return Err(Failure::new(
             4,
@@ -310,7 +311,7 @@ async fn status_inner(
         if use_stand_owner {
             stand_owner_call_typed(data_dir, "daemon.status", &request).await
         } else {
-            eliot_daemon::client_call_typed(data_dir, "daemon.status", &request).await
+            eliot_client::client_call_typed(data_dir, "daemon.status", &request).await
         }
     };
     let response: DaemonStatusResponse = timeout_at(Instant::now() + Duration::from_secs(3), call)
@@ -340,7 +341,7 @@ async fn agents_inner(
         let page: AgentListResponse = if use_stand_owner {
             stand_owner_call_typed(data_dir, "agent.list", &request).await
         } else {
-            eliot_daemon::client_call_typed(data_dir, "agent.list", &request).await
+            eliot_client::client_call_typed(data_dir, "agent.list", &request).await
         }
         .map_err(Failure::for_read)?;
         request
@@ -634,7 +635,7 @@ async fn wait_for_ready(
                 return Ok(current);
             }
         }
-        if let Some(failure) = eliot_daemon::daemon_failure_since(data_dir, start_ms) {
+        if let Some(failure) = eliot_client::daemon_failure_since(data_dir, start_ms) {
             return Err(startup_failure(failure, data_dir, &log_path));
         }
         if Instant::now() >= deadline {

@@ -197,7 +197,7 @@ macro_rules! read_and_print {
     ($data_dir:expr, $json_output:expr, $method:literal, $params:expr, $response:ty) => {{
         let params = $params;
         params.validate().map_err(Failure::for_read)?;
-        let response: $response = eliot_daemon::client_call_typed($data_dir, $method, &params)
+        let response: $response = eliot_client::client_call_typed($data_dir, $method, &params)
             .await
             .map_err(Failure::for_read)?;
         params
@@ -215,7 +215,7 @@ macro_rules! mutate_and_print {
     ($data_dir:expr, $json_output:expr, $method:literal, $params:expr, $response:ty) => {{
         let params = $params;
         params.validate().map_err(Failure::for_mutation)?;
-        let response: $response = eliot_daemon::client_call_typed($data_dir, $method, &params)
+        let response: $response = eliot_client::client_call_typed($data_dir, $method, &params)
             .await
             .map_err(Failure::for_mutation)?;
         params
@@ -238,7 +238,7 @@ macro_rules! read_and_print_or_human {
     ($data_dir:expr, $json_output:expr, $method:literal, $params:expr, $response:ty, $human:expr) => {{
         let params = $params;
         params.validate().map_err(Failure::for_read)?;
-        let response: $response = eliot_daemon::client_call_typed($data_dir, $method, &params)
+        let response: $response = eliot_client::client_call_typed($data_dir, $method, &params)
             .await
             .map_err(Failure::for_read)?;
         params
@@ -286,7 +286,7 @@ pub(crate) async fn submit_command(
 ) -> Result<CommandSubmitResponse, Failure> {
     params.validate().map_err(Failure::for_mutation)?;
     let response: CommandSubmitResponse =
-        eliot_daemon::client_call_typed(data_dir, "command.submit", params)
+        eliot_client::client_call_typed(data_dir, "command.submit", params)
             .await
             .map_err(Failure::for_mutation)?;
     params
@@ -358,7 +358,7 @@ pub(crate) async fn wait_for_turn(
     let params = TurnGetRequest::new(agent, generation, turn_id);
     params.validate().map_err(Failure::readback)?;
     let turn: CoreTurn = wait_read(
-        eliot_daemon::client_call_typed(data_dir, "turn.get", &params),
+        eliot_client::client_call_typed(data_dir, "turn.get", &params),
         deadline,
         &format!("command {command_id}"),
         "exact turn read unavailable",
@@ -397,7 +397,7 @@ pub(crate) async fn wait_for_linked_turn(
             // the readback fails.
             let root: CoreCommand = match timeout_at(
                 deadline,
-                eliot_daemon::client_call_typed(data_dir, "command.get", &params),
+                eliot_client::client_call_typed(data_dir, "command.get", &params),
             )
             .await
             {

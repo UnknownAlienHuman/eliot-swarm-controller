@@ -164,7 +164,7 @@ pub(crate) async fn run_quota(
     let request = HarnessQuotaRequest { harness, profile };
     request.validate().map_err(Failure::for_read)?;
     let response: HarnessQuotaResponse =
-        eliot_daemon::client_call_typed(&data_dir, "harness.quota", &request)
+        eliot_client::client_call_typed(&data_dir, "harness.quota", &request)
             .await
             .map_err(Failure::for_read)?;
     request
@@ -413,7 +413,7 @@ pub(crate) async fn run_launch(
         };
         request.validate().map_err(Failure::for_mutation)?;
         let receipt: eliot_core::api::LaunchIntentView =
-            eliot_daemon::client_call_typed(&data_dir, "launch.enqueue", &request)
+            eliot_client::client_call_typed(&data_dir, "launch.enqueue", &request)
                 .await
                 .map_err(Failure::for_mutation)?;
         if receipt.id != request.id {
@@ -473,7 +473,7 @@ pub(crate) async fn run_launch_queue(
         };
         request.validate().map_err(Failure::for_read)?;
         let reply: eliot_core::api::LaunchIntentView =
-            eliot_daemon::client_call_typed(&data_dir, "launch.intent.get", &request)
+            eliot_client::client_call_typed(&data_dir, "launch.intent.get", &request)
                 .await
                 .map_err(Failure::for_read)?;
         if reply.id != request.id {
@@ -484,7 +484,7 @@ pub(crate) async fn run_launch_queue(
         let request = eliot_core::api::LaunchQueueListRequest { project, after };
         request.validate().map_err(Failure::for_read)?;
         let reply: eliot_core::api::LaunchQueueView =
-            eliot_daemon::client_call_typed(&data_dir, "launch.queue", &request)
+            eliot_client::client_call_typed(&data_dir, "launch.queue", &request)
                 .await
                 .map_err(Failure::for_read)?;
         json!(reply)
@@ -699,7 +699,7 @@ pub(crate) async fn run_compact(
         None => {
             let retained = if supplied_id {
                 let query = CommandGetRequest::new(&params.id);
-                match eliot_daemon::client_call_typed::<_, eliot_core::Command>(
+                match eliot_client::client_call_typed::<_, eliot_core::Command>(
                     &data_dir,
                     "command.get",
                     &query,
@@ -951,7 +951,7 @@ pub(crate) async fn run_reparent(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: eliot_core::api::ReparentResponse =
-        eliot_daemon::client_call_typed(&data_dir, "swarm.reparent", &request)
+        eliot_client::client_call_typed(&data_dir, "swarm.reparent", &request)
             .await
             .map_err(Failure::for_mutation)?;
     if response.id != request.id {
@@ -997,7 +997,7 @@ pub(crate) async fn run_switch(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let mut response: eliot_core::api::SwitchResponse =
-        eliot_daemon::client_call_typed(&data_dir, "swarm.switch", &request)
+        eliot_client::client_call_typed(&data_dir, "swarm.switch", &request)
             .await
             .map_err(Failure::for_mutation)?;
     request
@@ -1074,7 +1074,7 @@ pub(crate) async fn run_handoff(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let mut response: eliot_core::api::HandoffResponse =
-        eliot_daemon::client_call_typed(&data_dir, "swarm.handoff", &request)
+        eliot_client::client_call_typed(&data_dir, "swarm.handoff", &request)
             .await
             .map_err(Failure::for_mutation)?;
     request
@@ -1213,7 +1213,7 @@ async fn read_agent_for_control(data_dir: &Path, agent: &str) -> Result<AgentGet
     let params = AgentGetRequest::new(agent);
     params.validate().map_err(Failure::for_read)?;
     let response: AgentGetResponse =
-        eliot_daemon::client_call_typed(data_dir, "agent.get", &params)
+        eliot_client::client_call_typed(data_dir, "agent.get", &params)
             .await
             .map_err(Failure::for_read)?;
     params
@@ -1437,7 +1437,7 @@ pub(crate) async fn swarm_digest(
     let params = SwarmDigestRequest::new(mutation_id(id)?, to, mode, commands, turns);
     params.validate().map_err(Failure::for_mutation)?;
     let response: SwarmDigestResponse =
-        eliot_daemon::client_call_typed(data_dir, "swarm.digest", &params)
+        eliot_client::client_call_typed(data_dir, "swarm.digest", &params)
             .await
             .map_err(Failure::for_mutation)?;
     params
@@ -1586,7 +1586,7 @@ pub(crate) async fn run_tree_change(
     if let Some(archived) = archived {
         params["archived"] = json!(archived);
     }
-    let value: Value = eliot_daemon::client_call_typed(&data_dir, method, &params)
+    let value: Value = eliot_client::client_call_typed(&data_dir, method, &params)
         .await
         .map_err(Failure::for_mutation)?;
     print_value(&value, json_output);

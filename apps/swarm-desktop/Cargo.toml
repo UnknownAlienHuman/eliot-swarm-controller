@@ -14,6 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+eliot-client.workspace = true
 # Local time for the sidebar's "older than today" fold; the workspace
 # chrono already resolves with `clock` (no new crate in the lockfile).
 chrono = { workspace = true, features = ["clock"] }

@@ -497,6 +497,7 @@ version = "0.2.0-dev"
 dependencies = [
  "axum",
  "clap",
+ "eliot-client",
  "eliot-core",
  "eliot-daemon",
  "eliot-plugin",
@@ -520,6 +521,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "eliot-client"
+version = "0.2.0-dev"
+dependencies = [
+ "eliot-core",
+ "futures-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "ulid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "eliot-core"
 version = "0.2.0-dev"
 dependencies = [
@@ -540,6 +556,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "croner",
+ "eliot-client",
  "eliot-core",
  "eliot-plugin",
  "eliot-store",
@@ -2258,6 +2275,7 @@ dependencies = [
  "chrono",
  "clap",
  "eliot",
+ "eliot-client",
  "eliot-core",
  "eliot-daemon",
  "futures-util",

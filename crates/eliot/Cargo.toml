@@ -20,6 +20,7 @@ jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws
 libc.workspace = true
 
 [dependencies]
+eliot-client.workspace = true
 clap.workspace = true
 eliot-core.workspace = true
 eliot-daemon.workspace = true

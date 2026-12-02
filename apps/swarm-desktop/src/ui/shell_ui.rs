@@ -2092,7 +2092,7 @@ impl DesktopApp {
                         })?
                         .with_file_name("swarm.exe");
                     let acl_repaired =
-                        eliot_daemon::startup::ensure_running(&data_dir, &executable).await?;
+                        eliot_client::startup::ensure_running(&data_dir, &executable).await?;
                     let mut discovered = None;
                     if let Some(workspace) = workspace {
                         let request = eliot_core::api::ProjectDiscoverRequest {

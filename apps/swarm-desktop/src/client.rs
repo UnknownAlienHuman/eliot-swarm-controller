@@ -1,7 +1,7 @@
 //! Typed RPC caller for the desktop client.
 //!
 //! Every call goes through the existing authenticated daemon client
-//! (`eliot_daemon::client_call_typed` and the `eliot_core::api` DTOs) and runs
+//! (`eliot_client::client_call_typed` and the `eliot_core::api` DTOs) and runs
 //! the same request/response validators the CLI runs; deserialization alone
 //! is not validation. There is no second executor, no UI-owned database and
 //! no new endpoint. Configuration reads and writes (profiles, projects,
@@ -54,7 +54,7 @@ const CLEANUP_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Resolve the daemon data directory with the same environment, saved-selection,
 /// and platform-default precedence as the CLI.
 pub fn data_dir() -> Result<PathBuf> {
-    eliot_daemon::resolve_data_dir(None)
+    eliot_client::resolve_data_dir(None)
 }
 
 /// One fresh mutation id per user action. Callers retain it and pass it back
@@ -218,7 +218,7 @@ async fn call_raw<R: Checked>(data_dir: &Path, request: &R) -> Result<Value> {
             format!("{} request could not be encoded", R::METHOD),
         )
     })?;
-    eliot_daemon::client_call(data_dir, R::METHOD, params).await
+    eliot_client::client_call(data_dir, R::METHOD, params).await
 }
 
 /// A fleet row the row-by-row check changed: shown without its observation
@@ -420,7 +420,7 @@ pub async fn cleanup_plan_page(
     let mut cursors: HashSet<_> = request.continuation.iter().cloned().collect();
     loop {
         let page: CleanupPlan =
-            eliot_daemon::client_call_typed(data_dir, "cleanup.plan", &request).await?;
+            eliot_client::client_call_typed(data_dir, "cleanup.plan", &request).await?;
         let Some(next) = page.continuation.as_ref().filter(|_| !accept(&page)) else {
             return Ok(page);
         };
@@ -441,7 +441,7 @@ pub async fn cleanup_apply_and_wait(
     request: &CleanupApplyRequest,
 ) -> Result<(CleanupApplyResponse, Option<String>)> {
     let initial: CleanupApplyResponse =
-        eliot_daemon::client_call_typed(data_dir, "cleanup.apply", request).await?;
+        eliot_client::client_call_typed(data_dir, "cleanup.apply", request).await?;
     let Some(initial_state) = initial.state.as_ref() else {
         // An older daemon returned only the settled response fields.
         return Ok((initial, None));
@@ -457,7 +457,7 @@ pub async fn cleanup_apply_and_wait(
                 .await;
         }
         let status: CleanupJobStatus =
-            eliot_daemon::client_call_typed(data_dir, "cleanup.status", &status_request)
+            eliot_client::client_call_typed(data_dir, "cleanup.status", &status_request)
                 .await
                 .map_err(|error| {
                     Error::new(
@@ -535,7 +535,7 @@ async fn typed_call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
 ) -> Result<Resp> {
     let params = serde_json::to_value(request)
         .map_err(|_| Error::new("internal", format!("{method} request could not be encoded")))?;
-    let raw = eliot_daemon::client_call(data_dir, method, params).await?;
+    let raw = eliot_client::client_call(data_dir, method, params).await?;
     serde_json::from_value(raw)
         .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))
 }
@@ -981,7 +981,7 @@ pub async fn autonomy(
     since_ms: Option<i64>,
 ) -> Result<eliot_core::api::AutonomyResponse> {
     let request = eliot_core::api::AutonomyRequest { since_ms };
-    eliot_daemon::client_call_typed(data_dir, "autonomy.get", &request).await
+    eliot_client::client_call_typed(data_dir, "autonomy.get", &request).await
 }
 
 /// One page of the Owner decision queue (`owner.inbox`).
@@ -994,7 +994,7 @@ pub async fn owner_inbox(
         limit: Some(eliot_core::api::OwnerInboxRequest::MAX_ROWS),
     };
     request.effective_limit()?;
-    eliot_daemon::client_call_typed(data_dir, "owner.inbox", &request).await
+    eliot_client::client_call_typed(data_dir, "owner.inbox", &request).await
 }
 
 pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSidebarResponse> {
@@ -1002,7 +1002,7 @@ pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSi
 
     let request = DaemonSidebarRequest::default();
     let status: DaemonSidebarResponse =
-        match eliot_daemon::client_call_typed(data_dir, "daemon.sidebar", &request).await {
+        match eliot_client::client_call_typed(data_dir, "daemon.sidebar", &request).await {
             Err(error)
                 if error.code == "unsupported"
                     && error.message.starts_with("Method unavailable.") =>
@@ -1027,7 +1027,7 @@ pub async fn owner_decide(
     request: &eliot_core::api::OwnerDecideRequest,
 ) -> Result<eliot_core::api::OwnerDecideResponse> {
     request.validate()?;
-    eliot_daemon::client_call_typed(data_dir, "owner.decide", request).await
+    eliot_client::client_call_typed(data_dir, "owner.decide", request).await
 }
 
 /// Queue native sign-in for one harness, optionally bound to the inbox
@@ -1042,12 +1042,12 @@ pub async fn auth_login(
         harness: harness.to_owned(),
         revision,
     };
-    eliot_daemon::client_call_typed(data_dir, "auth.login", &request).await
+    eliot_client::client_call_typed(data_dir, "auth.login", &request).await
 }
 
 /// Read native login work for the interactive Owner desktop.
 pub async fn auth_desktop_poll(data_dir: &Path) -> Result<AuthDesktopPollResponse> {
-    eliot_daemon::client_call_typed(data_dir, "auth.desktop.poll", &AuthDesktopPollRequest {}).await
+    eliot_client::client_call_typed(data_dir, "auth.desktop.poll", &AuthDesktopPollRequest {}).await
 }
 
 /// Claim one exact native login task after the desktop is ready to launch it.
@@ -1060,7 +1060,7 @@ pub async fn auth_desktop_claim(
         harness: harness.to_owned(),
         revision: revision.to_owned(),
     };
-    eliot_daemon::client_call_typed(data_dir, "auth.desktop.claim", &request).await
+    eliot_client::client_call_typed(data_dir, "auth.desktop.claim", &request).await
 }
 
 /// Report one native login probe or the outcome of its exact console attempt.
@@ -1068,7 +1068,7 @@ pub async fn auth_desktop_report(
     data_dir: &Path,
     request: &AuthDesktopReportRequest,
 ) -> Result<AuthDesktopReportResponse> {
-    eliot_daemon::client_call_typed(data_dir, "auth.desktop.report", request).await
+    eliot_client::client_call_typed(data_dir, "auth.desktop.report", request).await
 }
 
 pub async fn read_command(data_dir: &Path, id: &str) -> Result<Command> {
@@ -1084,7 +1084,7 @@ pub async fn wait_command(
     id: &str,
     deadline: tokio::time::Instant,
 ) -> Result<Option<Command>> {
-    eliot_daemon::wait_command(data_dir, &CommandGetRequest::new(id), deadline).await
+    eliot_client::wait_command(data_dir, &CommandGetRequest::new(id), deadline).await
 }
 
 /// Server-side wait (`swarm.wait`) until every listed command is terminal;
@@ -1094,7 +1094,7 @@ pub async fn wait_commands(
     ids: Vec<String>,
     deadline: tokio::time::Instant,
 ) -> Result<bool> {
-    eliot_daemon::wait_terminal(data_dir, ids, Vec::new(), deadline).await
+    eliot_client::wait_terminal(data_dir, ids, Vec::new(), deadline).await
 }
 
 /// What a launch freezes: a stored profile, or the Owner ad-hoc snapshot
@@ -1168,7 +1168,7 @@ pub async fn enqueue_launch(
     };
     request.validate()?;
     let reply: LaunchIntentView =
-        eliot_daemon::client_call_typed(data_dir, "launch.enqueue", &request).await?;
+        eliot_client::client_call_typed(data_dir, "launch.enqueue", &request).await?;
     if reply.id != request.id {
         return Err(invalid_reply("launch.enqueue", "it names another intent"));
     }
@@ -1248,7 +1248,7 @@ pub async fn launch_intent(data_dir: &Path, id: &str) -> Result<LaunchIntentView
     let request = LaunchIntentGetRequest { id: id.to_owned() };
     request.validate()?;
     let reply: LaunchIntentView =
-        eliot_daemon::client_call_typed(data_dir, "launch.intent.get", &request).await?;
+        eliot_client::client_call_typed(data_dir, "launch.intent.get", &request).await?;
     if reply.id != request.id {
         return Err(invalid_reply(
             "launch.intent.get",
@@ -1272,7 +1272,7 @@ pub async fn launch_queue(data_dir: &Path) -> Result<LaunchQueueView> {
         };
         request.validate()?;
         let reply: LaunchQueueView =
-            eliot_daemon::client_call_typed(data_dir, "launch.queue", &request).await?;
+            eliot_client::client_call_typed(data_dir, "launch.queue", &request).await?;
         interactive.extend(reply.interactive);
         assignments.extend(reply.assignments);
         match reply.next_after {
@@ -1529,7 +1529,7 @@ pub async fn cancel_command(
     };
     request.validate()?;
     let reply: CommandCancelResponse =
-        eliot_daemon::client_call_typed(data_dir, "command.cancel", &request).await?;
+        eliot_client::client_call_typed(data_dir, "command.cancel", &request).await?;
     if reply.command_id != request.command_id {
         return Err(invalid_reply("command.cancel", "it names another command"));
     }
@@ -1541,7 +1541,7 @@ pub async fn cancel_command(
 pub async fn reparent(data_dir: &Path, request: &ReparentRequest) -> Result<ReparentResponse> {
     request.validate()?;
     let reply: ReparentResponse =
-        eliot_daemon::client_call_typed(data_dir, "swarm.reparent", request).await?;
+        eliot_client::client_call_typed(data_dir, "swarm.reparent", request).await?;
     if reply.id != request.id {
         return Err(invalid_reply("swarm.reparent", "it names another mutation"));
     }

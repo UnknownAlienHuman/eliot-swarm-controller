@@ -102,7 +102,7 @@ pub async fn run_http(
     // Native rmcp session negotiation (SDK default, no override): stateful
     // sessions for pre-2026 clients, stateless for 2026-07-28+ per SEP-2567.
     let config = StreamableHttpServerConfig::default()
-        .with_max_request_body_bytes(eliot_daemon::MAX_RPC_FRAME_BYTES)
+        .with_max_request_body_bytes(eliot_client::MAX_RPC_FRAME_BYTES)
         .with_allowed_hosts(allowed_hosts)
         .with_allowed_origins(allowed_origins)
         .with_cancellation_token(cancel.clone());
@@ -207,7 +207,7 @@ impl AgentMcpBridge {
             },
             sessions,
             StreamableHttpServerConfig::default()
-                .with_max_request_body_bytes(eliot_daemon::MAX_RPC_FRAME_BYTES)
+                .with_max_request_body_bytes(eliot_client::MAX_RPC_FRAME_BYTES)
                 .with_legacy_session_mode(false)
                 .with_stateless_protocol_metadata_required(false)
                 .with_allowed_hosts(vec![self.address.clone()])
@@ -241,7 +241,7 @@ async fn serve_agent_mcp(
     let Some(identity) = agent_http_identity(request.headers()) else {
         return rejected(axum::http::StatusCode::UNAUTHORIZED);
     };
-    if eliot_daemon::verify_explicit_agent_identity(
+    if eliot_client::verify_explicit_agent_identity(
         &state.data_dir,
         &identity.agent_id,
         identity.generation,

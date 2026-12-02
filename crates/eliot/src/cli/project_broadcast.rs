@@ -16,7 +16,7 @@ pub(super) async fn run(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: ProjectBroadcastResponse =
-        eliot_daemon::client_call_typed(data_dir, "project.broadcast", &request)
+        eliot_client::client_call_typed(data_dir, "project.broadcast", &request)
             .await
             .map_err(Failure::for_mutation)?;
     request

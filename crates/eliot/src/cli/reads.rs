@@ -188,7 +188,7 @@ pub(crate) async fn run_show(
         let params = AgentGetRequest::new(agent);
         params.validate().map_err(Failure::for_read)?;
         let response: AgentGetResponse =
-            eliot_daemon::client_call_typed(&data_dir, "agent.get", &params)
+            eliot_client::client_call_typed(&data_dir, "agent.get", &params)
                 .await
                 .map_err(Failure::for_read)?;
         params
@@ -564,19 +564,19 @@ pub(crate) async fn run_usage(
 pub(crate) async fn run_doctor(
     data_dir: PathBuf,
     json_output: bool,
-    acl_report: Option<eliot_core::Result<Vec<eliot_daemon::ForeignDataDirAce>>>,
+    acl_report: Option<eliot_core::Result<Vec<eliot_client::ForeignDataDirAce>>>,
 ) -> Result<u8, Failure> {
     let params = HarnessDoctorRequest {};
     params.validate().map_err(Failure::for_read)?;
     let acl_report = match acl_report {
         Some(Ok(entries)) => Ok(entries),
-        Some(Err(_)) | None => eliot_daemon::data_dir_acl_report(&data_dir),
+        Some(Err(_)) | None => eliot_client::data_dir_acl_report(&data_dir),
     };
     let response: HarnessDoctorResponse =
-        match eliot_daemon::client_call_typed(&data_dir, "harness.doctor", &params).await {
+        match eliot_client::client_call_typed(&data_dir, "harness.doctor", &params).await {
             Ok(response) => response,
             Err(error) => {
-                if eliot_daemon::startup::repairable_data_dir_acl(&error)
+                if eliot_client::startup::repairable_data_dir_acl(&error)
                     && !inherited_identity_context()
                 {
                     report_doctor_acl(&acl_report, json_output);
@@ -673,7 +673,7 @@ pub(crate) async fn run_doctor(
 }
 
 pub(crate) fn report_doctor_acl(
-    report: &eliot_core::Result<Vec<eliot_daemon::ForeignDataDirAce>>,
+    report: &eliot_core::Result<Vec<eliot_client::ForeignDataDirAce>>,
     json_output: bool,
 ) {
     match report {
@@ -691,7 +691,7 @@ pub(crate) fn report_doctor_acl(
     }
 }
 
-pub(crate) fn format_foreign_data_dir_aces(entries: &[eliot_daemon::ForeignDataDirAce]) -> String {
+pub(crate) fn format_foreign_data_dir_aces(entries: &[eliot_client::ForeignDataDirAce]) -> String {
     let mut output = String::from("Foreign data-directory ACL entries:");
     for entry in entries {
         let rights = entry
@@ -712,7 +712,7 @@ pub(crate) fn format_foreign_data_dir_aces(entries: &[eliot_daemon::ForeignDataD
     output
 }
 
-fn print_foreign_data_dir_aces(entries: &[eliot_daemon::ForeignDataDirAce]) {
+fn print_foreign_data_dir_aces(entries: &[eliot_client::ForeignDataDirAce]) {
     if !entries.is_empty() {
         println!("{}", format_foreign_data_dir_aces(entries));
     }
@@ -1222,7 +1222,7 @@ async fn read_result(
     params: &AgentResultRequest,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<AgentResultResponse, Failure> {
-    let call = eliot_daemon::client_call_typed(data_dir, "agent.result", params);
+    let call = eliot_client::client_call_typed(data_dir, "agent.result", params);
     let response = match deadline {
         Some(end) => wait_read(call, end, "turn", "exact result read unavailable").await?,
         None => call.await.map_err(Failure::for_read)?,
@@ -1277,7 +1277,7 @@ pub(crate) async fn run_events(
     let after = match after {
         Some(after) => after,
         None => {
-            let bounds: EventsBoundsResponse = eliot_daemon::client_call_typed(
+            let bounds: EventsBoundsResponse = eliot_client::client_call_typed(
                 &data_dir,
                 "events.bounds",
                 &EventsBoundsRequest {
@@ -1297,7 +1297,7 @@ pub(crate) async fn run_events(
     };
     params.validate().map_err(Failure::for_read)?;
     let response: EventsReadResponse =
-        eliot_daemon::client_call_typed(&data_dir, "events.read", &params)
+        eliot_client::client_call_typed(&data_dir, "events.read", &params)
             .await
             .map_err(Failure::for_read)?;
     response.validate(params.after).map_err(Failure::for_read)?;
@@ -1441,7 +1441,7 @@ async fn watch_gap_failure(data_dir: &Path, after: i64, error: CoreError) -> Fai
     let params = EventsBoundsRequest {
         filter: EventsFilter::default(),
     };
-    let cursor = match eliot_daemon::client_call_typed::<_, EventsBoundsResponse>(
+    let cursor = match eliot_client::client_call_typed::<_, EventsBoundsResponse>(
         data_dir,
         "events.bounds",
         &params,
@@ -1481,7 +1481,7 @@ pub(crate) async fn watch(
                     };
                     params.validate()?;
                     let bounds: EventsBoundsResponse =
-                        eliot_daemon::client_call_typed(data_dir, "events.bounds", &params).await?;
+                        eliot_client::client_call_typed(data_dir, "events.bounds", &params).await?;
                     bounds.validate()?;
                     Ok(bounds.hi)
                 },
@@ -1517,7 +1517,7 @@ pub(crate) async fn watch(
                 };
                 let data_dir = data_dir.clone();
                 async move {
-                    eliot_daemon::client_call_typed::<_, EventsSubscribeResponse>(
+                    eliot_client::client_call_typed::<_, EventsSubscribeResponse>(
                         &data_dir,
                         "events.subscribe",
                         &params,
@@ -1611,7 +1611,7 @@ pub(crate) async fn read_agent_list(
 ) -> Result<AgentListResponse, Failure> {
     params.validate().map_err(Failure::for_read)?;
     let response: AgentListResponse =
-        eliot_daemon::client_call_typed(data_dir, "agent.list", params)
+        eliot_client::client_call_typed(data_dir, "agent.list", params)
             .await
             .map_err(Failure::for_read)?;
     params
@@ -1625,7 +1625,7 @@ async fn read_top_agent_list(
     params: &AgentListRequest,
 ) -> Result<TopListRead, Failure> {
     params.validate().map_err(Failure::for_read)?;
-    let raw: Value = eliot_daemon::client_call_typed(data_dir, "agent.list", params)
+    let raw: Value = eliot_client::client_call_typed(data_dir, "agent.list", params)
         .await
         .map_err(Failure::for_read)?;
     let Some(raw_object) = raw.as_object() else {

@@ -4,7 +4,7 @@
 //! `ServerHandler` manually (`initialize` via `get_info`, plus `tools/list`
 //! and `tools/call`), so no macro feature is required.
 //! No embedded Router/Store/second daemon; ordinary MCP uses the existing
-//! `eliot_daemon::client_call`, while `--require-agent` stdio uses its
+//! `eliot_client::client_call`, while `--require-agent` stdio uses its
 //! Agent-only sibling. Both resolve inherited process identity; the restricted
 //! path rejects missing/partial/conflicting or Owner/Run context before any
 //! Owner token lookup.
@@ -81,10 +81,10 @@ struct ToolArgs {
 /// `ELIOT_HOME` resolution in `main.rs`; no daemon is started here.
 pub async fn run_stdio(data_dir: PathBuf, require_agent: bool) -> Result<(), String> {
     if require_agent {
-        eliot_daemon::require_agent_identity(&data_dir)
+        eliot_client::require_agent_identity(&data_dir)
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
     } else {
-        eliot_daemon::client_call(&data_dir, "api.identity", json!({}))
+        eliot_client::client_call(&data_dir, "api.identity", json!({}))
             .await
             .map_err(|error| format!("{}: {}", error.code, error.message))?;
     }
@@ -103,9 +103,9 @@ pub async fn run_stdio(data_dir: PathBuf, require_agent: bool) -> Result<(), Str
         log_level: Arc::new(RwLock::new(LoggingLevel::Info)),
     };
     let (stdin, stdout) = rmcp::transport::io::stdio();
-    let stdout = bounded_io::BoundedLineWriter::new(stdout, eliot_daemon::MAX_RPC_FRAME_BYTES);
+    let stdout = bounded_io::BoundedLineWriter::new(stdout, eliot_client::MAX_RPC_FRAME_BYTES);
     let transport = rmcp::transport::async_rw::AsyncRwTransport::new(stdin, stdout)
-        .with_max_line_length(eliot_daemon::MAX_RPC_FRAME_BYTES);
+        .with_max_line_length(eliot_client::MAX_RPC_FRAME_BYTES);
     let service = rmcp::service::serve_server(handler, transport)
         .await
         .map_err(|_| "mcp stdio initialization failed".to_owned())?;
@@ -270,7 +270,7 @@ impl ServerHandler for EliotMcpHandler {
             let minted_id = mint_missing_mutation_id(&parsed.method, &mut params_map);
             let params = Value::Object(params_map);
             if let Ok(encoded) = serde_json::to_string(&params)
-                && encoded.len().saturating_add(1) > eliot_daemon::MAX_RPC_FRAME_BYTES
+                && encoded.len().saturating_add(1) > eliot_client::MAX_RPC_FRAME_BYTES
             {
                 return Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
                     "frame_too_large",
@@ -279,7 +279,7 @@ impl ServerHandler for EliotMcpHandler {
             }
             let result = match remote.as_ref() {
                 Some(remote) => {
-                    eliot_daemon::client_call_with_remote_mcp_tool(
+                    eliot_client::client_call_with_remote_mcp_tool(
                         Path::new(&data_dir),
                         &parsed.method,
                         params,
@@ -292,7 +292,7 @@ impl ServerHandler for EliotMcpHandler {
                     if agent_http {
                         match agent_identity.as_ref() {
                             Some(identity) => {
-                                eliot_daemon::client_call_with_explicit_agent_mcp_tool(
+                                eliot_client::client_call_with_explicit_agent_mcp_tool(
                                     Path::new(&data_dir),
                                     &parsed.method,
                                     params,
@@ -309,7 +309,7 @@ impl ServerHandler for EliotMcpHandler {
                             )),
                         }
                     } else {
-                        eliot_daemon::client_call_with_agent_mcp_tool(
+                        eliot_client::client_call_with_agent_mcp_tool(
                             Path::new(&data_dir),
                             &parsed.method,
                             params,
@@ -319,7 +319,7 @@ impl ServerHandler for EliotMcpHandler {
                     }
                 }
                 None => {
-                    eliot_daemon::client_call(Path::new(&data_dir), &parsed.method, params).await
+                    eliot_client::client_call(Path::new(&data_dir), &parsed.method, params).await
                 }
             };
             match result {
@@ -412,7 +412,7 @@ fn success_output(method: &str, value: &Value, minted_id: Option<&str>, http: bo
 /// so optional diagnostics are further budgeted against the complete
 /// encoded response (id plus duplicated text plus envelope): tails are
 /// shortened with `truncated` set, or dropped entirely, until the line
-/// (plus newline) fits [`eliot_daemon::MAX_RPC_FRAME_BYTES`]. The primary
+/// (plus newline) fits [`eliot_client::MAX_RPC_FRAME_BYTES`]. The primary
 /// code, message and minted mutation id take priority over optional diagnostics.
 fn mcp_error_value(
     error: &eliot_core::Error,
@@ -459,7 +459,7 @@ fn mcp_error_response_fits(error_value: &Value, request_id: &Value) -> bool {
         "result": result_value,
     });
     serde_json::to_vec(&envelope)
-        .is_ok_and(|bytes| bytes.len().saturating_add(1) <= eliot_daemon::MAX_RPC_FRAME_BYTES)
+        .is_ok_and(|bytes| bytes.len().saturating_add(1) <= eliot_client::MAX_RPC_FRAME_BYTES)
 }
 
 fn tool_definition() -> Tool {
@@ -693,14 +693,14 @@ async fn remote_read<R: serde::de::DeserializeOwned>(
     remote: Option<&eliot_core::RemoteCallContext>,
 ) -> eliot_core::Result<R> {
     match remote {
-        None => eliot_daemon::client_call_typed(data_dir, method, params).await,
+        None => eliot_client::client_call_typed(data_dir, method, params).await,
         Some(context) => {
             let mut context = context.clone();
             context.call_id = ulid::Ulid::new().to_string();
             let params = serde_json::to_value(params)
                 .map_err(|_| eliot_core::Error::new("invalid", "invalid remote query"))?;
             let response =
-                eliot_daemon::client_call_with_remote_context(data_dir, method, params, &context)
+                eliot_client::client_call_with_remote_context(data_dir, method, params, &context)
                     .await?;
             serde_json::from_value(response["result"].clone())
                 .map_err(|_| eliot_core::Error::new("unknown", "remote query response is invalid"))

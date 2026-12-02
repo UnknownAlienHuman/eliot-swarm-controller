@@ -1,6 +1,8 @@
 use super::custody::LocalPeer;
 use super::io_error;
 use crate::platform::data_dir::{DaemonLock, DataDir};
+#[cfg(unix)]
+use eliot_client::platform::unix::effective_uid;
 use eliot_core::{Error, Result};
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -8,7 +10,6 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::ReadBuf;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::Instant;
 
 /// Common async byte stream returned by either local IPC transport.
 pub trait IpcStreamIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -88,7 +89,7 @@ impl IpcListener {
                 .map_err(|error| io_error("restrict Unix daemon socket", error))?;
             let metadata = std::fs::symlink_metadata(&socket_path)
                 .map_err(|error| io_error("inspect Unix daemon socket", error))?;
-            if !metadata.file_type().is_socket() || metadata.uid() != super::unix::effective_uid() {
+            if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
                 return Err(Error::new(
                     "unsafe_ipc_endpoint",
                     "bound Unix endpoint is not an owned socket",
@@ -190,7 +191,7 @@ impl Drop for IpcListener {
             let path = PathBuf::from(&self.endpoint);
             if let Ok(metadata) = std::fs::symlink_metadata(&path)
                 && (metadata.dev(), metadata.ino()) == self.socket_identity
-                && metadata.uid() == super::unix::effective_uid()
+                && metadata.uid() == effective_uid()
             {
                 let _ = std::fs::remove_file(path);
             }
@@ -201,53 +202,6 @@ impl Drop for IpcListener {
 impl IpcStream {
     pub(crate) fn take_local_peer(&mut self) -> Option<LocalPeer> {
         self.1.take()
-    }
-
-    pub async fn connect(endpoint: &str, until: Instant) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            let _ = until;
-            let stream = tokio::net::UnixStream::connect(endpoint)
-                .await
-                .map_err(|error| io_error("connect Unix daemon socket", error))?;
-            Ok(IpcStream(Box::new(stream), None))
-        }
-
-        #[cfg(windows)]
-        {
-            use tokio::net::windows::named_pipe::ClientOptions;
-            use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
-
-            loop {
-                if Instant::now() >= until {
-                    // The pipe stayed busy: no request bytes were written, so
-                    // nothing was admitted and the call is safe to retry.
-                    return Err(Error::new(
-                        "unavailable",
-                        "daemon IPC connect deadline elapsed before any request was sent",
-                    ));
-                }
-                match ClientOptions::new().open(endpoint) {
-                    Ok(client) => return Ok(IpcStream(Box::new(client), None)),
-                    Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                        // Wake on actual availability rather than leaving the
-                        // writer idle during a fixed retry sleep. A wake does
-                        // not reserve an instance, so retry only this connect.
-                        super::windows::wait_pipe_available(endpoint, until).await?;
-                    }
-                    Err(error) => return Err(io_error("connect daemon named pipe", error)),
-                }
-            }
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (endpoint, until);
-            Err(Error::new(
-                "platform_unsupported",
-                "local IPC is implemented for Windows and Unix",
-            ))
-        }
     }
 }
 
@@ -260,7 +214,7 @@ async fn prepare_socket_path(path: &std::path::Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(io_error("inspect Unix daemon socket path", error)),
     };
-    if !metadata.file_type().is_socket() || metadata.uid() != super::unix::effective_uid() {
+    if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
         return Err(Error::new(
             "unsafe_ipc_endpoint",
             "refusing to replace a non-socket or another user's endpoint",
