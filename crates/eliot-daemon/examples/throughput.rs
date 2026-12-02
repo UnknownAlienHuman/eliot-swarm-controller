@@ -4,8 +4,8 @@
 //! cargo run -p eliot-daemon --example throughput -- <data-dir> call <method> '<params-json>'
 //! Ingress writes ordinary project variables, then counts the committed journal
 //! rows for this run. Native work can run concurrently, but is reported separately.
+use eliot_client::{CallTimings, client_call_measured};
 use eliot_core::{Error, Result, api::EventsReadResponse};
-use eliot_daemon::{CallTimings, client_call_measured};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{

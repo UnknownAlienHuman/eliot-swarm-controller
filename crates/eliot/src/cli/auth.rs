@@ -14,7 +14,7 @@ pub(crate) async fn login(
         revision: None,
     };
     let response: AuthLoginResponse =
-        eliot_daemon::client_call_typed(&data_dir, "auth.login", &request)
+        eliot_client::client_call_typed(&data_dir, "auth.login", &request)
             .await
             .map_err(Failure::for_mutation)?;
     let value = serde_json::to_value(&response)

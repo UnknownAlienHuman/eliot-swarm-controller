@@ -1,6 +1,6 @@
 //! Own the private temporary Store copy and the rollback/admission boundary.
 use crate::platform::data_dir::{
-    DaemonInfo, DaemonLock, DataDir, create_new_private_file, replace_file, sync_directory,
+    DaemonLock, DataDir, create_new_private_file, replace_file, sync_directory,
     validate_private_file,
 };
 use eliot_core::{Error, Result};
@@ -9,6 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use eliot_client::DaemonInfo;
 pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
     let ulid: ulid::Ulid = id
         .parse()
@@ -121,7 +122,11 @@ pub fn restore_update_backup(
     data.check_lock(lock)?;
     // daemon.json is written before any boot recovery worker or RPC can admit
     // work. Under the exclusive daemon lock it cannot change during restore.
-    if data.read_daemon_info()?.as_ref() != Some(previous) {
+    if eliot_client::DataDir::open_existing(data.path())?
+        .read_daemon_info()?
+        .as_ref()
+        != Some(previous)
+    {
         return Err(Error::new(
             "admission_unknown",
             "replacement admission cannot be ruled out; Store backup retained",

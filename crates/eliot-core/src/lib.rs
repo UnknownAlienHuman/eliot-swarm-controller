@@ -4,6 +4,7 @@ pub mod api;
 pub mod limits;
 pub mod liveness;
 pub mod requests;
+pub mod rpc;
 
 pub use api::{
     DEFAULT_GIT_FETCH_TIMEOUT_MS, DEFAULT_GIT_INTEGRATE_TIMEOUT_MS, FrozenGitFetch,

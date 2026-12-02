@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use eliot_client::platform::linux_process::LinuxProcessStat;
 use eliot_core::{Error, ProcessIdentity, ProcessSample, ProcessSnapshot, ProcessState, Result};
 #[cfg(any(unix, windows))]
 use eliot_plugin::sync::LockExt;
@@ -29,20 +31,6 @@ pub(crate) fn read_bounded_cmdline<R: std::io::Read>(reader: R) -> Option<Vec<u8
         return None;
     }
     Some(body)
-}
-
-/// Parsed `/proc/<pid>/stat` identity and counters for one host process.
-/// Pure data, so sweep grouping stays unit-testable on every platform; only
-/// the `/proc` reader itself is Linux-only.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LinuxProcessStat {
-    pub parent: u32,
-    pub pgid: i32,
-    pub start_ticks: u64,
-    pub state: ProcessState,
-    pub cpu_time_ns: Option<u64>,
-    pub rss_bytes: Option<u64>,
 }
 
 /// One host process captured by a shared sampling-sweep enumeration: its pid

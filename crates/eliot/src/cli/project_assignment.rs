@@ -19,7 +19,7 @@ pub(super) async fn run(
         ProjectAssignmentCommand::Get { project } => {
             let request = ProjectAssignmentGetRequest { project };
             let assignment: ProjectAssignment =
-                eliot_daemon::client_call_typed(data_dir, "project.assignment.get", &request)
+                eliot_client::client_call_typed(data_dir, "project.assignment.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             print_value(&serde_json::json!(assignment), json_output);
@@ -37,7 +37,7 @@ pub(super) async fn run(
             };
             request.validate().map_err(Failure::for_read)?;
             let response: ProjectAssignmentUsageResponse =
-                eliot_daemon::client_call_typed(data_dir, "project.assignment.usage", &request)
+                eliot_client::client_call_typed(data_dir, "project.assignment.usage", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -164,7 +164,7 @@ pub(super) async fn transfer(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: ProjectTransferResult =
-        eliot_daemon::client_call_typed(data_dir, PROJECT_TRANSFER_METHOD, &request)
+        eliot_client::client_call_typed(data_dir, PROJECT_TRANSFER_METHOD, &request)
             .await
             .map_err(Failure::for_mutation)?;
     if response.id != request.id || response.assignment.project != request.project {
@@ -185,7 +185,7 @@ async fn call(
     method: &str,
     request: &impl serde::Serialize,
 ) -> Result<ProjectAssignmentResult, Failure> {
-    eliot_daemon::client_call_typed(data_dir, method, request)
+    eliot_client::client_call_typed(data_dir, method, request)
         .await
         .map_err(Failure::for_mutation)
 }

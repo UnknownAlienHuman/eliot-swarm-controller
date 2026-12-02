@@ -88,7 +88,7 @@ pub(crate) async fn run(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: CheckpointRestoreResponse =
-                eliot_daemon::client_call_typed(&data_dir, "checkpoint.restore", &request)
+                eliot_client::client_call_typed(&data_dir, "checkpoint.restore", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             let value = serde_json::to_value(&response)

@@ -501,7 +501,7 @@ fn apply_missing_project(
         delete_remote: false,
         artifacts: Some(vec![cleanup.artifact_id.clone()]),
     };
-    let reply: CleanupApplyResponse = client::block_on(eliot_daemon::client_call_typed(
+    let reply: CleanupApplyResponse = client::block_on(eliot_client::client_call_typed(
         data_dir,
         "cleanup.apply",
         &request,

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 pub use eliot_core::limits::{
     MAX_COMMAND_ID_BYTES, MAX_CREDENTIAL_BYTES, MAX_EVENT_BYTES, MAX_FRAME_BYTES, MAX_TEXT_BYTES,
 };
+pub use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
 pub use eliot_core::{AgentStartParams, NativeStoreBinding, ProfileStoreResult};
 use eliot_core::{ContextItem, Error, SessionUsage};
 
@@ -46,53 +47,6 @@ pub struct SessionUsageSampleAck {
 
 pub(crate) fn empty_object() -> Value {
     Value::Object(Map::new())
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct RpcRequest {
-    pub jsonrpc: String,
-    pub id: Value,
-    pub method: String,
-    #[serde(default = "empty_object")]
-    pub params: Value,
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct RpcResponse {
-    pub jsonrpc: String,
-    pub id: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<RpcError>,
-}
-
-impl RpcResponse {
-    pub(crate) fn success(id: Value, result: Value) -> Self {
-        Self {
-            jsonrpc: "2.0".to_owned(),
-            id,
-            result: Some(result),
-            error: None,
-        }
-    }
-
-    pub(crate) fn failure(id: Value, error: RpcError) -> Self {
-        Self {
-            jsonrpc: "2.0".to_owned(),
-            id,
-            result: None,
-            error: Some(error),
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct RpcError {
-    pub code: i64,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
 }
 
 /// A decoded frame on Eliot's private host/plugin connection.

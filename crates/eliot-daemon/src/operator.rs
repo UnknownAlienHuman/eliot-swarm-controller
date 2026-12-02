@@ -12,8 +12,7 @@ use std::path::{Path, PathBuf};
 pub use crate::config::profiles_edit::profile_draft_blocks;
 pub use crate::daemon::run_for_update_with_agent_mcp_url;
 pub use crate::harness_capabilities::native_subagents_policy;
-pub use crate::platform::data_dir::{DaemonInfo, DaemonLock, OperatorLock};
-pub use crate::platform::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
+pub use crate::platform::data_dir::{DaemonLock, OperatorLock};
 pub use crate::stand_cleanup::{
     LocatedRegistration, PinnedStandRoot, STAND_MARKER, StandBranchOutcome, StandEntry,
     StandExternalCleanupReport, StandMarker, StandRegistration, StandRegistryScan,
@@ -29,48 +28,12 @@ pub use crate::update_backup::{
     check_update_store_copy, copy_store_for_update_check, discard_update_backup,
     lock_update_publication, restore_update_backup, update_backup_path,
 };
+use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
+#[cfg(any(windows, target_os = "linux"))]
+use eliot_client::process::birth_time;
+use eliot_client::{DaemonInfo, daemon_alive, daemon_info};
 pub const STORE_SCHEMA_VERSION: i64 = Store::SCHEMA_VERSION;
 pub const RESTART_CONTINUATION_BRIEF_SCHEMA: i64 = Store::RESTART_CONTINUATION_BRIEF_SCHEMA;
-
-/// Start a daemon process that is independent of the caller's Unix
-/// session, with standard streams disconnected.
-#[cfg(not(windows))]
-#[allow(
-    unsafe_code,
-    reason = "The child calls async-signal-safe setsid before exec to leave the caller's session."
-)]
-pub fn start_detached_daemon(executable: &Path, data_dir: &Path) -> std::io::Result<()> {
-    #[expect(
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        reason = "This statement constructs the Unix daemon process owned by this helper."
-    )]
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("daemon")
-        .arg("--foreground")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-
-        // SAFETY: this pre-exec hook only invokes setsid, which is async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
-    }
-    command.spawn().map(drop)
-}
 
 pub fn continue_after_restart(path: &Path) -> Result<bool> {
     Ok(crate::config::load_daemon_config(path)?.on_restart == crate::config::OnRestart::Continue)
@@ -89,22 +52,22 @@ pub fn inherited_agent_parent_data_dir() -> Option<PathBuf> {
     if !has_agent_creds {
         return None;
     }
-    let resolved = if let Some(dir) = std::env::var_os(crate::daemon::AGENT_DATA_DIR_ENV)
+    let resolved = if let Some(dir) = std::env::var_os(eliot_client::AGENT_DATA_DIR_ENV)
         .filter(|val| !val.is_empty())
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
     {
         dir
     } else {
-        crate::platform::data_dir::resolve_data_dir(None).ok()?
+        eliot_client::data_dir::resolve_data_dir(None).ok()?
     };
-    if let Some(scope) = std::env::var_os(crate::daemon::AGENT_DATA_SCOPE_ENV)
-        && scope != std::ffi::OsStr::new(&crate::daemon::identity_data_scope(&resolved))
+    if let Some(scope) = std::env::var_os(eliot_client::AGENT_DATA_SCOPE_ENV)
+        && scope != std::ffi::OsStr::new(&eliot_client::identity_data_scope(&resolved))
     {
         return None;
     }
-    if let Some(issuing) = std::env::var_os(crate::daemon::AGENT_DATA_DIR_ENV)
-        && !crate::daemon::identity_data_dirs_equal(&resolved, Path::new(&issuing))
+    if let Some(issuing) = std::env::var_os(eliot_client::AGENT_DATA_DIR_ENV)
+        && !eliot_client::identity_data_dirs_equal(&resolved, Path::new(&issuing))
     {
         return None;
     }
@@ -115,8 +78,8 @@ pub fn stand_prune_parent() -> Result<Option<PathBuf>> {
     if let Some(parent) = inherited_agent_parent_data_dir() {
         return Ok(Some(parent));
     }
-    let target = crate::platform::data_dir::resolve_data_dir(None)?;
-    if crate::daemon::client_is_owner(&target)? {
+    let target = eliot_client::data_dir::resolve_data_dir(None)?;
+    if eliot_client::client_is_owner(&target)? {
         return Ok(None);
     }
     Err(Error::new(
@@ -172,7 +135,7 @@ pub fn verify_stand_registrant(
 
 /// Checks whether `candidate` matches `expected` data directory identity.
 pub fn data_dirs_match(left: &Path, right: &Path) -> bool {
-    crate::daemon::identity_data_dirs_equal(left, right)
+    eliot_client::identity_data_dirs_equal(left, right)
 }
 
 fn same_root(target: &Path, candidate: &Path) -> bool {
@@ -257,10 +220,6 @@ pub fn verify_stand_target(
     }
 }
 
-pub fn daemon_info(path: &Path) -> Result<Option<DaemonInfo>> {
-    DataDir::open_existing(path)?.read_daemon_info()
-}
-
 pub fn lock_offline(path: &Path) -> Result<DaemonLock> {
     DataDir::open_existing(path)?.acquire_offline_daemon_lock()
 }
@@ -294,7 +253,7 @@ pub fn lock_stand_removal(path: &Path) -> Result<StandRemovalLock> {
 pub use crate::stand_cleanup::resume_empty_stand_removal;
 
 pub fn create_stand_root(path: &Path) -> Result<()> {
-    crate::platform::data_dir::refuse_unverified_write(path)?;
+    eliot_client::data_dir::refuse_unverified_write(path)?;
     #[cfg(windows)]
     {
         if !crate::platform::windows::create_private_directory(path)? {
@@ -504,54 +463,6 @@ pub fn write_stand_config(root: &Path, bytes: &[u8]) -> Result<()> {
     crate::platform::data_dir::replace_private_file(root, "config.toml", &config)
 }
 
-pub fn daemon_alive(info: &DaemonInfo) -> Result<bool> {
-    #[cfg(windows)]
-    return crate::platform::windows::recorded_process_alive(
-        info.pid,
-        birth_time(info, "windows-creation-filetime:")?,
-    );
-
-    #[cfg(target_os = "linux")]
-    return crate::platform::unix::recorded_process_alive(
-        info.pid,
-        birth_time(info, "linux-start-ticks:")?,
-    );
-
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        let _ = info;
-        Err(Error::new(
-            "platform_unsupported",
-            "cannot prove daemon process identity",
-        ))
-    }
-}
-
-/// A positive exit of the process published with this endpoint is independent
-/// of pipe readiness. Most RPCs finish before the first process check.
-pub(crate) async fn wait_for_daemon_exit(info: &DaemonInfo) {
-    #[cfg(windows)]
-    if let Ok(birth) = birth_time(info, "windows-creation-filetime:") {
-        crate::platform::windows::wait_recorded_process_exit(info.pid, birth).await;
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    loop {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "Bound the exact-peer check for an outstanding local RPC."
-        )]
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        match daemon_alive(info) {
-            Ok(false) => return,
-            Ok(true) => {}
-            Err(_) => break,
-        }
-    }
-    let _ = info;
-    std::future::pending::<()>().await;
-}
-
 pub fn running_binary(info: &DaemonInfo) -> Result<PathBuf> {
     #[cfg(windows)]
     return crate::platform::windows::recorded_process_image(
@@ -626,7 +537,7 @@ pub fn replacement_data_dir(path: &Path, info: &DaemonInfo) -> Result<PathBuf> {
                     )
                 })
             };
-            if !crate::daemon::identity_data_dirs_equal(&canonical(path)?, &canonical(reported)?) {
+            if !eliot_client::identity_data_dirs_equal(&canonical(path)?, &canonical(reported)?) {
                 return Err(Error::new(
                     "process_identity",
                     "running daemon names another data directory",
@@ -638,20 +549,6 @@ pub fn replacement_data_dir(path: &Path, info: &DaemonInfo) -> Result<PathBuf> {
     #[cfg(not(windows))]
     let _ = info;
     Ok(path.to_owned())
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-fn birth_time(info: &DaemonInfo, prefix: &str) -> Result<u64> {
-    info.process_birth
-        .strip_prefix(prefix)
-        .and_then(|value| value.parse().ok())
-        .filter(|value| *value != 0)
-        .ok_or_else(|| {
-            Error::new(
-                "daemon_metadata",
-                "daemon process birth identity is invalid",
-            )
-        })
 }
 
 pub fn binary_sha256(path: &Path) -> Result<String> {
@@ -803,7 +700,7 @@ pub fn recorded_desktop_sha256(path: &Path) -> Result<Option<String>> {
 
 #[cfg(windows)]
 fn close_desktop(record: &DesktopProcess) -> Result<()> {
-    if !crate::platform::windows::recorded_process_alive(record.pid, record.start_time)? {
+    if !eliot_client::platform::windows::recorded_process_alive(record.pid, record.start_time)? {
         return Ok(());
     }
     const CLOSE: &str = r#"
@@ -817,7 +714,7 @@ if ($process.HasExited) { exit 0 }
 if (!$process.CloseMainWindow() -or !$process.WaitForExit(5000)) { exit 1 }
 "#;
     powershell(CLOSE, record)?;
-    if crate::platform::windows::recorded_process_alive(record.pid, record.start_time)? {
+    if eliot_client::platform::windows::recorded_process_alive(record.pid, record.start_time)? {
         return Err(Error::new(
             "desktop_busy",
             format!(
@@ -838,7 +735,7 @@ pub fn start_desktop_in_directory(
 ) -> Result<u32> {
     if let Some(DesktopRecord::Started(record)) = desktop_record(path)?
         && record.sha256 == sha256
-        && crate::platform::windows::recorded_process_alive(record.pid, record.start_time)?
+        && eliot_client::platform::windows::recorded_process_alive(record.pid, record.start_time)?
     {
         return Ok(record.pid);
     }
@@ -913,7 +810,7 @@ if ($created.ReturnValue -ne 0) {
     let executable = Path::new(&executable);
     let mut argv = vec![executable.as_os_str()];
     argv.extend_from_slice(args);
-    let mut line = crate::platform::windows::windows_command_line(&argv)?;
+    let mut line = eliot_client::platform::windows::windows_command_line(&argv)?;
     line.pop();
     let line = String::from_utf16(&line)
         .map_err(|_| Error::new("invalid", "release command contains invalid Unicode"))?;
@@ -1020,7 +917,7 @@ pub fn record_update_health_decision(
     let dir = DataDir::open_existing(path)?;
     let bytes = serde_json::to_vec(decision)
         .map_err(|_| Error::new("internal", "encode update health decision"))?;
-    if bytes.len() > crate::daemon::MAX_RPC_FRAME_BYTES {
+    if bytes.len() > eliot_client::MAX_RPC_FRAME_BYTES {
         return Err(Error::new(
             "frame_too_large",
             "update health decision exceeds its read limit",
@@ -1069,7 +966,7 @@ pub fn read_update_health_decision(path: &Path, restart_id: &str) -> Result<serd
     let name = update_health_decision_name(restart_id)?;
     let bytes = crate::platform::data_dir::read_private_bytes(
         &dir.path().join(name),
-        crate::daemon::MAX_RPC_FRAME_BYTES,
+        eliot_client::MAX_RPC_FRAME_BYTES,
     )?;
     serde_json::from_slice(&bytes)
         .map_err(|_| Error::new("source_integrity", "invalid update health decision"))

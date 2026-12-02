@@ -6,8 +6,8 @@ use std::time::Duration;
 use eliot_core::api::{DaemonStatusRequest, DaemonStatusResponse};
 use eliot_core::{Error, FailureOrigin, Result};
 
-use crate::platform::DataDir;
-pub use crate::platform::data_dir::{check_acl_repair_target, repairable_data_dir_acl};
+use crate::DataDir;
+pub use crate::data_dir::{check_acl_repair_target, repairable_data_dir_acl};
 
 /// Failure location for the daemon's validation of its startup config.
 pub const CONFIG_STARTUP_LOCATION: &str = "daemon.start.config";
@@ -30,7 +30,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
     // daemon.status is Owner-only. Use the same target-bound identity parser
     // as RPC calls so scoped Agent identities remain Agents and malformed role
     // context fails closed before this preflight.
-    if !crate::daemon::client_is_owner(data_dir)? {
+    if !crate::client_is_owner(data_dir)? {
         return Ok(false);
     }
 
@@ -47,26 +47,34 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
         Err(error) if repairable_data_dir_acl(&error) => acl_problem = Some(error),
         Err(error) => return Err(error),
     }
-    #[cfg(windows)]
-    let _startup = if let Some(error) = acl_problem.as_ref() {
-        // The operator event is protected by the current OS user and lives
-        // outside the root. Leave validation and mutation to the daemon.
-        check_acl_repair_target(data_dir, error.clone())?;
-        crate::platform::windows::acquire_operator_event(data_dir)?
-    } else {
-        DataDir::open(data_dir)?.acquire_operator_lock(false)?
+    if crate::data_dir::read_only_stand_exists(data_dir)? {
+        return Err(Error::new(
+            "read_only_stand",
+            "a read-only Store stand cannot start a daemon",
+        ));
+    }
+    let _startup = match startup_guard(data_dir, acl_problem.as_ref()) {
+        Ok(guard) => guard,
+        Err(error) if error.code == "operator_busy" => {
+            let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
+            loop {
+                if daemon_ready(data_dir).await {
+                    return Ok(acl_problem.is_some());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+                pause_before_probe(deadline).await;
+            }
+        }
+        Err(error) => return Err(error),
     };
-    #[cfg(not(windows))]
-    let _startup = DataDir::open(data_dir)?.acquire_operator_lock(false)?;
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |time| time.as_millis());
-    #[cfg(windows)]
-    crate::platform::windows::start_background_daemon_executable(swarm_executable, data_dir)?;
-    #[cfg(not(windows))]
-    crate::operator::start_detached_daemon(swarm_executable, data_dir)
-        .map_err(|_| Error::new("platform_io", "cannot start Swarm daemon"))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    if acl_problem.is_none() && probe(data_dir).await? {
+        return Ok(false);
+    }
+    let started = daemon_now_ms();
+    start_daemon_process(swarm_executable, data_dir)?;
+    let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
     loop {
         if daemon_ready(data_dir).await {
             return Ok(acl_problem.is_some());
@@ -109,11 +117,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
                 "daemon did not become ready within 30 seconds",
             ));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "Owner startup polls daemon readiness within its 30-second deadline."
-        )]
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        pause_before_probe(deadline).await;
     }
 }
 
@@ -149,17 +153,16 @@ pub(crate) async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
 /// `daemon.status` preflight RPC here cannot weaken any security check;
 /// this only decides whether a (re)start is needed.
 async fn probe(data_dir: &Path) -> Result<bool> {
-    let data_dir = open_client_data_dir(data_dir).await?;
-    let info = data_dir
-        .read_daemon_info()?
-        .ok_or_else(|| Error::new("unavailable", "daemon is not running"))?;
+    let data_dir = match open_client_data_dir(data_dir).await {
+        Ok(data_dir) => data_dir,
+        Err(error) if error.code == "data_dir_unavailable" => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(info) = data_dir.read_daemon_info()? else {
+        return Ok(false);
+    };
     let until = tokio::time::Instant::now() + Duration::from_secs(2);
-    match tokio::time::timeout_at(
-        until,
-        crate::platform::IpcStream::connect(&info.endpoint, until),
-    )
-    .await
-    {
+    match tokio::time::timeout_at(until, crate::ipc::connect(&info.endpoint, until)).await {
         Ok(Ok(_)) => Ok(true),
         Ok(Err(error))
             if matches!(
@@ -201,16 +204,72 @@ pub async fn reachable(data_dir: &Path) -> Result<bool> {
 }
 
 async fn daemon_ready(data_dir: &Path) -> bool {
-    matches!(
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            crate::client_call_typed::<_, DaemonStatusResponse>(
-                data_dir,
-                "daemon.status",
-                &DaemonStatusRequest::default(),
-            ),
-        )
-        .await,
-        Ok(Ok(_))
+    matches!(probe_status(data_dir).await, Ok(Ok(_)))
+}
+
+pub const STARTUP_WAIT: Duration = Duration::from_secs(30);
+const STARTUP_POLL: Duration = Duration::from_millis(200);
+pub const STARTUP_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub fn daemon_now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis())
+}
+
+pub async fn probe_status(
+    data_dir: &Path,
+) -> std::result::Result<Result<DaemonStatusResponse>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(
+        STARTUP_RPC_TIMEOUT,
+        crate::client_call_typed(data_dir, "daemon.status", &DaemonStatusRequest::default()),
     )
+    .await
+}
+
+pub async fn pause_before_probe(deadline: tokio::time::Instant) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Owner startup polls daemon readiness within the caller's deadline."
+    )]
+    tokio::time::sleep(
+        STARTUP_POLL.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+    )
+    .await;
+}
+
+/// Start the exact Swarm executable supplied by the caller.
+pub fn start_daemon_process(executable: &Path, data_dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return crate::platform::windows::start_background_daemon_executable(executable, data_dir);
+    #[cfg(not(windows))]
+    crate::start_detached_daemon(executable, data_dir)
+        .map_err(|error| crate::io_error("start background daemon", error))
+}
+
+/// The separate operator transition fence coordinates with update and cleanup.
+/// A missing root is left to the child's own startup/daemon lock.
+#[cfg(windows)]
+fn startup_guard(
+    data_dir: &Path,
+    acl_problem: Option<&Error>,
+) -> Result<Option<std::os::windows::io::OwnedHandle>> {
+    if let Some(problem) = acl_problem {
+        check_acl_repair_target(data_dir, problem.clone())?;
+    } else if let Err(error) = DataDir::open_existing(data_dir) {
+        if error.code == "data_dir_unavailable" {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    crate::platform::windows::acquire_operator_event(data_dir).map(Some)
+}
+
+#[cfg(not(windows))]
+fn startup_guard(data_dir: &Path, _: Option<&Error>) -> Result<Option<std::fs::File>> {
+    match DataDir::open_existing(data_dir) {
+        Ok(root) => crate::data_dir::lock_unix_operator(root.path(), false).map(Some),
+        Err(error) if error.code == "data_dir_unavailable" => Ok(None),
+        Err(error) => Err(error),
+    }
 }

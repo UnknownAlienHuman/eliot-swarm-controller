@@ -42,7 +42,7 @@ pub async fn save_settings_for_repair(
 }
 
 fn open_offline(path: &Path) -> Result<(DataDir, DaemonLock, SecretPolicy)> {
-    if !crate::daemon::client_is_owner(path)? {
+    if !eliot_client::client_is_owner(path)? {
         return Err(Error::new(
             "not_allowed",
             "settings repair requires the local Owner",
@@ -50,7 +50,9 @@ fn open_offline(path: &Path) -> Result<(DataDir, DaemonLock, SecretPolicy)> {
     }
     let root = DataDir::open_existing(path)?;
     let lock = root.acquire_offline_daemon_lock()?;
-    let policy = SecretPolicy::new([root.read_owner_token()?]);
+    let policy = SecretPolicy::new([eliot_client::data_dir::read_existing_owner_token(
+        root.path(),
+    )?]);
     Ok((root, lock, policy))
 }
 

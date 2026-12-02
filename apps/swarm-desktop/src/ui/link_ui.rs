@@ -152,7 +152,7 @@ impl DesktopApp {
             || self
                 .startup_error
                 .as_ref()
-                .is_some_and(|error| eliot_daemon::startup::retryable(&error.code))
+                .is_some_and(|error| eliot_client::startup::retryable(&error.code))
     }
 
     fn spawn_probe(&mut self, context: &ComponentContext<Self>) {
@@ -162,11 +162,11 @@ impl DesktopApp {
         self.link.probing = true;
         let _task = context.spawn_background(move |_| {
             let reachable = client::block_on(async {
-                tokio::time::timeout(PROBE_TIMEOUT, eliot_daemon::startup::reachable(&data_dir))
+                tokio::time::timeout(PROBE_TIMEOUT, eliot_client::startup::reachable(&data_dir))
                     .await
             });
             let probe = match reachable {
-                Ok(Ok(false)) if eliot_daemon::owner_stopped(&data_dir) => Probe::OwnerStopped,
+                Ok(Ok(false)) if eliot_client::owner_stopped(&data_dir) => Probe::OwnerStopped,
                 Ok(Ok(false)) => Probe::Gone,
                 _ => Probe::Running,
             };
@@ -314,7 +314,7 @@ impl DesktopApp {
         self.link.task = None;
         match self.link.restarting.take() {
             Some((attempt, _))
-                if attempt < RESTART_ATTEMPTS && eliot_daemon::startup::retryable(&error.code) =>
+                if attempt < RESTART_ATTEMPTS && eliot_client::startup::retryable(&error.code) =>
             {
                 self.restart_daemon(attempt + 1, Some(error.user_message()), context);
             }
@@ -390,10 +390,10 @@ impl DesktopApp {
             Err(error) => return self.alert(error),
         };
         let _task = context.spawn_background(move |_| {
-            let eligible = match eliot_daemon::DataDir::open_existing(&picked) {
+            let eligible = match eliot_client::DataDir::open_existing(&picked) {
                 Ok(root) => Ok(root.path().to_path_buf()),
-                Err(error) if eliot_daemon::startup::repairable_data_dir_acl(&error) => {
-                    eliot_daemon::startup::check_acl_repair_target(&picked, error)
+                Err(error) if eliot_client::startup::repairable_data_dir_acl(&error) => {
+                    eliot_client::startup::check_acl_repair_target(&picked, error)
                         .map(|()| picked.clone())
                 }
                 Err(error) => Err(error),

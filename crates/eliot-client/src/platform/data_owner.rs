@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn message_names_the_fix_with_the_real_path() {
-        let path = r"C:\Users\me\AppData\Local\Eliot";
+        let path = r"X:\swarm-data";
         let message = foreign_owner_message("data directory", path, ADMINISTRATORS_SID, USER, true);
         assert!(message.contains("is not a member"));
         assert!(message.ends_with(&format!("icacls \"{path}\" /setowner *{USER} /T /C")));

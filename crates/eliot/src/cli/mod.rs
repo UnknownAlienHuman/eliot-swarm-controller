@@ -93,7 +93,7 @@ pub(crate) async fn dispatch(
     data_dir: PathBuf,
     json_output: bool,
     id: Option<String>,
-    doctor_acl_report: Option<eliot_core::Result<Vec<eliot_daemon::ForeignDataDirAce>>>,
+    doctor_acl_report: Option<eliot_core::Result<Vec<eliot_client::ForeignDataDirAce>>>,
 ) -> Result<u8, Failure> {
     match command {
         CliCommand::Stand(args) => match args.action {

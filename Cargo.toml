@@ -2,6 +2,7 @@
 members = [
     "crates/eliot",
     "crates/eliot-core",
+    "crates/eliot-client",
     "crates/eliot-store",
     "crates/eliot-plugin",
     "crates/eliot-daemon",
@@ -20,6 +21,7 @@ edition = "2024"
 rust-version = "1.99"
 
 [workspace.dependencies]
+eliot-client = { path = "crates/eliot-client" }
 eliot-core = { path = "crates/eliot-core" }
 eliot-store = { path = "crates/eliot-store" }
 eliot-plugin = { path = "crates/eliot-plugin" }

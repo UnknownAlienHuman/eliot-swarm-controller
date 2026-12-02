@@ -13,7 +13,7 @@ allowed_violations = [
 # Самый большой цикл модулей верхнего уровня на крейт (scc.py). Не больше этого.
 [max_cycle]
 "crates/eliot-core/src" = 4
-"crates/eliot-daemon/src" = 32
+"crates/eliot-daemon/src" = 31
 "crates/eliot-plugin/src" = 4
 "crates/eliot-store/src" = 4
 
@@ -28,6 +28,6 @@ min_entries = 530
 [cycle_members]
 # Initial membership measured from main e251d0da; later PRs may only narrow it.
 "crates/eliot-core/src" = [["api", "context", "presentation", "routing"]]
-"crates/eliot-daemon/src" = [["acl_notice", "adhoc", "automation", "bootstrap", "build_identity", "cloud_mcp", "config", "crash", "daemon", "daemon_process", "fs_invalidation", "git_actions", "git_integration", "git_monitor", "logging", "maintenance", "monitor", "operator", "platform", "publication", "restart_capacity", "router", "scripts", "setup", "skill", "stand_cleanup", "startup", "update_backup", "work_truth", "work_truth_repo", "workspace_git", "workspaces"]]
+"crates/eliot-daemon/src" = [["acl_notice", "adhoc", "automation", "bootstrap", "build_identity", "cloud_mcp", "config", "crash", "daemon", "daemon_process", "fs_invalidation", "git_actions", "git_integration", "git_monitor", "logging", "maintenance", "monitor", "operator", "platform", "publication", "restart_capacity", "router", "scripts", "setup", "skill", "stand_cleanup", "update_backup", "work_truth", "work_truth_repo", "workspace_git", "workspaces"]]
 "crates/eliot-plugin/src" = [["native_cli", "native_lifecycle", "native_transport", "session"]]
 "crates/eliot-store/src" = [["agent_lifecycle", "cleanup", "coordination", "provider_holds"], ["auth_login", "owner_decisions", "owner_inbox"]]

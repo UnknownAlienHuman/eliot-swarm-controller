@@ -9,6 +9,7 @@ build = "build.rs"
 workspace = true
 
 [dependencies]
+eliot-client.workspace = true
 eliot-core.workspace = true
 eliot-store.workspace = true
 eliot-plugin.workspace = true

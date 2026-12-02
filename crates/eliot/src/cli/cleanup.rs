@@ -78,7 +78,7 @@ pub(crate) async fn run_cleanup(
                 continuation,
             };
             request.validate().map_err(Failure::for_read)?;
-            eliot_daemon::client_call_typed::<_, CleanupPlan>(&data, "cleanup.plan", &request)
+            eliot_client::client_call_typed::<_, CleanupPlan>(&data, "cleanup.plan", &request)
                 .await
                 .and_then(|r| {
                     serde_json::to_value(r)
@@ -106,7 +106,7 @@ pub(crate) async fn run_cleanup(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let reply: CleanupJobStatus =
-                eliot_daemon::client_call_typed(&data, "cleanup.apply_all", &request)
+                eliot_client::client_call_typed(&data, "cleanup.apply_all", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if reply.id != request.id {
@@ -133,7 +133,7 @@ pub(crate) async fn run_cleanup(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let reply: CleanupApplyResponse =
-                eliot_daemon::client_call_typed(&data, "cleanup.apply", &request)
+                eliot_client::client_call_typed(&data, "cleanup.apply", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             let value = serde_json::to_value(&reply)
@@ -147,7 +147,7 @@ pub(crate) async fn run_cleanup(
         CleanupCommand::Status { id } => {
             let request = CleanupStatusRequest { id };
             let reply: CleanupJobStatus =
-                eliot_daemon::client_call_typed(&data, "cleanup.status", &request)
+                eliot_client::client_call_typed(&data, "cleanup.status", &request)
                     .await
                     .map_err(Failure::for_read)?;
             if reply.id != request.id {
@@ -228,7 +228,7 @@ pub(crate) async fn run_artifact(
                 expires_at,
             };
             request.validate().map_err(Failure::for_mutation)?;
-            eliot_daemon::client_call_typed(&data, "artifact.register", &request).await
+            eliot_client::client_call_typed(&data, "artifact.register", &request).await
         }
         ArtifactCommand::Reconcile {
             artifact,
@@ -240,7 +240,7 @@ pub(crate) async fn run_artifact(
                 release_custody,
             };
             request.validate().map_err(Failure::for_mutation)?;
-            eliot_daemon::client_call_typed(&data, "artifact.reconcile", &request).await
+            eliot_client::client_call_typed(&data, "artifact.reconcile", &request).await
         }
     }
     .map_err(Failure::for_mutation)?;

@@ -130,7 +130,7 @@ fn user_home() -> Option<std::path::PathBuf> {
 
 #[cfg(unix)]
 fn fallback_home() -> Option<std::path::PathBuf> {
-    crate::platform::unix::account_home().ok()
+    eliot_client::platform::unix::account_home().ok()
 }
 
 #[cfg(not(unix))]
@@ -219,7 +219,7 @@ pub(crate) fn validate_chats_location(
             format!("cannot resolve the daemon data root: {error}"),
         )
     })?;
-    let owner_default = crate::platform::data_dir::default_data_dir()
+    let owner_default = eliot_client::data_dir::default_data_dir()
         .ok()
         .and_then(|default| resolve_existing_prefix(&default).ok())
         .is_some_and(|default| path_comparison_key(&data_root) == path_comparison_key(&default));

@@ -383,6 +383,15 @@ why = "общая сборка: версия из Git и ресурсы exe на
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-client/"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "Local RPC, private data directory reads, caller identity, daemon startup and process liveness"
+why = "Shared client for the CLI, MCP, desktop and daemon callers"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-core/src/"
 fate = "keep"
 stage = 0
@@ -1264,11 +1273,11 @@ src = "reuse-map"
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/data_owner.rs"
-fate = "keep"
-stage = 0
+fate = "donor"
+stage = 1
 target = "security.md"
-take = "без правок"
-why = "владелец приватного каталога Windows"
+take = "Windows SID owner validation and its existing tests"
+why = "Moved to crates/eliot-client/src/platform/data_owner.rs"
 src = "checked"
 
 [[entry]]
@@ -2278,12 +2287,12 @@ src = "inventory"
 
 [[entry]]
 path = "crates/eliot-daemon/src/startup.rs"
-fate = "rewrite"
+fate = "donor"
 stage = 1
 target = "cli-mcp.md"
 take = "файл переезжает в eliot-client целиком (ensure_running, reachable, retryable, ожидание готовности, open_client_data_dir); использует клиентские identity/failure helpers и platform process-start helpers. Бинарь swarm приходит аргументом: CLI передаёт current_exe, desktop exact sibling path; не в crates/eliot, потому что desktop после этапа 1 от eliot не зависит"
-why = "desktop не держит демон (этап 1)"
-src = "migration"
+why = "Moved to crates/eliot-client/src/startup.rs"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-daemon/src/turn_preview.rs"

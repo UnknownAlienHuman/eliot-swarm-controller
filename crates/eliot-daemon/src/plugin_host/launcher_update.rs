@@ -3,14 +3,12 @@
 
 use std::{process::Stdio, time::Duration};
 
+use eliot_client::platform::windows::with_job_breakaway;
 use eliot_core::SecretPolicy;
 use eliot_plugin::{install::discovery_for, native_lifecycle::kill_and_reap};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-use crate::{
-    logging,
-    platform::windows::{try_acquire_launcher_check, with_job_breakaway},
-};
+use crate::{logging, platform::windows::try_acquire_launcher_check};
 
 const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(15);
 

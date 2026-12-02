@@ -110,9 +110,11 @@ pub(crate) fn restore_writer_closed(intent: &CheckpointRestoreIntent) -> Result<
             return Ok(false);
         }
         match &intent.writer_identity {
-            Some(identity) => {
-                windows::recorded_process_alive(identity.pid, identity.start_time).map(|live| !live)
-            }
+            Some(identity) => eliot_client::platform::windows::recorded_process_alive(
+                identity.pid,
+                identity.start_time,
+            )
+            .map(|live| !live),
             None => Ok(true),
         }
     }
@@ -152,14 +154,19 @@ pub(crate) fn observe_restore_writer(
         && let Some(identity) = &identity
     {
         #[cfg(windows)]
-        let alive =
-            crate::platform::windows::recorded_process_alive(identity.pid, identity.start_time);
+        let alive = eliot_client::platform::windows::recorded_process_alive(
+            identity.pid,
+            identity.start_time,
+        );
         #[cfg(target_os = "linux")]
         let alive = crate::platform::unix::host_boot_id().and_then(|boot| {
             if boot != identity.host_boot_id {
                 return Ok(false);
             }
-            crate::platform::unix::recorded_process_alive(identity.pid, identity.start_time)
+            eliot_client::platform::linux_process::recorded_process_alive(
+                identity.pid,
+                identity.start_time,
+            )
         });
         #[cfg(not(any(windows, target_os = "linux")))]
         let alive: Result<bool> = {

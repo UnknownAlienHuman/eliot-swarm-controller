@@ -851,8 +851,10 @@ fn linux_failed_exit_live(snapshot: &eliot_store::FailedGenerationExitSnapshot) 
             continue;
         }
         let pid = process.identity.pid;
-        if super::unix::recorded_process_alive(pid, process.identity.start_time)?
-            || (process.role == "plugin" && !super::unix::recorded_process_group_empty(pid)?)
+        if eliot_client::platform::linux_process::recorded_process_alive(
+            pid,
+            process.identity.start_time,
+        )? || (process.role == "plugin" && !super::unix::recorded_process_group_empty(pid)?)
         {
             return Ok(true);
         }
@@ -874,7 +876,7 @@ fn windows_recorded_process_live(generation: &eliot_store::RetainedGeneration) -
         .iter()
         .filter(|process| !process.exited)
     {
-        if super::windows::recorded_process_alive(
+        if eliot_client::platform::windows::recorded_process_alive(
             process.identity.pid,
             process.identity.start_time,
         )? {
@@ -926,7 +928,7 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
             }
             current_boot = true;
             if !process.exited
-                && super::unix::recorded_process_alive(
+                && eliot_client::platform::linux_process::recorded_process_alive(
                     process.identity.pid,
                     process.identity.start_time,
                 )?

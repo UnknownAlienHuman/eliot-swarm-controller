@@ -3,14 +3,15 @@
 use crate::common::now_ms;
 use crate::git_monitor::{GitProbe, canonical_root, reject_links};
 use crate::operator::{
-    DaemonLock, create_stand_root, daemon_alive, daemon_info, lock_stand_removal, lock_transition,
-    validate_stand_directory, write_stand_record,
+    DaemonLock, create_stand_root, lock_stand_removal, lock_transition, validate_stand_directory,
+    write_stand_record,
 };
 use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 #[cfg(windows)]
 use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guarded_cleanup_file};
 use crate::platform::{OwnedChild, is_reparse_point, worktree_guard::WorktreeWriteGuard};
 use crate::workspace_git::{RemovalBranch, WorkspaceGit, containment::branch_rev_parse};
+use eliot_client::{daemon_alive, daemon_info};
 use eliot_core::api::{CleanupGitBinding, MAX_ARTIFACT_TTL_MS};
 use eliot_core::{
     Error, Result, WorkspacePreparation, WorkspaceRemovalOutcome, workspace_path_key,
@@ -313,12 +314,12 @@ pub fn parse_stand_ttl_ms(value: &str) -> Result<i64> {
 /// out-of-package stand daemon see the same files.
 #[cfg(windows)]
 fn fixed_stand_home() -> Result<PathBuf> {
-    crate::platform::windows::account_profile().map(|path| path.join(".eliot-stands"))
+    eliot_client::platform::windows::account_profile().map(|path| path.join(".eliot-stands"))
 }
 
 #[cfg(unix)]
 fn fixed_stand_home() -> Result<PathBuf> {
-    crate::platform::unix::account_home()
+    eliot_client::platform::unix::account_home()
         .map(|path| path.join(".local").join("state").join("eliot-stands"))
 }
 
@@ -371,9 +372,9 @@ fn checked_stand_dir(base: PathBuf, create: bool) -> Result<PathBuf> {
         )
     })?;
     if create {
-        crate::platform::data_dir::refuse_unverified_write(&base)?;
+        eliot_client::data_dir::refuse_unverified_write(&base)?;
     } else {
-        crate::platform::data_dir::refuse_package_redirected(&base)?;
+        eliot_client::data_dir::refuse_package_redirected(&base)?;
     }
     if base.components().any(|part| part == Component::ParentDir) {
         return Err(Error::new(
@@ -545,7 +546,7 @@ const FORMER_REGISTRY_LABEL: &str = r"%LOCALAPPDATA%\EliotStands\.registry";
 fn former_registry() -> Result<Option<PathBuf>> {
     #[cfg(windows)]
     {
-        crate::platform::windows::account_local_app_data()
+        eliot_client::platform::windows::account_local_app_data()
             .map(|local| Some(local.join("EliotStands").join(".registry")))
     }
     #[cfg(not(windows))]
@@ -2576,7 +2577,7 @@ fn verify_stand_stopped(
     if registration.removing_pid.is_some() {
         return Ok(registration.removing_pid.or(daemon.map(|info| info.pid)));
     }
-    if daemon.is_none() && crate::operator::read_only_stand_exists(stand_root)? {
+    if daemon.is_none() && eliot_client::data_dir::read_only_stand_exists(stand_root)? {
         return Ok(None);
     }
     let Some(daemon) = daemon else {
@@ -2585,7 +2586,7 @@ fn verify_stand_stopped(
             "stand lacks a clean exit record",
         ));
     };
-    if crate::daemon::last_daemon_phase(stand_root).as_deref() != Some("daemon.stopped") {
+    if eliot_client::last_daemon_phase(stand_root).as_deref() != Some("daemon.stopped") {
         return Err(Error::new(
             "stand_unproven_exit",
             "stand exited without a clean shutdown record",
@@ -2628,7 +2629,7 @@ pub(crate) fn owned_stand_artifact_times(
 }
 
 fn require_stand_cleanup_custody_closed(stand_root: &Path) -> Result<()> {
-    if crate::operator::read_only_stand_exists(stand_root)? {
+    if eliot_client::data_dir::read_only_stand_exists(stand_root)? {
         return Ok(());
     }
     let store_path = stand_root.join("eliot.db");
@@ -2665,7 +2666,7 @@ fn require_stand_cleanup_custody_closed(stand_root: &Path) -> Result<()> {
 }
 
 async fn require_empty_stand_scratch(stand_root: &Path) -> Result<Option<Directory>> {
-    if crate::operator::read_only_stand_exists(stand_root)? {
+    if eliot_client::data_dir::read_only_stand_exists(stand_root)? {
         return Ok(None);
     }
     let scratch = stand_root.join("repo");

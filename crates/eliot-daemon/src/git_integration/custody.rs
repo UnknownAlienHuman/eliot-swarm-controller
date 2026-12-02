@@ -158,7 +158,7 @@ fn process_closed(record: &IntegrationCustody) -> Result<bool> {
             return Ok(false);
         }
         if let Some(process) = &record.process {
-            return crate::platform::windows::recorded_process_alive(
+            return eliot_client::platform::windows::recorded_process_alive(
                 process.pid,
                 process.start_time,
             )
@@ -174,7 +174,10 @@ fn process_closed(record: &IntegrationCustody) -> Result<bool> {
         let Some(process) = &record.process else {
             return Ok(false);
         };
-        if crate::platform::unix::recorded_process_alive(process.pid, process.start_time)? {
+        if eliot_client::platform::linux_process::recorded_process_alive(
+            process.pid,
+            process.start_time,
+        )? {
             return Ok(false);
         }
         crate::platform::unix::recorded_process_group_empty(process.pid)

@@ -134,7 +134,7 @@ async fn run_inner(cli: Cli) -> ExitCode {
     };
 
     let mut doctor_acl_report = if matches!(&command, CliCommand::Doctor) {
-        Some(eliot_daemon::data_dir_acl_report(&data_dir))
+        Some(eliot_client::data_dir_acl_report(&data_dir))
     } else {
         None
     };
@@ -147,7 +147,7 @@ async fn run_inner(cli: Cli) -> ExitCode {
         }
         command => {
             if !matches!(command, CliCommand::Stand(_)) {
-                match eliot_daemon::operator::read_only_stand_exists(&data_dir) {
+                match eliot_client::data_dir::read_only_stand_exists(&data_dir) {
                     Ok(true) => {
                         return report_exit(cli::read_only_stand(
                             command,
@@ -177,11 +177,11 @@ async fn run_inner(cli: Cli) -> ExitCode {
                     Err(error) => return report_failure(Failure::new(1, error.to_string())),
                 };
                 let root_acl_repaired =
-                    match eliot_daemon::startup::ensure_running(&data_dir, &executable).await {
+                    match eliot_client::startup::ensure_running(&data_dir, &executable).await {
                         Ok(repaired) => repaired,
                         Err(error) => {
                             if matches!(&command, CliCommand::Doctor)
-                                && eliot_daemon::startup::repairable_data_dir_acl(&error)
+                                && eliot_client::startup::repairable_data_dir_acl(&error)
                                 && let Some(report) = doctor_acl_report.as_ref()
                             {
                                 cli::report_doctor_acl(report, json_output);
@@ -195,7 +195,7 @@ async fn run_inner(cli: Cli) -> ExitCode {
                 if let Some(report) = doctor_acl_report.as_mut()
                     && (root_acl_repaired || report.is_err())
                 {
-                    *report = eliot_daemon::data_dir_acl_report(&data_dir);
+                    *report = eliot_client::data_dir_acl_report(&data_dir);
                 }
             }
             match command {
@@ -279,5 +279,5 @@ fn report_failure(failure: Failure) -> ExitCode {
 }
 
 fn resolve_data_dir(argument: Option<&Path>) -> Result<PathBuf, Failure> {
-    eliot_daemon::resolve_data_dir(argument).map_err(|error| Failure::new(1, *error.message))
+    eliot_client::resolve_data_dir(argument).map_err(|error| Failure::new(1, *error.message))
 }

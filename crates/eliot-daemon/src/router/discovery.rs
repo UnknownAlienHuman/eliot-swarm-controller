@@ -12,7 +12,6 @@ struct Method {
     name: &'static str,
     summary: &'static str,
     owner_only: bool,
-    mutation: bool,
     input: fn() -> Value,
     output: fn() -> Value,
     example: fn() -> Value,
@@ -22,12 +21,11 @@ const EXAMPLE_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const EXAMPLE_HARNESS: &str = eliot_core::api::harness::SUPPORTED_HARNESSES[0];
 
 macro_rules! method {
-    ($name:literal, $request:ty, $response:ty, $owner:literal, $write:literal, $doc:literal, $example:tt) => {
+    ($name:literal, $request:ty, $response:ty, $owner:literal, $doc:literal, $example:tt) => {
         Method {
             name: $name,
             summary: $doc,
             owner_only: $owner,
-            mutation: $write,
             input: request_schema::<$request>,
             output: response_schema::<$response>,
             example: || json!($example),
@@ -38,29 +36,27 @@ macro_rules! method {
 // Every Router match arm is described here. The coverage regression below makes
 // omission deliberate: new methods must be described before they can ship.
 const METHODS: &[Method] = &[
-    method!("auth.login", eliot_core::api::auth_login::AuthLoginRequest, eliot_core::api::auth_login::AuthLoginResponse, true, true, "Request the vendor sign-in console from the local Owner desktop.", {"harness":EXAMPLE_HARNESS}),
+    method!("auth.login", eliot_core::api::auth_login::AuthLoginRequest, eliot_core::api::auth_login::AuthLoginResponse, true, "Request the vendor sign-in console from the local Owner desktop.", {"harness":EXAMPLE_HARNESS}),
     method!(
         "auth.desktop.poll",
         eliot_core::api::auth_login::AuthDesktopPollRequest,
         eliot_core::api::auth_login::AuthDesktopPollResponse,
         true,
-        false,
         "Read pending vendor sign-in work from the interactive desktop.",
         {}
     ),
-    method!("auth.desktop.claim", eliot_core::api::auth_login::AuthDesktopClaimRequest, eliot_core::api::auth_login::AuthDesktopClaimResponse, true, true, "Claim one exact vendor sign-in attempt from the interactive desktop.", {"harness":EXAMPLE_HARNESS,"revision":EXAMPLE_ID}),
-    method!("auth.desktop.report", eliot_core::api::auth_login::AuthDesktopReportRequest, eliot_core::api::auth_login::AuthDesktopReportResponse, true, true, "Report only vendor sign-in status or exact console lifecycle from the interactive desktop.", {"harness":EXAMPLE_HARNESS,"revision":EXAMPLE_ID,"state":"signed_in"}),
-    method!("owner.inbox.aged", OwnerInboxRequest, OwnerInboxResponse, true, false, "Page Owner decisions waiting more than 24 hours.", {"limit":20}),
-    method!("checkpoint.list", CheckpointListRequest, CheckpointListResponse, false, false, "Page retained Git checkpoints for one Agent generation.", {"agent":"a1","generation":1,"limit":10}),
-    method!("checkpoint.get", CheckpointGetRequest, CheckpointGetResponse, false, false, "Read bounded metadata for one retained checkpoint at its exact Git object ID.", {"agent":"a1","generation":1,"checkpoint_ref":"refs/eliot/checkpoints/a1/g1/0000000000000001-01ARZ3NDEKTSV4RRFFQ69G5FAV","oid":"0000000000000000000000000000000000000001"}),
-    method!("task.list", TaskListRequest, TaskListResponse, false, false, "Page retained Store task bindings for one Agent generation.", {"agent":"a1","generation":1,"limit":10}),
-    method!("task.get", TaskGetRequest, TaskGetResponse, false, false, "Read retained task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":EXAMPLE_ID,"section":"manifest"}),
+    method!("auth.desktop.claim", eliot_core::api::auth_login::AuthDesktopClaimRequest, eliot_core::api::auth_login::AuthDesktopClaimResponse, true, "Claim one exact vendor sign-in attempt from the interactive desktop.", {"harness":EXAMPLE_HARNESS,"revision":EXAMPLE_ID}),
+    method!("auth.desktop.report", eliot_core::api::auth_login::AuthDesktopReportRequest, eliot_core::api::auth_login::AuthDesktopReportResponse, true, "Report only vendor sign-in status or exact console lifecycle from the interactive desktop.", {"harness":EXAMPLE_HARNESS,"revision":EXAMPLE_ID,"state":"signed_in"}),
+    method!("owner.inbox.aged", OwnerInboxRequest, OwnerInboxResponse, true, "Page Owner decisions waiting more than 24 hours.", {"limit":20}),
+    method!("checkpoint.list", CheckpointListRequest, CheckpointListResponse, false, "Page retained Git checkpoints for one Agent generation.", {"agent":"a1","generation":1,"limit":10}),
+    method!("checkpoint.get", CheckpointGetRequest, CheckpointGetResponse, false, "Read bounded metadata for one retained checkpoint at its exact Git object ID.", {"agent":"a1","generation":1,"checkpoint_ref":"refs/eliot/checkpoints/a1/g1/0000000000000001-01ARZ3NDEKTSV4RRFFQ69G5FAV","oid":"0000000000000000000000000000000000000001"}),
+    method!("task.list", TaskListRequest, TaskListResponse, false, "Page retained Store task bindings for one Agent generation.", {"agent":"a1","generation":1,"limit":10}),
+    method!("task.get", TaskGetRequest, TaskGetResponse, false, "Read retained task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":EXAMPLE_ID,"section":"manifest"}),
     method!(
         "owner.inbox",
         OwnerInboxRequest,
         OwnerInboxResponse,
         true,
-        false,
         "Read the Owner decision queue and offered actions.",
         {}
     ),
@@ -69,82 +65,76 @@ const METHODS: &[Method] = &[
         CheckpointRestoreRequest,
         CheckpointRestoreResponse,
         true,
-        true,
         "Restore both staged and worktree checkpoint layers into a clean worktree at the captured HEAD.",
         {"id":EXAMPLE_ID,"agent":"a1","generation":1,"checkpoint_ref":"refs/eliot/checkpoints/a1/g1/0000000000000001-01ARZ3NDEKTSV4RRFFQ69G5FAV","workspace":"C:/work"}
     ),
-    method!("owner.decide", OwnerDecideRequest, OwnerDecideResponse, true, true, "Execute a revision-bound choice or snooze the item until its subject changes.", {"id":EXAMPLE_ID,"item":{"kind":"agent","subject":"a1","revision":"example"},"choice":"snooze"}),
-    method!("owner.decide.bulk", OwnerBulkDecideRequest, OwnerBulkDecideResponse, true, true, "Apply recommended actions for explicit revision-bound Owner inbox refs.", {"id":EXAMPLE_ID,"items":[{"kind":"agent","subject":"a1","revision":"example"}]}),
-    method!("launch.enqueue", LaunchQueueRequest, LaunchIntentView, false, true, "Enqueue an interactive launch intent for fair admission.", {"id":EXAMPLE_ID,"args":{"profile":"worker","workspace":"C:/work"}}),
-    method!("launch.intent.get", LaunchIntentGetRequest, LaunchIntentView, false, false, "Read the current state of a queued interactive launch intent.", {"id":EXAMPLE_ID}),
+    method!("owner.decide", OwnerDecideRequest, OwnerDecideResponse, true, "Execute a revision-bound choice or snooze the item until its subject changes.", {"id":EXAMPLE_ID,"item":{"kind":"agent","subject":"a1","revision":"example"},"choice":"snooze"}),
+    method!("owner.decide.bulk", OwnerBulkDecideRequest, OwnerBulkDecideResponse, true, "Apply recommended actions for explicit revision-bound Owner inbox refs.", {"id":EXAMPLE_ID,"items":[{"kind":"agent","subject":"a1","revision":"example"}]}),
+    method!("launch.enqueue", LaunchQueueRequest, LaunchIntentView, false, "Enqueue an interactive launch intent for fair admission.", {"id":EXAMPLE_ID,"args":{"profile":"worker","workspace":"C:/work"}}),
+    method!("launch.intent.get", LaunchIntentGetRequest, LaunchIntentView, false, "Read the current state of a queued interactive launch intent.", {"id":EXAMPLE_ID}),
     method!(
         "launch.queue",
         LaunchQueueListRequest,
         LaunchQueueView,
         false,
-        false,
         "Read scoped interactive launch intents and assignment wait reasons.",
         {}
     ),
-    method!("project.budget.set", ManagerBudgetRequest, ManagerBudgetView, false, true, "Change free budget or priority within the current manager's Owner grant.", {"id":EXAMPLE_ID,"project":"project-1","expected_revision":1,"max_live":2}),
-    method!("agent.archive", AgentArchiveRequest, AgentTreeResponse, true, true, "Archive or unarchive an idle or ended Agent tree (ended: custody resolved); never stops it.", {"id":EXAMPLE_ID,"agent":"a1","archived":true}),
-    method!("agent.delete", AgentDeleteRequest, AgentTreeResponse, true, true, "Delete stopped or failed Agent trees and clean up their eligible managed worktrees and native sessions.", {"id":EXAMPLE_ID,"agent":"a1"}),
-    method!("artifact.register", ArtifactRegisterRequest, ArtifactView, false, true, "Register an existing Agent-owned artifact directory with exact generation and opened identity.", {"id":EXAMPLE_ID,"path":"C:/scratch/build","kind":"build","purpose":"assignment build"}),
-    method!("artifact.reconcile", ArtifactReconcileRequest, ArtifactView, true, true, "Owner only: re-read an unknown directory or explicitly release uncertain artifact custody.", {"id":EXAMPLE_ID,"artifact":EXAMPLE_ID}),
+    method!("project.budget.set", ManagerBudgetRequest, ManagerBudgetView, false, "Change free budget or priority within the current manager's Owner grant.", {"id":EXAMPLE_ID,"project":"project-1","expected_revision":1,"max_live":2}),
+    method!("agent.archive", AgentArchiveRequest, AgentTreeResponse, true, "Archive or unarchive an idle or ended Agent tree (ended: custody resolved); never stops it.", {"id":EXAMPLE_ID,"agent":"a1","archived":true}),
+    method!("agent.delete", AgentDeleteRequest, AgentTreeResponse, true, "Delete stopped or failed Agent trees and clean up their eligible managed worktrees and native sessions.", {"id":EXAMPLE_ID,"agent":"a1"}),
+    method!("artifact.register", ArtifactRegisterRequest, ArtifactView, false, "Register an existing Agent-owned artifact directory with exact generation and opened identity.", {"id":EXAMPLE_ID,"path":"C:/scratch/build","kind":"build","purpose":"assignment build"}),
+    method!("artifact.reconcile", ArtifactReconcileRequest, ArtifactView, true, "Owner only: re-read an unknown directory or explicitly release uncertain artifact custody.", {"id":EXAMPLE_ID,"artifact":EXAMPLE_ID}),
     method!(
         "chat.organization",
         ChatOrganizationRequest,
         ChatOrganizationResponse,
         true,
-        false,
         "Grouped work projection by assignment, manager, repo and ancestry with event-watermark readback.",
         {}
     ),
-    method!("chat.attach", ChatAttachRequest, ChatOrganizationMutationResponse, true, true, "Place chats under a retained project; execution scope is untouched.", {"id":EXAMPLE_ID,"agents":["a1"],"project":"app"}),
-    method!("chat.detach", ChatDetachRequest, ChatOrganizationMutationResponse, true, true, "Return chats to the no-project bucket; execution scope is untouched.", {"id":EXAMPLE_ID,"agents":["a1"]}),
-    method!("chat.tag", ChatTagRequest, ChatOrganizationMutationResponse, true, true, "Replace tag groups of Agents or chats with revision readback.", {"id":EXAMPLE_ID,"agents":["a1"],"tags":["inbox"]}),
-    method!("chat.group", ChatGroupRequest, ChatOrganizationMutationResponse, true, true, "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]}),
-    method!("cleanup.plan", CleanupPlanRequest, CleanupPlan, false, false, "Plan bounded cleanup: Agents own subtree; Owner project or all. No deletion.", {"scope":"self_tree"}),
-    method!("cleanup.apply", CleanupApplyRequest, CleanupApplyResponse, false, true, "Accept a cleanup plan for guarded daemon execution; inspect progress with cleanup.status.", {"id":EXAMPLE_ID,"plan_id":EXAMPLE_ID}),
-    method!("cleanup.apply_all", CleanupApplyAllRequest, CleanupJobStatus, true, true, "Owner only: accept guarded cleanup across all pages of a project or fleet.", {"id":EXAMPLE_ID,"scope":"all"}),
-    method!("cleanup.status", CleanupStatusRequest, CleanupJobStatus, false, false, "Read the retained progress and tally of a cleanup apply by mutation id.", {"id":EXAMPLE_ID}),
+    method!("chat.attach", ChatAttachRequest, ChatOrganizationMutationResponse, true, "Place chats under a retained project; execution scope is untouched.", {"id":EXAMPLE_ID,"agents":["a1"],"project":"app"}),
+    method!("chat.detach", ChatDetachRequest, ChatOrganizationMutationResponse, true, "Return chats to the no-project bucket; execution scope is untouched.", {"id":EXAMPLE_ID,"agents":["a1"]}),
+    method!("chat.tag", ChatTagRequest, ChatOrganizationMutationResponse, true, "Replace tag groups of Agents or chats with revision readback.", {"id":EXAMPLE_ID,"agents":["a1"],"tags":["inbox"]}),
+    method!("chat.group", ChatGroupRequest, ChatOrganizationMutationResponse, true, "Apply literal grouping rules to one exact retained turn and replace tags under its current link revision.", {"id":EXAMPLE_ID,"source":{"agent":"a1","generation":1,"turn_id":"turn-1"},"expected_revision":0,"rules":[{"tag":"release","contains":"release notes"}]}),
+    method!("cleanup.plan", CleanupPlanRequest, CleanupPlan, false, "Plan bounded cleanup: Agents own subtree; Owner project or all. No deletion.", {"scope":"self_tree"}),
+    method!("cleanup.apply", CleanupApplyRequest, CleanupApplyResponse, false, "Accept a cleanup plan for guarded daemon execution; inspect progress with cleanup.status.", {"id":EXAMPLE_ID,"plan_id":EXAMPLE_ID}),
+    method!("cleanup.apply_all", CleanupApplyAllRequest, CleanupJobStatus, true, "Owner only: accept guarded cleanup across all pages of a project or fleet.", {"id":EXAMPLE_ID,"scope":"all"}),
+    method!("cleanup.status", CleanupStatusRequest, CleanupJobStatus, false, "Read the retained progress and tally of a cleanup apply by mutation id.", {"id":EXAMPLE_ID}),
     method!(
         "client.identity",
         InferenceIdentityRequest,
         InferenceIdentityResponse,
         false,
-        false,
         "Read the authenticated Memory installation identity; Memory principal only.",
         {}
     ),
-    method!("inference.client.install", InferenceCredentialRequest, InferenceCredentialResponse, true, true, "Install one private Memory credential; Owner only; exact replay reconciles publication.", {"id":EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":0}),
-    method!("inference.client.rotate", InferenceCredentialRequest, InferenceCredentialResponse, true, true, "Stage one pending Memory credential; Owner only; no version allocation.", {"id":EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":1}),
-    method!("inference.client.promote", InferenceCredentialRequest, InferenceCredentialResponse, true, true, "Promote the pending credential; retain one previous credential.", {"id":EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":1}),
-    method!("inference.client.retire", InferenceCredentialRequest, InferenceCredentialResponse, true, true, "Retire the previous credential after restart and release.", {"id":EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":2}),
-    method!("inference.text", InferenceTextRequest, InferenceReceipt, false, true, "Admit one bounded tool-free text inference; Memory principal only.", {"id":EXAMPLE_ID,"profile":"memory-text-v1","origin":"episode:1","disclosure":"provider_allowed","text":"hello","input_sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","input_bytes":5,"response_format":"text","max_result_bytes":1024,"deadline_ms":30000}),
-    method!("inference.get", InferenceGetRequest, InferenceCall, false, false, "Read current own-call physical state; Memory principal only.", {"call_id":EXAMPLE_ID}),
-    method!("inference.write.get", InferenceWriteGetRequest, InferenceWriteResponse, false, false, "Read one exact own mutation binding without admission.", {"id":EXAMPLE_ID}),
+    method!("inference.client.install", InferenceCredentialRequest, InferenceCredentialResponse, true, "Install one private Memory credential; Owner only; exact replay reconciles publication.", {"id":EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":0}),
+    method!("inference.client.rotate", InferenceCredentialRequest, InferenceCredentialResponse, true, "Stage one pending Memory credential; Owner only; no version allocation.", {"id":EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":1}),
+    method!("inference.client.promote", InferenceCredentialRequest, InferenceCredentialResponse, true, "Promote the pending credential; retain one previous credential.", {"id":EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":1}),
+    method!("inference.client.retire", InferenceCredentialRequest, InferenceCredentialResponse, true, "Retire the previous credential after restart and release.", {"id":EXAMPLE_ID,"client_id":"memory:01ARZ3NDEKTSV4RRFFQ69G5FAV","expected_version":2}),
+    method!("inference.text", InferenceTextRequest, InferenceReceipt, false, "Admit one bounded tool-free text inference; Memory principal only.", {"id":EXAMPLE_ID,"profile":"memory-text-v1","origin":"episode:1","disclosure":"provider_allowed","text":"hello","input_sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","input_bytes":5,"response_format":"text","max_result_bytes":1024,"deadline_ms":30000}),
+    method!("inference.get", InferenceGetRequest, InferenceCall, false, "Read current own-call physical state; Memory principal only.", {"call_id":EXAMPLE_ID}),
+    method!("inference.write.get", InferenceWriteGetRequest, InferenceWriteResponse, false, "Read one exact own mutation binding without admission.", {"id":EXAMPLE_ID}),
     method!(
         "inference.high_water",
         InferenceHighWaterRequest,
         InferenceHighWaterResponse,
         false,
-        false,
         "Capture own monotonic call/write high-waters and retained membership cuts.",
         {}
     ),
-    method!("inference.list", InferenceListRequest, InferenceListResponse, false, false, "Page own call/write membership; pruned cuts return history_gap.", {"call_after_seq":0,"call_through_seq":1,"write_after_seq":0,"write_through_seq":1,"limit":20,"cursor":null}),
-    method!("inference.retention.advance", InferenceRetentionRequest, InferenceRetentionResponse, false, true, "Advance Memory-asserted safe cuts; preserves live write replay.", {"id":EXAMPLE_ID,"observed_call_high_water_seq":1,"observed_write_high_water_seq":1,"safe_retain_after_seq":1,"retain_after_seq":1,"safe_write_retain_after_seq":1,"write_retain_after_seq":1,"limit":20}),
-    method!("inference.result.read", InferenceResultRequest, InferenceResultResponse, false, false, "Read one exact own-result byte range.", {"call_id":EXAMPLE_ID,"result_sha256":"0000000000000000000000000000000000000000000000000000000000000000","offset":0,"length":1024}),
-    method!("inference.cancel", InferenceCancelRequest, InferenceMutationResponse, false, true, "Cancel an own queued call; sending calls honestly report too_late.", {"id":EXAMPLE_ID,"call_id":EXAMPLE_ID}),
-    method!("inference.release", InferenceReleaseRequest, InferenceMutationResponse, false, true, "Fence publication and clean owned copies after backup classification.", {"id":EXAMPLE_ID,"call_id":EXAMPLE_ID,"disposition":"abandon_for_erasure","result_sha256":null,"backup_dependency":"no_backup_dependencies"}),
-    method!("api.methods", MethodsRequest, MethodsResponse, false, false, "List/search callable canonical methods in bounded pages.", {"query":"mail", "limit":20}),
-    method!("api.help", MethodHelpRequest, MethodHelpResponse, false, false, "Read compact DTO fields and an example; full schemas are opt-in.", {"method":"mail.send"}),
+    method!("inference.list", InferenceListRequest, InferenceListResponse, false, "Page own call/write membership; pruned cuts return history_gap.", {"call_after_seq":0,"call_through_seq":1,"write_after_seq":0,"write_through_seq":1,"limit":20,"cursor":null}),
+    method!("inference.retention.advance", InferenceRetentionRequest, InferenceRetentionResponse, false, "Advance Memory-asserted safe cuts; preserves live write replay.", {"id":EXAMPLE_ID,"observed_call_high_water_seq":1,"observed_write_high_water_seq":1,"safe_retain_after_seq":1,"retain_after_seq":1,"safe_write_retain_after_seq":1,"write_retain_after_seq":1,"limit":20}),
+    method!("inference.result.read", InferenceResultRequest, InferenceResultResponse, false, "Read one exact own-result byte range.", {"call_id":EXAMPLE_ID,"result_sha256":"0000000000000000000000000000000000000000000000000000000000000000","offset":0,"length":1024}),
+    method!("inference.cancel", InferenceCancelRequest, InferenceMutationResponse, false, "Cancel an own queued call; sending calls honestly report too_late.", {"id":EXAMPLE_ID,"call_id":EXAMPLE_ID}),
+    method!("inference.release", InferenceReleaseRequest, InferenceMutationResponse, false, "Fence publication and clean owned copies after backup classification.", {"id":EXAMPLE_ID,"call_id":EXAMPLE_ID,"disposition":"abandon_for_erasure","result_sha256":null,"backup_dependency":"no_backup_dependencies"}),
+    method!("api.methods", MethodsRequest, MethodsResponse, false, "List/search callable canonical methods in bounded pages.", {"query":"mail", "limit":20}),
+    method!("api.help", MethodHelpRequest, MethodHelpResponse, false, "Read compact DTO fields and an example; full schemas are opt-in.", {"method":"mail.send"}),
     method!(
         "api.identity",
         IdentityRequest,
         IdentityResponse,
-        false,
         false,
         "Read your authenticated identity and allowed scopes, without credentials.",
         {}
@@ -154,19 +144,17 @@ const METHODS: &[Method] = &[
         DaemonStatusRequest,
         DaemonStatusResponse,
         true,
-        false,
         "Read daemon liveness, custody and worker health.",
         {}
     ),
-    method!("daemon.shutdown", DaemonShutdownRequest, DaemonShutdownResponse, true, true, "Request drain or force shutdown; acknowledgement is not process-exit proof.", {"id":EXAMPLE_ID,"mode":"drain"}),
-    method!("daemon.restart_status", DaemonRestartStatusRequest, DaemonRestartStatusResponse, true, false, "Read blockers and renew the in-memory lease for an exact restart preparation.", {"restart_id":EXAMPLE_ID}),
-    method!("daemon.update.health", UpdateHealthRequest, UpdateHealthResponse, false, true, "Read boot continuation evidence or validate a retained managed start without dispatch.", {"action":"boot"}),
+    method!("daemon.shutdown", DaemonShutdownRequest, DaemonShutdownResponse, true, "Request drain or force shutdown; acknowledgement is not process-exit proof.", {"id":EXAMPLE_ID,"mode":"drain"}),
+    method!("daemon.restart_status", DaemonRestartStatusRequest, DaemonRestartStatusResponse, true, "Read blockers and renew the in-memory lease for an exact restart preparation.", {"restart_id":EXAMPLE_ID}),
+    method!("daemon.update.health", UpdateHealthRequest, UpdateHealthResponse, false, "Read boot continuation evidence or validate a retained managed start without dispatch.", {"action":"boot"}),
     method!(
         "daemon.sidebar",
         DaemonSidebarRequest,
         DaemonSidebarResponse,
         true,
-        false,
         "Read Owner inbox counts and missing profile commands.",
         {}
     ),
@@ -175,7 +163,6 @@ const METHODS: &[Method] = &[
         AutonomyRequest,
         AutonomyResponse,
         true,
-        false,
         "Read windowed Swarm autonomy counts and source coverage.",
         {}
     ),
@@ -185,7 +172,6 @@ const METHODS: &[Method] = &[
         DaemonPanicTestRequest,
         DaemonPanicTestResponse,
         true,
-        false,
         "Debug builds only (Owner): acknowledge, capture a daemon panic, then abort.",
         {}
     ),
@@ -194,7 +180,6 @@ const METHODS: &[Method] = &[
         MaintenanceRunRequest,
         MaintenanceRunResponse,
         true,
-        false,
         "Run the bounded retention pass now and report pruned counts.",
         {}
     ),
@@ -203,50 +188,46 @@ const METHODS: &[Method] = &[
         MaintenancePurgeLegacyAttentionRequest,
         MaintenancePurgeLegacyAttentionResponse,
         true,
-        true,
         "Preview the exact count of owner-sent legacy advisory-attention mail, or purge it after an exact-count confirmation.",
         {}
     ),
-    method!("command.submit", CommandSubmitRequest, CommandSubmitResponse, false, true, "Submit a command with launch/send/wait child verbs.", {"id":EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}}),
-    method!("command.get", CommandGetRequest, Command, false, false, "Read a retained command in your authorized scope.", {"id":EXAMPLE_ID}),
-    method!("inject.wait", ContextWaitRequest, Command, false, false, "Wait up to 30 seconds for an exact insertion to be delivered, moved or cancelled.", {"id":EXAMPLE_ID,"wait_ms":30000}),
-    method!("command.children", CommandChildrenRequest, CommandChildrenResponse, false, false, "Page the retained children of one command.", {"id":EXAMPLE_ID,"limit":20}),
-    method!("command.resolve", CommandResolveRequest, CommandResolveResponse, true, true, "Record an owner resolution of an uncertain command; never replay its effect.", {"id":EXAMPLE_ID,"command_id":"previous-command","as":"failed","reason":"Owner verified failure."}),
-    method!("command.settle_stopped", SettleStoppedRequest, SettleStoppedResponse, true, true, "Preview or settle proven historical stops, their exact linked Owner interrupt fallbacks and exact native request-reply receipts.", {"id":EXAMPLE_ID}),
-    method!("agent.custody.resolve", FailedCustodyResolveRequest, FailedCustodyResolveResponse, true, true, "Record the Owner's assertion that the exact failed generation's process family exited.", {"id":EXAMPLE_ID,"agent":"a1","generation":2,"reason":"Verified that the process family exited."}),
-    method!("agent.get", AgentGetRequest, AgentGetResponse, false, false, "Read Agent state, native capabilities and source health.", {"id":"a1"}),
-    method!("agent.discover", AgentDiscoverRequest, DiscoverPage, true, false, "Discover native metadata through an installed profile without creating Agents.", {"profile":"codex","limit":20}),
+    method!("command.submit", CommandSubmitRequest, CommandSubmitResponse, false, "Submit a command with launch/send/wait child verbs.", {"id":EXAMPLE_ID,"verb":"send","target":"a1","args":{"text":"Report current progress."}}),
+    method!("command.get", CommandGetRequest, Command, false, "Read a retained command in your authorized scope.", {"id":EXAMPLE_ID}),
+    method!("inject.wait", ContextWaitRequest, Command, false, "Wait up to 30 seconds for an exact insertion to be delivered, moved or cancelled.", {"id":EXAMPLE_ID,"wait_ms":30000}),
+    method!("command.children", CommandChildrenRequest, CommandChildrenResponse, false, "Page the retained children of one command.", {"id":EXAMPLE_ID,"limit":20}),
+    method!("command.resolve", CommandResolveRequest, CommandResolveResponse, true, "Record an owner resolution of an uncertain command; never replay its effect.", {"id":EXAMPLE_ID,"command_id":"previous-command","as":"failed","reason":"Owner verified failure."}),
+    method!("command.settle_stopped", SettleStoppedRequest, SettleStoppedResponse, true, "Preview or settle proven historical stops, their exact linked Owner interrupt fallbacks and exact native request-reply receipts.", {"id":EXAMPLE_ID}),
+    method!("agent.custody.resolve", FailedCustodyResolveRequest, FailedCustodyResolveResponse, true, "Record the Owner's assertion that the exact failed generation's process family exited.", {"id":EXAMPLE_ID,"agent":"a1","generation":2,"reason":"Verified that the process family exited."}),
+    method!("agent.get", AgentGetRequest, AgentGetResponse, false, "Read Agent state, native capabilities and source health.", {"id":"a1"}),
+    method!("agent.discover", AgentDiscoverRequest, DiscoverPage, true, "Discover native metadata through an installed profile without creating Agents.", {"profile":"codex","limit":20}),
     method!(
         "harness.list",
         HarnessListRequest,
         HarnessListResponse,
         true,
-        false,
         "List installed harness executables with versions.",
         {}
     ),
-    method!("harness.models", HarnessModelsRequest, HarnessModelsResponse, true, false, "Read a harness native model catalogue (read-only).", {"harness":"codex"}),
-    method!("harness.quota", HarnessQuotaRequest, HarnessQuotaResponse, true, false, "Read provider-supported account quota when supported.", {"harness":"codex"}),
-    method!("models.catalog", ModelsCatalogRequest, ModelsCatalogResponse, true, false, "Search one unified model catalogue across every installed harness (read-only).", {"query":"luna"}),
+    method!("harness.models", HarnessModelsRequest, HarnessModelsResponse, true, "Read a harness native model catalogue (read-only).", {"harness":"codex"}),
+    method!("harness.quota", HarnessQuotaRequest, HarnessQuotaResponse, true, "Read provider-supported account quota when supported.", {"harness":"codex"}),
+    method!("models.catalog", ModelsCatalogRequest, ModelsCatalogResponse, true, "Search one unified model catalogue across every installed harness (read-only).", {"query":"luna"}),
     method!(
         "models.catalog.watch",
         eliot_core::api::harness::ModelsCatalogWatchRequest,
         eliot_core::api::harness::ModelsCatalogWatchResponse,
         true,
-        false,
         "Wait for a changed catalogue revision without starting discovery.",
         {}
     ),
-    method!("agent.history", AgentHistoryRequest, ObservationPage, true, false, "Read a bounded native history view advertised by agent.get.", {"id":"a1","source":"native","view":"turns","limit":20}),
-    method!("agent.list", AgentListRequest, AgentListResponse, false, false, "List scoped compact Agent summaries with filters and counts.", {"limit":20,"state":"busy"}),
-    method!("agent.result", AgentResultRequest, AgentResultResponse, false, false, "Page through one Agent's retained turns and their generation origins.", {"id":"a1","limit":20}),
-    method!("agent.processes", AgentProcessesRequest, AgentProcessesResponse, false, false, "Read bounded process observations for one Agent.", {"id":"a1"}),
-    method!("agent.stats", AgentStatsRequest, AgentStatsResponse, false, false, "Read sampled Agent statistics with freshness metadata.", {"id":"a1"}),
+    method!("agent.history", AgentHistoryRequest, ObservationPage, true, "Read a bounded native history view advertised by agent.get.", {"id":"a1","source":"native","view":"turns","limit":20}),
+    method!("agent.list", AgentListRequest, AgentListResponse, false, "List scoped compact Agent summaries with filters and counts.", {"limit":20,"state":"busy"}),
+    method!("agent.result", AgentResultRequest, AgentResultResponse, false, "Page through one Agent's retained turns and their generation origins.", {"id":"a1","limit":20}),
+    method!("agent.processes", AgentProcessesRequest, AgentProcessesResponse, false, "Read bounded process observations for one Agent.", {"id":"a1"}),
+    method!("agent.stats", AgentStatsRequest, AgentStatsResponse, false, "Read sampled Agent statistics with freshness metadata.", {"id":"a1"}),
     method!(
         "observe.heavy",
         ObserveHeavyRequest,
         ObserveHeavyResponse,
-        false,
         false,
         "Read the windowed heavy-work episode rollup per Agent generation.",
         {}
@@ -256,54 +237,51 @@ const METHODS: &[Method] = &[
         HarnessDoctorRequest,
         HarnessDoctorResponse,
         true,
-        false,
         "Read installed-vs-verified harness versions, contract markers and missing profile executables.",
         {}
     ),
-    method!("usage.summary", UsageSummaryRequest, UsageSummaryResponse, false, false, "Read bounded usage totals over one Agent, project or tree scope.", {"agent":"a1"}),
-    method!("agent.git", AgentGitRequest, AgentGitResponse, false, false, "Read Git observations for one Agent's workspace.", {"id":"a1"}),
-    method!("agent.diff", AgentDiffRequest, AgentDiffResponse, false, false, "Read one bounded unified patch for an Agent workspace and source.", {"id":"a1","source":"uncommitted"}),
-    method!("agent.patch_digest", AgentPatchDigestRequest, AgentPatchDigestResponse, false, false, "Digest an Agent's patch for review: files, packages, new dependencies, public interface, checker changes and suppressions.", {"id":"a1"}),
-    method!("agent.edits", AgentEditsRequest, AgentEditsResponse, false, false, "Read a bounded page of observed workspace edits.", {"id":"a1","limit":20}),
-    method!("turn.get", TurnGetRequest, Turn, false, false, "Read one exact Agent/generation/turn binding.", {"agent":"a1","generation":1,"turn_id":"turn-1"}),
-    method!("turn.preview.watch", TurnPreviewWatchRequest, TurnPreviewWatchResponse, false, false, "Long-poll an in-memory assistant preview for one exact live turn.", {"agent":"a1","generation":1,"turn_id":"turn-1"}),
-    method!("turn.resolve", TurnResolveRequest, TurnResolveResponse, true, true, "Record an owner resolution for one uncertain exact turn.", {"id":EXAMPLE_ID,"agent":"a1","generation":1,"turn_id":"turn-1","status":"completed","reason":"Owner verified completion."}),
-    method!("diagnose", DiagnoseRequest, DiagnoseResponse, true, false, "Explain a failed command, Agent or agent:turn: origin, where, exits, stderr tail (Owner).", {"target":"a1"}),
+    method!("usage.summary", UsageSummaryRequest, UsageSummaryResponse, false, "Read bounded usage totals over one Agent, project or tree scope.", {"agent":"a1"}),
+    method!("agent.git", AgentGitRequest, AgentGitResponse, false, "Read Git observations for one Agent's workspace.", {"id":"a1"}),
+    method!("agent.diff", AgentDiffRequest, AgentDiffResponse, false, "Read one bounded unified patch for an Agent workspace and source.", {"id":"a1","source":"uncommitted"}),
+    method!("agent.patch_digest", AgentPatchDigestRequest, AgentPatchDigestResponse, false, "Digest an Agent's patch for review: files, packages, new dependencies, public interface, checker changes and suppressions.", {"id":"a1"}),
+    method!("agent.edits", AgentEditsRequest, AgentEditsResponse, false, "Read a bounded page of observed workspace edits.", {"id":"a1","limit":20}),
+    method!("turn.get", TurnGetRequest, Turn, false, "Read one exact Agent/generation/turn binding.", {"agent":"a1","generation":1,"turn_id":"turn-1"}),
+    method!("turn.preview.watch", TurnPreviewWatchRequest, TurnPreviewWatchResponse, false, "Long-poll an in-memory assistant preview for one exact live turn.", {"agent":"a1","generation":1,"turn_id":"turn-1"}),
+    method!("turn.resolve", TurnResolveRequest, TurnResolveResponse, true, "Record an owner resolution for one uncertain exact turn.", {"id":EXAMPLE_ID,"agent":"a1","generation":1,"turn_id":"turn-1","status":"completed","reason":"Owner verified completion."}),
+    method!("diagnose", DiagnoseRequest, DiagnoseResponse, true, "Explain a failed command, Agent or agent:turn: origin, where, exits, stderr tail (Owner).", {"target":"a1"}),
     method!(
         "events.bounds",
         EventsBoundsRequest,
         EventsBoundsResponse,
         false,
-        false,
         "Read retained event bounds in your visible scope.",
         {}
     ),
-    method!("events.read", EventsReadRequest, EventsReadResponse, false, false, "Read a bounded event page; history gaps remain explicit.", {"after":0,"limit":20}),
-    method!("events.subscribe", EventsSubscribeRequest, EventsSubscribeResponse, false, false, "Long-poll a bounded event page, at most 30 seconds.", {"after":0,"limit":20,"wait_ms":1000}),
-    method!("child.run", ChildRunRequest, ChildRunResponse, false, true, "Launch one child with its first input. A new call returns immediately by default and sends a durable completion wake when the result is pending. Set wait_ms to wait for the result now.", {"id":EXAMPLE_ID,"text":"Review the requested source and summarize the result."}),
-    method!("agent.wake", AgentWakeRequest, AgentWakeResponse, false, true, "Arm one self-scoped wake; the exact caller turn settles before one fact is sent. argv_exit0 names an already authorized Run receipt.", {"id":EXAMPLE_ID,"condition":{"kind":"seconds","seconds":5},"timeout_secs":60}),
-    method!("swarm.wait", SwarmWaitRequest, SwarmWaitResponse, false, false, "Wait up to 30 s for frozen child commands/turns (all/any); completed turns return final_text.", {"commands":[EXAMPLE_ID],"turns":[],"mode":"all","wait_ms":30000}),
-    method!("swarm.digest", SwarmDigestRequest, SwarmDigestResponse, false, true, "Register a durable completion digest with the standard mail wake.", {"id":EXAMPLE_ID,"to":"a1","mode":"all","commands":[EXAMPLE_ID],"turns":[]}),
-    method!("swarm.reparent", ReparentRequest, ReparentResponse, true, true, "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1}),
-    method!("swarm.switch", SwitchRequest, SwitchResponse, false, true, "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":"antigravity","model":"gemini-4-hydrogen-low"}}),
-    method!("swarm.handoff", HandoffRequest, HandoffResponse, false, true, "Transfer caller-issued inputs only; Owner with children, manager in scope never moves them.", {"id":EXAMPLE_ID,"from":"a1","from_generation":1,"to":"a2","to_generation":1,"task_command":"retained-task","commands":[]}),
-    method!("command.cancel", CommandCancelRequest, CommandCancelResponse, false, true, "Withdraw one undispatched SEND; Owner for handoff, issuer-manager in scope incl. selector child.", {"id":EXAMPLE_ID,"command_id":"retained-handoff/send-0"}),
-    method!("project.transfer", ProjectTransferRequest, ProjectTransferResult, true, true, "Drain, transfer or cancel a registered project manager assignment. Owner only.", {"id":EXAMPLE_ID,"project":"project-1","expected_revision":1,"action":{"kind":"begin"}}),
-    method!("project.assignment.get", ProjectAssignmentGetRequest, ProjectAssignment, false, false, "Read a registered project's current manager and epoch.", {"project":"project-1"}),
-    method!("project.assignment.usage", ProjectAssignmentUsageRequest, ProjectAssignmentUsageResponse, true, false, "Read retained turn usage for an assignment epoch or the project's unattributed turns. Owner only.", {"project":"project-1","epoch":1}),
-    method!("project.assignment.claim", ProjectAssignmentClaimRequest, ProjectAssignmentResult, false, true, "Bind an eligible local manager to a vacant project. Explicit Owner claims require the current assignment revision.", {"id":EXAMPLE_ID,"project":"project-1","manager":{"kind":"local","agent":"a1","generation":1},"expected_revision":0}),
-    method!("project.assignment.launch", ProjectAssignmentLaunchRequest, ProjectAssignmentResult, true, true, "Reserve a free project and admit a manager launch in one transaction.", {"id":EXAMPLE_ID,"project":"project-1","profile":"chk-codex"}),
-    method!("project.assignment.release", ProjectAssignmentReleaseRequest, ProjectAssignmentResult, false, true, "Release the current manager by expected epoch.", {"id":EXAMPLE_ID,"project":"project-1","expected_epoch":1}),
-    method!("project.broadcast", ProjectBroadcastRequest, ProjectBroadcastResponse, false, true, "Queue soonest context for each visible working Agent in a project; Owner or current manager.", {"id":EXAMPLE_ID,"project":"project-1","text":"Please report progress."}),
-    method!("project.get", ProjectGetRequest, ProjectRegistrationView, true, false, "Read one approved project registration.", {"id":"project-1"}),
-    method!("project.overview", ProjectOverviewRequest, ProjectOverviewResponse, false, false, "Read project teams with authorized workspace Git status and token usage, queue, capacity and whole-fleet totals.", {"project":"project-1"}),
-    method!("workspace.list", WorkspaceListRequest, WorkspaceListResponse, true, false, "Page the managed worktrees Swarm created, with total and cursor.", {"limit":100}),
+    method!("events.read", EventsReadRequest, EventsReadResponse, false, "Read a bounded event page; history gaps remain explicit.", {"after":0,"limit":20}),
+    method!("events.subscribe", EventsSubscribeRequest, EventsSubscribeResponse, false, "Long-poll a bounded event page, at most 30 seconds.", {"after":0,"limit":20,"wait_ms":1000}),
+    method!("child.run", ChildRunRequest, ChildRunResponse, false, "Launch one child with its first input. A new call returns immediately by default and sends a durable completion wake when the result is pending. Set wait_ms to wait for the result now.", {"id":EXAMPLE_ID,"text":"Review the requested source and summarize the result."}),
+    method!("agent.wake", AgentWakeRequest, AgentWakeResponse, false, "Arm one self-scoped wake; the exact caller turn settles before one fact is sent. argv_exit0 names an already authorized Run receipt.", {"id":EXAMPLE_ID,"condition":{"kind":"seconds","seconds":5},"timeout_secs":60}),
+    method!("swarm.wait", SwarmWaitRequest, SwarmWaitResponse, false, "Wait up to 30 s for frozen child commands/turns (all/any); completed turns return final_text.", {"commands":[EXAMPLE_ID],"turns":[],"mode":"all","wait_ms":30000}),
+    method!("swarm.digest", SwarmDigestRequest, SwarmDigestResponse, false, "Register a durable completion digest with the standard mail wake.", {"id":EXAMPLE_ID,"to":"a1","mode":"all","commands":[EXAMPLE_ID],"turns":[]}),
+    method!("swarm.reparent", ReparentRequest, ReparentResponse, true, "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1}),
+    method!("swarm.switch", SwitchRequest, SwitchResponse, false, "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":"antigravity","model":"gemini-4-hydrogen-low"}}),
+    method!("swarm.handoff", HandoffRequest, HandoffResponse, false, "Transfer caller-issued inputs only; Owner with children, manager in scope never moves them.", {"id":EXAMPLE_ID,"from":"a1","from_generation":1,"to":"a2","to_generation":1,"task_command":"retained-task","commands":[]}),
+    method!("command.cancel", CommandCancelRequest, CommandCancelResponse, false, "Withdraw one undispatched SEND; Owner for handoff, issuer-manager in scope incl. selector child.", {"id":EXAMPLE_ID,"command_id":"retained-handoff/send-0"}),
+    method!("project.transfer", ProjectTransferRequest, ProjectTransferResult, true, "Drain, transfer or cancel a registered project manager assignment. Owner only.", {"id":EXAMPLE_ID,"project":"project-1","expected_revision":1,"action":{"kind":"begin"}}),
+    method!("project.assignment.get", ProjectAssignmentGetRequest, ProjectAssignment, false, "Read a registered project's current manager and epoch.", {"project":"project-1"}),
+    method!("project.assignment.usage", ProjectAssignmentUsageRequest, ProjectAssignmentUsageResponse, true, "Read retained turn usage for an assignment epoch or the project's unattributed turns. Owner only.", {"project":"project-1","epoch":1}),
+    method!("project.assignment.claim", ProjectAssignmentClaimRequest, ProjectAssignmentResult, false, "Bind an eligible local manager to a vacant project. Explicit Owner claims require the current assignment revision.", {"id":EXAMPLE_ID,"project":"project-1","manager":{"kind":"local","agent":"a1","generation":1},"expected_revision":0}),
+    method!("project.assignment.launch", ProjectAssignmentLaunchRequest, ProjectAssignmentResult, true, "Reserve a free project and admit a manager launch in one transaction.", {"id":EXAMPLE_ID,"project":"project-1","profile":"chk-codex"}),
+    method!("project.assignment.release", ProjectAssignmentReleaseRequest, ProjectAssignmentResult, false, "Release the current manager by expected epoch.", {"id":EXAMPLE_ID,"project":"project-1","expected_epoch":1}),
+    method!("project.broadcast", ProjectBroadcastRequest, ProjectBroadcastResponse, false, "Queue soonest context for each visible working Agent in a project; Owner or current manager.", {"id":EXAMPLE_ID,"project":"project-1","text":"Please report progress."}),
+    method!("project.get", ProjectGetRequest, ProjectRegistrationView, true, "Read one approved project registration.", {"id":"project-1"}),
+    method!("project.overview", ProjectOverviewRequest, ProjectOverviewResponse, false, "Read project teams with authorized workspace Git status and token usage, queue, capacity and whole-fleet totals.", {"project":"project-1"}),
+    method!("workspace.list", WorkspaceListRequest, WorkspaceListResponse, true, "Page the managed worktrees Swarm created, with total and cursor.", {"limit":100}),
     method!(
         "project.list",
         ProjectListViewRequest,
         Vec<ProjectRegistrationView>,
         true,
-        false,
         "Read approved project registrations, bounded by the daemon page limit.",
         {}
     ),
@@ -311,7 +289,6 @@ const METHODS: &[Method] = &[
         "project.discover",
         ProjectDiscoverRequest,
         ProjectDiscoverResponse,
-        true,
         true,
         "Register an Owner-opened Git checkout; non-Git paths are a no-op.",
         {"workspace":"C:/work/repo"}
@@ -321,7 +298,6 @@ const METHODS: &[Method] = &[
         ProfileListRequest,
         ProfileListResponse,
         true,
-        false,
         "List configured profiles as sanitized summaries with resolvability.",
         {}
     ),
@@ -330,7 +306,6 @@ const METHODS: &[Method] = &[
         SettingsReadRequest,
         SettingsReadResponse,
         true,
-        false,
         "Read typed settings sections, revision, restart classification and bounded metadata history.",
         {}
     ),
@@ -338,7 +313,6 @@ const METHODS: &[Method] = &[
         "settings.save",
         SettingsSaveRequest,
         SettingsSaveResponse,
-        true,
         true,
         "Validate (dry_run) or save complete typed settings sections.",
         {"expected_revision":null,"sections":{"routing":{"default":["codex"]}},"dry_run":true,"client":"cli"}
@@ -348,7 +322,6 @@ const METHODS: &[Method] = &[
         RoutingPreviewRequest,
         RoutingPreviewResponse,
         true,
-        false,
         "Preview the routing decision for a role; advisory only.",
         {"role":"worker"}
     ),
@@ -357,56 +330,53 @@ const METHODS: &[Method] = &[
         ScriptListRequest,
         ScriptListResponse,
         true,
-        false,
         "Page existing script entries under approved Run roots.",
         {}
     ),
-    method!("script.read", ScriptReadRequest, ScriptReadResponse, true, false, "Read one existing script entry through a verified handle.", {"project":null,"path":"check.ps1"}),
-    method!("script.save", ScriptSaveRequest, ScriptSaveResponse, true, true, "Validate (dry_run) or replace one existing script entry guarded by its revision; never executes.", {"project":null,"path":"check.ps1","expected_revision":"0000000000000000000000000000000000000000000000000000000000000000","content":"Write-Output ok\n","dry_run":true}),
-    method!("rule.list", RuleListRequest, RuleListResponse, true, false, "Page one rule namespace's stored states and timer states.", {"limit":20}),
-    method!("rule.get", RuleGetRequest, RuleShowView, true, false, "Read one rule's cursors, latest action outcome and latest refusal.", {"id":"rule-1"}),
-    method!("rule.read", RuleReadRequest, RuleReadResponse, true, false, "Read one approved rule source file and its byte revision.", {"path":"notify.toml"}),
-    method!("rule.save", RuleSaveRequest, RuleSaveResponse, true, true, "Create or replace a rule source file against its expected revision.", {"path":"notify.toml","expected_revision":null,"content":"[[rule]]\nid = 'notify-finished'\non = { event = 'turn.completed' }\ndo = [{ action = 'notify', message = 'Task done' }]\n"}),
-    method!("rule.delete", RuleDeleteRequest, RuleDeleteResponse, true, true, "Remove one rule source file against its expected revision.", {"path":"notify.toml","expected_revision":"0000000000000000000000000000000000000000000000000000000000000000"}),
-    method!("rule.catch_up", RuleCatchUpRequest, Command, true, true, "Catch up a rule through a finite retained event interval.", {"id":EXAMPLE_ID,"rule":"rule-1","after_seq":0,"through_seq":10}),
-    method!("timer.get", TimerGetRequest, TimerStateView, true, false, "Read one timer's state and next occurrence.", {"id":"timer-1"}),
-    method!("timer.run", TimerRunRequest, Command, true, true, "Run one explicit retained timer occurrence.", {"id":EXAMPLE_ID,"rule":"timer-1"}),
-    method!("provider.holds", ProviderHoldsRequest, ProviderHoldsResponse, true, false, "Page provider holds without credential values.", {"limit":20}),
-    method!("provider.clear_hold", ProviderClearHoldRequest, ProviderClearHoldResponse, true, true, "Record corrective evidence and clear a provider hold.", {"id":EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null}),
-    method!("goal.set", GoalSetRequest, GoalView, true, true, "Set a bounded Eliot Goal; native mode is unsupported and max_cost needs the Agent's native session cost in its unit.", {"id":EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}}),
-    method!("goal.get", GoalGetRequest, Option<GoalView>, true, false, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"}),
-    method!("goal.pause", GoalPauseRequest, GoalView, true, true, "Pause an Eliot Goal without replaying an uncertain round.", {"id":EXAMPLE_ID,"agent":"a1","reason":"Owner pause."}),
-    method!("goal.clear", GoalClearRequest, GoalView, true, true, "Clear one Eliot Goal.", {"id":EXAMPLE_ID,"agent":"a1"}),
-    method!("goal.resume", GoalResumeRequest, GoalView, true, true, "Resume a paused Eliot Goal.", {"id":EXAMPLE_ID,"agent":"a1"}),
-    method!("goal.round", GoalRoundRequest, GoalRoundResponse, true, true, "Request one exact idle-event or cadence-slot Goal round.", {"id":EXAMPLE_ID,"agent":"a1","idle_seq":1}),
-    method!("goal.round.close", GoalRoundCloseRequest, GoalRoundCloseResponse, true, true, "Assert that the checker for a burned historical Eliot Goal round has no remaining process custody.", {"id":EXAMPLE_ID,"agent":"a1","round":"idle:1"}),
-    method!("mail.send", MailSendRequest, MailSendResponse, false, true, "Queue addressed mail to 1..100 concrete Agents; acknowledgement is separate.", {"id":EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."}),
-    method!("mail.inbox", MailInboxRequest, MailInboxResponse, false, false, "Page unread mail, long-polling up to 30 s with wait_ms; reading does not acknowledge.", {"limit":20,"wait_ms":30000}),
-    method!("mail.read", MailReadRequest, MailDelivery, false, false, "Read one exact delivery id without acknowledging it.", {"delivery_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV/a1"}),
-    method!("mail.ack", MailAckRequest, MailAckResponse, false, true, "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":EXAMPLE_ID,"deliveries":["previous-write/a1"]}),
-    method!("var.set", VarSetRequest, VarSetResponse, false, true, "Set a shared variable, optionally using compare-and-swap.", {"id":EXAMPLE_ID,"key":"progress","value":"working","expect_version":0}),
-    method!("var.get", VarGetRequest, VarGetResponse, false, false, "Read a shared variable or wait for a version after after_version; absent keys are version 0.", {"key":"progress"}),
-    method!("var.list", VarListRequest, VarListResponse, false, false, "Page shared-variable keys and versions in one readable scope.", {"scope":"global","limit":10}),
+    method!("script.read", ScriptReadRequest, ScriptReadResponse, true, "Read one existing script entry through a verified handle.", {"project":null,"path":"check.ps1"}),
+    method!("script.save", ScriptSaveRequest, ScriptSaveResponse, true, "Validate (dry_run) or replace one existing script entry guarded by its revision; never executes.", {"project":null,"path":"check.ps1","expected_revision":"0000000000000000000000000000000000000000000000000000000000000000","content":"Write-Output ok\n","dry_run":true}),
+    method!("rule.list", RuleListRequest, RuleListResponse, true, "Page one rule namespace's stored states and timer states.", {"limit":20}),
+    method!("rule.get", RuleGetRequest, RuleShowView, true, "Read one rule's cursors, latest action outcome and latest refusal.", {"id":"rule-1"}),
+    method!("rule.read", RuleReadRequest, RuleReadResponse, true, "Read one approved rule source file and its byte revision.", {"path":"notify.toml"}),
+    method!("rule.save", RuleSaveRequest, RuleSaveResponse, true, "Create or replace a rule source file against its expected revision.", {"path":"notify.toml","expected_revision":null,"content":"[[rule]]\nid = 'notify-finished'\non = { event = 'turn.completed' }\ndo = [{ action = 'notify', message = 'Task done' }]\n"}),
+    method!("rule.delete", RuleDeleteRequest, RuleDeleteResponse, true, "Remove one rule source file against its expected revision.", {"path":"notify.toml","expected_revision":"0000000000000000000000000000000000000000000000000000000000000000"}),
+    method!("rule.catch_up", RuleCatchUpRequest, Command, true, "Catch up a rule through a finite retained event interval.", {"id":EXAMPLE_ID,"rule":"rule-1","after_seq":0,"through_seq":10}),
+    method!("timer.get", TimerGetRequest, TimerStateView, true, "Read one timer's state and next occurrence.", {"id":"timer-1"}),
+    method!("timer.run", TimerRunRequest, Command, true, "Run one explicit retained timer occurrence.", {"id":EXAMPLE_ID,"rule":"timer-1"}),
+    method!("provider.holds", ProviderHoldsRequest, ProviderHoldsResponse, true, "Page provider holds without credential values.", {"limit":20}),
+    method!("provider.clear_hold", ProviderClearHoldRequest, ProviderClearHoldResponse, true, "Record corrective evidence and clear a provider hold.", {"id":EXAMPLE_ID,"scope":"profile:codex","corrective_evidence":"owner_verified","expected_probe_command":null}),
+    method!("goal.set", GoalSetRequest, GoalView, true, "Set a bounded Eliot Goal; native mode is unsupported and max_cost needs the Agent's native session cost in its unit.", {"id":EXAMPLE_ID,"agent":"a1","definition":{"text":"Complete the assigned task.","check":["git","diff","--exit-code"],"max_rounds":1}}),
+    method!("goal.get", GoalGetRequest, Option<GoalView>, true, "Read the Eliot Goal for one Agent; null when it has none.", {"agent":"a1"}),
+    method!("goal.pause", GoalPauseRequest, GoalView, true, "Pause an Eliot Goal without replaying an uncertain round.", {"id":EXAMPLE_ID,"agent":"a1","reason":"Owner pause."}),
+    method!("goal.clear", GoalClearRequest, GoalView, true, "Clear one Eliot Goal.", {"id":EXAMPLE_ID,"agent":"a1"}),
+    method!("goal.resume", GoalResumeRequest, GoalView, true, "Resume a paused Eliot Goal.", {"id":EXAMPLE_ID,"agent":"a1"}),
+    method!("goal.round", GoalRoundRequest, GoalRoundResponse, true, "Request one exact idle-event or cadence-slot Goal round.", {"id":EXAMPLE_ID,"agent":"a1","idle_seq":1}),
+    method!("goal.round.close", GoalRoundCloseRequest, GoalRoundCloseResponse, true, "Assert that the checker for a burned historical Eliot Goal round has no remaining process custody.", {"id":EXAMPLE_ID,"agent":"a1","round":"idle:1"}),
+    method!("mail.send", MailSendRequest, MailSendResponse, false, "Queue addressed mail to 1..100 concrete Agents; acknowledgement is separate.", {"id":EXAMPLE_ID,"to":["a1"],"mode":"queue","text":"Please report your progress."}),
+    method!("mail.inbox", MailInboxRequest, MailInboxResponse, false, "Page unread mail, long-polling up to 30 s with wait_ms; reading does not acknowledge.", {"limit":20,"wait_ms":30000}),
+    method!("mail.read", MailReadRequest, MailDelivery, false, "Read one exact delivery id without acknowledging it.", {"delivery_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV/a1"}),
+    method!("mail.ack", MailAckRequest, MailAckResponse, false, "Acknowledge 1..100 exact delivery ids in your mailbox.", {"id":EXAMPLE_ID,"deliveries":["previous-write/a1"]}),
+    method!("var.set", VarSetRequest, VarSetResponse, false, "Set a shared variable, optionally using compare-and-swap.", {"id":EXAMPLE_ID,"key":"progress","value":"working","expect_version":0}),
+    method!("var.get", VarGetRequest, VarGetResponse, false, "Read a shared variable or wait for a version after after_version; absent keys are version 0.", {"key":"progress"}),
+    method!("var.list", VarListRequest, VarListResponse, false, "Page shared-variable keys and versions in one readable scope.", {"scope":"global","limit":10}),
     method!(
         "who",
         WhoRequest,
         WhoResponse,
         false,
-        false,
         "Read advisory Git/workspace attribution and work claims.",
         {}
     ),
-    method!("claim.set", ClaimSetRequest, ClaimSetResponse, false, true, "Set an expiring advisory work claim for an Agent.", {"id":EXAMPLE_ID,"glob":"src/**"}),
+    method!("claim.set", ClaimSetRequest, ClaimSetResponse, false, "Set an expiring advisory work claim for an Agent.", {"id":EXAMPLE_ID,"glob":"src/**"}),
     method!(
         "claim.list",
         ClaimListRequest,
         ClaimListResponse,
         false,
-        false,
         "List bounded current work claims.",
         {}
     ),
-    method!("claim.release", ClaimReleaseRequest, ClaimReleaseResponse, false, true, "Release one advisory work claim.", {"id":EXAMPLE_ID,"glob":"src/**"}),
+    method!("claim.release", ClaimReleaseRequest, ClaimReleaseResponse, false, "Release one advisory work claim.", {"id":EXAMPLE_ID,"glob":"src/**"}),
 ];
 
 static MUTATION_ID_METHODS: OnceLock<Vec<&'static str>> = OnceLock::new();
@@ -419,7 +389,7 @@ fn mutation_id_methods() -> &'static [&'static str] {
     MUTATION_ID_METHODS.get_or_init(|| {
         METHODS
             .iter()
-            .filter(|method| method.mutation && request_takes_id(method))
+            .filter(|method| !eliot_client::is_read_only(method.name) && request_takes_id(method))
             .map(|method| method.name)
             .collect()
     })
@@ -434,14 +404,7 @@ pub fn is_mutation_id_method(name: &str) -> bool {
 pub(super) fn is_mutation(name: &str) -> bool {
     METHODS
         .iter()
-        .any(|method| method.name == name && method.mutation)
-}
-
-/// A request known to have no mutation to reconcile after losing its reply.
-pub(crate) fn is_read_only(name: &str) -> bool {
-    METHODS
-        .iter()
-        .any(|method| method.name == name && !method.mutation)
+        .any(|method| method.name == name && !eliot_client::is_read_only(method.name))
 }
 
 pub(super) fn canonical_method(name: &str) -> Option<&'static str> {
@@ -514,9 +477,9 @@ fn edit_distance(left: &str, right: &str) -> usize {
 }
 
 pub(super) fn owner_only_read(name: &str) -> bool {
-    METHODS
-        .iter()
-        .any(|method| method.name == name && method.owner_only && !method.mutation)
+    METHODS.iter().any(|method| {
+        method.name == name && method.owner_only && eliot_client::is_read_only(method.name)
+    })
 }
 
 fn visible(method: &Method, principal: &Principal) -> bool {
@@ -778,7 +741,7 @@ impl Router {
 }
 
 fn mutation_id_help(method: &Method) -> &'static str {
-    if !method.mutation {
+    if eliot_client::is_read_only(method.name) {
         "Read-only operation."
     } else if !is_mutation_id_method(method.name) {
         "The expected revision guards this edit. Read back the file after an uncertain result."

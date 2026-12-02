@@ -141,7 +141,7 @@ impl Router {
                         .filter(|console| {
                             u64::try_from(console.start_time).is_ok_and(|start_time| {
                                 matches!(
-                                    crate::platform::windows::recorded_process_alive(
+                                    eliot_client::platform::windows::recorded_process_alive(
                                         console.pid,
                                         start_time
                                     ),
@@ -339,7 +339,7 @@ impl Router {
         if let (AuthDesktopState::Prepared, Some(console)) = (request.state, request.console) {
             let start_time = u64::try_from(console.start_time)
                 .map_err(|_| Error::new("invalid", "invalid console creation time"))?;
-            if !crate::platform::windows::recorded_process_alive(console.pid, start_time)? {
+            if !eliot_client::platform::windows::recorded_process_alive(console.pid, start_time)? {
                 return Ok(json!(AuthDesktopReportResponse { accepted: false }));
             }
         }

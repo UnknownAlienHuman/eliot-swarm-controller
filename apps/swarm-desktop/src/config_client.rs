@@ -92,7 +92,7 @@ pub async fn list_projects(data_dir: &Path) -> Result<Vec<ProjectRegistrationVie
     };
     let params = serde_json::to_value(&params)
         .map_err(|_| Error::new("internal", "project.list request could not be encoded"))?;
-    let value = eliot_daemon::client_call(data_dir, "project.list", params).await?;
+    let value = eliot_client::client_call(data_dir, "project.list", params).await?;
     let registrations: Vec<ProjectRegistrationView> =
         serde_json::from_value(value).map_err(|error| {
             crate::client::invalid_reply("project.list", &format!("its fields: {error}"))
@@ -485,7 +485,7 @@ pub async fn rule_status(
         params = params.in_project(project);
     }
     params.validate()?;
-    let reply = eliot_daemon::client_call_typed(data_dir, "rule.get", &params).await?;
+    let reply = eliot_client::client_call_typed(data_dir, "rule.get", &params).await?;
     params
         .validate_show_response(&reply)
         .map_err(|error| crate::client::invalid_reply("rule.get", &error.message))?;

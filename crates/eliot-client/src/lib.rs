@@ -1,0 +1,39 @@
+//! Local Swarm RPC, daemon discovery and startup.
+#![deny(unsafe_code)]
+
+pub mod data_dir;
+mod diagnostics;
+mod identity;
+mod ipc;
+pub mod platform;
+pub mod process;
+mod rpc;
+pub mod startup;
+
+pub use data_dir::{
+    DaemonInfo, DataDir, ForeignDataDirAce, daemon_info, data_dir_acl_report, owner_stopped,
+    resolve_data_dir,
+};
+pub use diagnostics::{
+    DaemonStartupFailure, config_startup_evidence as startup_config_evidence, daemon_failure_since,
+    last_daemon_phase,
+};
+pub use identity::{
+    AGENT_DATA_DIR_ENV, AGENT_DATA_SCOPE_ENV, SHELL_IDENTITY_DISABLED_ENV, client_is_owner,
+    identity_data_dirs_equal, identity_data_scope, inherited_non_owner_context,
+    normalize_identity_data_dir,
+};
+pub use process::daemon_alive;
+#[cfg(not(windows))]
+pub use process::start_detached_daemon;
+pub use rpc::{
+    CallTimings, MAX_RPC_FRAME_BYTES, client_call, client_call_measured, client_call_typed,
+    client_call_with_agent_mcp_tool, client_call_with_explicit_agent_mcp_tool,
+    client_call_with_owner_credential, client_call_with_remote_context,
+    client_call_with_remote_mcp_tool, is_read_only, require_agent_identity,
+    verify_explicit_agent_identity, wait_command, wait_terminal,
+};
+
+fn io_error(action: &str, error: std::io::Error) -> eliot_core::Error {
+    eliot_core::Error::new("platform_io", format!("{action}: {error}"))
+}

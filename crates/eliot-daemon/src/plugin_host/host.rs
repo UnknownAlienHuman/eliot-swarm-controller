@@ -767,7 +767,7 @@ impl PluginHost {
             && !agent.is_automatic_provider_probe()
             && !agent.is_harness_check()
             && target_environment
-                .get(crate::daemon::AGENT_DATA_SCOPE_ENV)
+                .get(eliot_client::AGENT_DATA_SCOPE_ENV)
                 .is_some()
         {
             crate::platform::data_dir::write_agent_root_locator(
@@ -3965,13 +3965,13 @@ fn build_target_environment(
         .to_str()
         .ok_or_else(|| Error::new("invalid", "data directory path is not UTF-8"))?;
     insert_environment(&mut mcp_environment, "ELIOT_HOME", home.to_owned());
-    let scope_dir = crate::daemon::normalize_identity_data_dir(data_root);
+    let scope_dir = eliot_client::normalize_identity_data_dir(data_root);
     let scope_dir = scope_dir
         .to_str()
         .ok_or_else(|| Error::new("invalid", "data directory path is not UTF-8"))?;
     insert_environment(
         &mut mcp_environment,
-        crate::daemon::AGENT_DATA_DIR_ENV,
+        eliot_client::AGENT_DATA_DIR_ENV,
         scope_dir.to_owned(),
     );
     insert_environment(&mut mcp_environment, "ELIOT_AGENT_ID", agent.id.clone());
@@ -4009,14 +4009,14 @@ fn build_target_environment(
     if pass_identity {
         insert_environment(
             &mut environment,
-            crate::daemon::AGENT_DATA_SCOPE_ENV,
-            crate::daemon::identity_data_scope(data_root),
+            eliot_client::AGENT_DATA_SCOPE_ENV,
+            eliot_client::identity_data_scope(data_root),
         );
     }
     if !pass_identity {
         insert_environment(
             &mut environment,
-            crate::daemon::SHELL_IDENTITY_DISABLED_ENV,
+            eliot_client::SHELL_IDENTITY_DISABLED_ENV,
             "1".to_owned(),
         );
     }
