@@ -5,6 +5,7 @@
 //! Exact requirements replace CLI values with a warning; legacy file/MDM layers
 //! also outrank session flags. No vendor implementation is copied here.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use serde_json::Value;
 
@@ -94,7 +95,7 @@ fn higher_than_pin(metadata: &Value) -> Result<bool> {
 
 fn unverified() -> Error {
     Error::new(
-        "native_scope_unverified",
+        ErrorCode::NativeScopeUnverified,
         "Codex store pin policy is unverified or unsupported",
     )
 }

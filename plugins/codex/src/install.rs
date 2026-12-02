@@ -2,6 +2,7 @@
 //! there is no install search. Readers pin the resolved executable later.
 
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use eliot_plugin::install::{InstallDiscovery, InstallStrategy};
 use std::path::PathBuf;
 
@@ -38,7 +39,7 @@ fn searched_locations() -> Vec<String> {
 
 fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {
     core::Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         format!(
             "codex native executable was not found; searched {}",
             searched.join(", ")

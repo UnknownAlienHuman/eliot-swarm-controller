@@ -5,6 +5,7 @@
 //! labels, the Codex response-error mapping (every native request error proves
 //! non-admission), and the stderr regression test.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::native_stdio::{
     NativeJsonRpcErrorBody, NativeStdioConfig, StdioClient, StdioProcess,
@@ -43,7 +44,7 @@ impl NativeStdioConfig for CodexStdioConfig {
         } else {
             "plugin.codex.native.response"
         };
-        Err(Error::new("native_rejected", error.message)
+        Err(Error::new(ErrorCode::NativeRejected, error.message)
             .with_where(location)
             .with_origin(
                 eliot_core::FailureOrigin::Harness,

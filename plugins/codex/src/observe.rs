@@ -15,6 +15,7 @@ use crate::{
         types::{NativeHistoryItemsResponse, NativeObservedThreadReadResponse},
     },
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{
@@ -147,7 +148,7 @@ impl ObserverSession {
             // The handler maps this proven-no-effect refusal to a bound
             // `failed` attach result instead of an uncertain error.
             return Err(Error::new(
-                "scope_mismatch",
+                ErrorCode::ScopeMismatch,
                 "Codex observation scope does not match its proven store",
             ));
         }
@@ -263,7 +264,10 @@ impl ObserverSession {
             &params.native_ref,
         )?;
         if self.reader_closed || self.shutting_down || self.detach_command_id.is_some() {
-            return Err(Error::new("not_found", "Codex observer reader is closed"));
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "Codex observer reader is closed",
+            ));
         }
         params.observation.validate()?;
         let query = &params.observation;
@@ -290,7 +294,7 @@ impl ObserverSession {
         let binding = self.page_binding(query)?;
         if Instant::now() >= deadline {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "Codex observation deadline elapsed before read dispatch",
             ));
         }
@@ -298,7 +302,9 @@ impl ObserverSession {
             .reader
             .as_ref()
             .map(|reader| reader.client())
-            .ok_or_else(|| Error::new("not_found", "Codex observer reader is unavailable"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "Codex observer reader is unavailable")
+            })?;
         let (entries, next_cursor, coverage) = if query.source == "native" {
             let cursor = decode_cursor(query.cursor.as_deref(), &binding)?;
             if let Some(cursor) = &cursor {
@@ -335,7 +341,9 @@ impl ObserverSession {
             };
             let page = tokio::task::spawn_blocking(move || rollout::read_page(request))
                 .await
-                .map_err(|_| Error::new("unknown", "Codex rollout reader task failed"))??;
+                .map_err(|_| {
+                    Error::new(ErrorCode::Unknown, "Codex rollout reader task failed")
+                })??;
             (page.entries, page.next_cursor, page.coverage)
         };
         let page = ObservationPage {
@@ -657,7 +665,10 @@ impl ObserverSession {
                     }
                 }
             }
-            Err(_) => Err(Error::new("busy", "observer live opening deadline elapsed")),
+            Err(_) => Err(Error::new(
+                ErrorCode::Busy,
+                "observer live opening deadline elapsed",
+            )),
         }
     }
 
@@ -689,7 +700,7 @@ impl ObserverSession {
             && command_id != &params.command_id
         {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "Codex observer detach is bound to another command",
             ));
         }
@@ -759,13 +770,13 @@ impl ObserverSession {
     fn binding(&self, agent: &str, generation: i64, scope: &str, native_ref: &str) -> Result<()> {
         if agent != self.params.agent_id || generation != self.params.generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "Codex observer identity does not match its attachment",
             ));
         }
         if scope != self.params.native_scope || native_ref != self.params.native_ref {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex observer subject does not match its attachment",
             ));
         }
@@ -1242,61 +1253,61 @@ fn encoded_len(value: &Value) -> Result<usize> {
 
 fn history_error(error: Error) -> Error {
     let message = error.message.to_ascii_lowercase();
-    if error.code == "native_rejected"
+    if error.code == ErrorCode::NativeRejected
         && (message.contains("method not found") || message.contains("unknown method"))
     {
         return error
-            .with_code("unsupported")
+            .with_code(ErrorCode::Unsupported)
             .with_message("Codex native history read is unsupported by this app-server");
     }
     error
-        .with_code("history_gap")
+        .with_code(ErrorCode::HistoryGap)
         .with_message("Codex exact persisted readback is unavailable or unsupported")
 }
 
 fn invalid() -> Error {
-    Error::new("invalid", "Codex observation request is invalid")
+    Error::new(ErrorCode::Invalid, "Codex observation request is invalid")
 }
 fn integrity() -> Error {
     Error::new(
-        "source_integrity",
+        ErrorCode::SourceIntegrity,
         "Codex observation metadata does not match the exact subject or page",
     )
 }
 fn unsupported() -> Error {
     Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         "Codex observation source or native paging operation is unsupported",
     )
 }
 fn too_large() -> Error {
     Error::new(
-        "frame_too_large",
+        ErrorCode::FrameTooLarge,
         "Codex observation data exceeds its configured bound",
     )
 }
 fn cursor_mismatch() -> Error {
     Error::new(
-        "cursor_mismatch",
+        ErrorCode::CursorMismatch,
         "Codex history cursor does not match its exact subject, generation, profile, store or query",
     )
 }
 fn rollout_unavailable() -> Error {
     Error::new(
-        "history_gap",
+        ErrorCode::HistoryGap,
         "Codex thread/read did not provide an exact rollout path",
     )
 }
 
 fn live_unknown() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "Codex observer live publication has no verified current boundary",
     )
 }
 
 fn live_read_timeout() -> Error {
-    Error::new("busy", "Codex live rollout read deadline elapsed")
+    Error::new(ErrorCode::Busy, "Codex live rollout read deadline elapsed")
 }
 
 fn live_problem_intent(reason: &str, started: bool, gap_recorded: bool) -> LiveIntent {
@@ -1332,13 +1343,13 @@ fn acknowledge_live_outage(
 
 fn secret_in_payload() -> Error {
     Error::new(
-        "secret_in_payload",
+        ErrorCode::SecretInPayload,
         "Codex observation binding contains a known secret",
     )
 }
 fn unverified_store() -> Error {
     Error::new(
-        "unverified_store",
+        ErrorCode::UnverifiedStore,
         "Codex observation store identity could not be represented exactly",
     )
 }

@@ -4,6 +4,7 @@ use crate::native::types::{
     NativeFileChangeRequestApprovalResponse, NativeRequestId, NativeToolRequestUserInputAnswer,
     NativeToolRequestUserInputParams, NativeToolRequestUserInputResponse,
 };
+use eliot_core::ErrorCode;
 use eliot_core::requests::{
     AnswerArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest, Question, QuestionKind,
     QuestionOption, QuestionRequest,
@@ -31,7 +32,7 @@ pub(crate) fn describe_request(
     validate_request_scope(expected_thread, active_turn)?;
     serde_json::from_value::<NativeRequestId>(transport_id.clone()).map_err(|_| {
         Error::new(
-            "native_protocol",
+            ErrorCode::NativeProtocol,
             "native request id must be a string or int64",
         )
     })?;
@@ -49,7 +50,7 @@ pub(crate) fn describe_request(
             let approval_kind = params.kind.as_deref().unwrap_or("command");
             if approval_kind != "command" {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "Codex command approval kind is unsupported",
                 ));
             }
@@ -79,7 +80,10 @@ pub(crate) fn describe_request(
                 details.insert(
                     "proposed_execpolicy_amendment".to_owned(),
                     serde_json::to_value(amendment).map_err(|_| {
-                        Error::new("internal", "Codex execpolicy proposal could not be encoded")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Codex execpolicy proposal could not be encoded",
+                        )
                     })?,
                 );
             }
@@ -87,7 +91,10 @@ pub(crate) fn describe_request(
                 details.insert(
                     "proposed_network_policy_amendments".to_owned(),
                     serde_json::to_value(amendments).map_err(|_| {
-                        Error::new("internal", "Codex network proposal could not be encoded")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Codex network proposal could not be encoded",
+                        )
                     })?,
                 );
             }
@@ -111,7 +118,7 @@ pub(crate) fn describe_request(
             )?;
             if params.grant_root.is_some() {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "Codex file-change approval with a session permission grant is unsupported",
                 ));
             }
@@ -144,7 +151,7 @@ pub(crate) fn describe_request(
             for question in params.questions {
                 if question.id.trim().is_empty() || !seen.insert(question.id.clone()) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Codex user-input request has an empty or duplicate question id",
                     ));
                 }
@@ -157,7 +164,10 @@ pub(crate) fn describe_request(
                     offered.insert("is_other".to_owned(), Value::Bool(question.is_other));
                     if let Some(options) = question.options {
                         let options = serde_json::to_value(options).map_err(|_| {
-                            Error::new("internal", "Codex question options could not be encoded")
+                            Error::new(
+                                ErrorCode::Internal,
+                                "Codex question options could not be encoded",
+                            )
                         })?;
                         offered.insert("options".to_owned(), options);
                     }
@@ -166,7 +176,7 @@ pub(crate) fn describe_request(
             }
             if questions.is_empty() {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Codex user-input request offered no questions",
                 ));
             }
@@ -184,7 +194,7 @@ pub(crate) fn describe_request(
             )
         }
         _ => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Codex server request method is unsupported",
         )),
     }
@@ -219,7 +229,7 @@ pub(crate) fn reply_for(request: &PendingRequest, verb: &str, args: &Value) -> R
         }
         ("user_input", "answer") => reply_to_user_input(request, args),
         _ => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "reply verb is unsupported for this native request",
         )),
     }
@@ -234,7 +244,7 @@ fn reply_to_user_input(request: &PendingRequest, args: &Value) -> Result<Value> 
         .and_then(|value| serde_json::from_value(value).ok())
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted question offers",
             )
         })?;
@@ -245,12 +255,15 @@ fn reply_to_user_input(request: &PendingRequest, args: &Value) -> Result<Value> 
 
     let mut response_answers = BTreeMap::new();
     for (question_id, answer) in &args.answers {
-        let question = offered
-            .get(question_id)
-            .ok_or_else(|| Error::new("invalid", "answer names a question that was not offered"))?;
+        let question = offered.get(question_id).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "answer names a question that was not offered",
+            )
+        })?;
         if question.is_secret {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "answers to secret Codex questions are unsupported",
             ));
         }
@@ -258,7 +271,7 @@ fn reply_to_user_input(request: &PendingRequest, args: &Value) -> Result<Value> 
         for value in &answer.answers {
             if !question.allows(value) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "answer is not among the offered options or allowed freeform choice",
                 ));
             }
@@ -310,22 +323,31 @@ fn make_pending(
     mut details: Map<String, Value>,
 ) -> Result<PendingRequest> {
     let encoded_identity = serde_json::to_string(&(expected_thread, active_turn, transport_id))
-        .map_err(|_| Error::new("internal", "native request identity could not be encoded"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "native request identity could not be encoded",
+            )
+        })?;
     let id = format!("codex-request:{encoded_identity}");
     if id.len() > MAX_COMMAND_ID_BYTES {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native request identity exceeds the public id limit",
         ));
     }
     details.insert("native_method".to_owned(), Value::String(method.to_owned()));
     details.insert("transport_id".to_owned(), transport_id.clone());
     let details = Value::Object(details);
-    let encoded_details = serde_json::to_vec(&details)
-        .map_err(|_| Error::new("internal", "native request details could not be encoded"))?;
+    let encoded_details = serde_json::to_vec(&details).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "native request details could not be encoded",
+        )
+    })?;
     if encoded_details.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "native request details exceed the persisted-event limit",
         ));
     }
@@ -340,7 +362,7 @@ fn make_pending(
 fn validate_request_scope(expected_thread: &str, active_turn: &str) -> Result<()> {
     if expected_thread.trim().is_empty() || active_turn.trim().is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native request has no exact owned thread and active turn",
         ));
     }
@@ -355,7 +377,7 @@ fn validate_thread_turn(
 ) -> Result<()> {
     if actual_thread != expected_thread || actual_turn != active_turn {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native request does not match the owned thread and active turn",
         ));
     }
@@ -363,7 +385,8 @@ fn validate_thread_turn(
 }
 
 fn decode_params<T: for<'de> Deserialize<'de>>(params: &Value, message: &str) -> Result<T> {
-    serde_json::from_value(params.clone()).map_err(|_| Error::new("native_protocol", message))
+    serde_json::from_value(params.clone())
+        .map_err(|_| Error::new(ErrorCode::NativeProtocol, message))
 }
 
 fn require_approval_args(args: &Value, approve: bool) -> Result<()> {
@@ -372,14 +395,14 @@ fn require_approval_args(args: &Value, approve: bool) -> Result<()> {
         let wanted = if approve { "approve" } else { "deny" };
         if choice_id.as_str() != Some(wanted) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "approval choice_id does not match the reply verb",
             ));
         }
     }
     if args.contains_key("feedback") {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Codex approvals do not accept feedback",
         ))
     } else {
@@ -388,14 +411,18 @@ fn require_approval_args(args: &Value, approve: bool) -> Result<()> {
 }
 
 fn encode_response<T: serde::Serialize>(response: T) -> Result<Value> {
-    serde_json::to_value(response)
-        .map_err(|_| Error::new("internal", "native request response could not be encoded"))
+    serde_json::to_value(response).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "native request response could not be encoded",
+        )
+    })
 }
 /// Project the retained native offer to its public `request.opened` kind and details.
 pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, Value)> {
     let details = request.details.as_object().ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request details are not an object",
         )
     })?;
@@ -407,7 +434,7 @@ pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, V
                 .and_then(|value| serde_json::from_value(value).ok())
                 .ok_or_else(|| {
                     Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "pending request omitted question offers",
                     )
                 })?;
@@ -447,7 +474,10 @@ pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, V
                 })
                 .collect::<Vec<_>>();
             let details = serde_json::to_value(QuestionRequest { questions }).map_err(|_| {
-                Error::new("internal", "question public details could not be encoded")
+                Error::new(
+                    ErrorCode::Internal,
+                    "question public details could not be encoded",
+                )
             })?;
             Ok(("question".to_owned(), details))
         }
@@ -472,11 +502,16 @@ pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, V
                 feedback_allowed: false,
                 guard_refusal: None,
             })
-            .map_err(|_| Error::new("internal", "approval public details could not be encoded"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "approval public details could not be encoded",
+                )
+            })?;
             Ok(("approval".to_owned(), details))
         }
         _ => Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request kind is neither approval nor user input",
         )),
     }

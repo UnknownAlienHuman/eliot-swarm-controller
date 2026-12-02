@@ -25,6 +25,7 @@
 //! server never survives. An allow-listed name that matches the identity
 //! is rejected at launch instead of re-admitted.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, McpPolicy, Result, SecretPolicy};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -103,7 +104,7 @@ pub(super) fn compute_disables(
                 cloud_mcp_hostname,
             ) {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!(
                         "mcp_allow cannot include the owner Swarm MCP server {:?}",
                         server.name
@@ -170,7 +171,7 @@ fn disable_entry(
 ) -> Result<EffectiveMcpServer> {
     if !is_addressable_override_name(&server.name) {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Codex MCP cannot suppress a native server whose name is not a plain override segment",
         ));
     }
@@ -178,14 +179,14 @@ fn disable_entry(
     let url = clean_transport(server.url.as_deref())?;
     if command.is_none() && url.is_none() {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Codex MCP cannot suppress a native server without a usable command or url transport",
         ));
     }
     for transport in command.iter().chain(url.iter()) {
         if secrets.contains_value(&Value::String(transport.clone())) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "Codex MCP transport carries a known secret",
             ));
         }
@@ -206,7 +207,7 @@ fn clean_transport(value: Option<&str>) -> Result<Option<String>> {
     };
     if value.len() > MAX_MCP_TRANSPORT_BYTES || value.chars().any(char::is_control) {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Codex minimal MCP cannot suppress a native server with an unusable transport",
         ));
     }
@@ -288,7 +289,7 @@ pub(super) fn compute_plugin_disables(
         };
         if !is_suppressible_plugin_id(&entry.id) {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex minimal MCP cannot suppress a native plugin whose id is not a plain override segment",
             ));
         }
@@ -362,9 +363,9 @@ pub(super) fn policy_from_profile(
     profile: &serde_json::Map<String, Value>,
 ) -> Result<(McpPolicy, Vec<String>)> {
     let policy = McpPolicy::parse_snapshot(profile)
-        .map_err(|error| Error::new("profile_error", format!("Codex {}", error.message)))?;
+        .map_err(|error| Error::new(ErrorCode::ProfileError, format!("Codex {}", error.message)))?;
     let allow = eliot_core::parse_snapshot_allow_list(profile)
-        .map_err(|error| Error::new("profile_error", format!("Codex {}", error.message)))?;
+        .map_err(|error| Error::new(ErrorCode::ProfileError, format!("Codex {}", error.message)))?;
     Ok((policy, allow))
 }
 
@@ -424,7 +425,7 @@ pub(super) fn parse_status_page(
 ) -> Result<StatusPage> {
     let object = value.as_object().ok_or_else(|| {
         Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "Codex mcpServerStatus/list response was invalid",
         )
     })?;
@@ -433,7 +434,7 @@ pub(super) fn parse_status_page(
         .and_then(Value::as_array)
         .ok_or_else(|| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex mcpServerStatus/list response was invalid",
             )
         })?;
@@ -443,7 +444,7 @@ pub(super) fn parse_status_page(
     for entry in data {
         let entry = entry.as_object().ok_or_else(|| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex mcpServerStatus/list response was invalid",
             )
         })?;
@@ -453,7 +454,7 @@ pub(super) fn parse_status_page(
             .filter(|name| !name.is_empty() && name.len() <= eliot_core::MAX_MCP_SERVER_NAME_LEN)
             .ok_or_else(|| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Codex mcpServerStatus/list response was invalid",
                 )
             })?;
@@ -496,7 +497,7 @@ pub(super) fn merge_status_page(
         if seen.insert(name.clone()) {
             if accumulated.len() >= MAX_MCP_REPORT_SERVERS {
                 return Err(Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Codex MCP server inventory exceeds its bound",
                 ));
             }
@@ -505,7 +506,7 @@ pub(super) fn merge_status_page(
     }
     if enforce && !page.acceptable {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Codex minimal MCP found an enabled native server outside the allowed set",
         ));
     }
@@ -525,7 +526,7 @@ pub(super) fn require_minimal_own_server(
         Ok(())
     } else {
         Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Codex minimal MCP inventory omits the Agent-scoped server, so isolation is unverified",
         ))
     }

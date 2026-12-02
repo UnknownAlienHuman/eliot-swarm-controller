@@ -4,6 +4,7 @@
 //! usage attribution, frame buffering and gap settlement for child threads.
 //! The shared runtime owns child registration and turn state.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_plugin::native_child::ChildLifecycle;
 /// Bound on tracked child threads, unconfirmed threads and in-flight spawns per
 /// generation; overflow is a source gap.
@@ -959,7 +960,7 @@ impl EventProcessor {
         }
         if self.child_unknown.contains(child_thread) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Codex child registration was rejected",
             ));
         }
@@ -975,7 +976,7 @@ impl EventProcessor {
                     .await?;
             }
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex child registration is unresolved",
             ));
         }
@@ -986,11 +987,10 @@ impl EventProcessor {
     }
 
     fn child_registration_for(&mut self, child_thread: &str) -> Result<ChildRegistration> {
-        let owned = self
-            .status
-            .thread_id
-            .clone()
-            .ok_or_else(|| Error::new("bad_state", "Codex producer thread is not ready"))?;
+        let owned =
+            self.status.thread_id.clone().ok_or_else(|| {
+                Error::new(ErrorCode::BadState, "Codex producer thread is not ready")
+            })?;
         let parent_thread = self
             .children
             .parent_of(child_thread)
@@ -1000,7 +1000,7 @@ impl EventProcessor {
         } else {
             let parent_state = self.child_states.get(&parent_thread).ok_or_else(|| {
                 Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Codex nested child parent is not registered yet",
                 )
             })?;
@@ -1141,7 +1141,7 @@ impl EventProcessor {
             let discarded: usize = queue.iter().map(child_frame_size).sum();
             self.child_buffer_bytes = self.child_buffer_bytes.saturating_sub(discarded);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex child acknowledgement is unresolved",
             ));
         }
@@ -1157,7 +1157,7 @@ impl EventProcessor {
                 let rest: usize = queue.iter().map(child_frame_size).sum();
                 self.child_buffer_bytes = self.child_buffer_bytes.saturating_sub(rest);
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Codex child acknowledgement is unresolved",
                 ));
             }
@@ -1203,7 +1203,7 @@ impl EventProcessor {
                                 .is_some_and(|state| state.writes_blocked);
                             if still_blocked && first_unresolved.is_none() {
                                 first_unresolved = Some(Error::new(
-                                    "unknown",
+                                    ErrorCode::Unknown,
                                     "Codex child acknowledgement is unresolved",
                                 ));
                             }
@@ -1236,7 +1236,7 @@ impl EventProcessor {
                     .filter(|id| !id.trim().is_empty())
                     .ok_or_else(|| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Codex child turn/started omitted turn id",
                         )
                     })?;
@@ -1244,7 +1244,10 @@ impl EventProcessor {
                     .pointer("/turn/status")
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
-                        Error::new("native_protocol", "Codex child turn/started omitted status")
+                        Error::new(
+                            ErrorCode::NativeProtocol,
+                            "Codex child turn/started omitted status",
+                        )
                     })?;
                 let unknown_status = (!matches!(
                     native_status,
@@ -1254,7 +1257,7 @@ impl EventProcessor {
                 let state = self
                     .child_states
                     .get_mut(child_thread)
-                    .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
                 state.lifecycle.started(turn_id);
                 state.final_text = None;
                 state.turn_usage = None;
@@ -1287,10 +1290,9 @@ impl EventProcessor {
                 if let Some((site, native_tag, _)) = unclassified_native_item(&raw_item) {
                     let host = self.host.clone();
                     let credential = self.credential.clone();
-                    let state = self
-                        .child_states
-                        .get_mut(child_thread)
-                        .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+                    let state = self.child_states.get_mut(child_thread).ok_or_else(|| {
+                        Error::new(ErrorCode::BadState, "Codex child state missing")
+                    })?;
                     state
                         .record_unclassified(
                             child_thread,
@@ -1315,10 +1317,9 @@ impl EventProcessor {
                 if let Some((site, native_tag, _)) = unclassified_native_item(&raw_item) {
                     let host = self.host.clone();
                     let credential = self.credential.clone();
-                    let state = self
-                        .child_states
-                        .get_mut(child_thread)
-                        .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+                    let state = self.child_states.get_mut(child_thread).ok_or_else(|| {
+                        Error::new(ErrorCode::BadState, "Codex child state missing")
+                    })?;
                     state
                         .record_unclassified(
                             child_thread,
@@ -1357,7 +1358,7 @@ impl EventProcessor {
                 let state = self
                     .child_states
                     .get_mut(child_thread)
-                    .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
                 let malformed_before = state.warnings.malformed_dropped();
                 let observed = state
                     .warnings
@@ -1378,7 +1379,7 @@ impl EventProcessor {
                 let state = self
                     .child_states
                     .get_mut(child_thread)
-                    .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
                 let malformed_before = state.warnings.malformed_dropped();
                 let observed =
                     state
@@ -1402,7 +1403,7 @@ impl EventProcessor {
                 let state = self
                     .child_states
                     .get_mut(child_thread)
-                    .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
                 state
                     .record_unclassified(
                         child_thread,
@@ -1422,20 +1423,20 @@ impl EventProcessor {
         let notification: NativeThreadTokenUsageUpdatedNotification =
             serde_json::from_value(params.clone()).map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Codex child thread/tokenUsage/updated did not match the 0.167 schema",
                 )
             })?;
         if notification.thread_id != child_thread || notification.turn_id.trim().is_empty() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex child token usage did not belong to its exact thread and turn",
             ));
         }
         let state = self
             .child_states
             .get_mut(child_thread)
-            .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
         if state.lifecycle.active_turn.as_deref() != Some(notification.turn_id.as_str())
             || !notification.token_usage.last.has_response_counters()
         {
@@ -1467,12 +1468,15 @@ impl EventProcessor {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Codex child agentMessage omitted item id",
                 )
             })?;
         let text = item.get("text").and_then(Value::as_str).ok_or_else(|| {
-            Error::new("native_protocol", "Codex child agentMessage omitted text")
+            Error::new(
+                ErrorCode::NativeProtocol,
+                "Codex child agentMessage omitted text",
+            )
         })?;
         let policy = SecretPolicy::new(self.secrets.iter().cloned());
         let text = policy.redact_text(text);
@@ -1495,7 +1499,7 @@ impl EventProcessor {
         let state = self
             .child_states
             .get_mut(child_thread)
-            .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
         let native_id = event_id(child_thread, &turn_id, item_id, "message.completed")?;
         state
             .commit_message(sink, &host, &credential, native_id, data)
@@ -1512,7 +1516,7 @@ impl EventProcessor {
         let notification: NativeTurnCompletedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Codex child turn/completed schema mismatch",
                 )
             })?;
@@ -1523,7 +1527,7 @@ impl EventProcessor {
         let state = self
             .child_states
             .get_mut(child_thread)
-            .ok_or_else(|| Error::new("bad_state", "Codex child state missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Codex child state missing"))?;
         if notification.turn.status == NativeTurnStatus::InProgress {
             return state
                 .record_gap(
@@ -1561,7 +1565,10 @@ impl EventProcessor {
             .and_then(|(_, baseline, latest)| turn_expenditure(&baseline, &latest));
         if let Some(usage) = turn_usage {
             data["usage"] = serde_json::to_value(usage).map_err(|_| {
-                Error::new("internal", "Codex child turn usage could not be encoded")
+                Error::new(
+                    ErrorCode::Internal,
+                    "Codex child turn usage could not be encoded",
+                )
             })?;
         }
         let policy = SecretPolicy::new(self.secrets.iter().cloned());
