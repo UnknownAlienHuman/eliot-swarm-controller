@@ -16,6 +16,7 @@
 | Grant | владелец через конфигурацию; admission читает актуальную проекцию | [remote-mcp](implementation/remote-mcp.md) |
 | Project, ProjectPolicy, ProcessProfile, SecretRef | владелец через config API; Store хранит принятую ревизию, секрет хранится отдельно | [config](implementation/config.md), [security](implementation/security.md) |
 | Account и Route | владелец через routes API; supervisor пишет только Hold, claim читает ёмкость | [routing](implementation/routing.md), [config](implementation/config.md) |
+| Trigger definition / checkpoint | config API принимает определение; scheduler пишет только cursor/pending/disabled через свой Store API | [config](implementation/config.md), [operations](implementation/operations.md) |
 | Занятость Account / очередь Project | проекции Attempt/Runtime и Task/IntegrationStep; отдельного владельца изменяемого счётчика или очереди нет | [core](implementation/core.md) |
 | Уведомление owner / срабатывание Trigger | обычные Envelope/Delivery и admission receipt; новых Notice/TriggerRun нет | [notify](implementation/plugins/notify.md), [config](implementation/config.md) |
 | Определение Task/workflow/routes/triggers и его ревизия | API → Store; Git-экспортёр после COMMIT из export_pending | [store](implementation/store.md), [config](implementation/config.md) |
@@ -37,7 +38,7 @@ Outbox и export_pending — служебные записи атомарног�
 | Candidate → IntegrationStep | Source commit и отправляемый squash new_oid различимы | Журнал интегратора |
 | Task → done | Для change достижим new_oid шага; для no_change/report/родителя — своё основание | Автоматы и reconcile |
 | Envelope → Delivery → Attempt | Адресат фиксирован; rev/gen/attempt_id и credential совпадают | Admission, runtime |
-| Hold → Route | Действующий Hold исключает маршрут; provider_hint сам Hold не создаёт | Scheduler |
+| Hold → Route / Account | Hold исключает выбранную привязку либо все routes доказанно общего Account; область определена в routing. provider_hint сам Hold не создаёт | Scheduler |
 | Route → Account | Общая ёмкость, reserve и незавершённые remote-сессии учтены | Атомарный claim |
 | Grant → метод | Principal, remote-флаг, проект/метод Grant и срок разрешают вызов | Admission до handler |
 
@@ -75,7 +76,7 @@ graph TD
 | Правило | Механизм | Предел утверждения |
 | --- | --- | --- |
 | Разрешённые зависимости крейтов | [deps.py](tools/deps.py), пороги [ratchet.toml](tools/ratchet.toml) | Статический разбор manifest; текущие ограничения разбора описаны в tools/README |
-| Циклы модулей не растут | [scc.py](tools/scc.py), храповик; контроль состава реализуется этапом 0 | Статические ссылки не заменяют семантическую архитектуру |
+| Циклы модулей не растут | [scc.py](tools/scc.py), храповик размера и состава SCC | Статические ссылки не заменяют семантическую архитектуру |
 | Порог нельзя ослабить в PR | [ratchet.py](tools/ratchet.py) сравнивает с базовой веткой | Не делает произвольную правку самого скрипта безопасной: нужен review |
 | Старый код имеет судьбу и вызывающих | [codemap.py](tools/codemap.py); открытый/закрытые этапы строги | Это статический план; динамические вызовы проверяются при открытии этапа |
 | Целевой контракт не зависит от старых строк | [target_docs.py](tools/target_docs.py) | Контролирует явные ссылки/известные старые символы, смысл проверяет reviewer |

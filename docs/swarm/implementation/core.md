@@ -25,7 +25,7 @@
 | Сущность | Идентичность | Владелец | Обязательное свойство |
 | --- | --- | --- | --- |
 | Task | id, rev | task controller | Один актуальный запрос, scope, бюджет, статус и gen; дерево parent/children, depends без циклов |
-| Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с attempt_id; immutable route_binding; budget_charge учитывает резерв/расход; resume не создаёт новую попытку |
+| Attempt | task, role, n; attempt_id | task controller | n исполнителя равен gen; credential связан с attempt_id; immutable route_binding; budget_charge учитывает резерв/расход; effort/config_revision — overlay по routing; resume не создаёт новую попытку |
 | Runtime | runtime_id | harness supervisor | Один Attempt; local определяется PID, временем старта и boot id, remote — external_ref |
 | Envelope | id клиента, ULID | admission Store | Неизменяемый смысл, principal и digest; kind = message или command |
 | Delivery | envelope, адресат, номер доставки | Store по квитанции адресата | Адресат фиксируется при первой отправке; sending после сбоя становится unknown; квитанция различает native accepted и owner seen |
@@ -37,7 +37,7 @@
 | Stop | id | task controller | Неизменяемая причина и evidence; классификация разбора записывается отдельным фактом |
 | IntegrationStep | task, rev, gen, step, n | интегратор | Намерение до эффекта, sending до вызова, unknown разрешается чтением источника |
 | Workspace | id, путь | workspace | Один пишущий Attempt; quarantine не выдаётся повторно до сверки |
-| Hold | route, reason | harness supervisor | quota, cooldown, breaker, auth или version; текстовый намёк не создаёт Hold |
+| Hold | scope, reason | harness supervisor | Scope выбранной route binding либо доказанного общего Account; правила области и снятия — [routing.md](routing.md). Текстовый намёк не создаёт Hold |
 | Grant | principal, rev | владелец через конфигурацию | projects, methods, expires; доступ только к разрешённым remote-методам |
 | Note | task, n | Store по команде note | Источник, применимость, SHA и статус; секреты отсекаются до записи |
 
@@ -46,12 +46,12 @@
 | Определение или проекция | Источник и владелец | Как используется |
 | --- | --- | --- |
 | Project: id, common-dir, remote, main, workflow | Версионированная регистрация config; владелец через API | Workspace проверяет путь; интегратор один на common-dir. Очередь — выборка queued Task/IntegrationStep, не вторая таблица очереди |
-| Account: id, max_live, reserve | routes.toml; владелец через config API | Занятость выводится из зарезервированных Attempt и неосвобождённых Runtime, проверяется в claim той же транзакцией; отдельного счётчика квоты нет |
+| Account: id, max_live, reserve | routes.toml; владелец через config API | Занятость — общая проекция резервов и неосвобождённых Runtime; один Attempt учитывается один раз, обычный чат без Task входит по своему Agent key. Claim и повторная проверка своего резерва — [routing.md](routing.md); отдельного счётчика квоты нет |
 | Route, workflow, инструкции, ProcessProfile, ProjectPolicy, SecretRef | Принятые ревизии config/work-truth; [config.md](config.md) | Definition задаёт запуск и политику; SecretRef — ссылка, не значение секрета в Git |
-| Trigger: id, rev, расписание/фильтр, действие | triggers.toml; владелец через config API | Срабатывание — обычная команда с устойчивым id; повтор подавляет admission, собственного журнала исполнения триггеров нет |
+| Trigger: id, rev, расписание/фильтр, действие | triggers.toml; владелец через config API | Срабатывание — обычная команда с устойчивым id; scheduler владеет Store checkpoint курсора/pending/disabled по config.md. Повтор подавляет admission, собственного журнала исполнения триггеров нет |
 | Уведомление и inbox | Envelope(to=owner) и Delivery; Store | Owner ACK относится к тому же id. Плагин уведомляет о нём; Notice и второй автомат уведомлений не вводятся |
 
-Envelope отвечает «что и кому поручено», Delivery — «подтвердил ли конкретный адресат приём», Event — «что уже произошло», Note — «какое предметное знание сохранено». Stop хранит наблюдение, Verdict — решение уполномоченной роли, Gate — разрешение действия, Hold — состояние маршрута. Они ссылаются друг на друга по id и не копируют чужой статус. Runtime может меняться при resume одного Attempt; Workspace может пережить оба процесса и хранит право записи, а не состояние Task.
+Envelope отвечает «что и кому поручено», Delivery — «подтвердил ли конкретный адресат приём», Event — «что уже произошло», Note — «какое предметное знание сохранено». Stop хранит наблюдение, Verdict — решение уполномоченной роли, Gate — разрешение действия, Hold — доступность route или Account в своей области. Они ссылаются друг на друга по id и не копируют чужой статус. Runtime может меняться при resume одного Attempt; Workspace может пережить оба процесса и хранит право записи, а не состояние Task.
 
 Цель верхнего уровня — Task с менеджером; нативная сессия — ссылка в Attempt; ожидание владельца — held(gate), а карантин — состояние Workspace. Пакет передачи собирается по id из существующих записей, отдельной синхронизируемой копии нет.
 

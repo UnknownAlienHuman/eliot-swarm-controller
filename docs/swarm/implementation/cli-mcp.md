@@ -16,7 +16,7 @@
 
 **Статус.** Целевой контракт этапа 1; количество методов прежнего кода не является требованием нового API. [STATUS.md](../STATUS.md) хранит границы проверенного.
 
-Донор: `crates/eliot-daemon/src/router/discovery.rs`, `daemon.rs`, `startup.rs`, `platform/data_dir.rs`, `apps/swarm-desktop/src/client.rs`; детали выноса и вызывающие — [code-map.toml](../code-map.toml).
+Донор: `crates/eliot-daemon/src/router/discovery.rs` (METHODS и is_mutation_id_method), `daemon.rs`, `startup.rs`, `platform/data_dir.rs`, `platform/windows.rs`, `platform/unix.rs`; `crates/eliot-core/src/api/harness.rs`, `instructions.rs`, `agent_requests.rs`, `observe.rs`; `apps/swarm-desktop/src/client.rs`, `profiles.rs`, `vendor_sign_in.rs`; root registration в `crates/eliot/src/lib.rs`. Детали выноса и вызывающие — [code-map.toml](../code-map.toml).
 
 ## Запись реестра
 
@@ -33,6 +33,8 @@
 
 Из одного объявления получаются METHODS, матч диспетчера, проверка principal и каталог MCP. Checked и реализации для общих DTO принадлежат eliot-core; проверка с UI-зависимостью остаётся у клиента. Макрос/derive не обязателен: требуется единый источник, а не отдельный framework.
 
+Признак «метод является мутацией с caller-retained id» выводится в core из METHODS: mutation flag плюс наличие `id` в JSON Schema DTO. MCP/CLI используют этот общий query; отдельного вручную поддерживаемого списка методов с id нет.
+
 Поле handler в core — типизированная связь/идентификатор, не указатель на функцию из daemon: обратного crate dependency нет. Из объявления выводится интерфейс обработчиков; daemon реализует его, а сборка проверяет наличие и request/response типы каждого метода. Реализации handler остаются в daemon, второй вручную поддерживаемый каталог metadata там не создаётся.
 
 ErrorCode имеет стабильные строки на проводе. Миграция не переименовывает существующие ошибки молча. Новое поле входа описывается в схеме и передаётся всеми нужными мостами; неизвестные поля и методы дают явный отказ. Удалённому клиенту не показываются скрытые методы через help/search.
@@ -40,6 +42,16 @@ ErrorCode имеет стабильные строки на проводе. Ми
 Поле code сериализуется одной JSON-строкой для известного и неизвестного варианта. Внешняя схема ответа и сохранённые строки ошибок сохраняются при переходе на Rust enum.
 
 На этапе 1 собственные коды ошибок становятся именованными вариантами ErrorCode с прежними wire strings. Для совместимого чтения старого Store/ответа более новой стороны нужен `Unrecognized(bounded_string)`: он сохраняет неизвестную wire-строку до 128 Unicode scalar values (существующий предел собственных code), не классифицирует её как quota/auth и не выбирает переход Task. Более длинное поле — повреждённый/неподдержанный ответ протокола; его не обрезают до похожего известного кода и не превращают в успешный decode. Этот вариант используется при декодировании/пересылке, а не как новый общий конструктор собственных ошибок. Динамические вызовы конструктора инвентаризируются по источнику: конечный набор собственного кода переводится в варианты enum; уже полученная wire-ошибка сохраняется как тот же ErrorCode. Произвольная строка провайдера остаётся ограниченным evidence с typed class unknown. Поля message/details/where/origin и их redaction не теряются при замене типа code; количества старых вызовов не определяют число вариантов.
+
+Клиентские Checked и общие DTO validators проверяют форму провода и чистые ограничения без глобальной регистрации адаптеров. В core остаются проверки путей, статусов, размеров и digest. Принадлежность инструкции adapter inventory, доступность workspace preview, словарь настройки и классификация профиля проверяются daemon handler по зарегистрированному объявлению либо чистой функции над явно переданной data-only проекцией. Ни прямой, ни транзитивный вызов из desktop/client не требует регистрации plugin callbacks. Общий чистый разбор границ TOML-секций сохраняется в core для daemon и desktop; перенос UI не создаёт вторую копию парсера. Чтение файлов, принятие конфигурации и её policy/redaction остаются у серверного владельца.
+
+## Проекция возможностей desktop и native auth
+
+Корневой executable `swarm` регистрирует собранные плагины. Каждое объявление адаптера дополняет существующий `harness.list` сериализуемой UI-проекцией: profile fields `key/label/values`, native-subagent policy, provider-label strategy, наличие login и signed-in probe. Это единственный источник словаря UI, без callback/fn pointer и второй vendor table. Core владеет DTO и чистыми функциями над ним, daemon формирует ответ, eliot-client кеширует его по `(canonical_data_dir, daemon.boot_id, daemon.pid, daemon.process_birth, protocol_version)`. Boot id относится к ОС; pid/birth отличают перезапуски демона внутри одной загрузки. Смена identity/protocol сбрасывает кеш. Отсутствующая/несовместимая проекция делает недоступным только зависимый control, без permissive default и без отказа остальных функций проекта. Desktop использует её для профилей, launch effort choices, model/provider labels, usage и native auth; сам UI не регистрирует и не линкует плагины.
+
+Vendor-specific разрешение команды входа и классификация ответа native probe остаются в plugin declarations корневого `swarm`. Desktop запускает точный соседний executable как `swarm native-auth-helper --stdio` в текущем Owner environment и интерактивном сеансе. Этот hidden entrypoint читает один bounded JSON request, пишет один typed reply и завершается; daemon auto-start отключён. Core DTO: `NativeAuthHelperRequest { protocol_version, harness, operation: ResolveLogin | Probe }`; reply — `ResolveLogin { protocol_version, invocation: Option<NativeAuthInvocationData> }`, `Probe { protocol_version, state }` либо структурированная ошибка. Несовместимая версия отклоняется до callback/процесса; успешный ответ использует версию запроса. `NativeAuthInvocationData { executable, args }` содержит абсолютный путь и argv с lossless platform-native кодированием, без shell text. Probe вызывает adapter resolve/classify через общий bounded spawn/output/deadline helper eliot-client; ResolveLogin только возвращает команду.
+
+После существующего `auth.desktop.poll` UI вызывает Probe для запрошенной проверки. Вход сохраняет порядок `auth.desktop.claim` → ResolveLogin → generic prepared-console helper → `auth.desktop.report(Prepared)` с точной identity консоли → start. Подготовленный процесс принадлежит Desktop в текущем сеансе владельца; generic helper eliot-client принимает resolved executable/argv, login revision и start deadline. Без подтверждённого Prepared receipt процесс не возобновляется; unknown исход не запускает второй login. Существующие poll/claim/report и attempt/revision binding сохраняются. Sibling helper не вводит второй daemon RPC и не меняет Owner environment на окружение серверного демона.
 
 ## Клиент и запуск демона
 
@@ -70,6 +82,7 @@ CLI вручную разбирает грамматику и вызывает �
 | inbox / approve | Решение конкретного Gate с актуальными rev/candidate |
 | stop / resume | Долговечный owner_stop и явное разрешение продолжить |
 | interrupt / steer | Текущий ход или следующий, если нативный steer недоступен |
+| configure effort | Owner override следующего хода того же Attempt по [routing.md](routing.md#параметры-следующего-хода); закреплённая model не меняется |
 | cancel | Отмена Task и протокол остановки её Attempt |
 | workflow edit | Проверка и запись новой ревизии; не непосредственная правка Git-файла |
 | why / diagnose / who / doctor | Цепочка фактов, состояние, атрибуция и квалификация окружения |
@@ -99,4 +112,4 @@ Owner cancel/stop/resume/unblock используют резерв admission и�
 
 ## Приёмка
 
-Одна новая запись видна в RPC и обоих MCP-инструментах; запрещённый principal не вызывает handler; скрытый remote-метод недоступен через поиск и вызов. CLI/MCP/desktop используют один клиент; desktop не зависит от eliot-daemon/бинарного крейта. Два первых запуска дают один демон, перезапуск и закрытие UI проверяются на реальном desktop. Порядок появления команд — [backlog.md](../backlog.md), сценарии [12, 17, 21](scenarios.md).
+Одна новая запись видна в RPC и обоих MCP-инструментах; запрещённый principal не вызывает handler; скрытый remote-метод недоступен через поиск и вызов. CLI/MCP/desktop используют один клиент; desktop не зависит от eliot-daemon/бинарного крейта. Любой desktop `Checked` reply validator работает без регистрации plugin declarations; проверка adapter-specific inventory остаётся daemon-side. `harness.list` отдаёт UI projection из тех же зарегистрированных declarations, кеш ограничен data-dir/daemon boot/protocol, а local native-auth helper не содержит callback и сохраняет Owner session и receipt-before-start. Явный и автоматический запуск демона, операторские команды и CLI startup diagnostics используют клиентские helpers. Два первых запуска дают один демон, перезапуск и закрытие UI проверяются на реальном desktop. Порядок появления команд — [backlog.md](../backlog.md), сценарии [12, 17, 21](scenarios.md).

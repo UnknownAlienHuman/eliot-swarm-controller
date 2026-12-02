@@ -23,7 +23,7 @@ spec = "docs/swarm/implementation/automata.md"
 
 # Число записей code-map.toml (codemap.py). Записи не удаляются: меньше — ошибка, больше — поднимите.
 [codemap]
-min_entries = 527
+min_entries = 530
 
 [cycle_members]
 # Initial membership measured from main e251d0da; later PRs may only narrow it.
