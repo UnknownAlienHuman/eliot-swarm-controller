@@ -7,6 +7,7 @@ use super::args::{
 use super::support::{Failure, mutation_id, print_value, read_and_print, response_exit_code};
 use crate::mcp;
 use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AutomaticCleanupPolicy, DaemonShutdownRequest, DaemonShutdownResponse, DaemonStatusRequest,
     DaemonStatusResponse, MaintenancePurgeLegacyAttentionRequest,
@@ -55,7 +56,7 @@ pub(crate) async fn run_daemon(
     ) && (agent_credentials_inherited() || std::env::var_os("ELIOT_AGENT_DATA_DIR").is_some())
     {
         return Err(Failure::for_mutation(eliot_core::Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "daemon autostart requires an Owner CLI outside an Agent session",
         )));
     }
@@ -265,7 +266,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
     let status = crate::cli::support::call_typed(&data_dir, "daemon.status", &params).await;
     let response: DaemonStatusResponse = match status {
         Err(error)
-            if error.code == "invalid"
+            if error.code == ErrorCode::Invalid
                 && error
                     .details
                     .as_ref()
@@ -810,12 +811,12 @@ pub(crate) async fn wait_for_daemon_ready(
                 return Ok(0);
             }
             Ok(Err(error))
-                if probe_rejection_is_final(&error.code)
+                if probe_rejection_is_final(error.code.as_str())
                     || eliot_client::startup::repairable_data_dir_acl(&error) =>
             {
                 let repairable = eliot_client::startup::repairable_data_dir_acl(&error);
                 let failure = probe_rejection(
-                    &error.code,
+                    error.code.as_str(),
                     &error.message,
                     data_dir,
                     log_path,
@@ -824,7 +825,7 @@ pub(crate) async fn wait_for_daemon_ready(
                 return Err(append_acl_report(failure, data_dir, repairable));
             }
             Ok(Err(error)) => {
-                last_probe = Some(probe_summary(&error.code, &error.message));
+                last_probe = Some(probe_summary(error.code.as_str(), &error.message));
             }
             Err(_) => {
                 last_probe = Some(format!(

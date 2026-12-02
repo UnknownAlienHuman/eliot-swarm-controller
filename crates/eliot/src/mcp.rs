@@ -33,6 +33,7 @@ mod bounded_io;
 mod http;
 mod origin_auth;
 
+use eliot_core::ErrorCode;
 pub use http::AgentMcpBridge;
 pub use http::run_http;
 
@@ -310,7 +311,7 @@ impl ServerHandler for EliotMcpHandler {
             if let Ok(encoded) = serde_json::to_string(&params)
                 && encoded.len().saturating_add(1) > eliot_client::MAX_RPC_FRAME_BYTES
             {
-                let error = eliot_core::Error::new("frame_too_large", "frame_too_large");
+                let error = eliot_core::Error::new(ErrorCode::FrameTooLarge, "frame_too_large");
                 return Ok(CallToolResult::structured_error(mcp_error_value(
                     &error,
                     &request_id,
@@ -495,7 +496,9 @@ async fn search_methods(
     let methods = page
         .get("methods")
         .and_then(Value::as_array)
-        .ok_or_else(|| eliot_core::Error::new("unknown", "method search response is invalid"))?;
+        .ok_or_else(|| {
+            eliot_core::Error::new(ErrorCode::Unknown, "method search response is invalid")
+        })?;
     let mut found = Vec::with_capacity(methods.len().min(SEARCH_LIMIT));
     for method in methods.iter().take(SEARCH_LIMIT) {
         let Some(name) = method.get("method").and_then(Value::as_str) else {
@@ -525,7 +528,7 @@ async fn search_methods(
         Ok(result)
     } else {
         Err(eliot_core::Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "method search result exceeds the MCP frame limit",
         ))
     }
@@ -565,7 +568,7 @@ async fn authenticated_tool_call(
                         .await
                     }
                     None => Err(eliot_core::Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "Agent MCP request identity is missing",
                     )),
                 }
@@ -828,12 +831,13 @@ async fn remote_read<R: serde::de::DeserializeOwned>(
             let mut context = context.clone();
             context.call_id = ulid::Ulid::new().to_string();
             let params = serde_json::to_value(params)
-                .map_err(|_| eliot_core::Error::new("invalid", "invalid remote query"))?;
+                .map_err(|_| eliot_core::Error::new(ErrorCode::Invalid, "invalid remote query"))?;
             let response =
                 eliot_client::client_call_with_remote_context(data_dir, method, params, &context)
                     .await?;
-            serde_json::from_value(response["result"].clone())
-                .map_err(|_| eliot_core::Error::new("unknown", "remote query response is invalid"))
+            serde_json::from_value(response["result"].clone()).map_err(|_| {
+                eliot_core::Error::new(ErrorCode::Unknown, "remote query response is invalid")
+            })
         }
     }
 }

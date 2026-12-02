@@ -11,6 +11,7 @@ use super::support::{
     read_and_print, response_exit_code,
 };
 use eliot_core::Command as CoreCommand;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalClearRequest, GoalCostLimit, GoalDefinition, GoalEscalation, GoalGetRequest, GoalMode,
     GoalPauseRequest, GoalResumeRequest, GoalRoundRequest, GoalRoundResponse, GoalSetRequest,
@@ -638,7 +639,7 @@ pub(crate) async fn run_timer(
 fn cost_amount_micros(text: &str) -> Result<i64, eliot_core::Error> {
     let invalid = || {
         eliot_core::Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "--max-cost takes a decimal amount with at most 6 fractional digits",
         )
     };

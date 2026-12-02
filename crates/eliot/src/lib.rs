@@ -1,5 +1,6 @@
 //! Composition and local helper entry points for the Swarm executable.
 
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     HarnessCapabilities,
     auth_login::{
@@ -58,13 +59,17 @@ fn helper_stdio<Request: serde::de::DeserializeOwned, Reply: serde::Serialize>(
         .and_then(handle)
         .unwrap_or_else(&error_reply);
     let encode = |reply| {
-        serde_json::to_vec(reply)
-            .map_err(|_| Error::new("internal", format!("could not encode {name} reply")))
+        serde_json::to_vec(reply).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("could not encode {name} reply"),
+            )
+        })
     };
     let mut bytes = encode(&reply)?;
     if bytes.len() >= limit {
         bytes = encode(&error_reply(Error::new(
-            "output_too_large",
+            ErrorCode::OutputTooLarge,
             format!("{name} reply exceeds its byte limit"),
         )))?;
     }
@@ -73,7 +78,12 @@ fn helper_stdio<Request: serde::de::DeserializeOwned, Reply: serde::Serialize>(
     stdout
         .write_all(&bytes)
         .and_then(|()| stdout.flush())
-        .map_err(|_| Error::new("unavailable", format!("could not write {name} reply")))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                format!("could not write {name} reply"),
+            )
+        })
 }
 
 fn read_helper_request<Request: serde::de::DeserializeOwned>(
@@ -85,15 +95,15 @@ fn read_helper_request<Request: serde::de::DeserializeOwned>(
         .lock()
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::new("invalid", format!("could not read {name} request")))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, format!("could not read {name} request")))?;
     if bytes.len() > limit {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{name} request exceeds its byte limit"),
         ));
     }
     serde_json::from_slice(&bytes)
-        .map_err(|_| Error::new("invalid", format!("invalid {name} request")))
+        .map_err(|_| Error::new(ErrorCode::Invalid, format!("invalid {name} request")))
 }
 
 /// Run one offline desktop operation without starting or connecting to a daemon.
@@ -116,7 +126,7 @@ fn desktop_recovery_reply(
     } = request;
     if protocol_version != DESKTOP_RECOVERY_HELPER_PROTOCOL_VERSION {
         return Err(Error::new(
-            "unsupported_protocol_version",
+            ErrorCode::UnsupportedProtocolVersion,
             format!(
                 "desktop recovery helper requires protocol version {DESKTOP_RECOVERY_HELPER_PROTOCOL_VERSION}"
             ),
@@ -125,13 +135,13 @@ fn desktop_recovery_reply(
     let data_dir = PathBuf::from(data_dir);
     if !data_dir.is_absolute() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "desktop recovery requires an absolute data directory",
         ));
     }
     if !eliot_client::client_is_owner(&data_dir)? {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "desktop recovery requires the local Owner",
         ));
     }
@@ -149,7 +159,10 @@ fn desktop_recovery_reply(
                 .enable_all()
                 .build()
                 .map_err(|_| {
-                    Error::new("internal", "could not start the desktop recovery runtime")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "could not start the desktop recovery runtime",
+                    )
                 })?;
             DesktopRecoveryHelperReply::SaveSettings {
                 protocol_version,
@@ -179,7 +192,7 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
     } = request;
     if protocol_version != NATIVE_AUTH_HELPER_PROTOCOL_VERSION {
         return Err(Error::new(
-            "unsupported_protocol_version",
+            ErrorCode::UnsupportedProtocolVersion,
             format!(
                 "native auth helper requires protocol version {NATIVE_AUTH_HELPER_PROTOCOL_VERSION}"
             ),
@@ -189,7 +202,7 @@ fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelpe
     let capabilities = HarnessCapabilities::for_harness(&harness)
         .ok_or_else(|| {
             Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "native auth helper does not recognize the harness",
             )
         })?

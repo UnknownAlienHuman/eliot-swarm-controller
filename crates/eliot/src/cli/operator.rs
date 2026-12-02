@@ -5,6 +5,7 @@ use super::support::{Failure, command_state_result, mutation_id, submit_request}
 use super::waits::WaitClient;
 use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_client::{DaemonInfo, daemon_alive, daemon_info};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AgentGetRequest, AgentGetResponse, AgentListRequest, AgentListResponse, AgentSummary,
     ArchivedFilter, CommandSubmitResponse, DaemonShutdownRequest, DaemonShutdownResponse,
@@ -28,8 +29,12 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
     method: &str,
     params: &P,
 ) -> eliot_core::Result<R> {
-    let payload = serde_json::to_value(params)
-        .map_err(|_| CoreError::new("invalid", "daemon RPC parameters could not be serialized"))?;
+    let payload = serde_json::to_value(params).map_err(|_| {
+        CoreError::new(
+            ErrorCode::Invalid,
+            "daemon RPC parameters could not be serialized",
+        )
+    })?;
     let allowed = match method {
         "daemon.status" | "agent.list" | "agent.get" | "swarm.wait" | "command.get"
         | "daemon.shutdown" => true,
@@ -38,19 +43,23 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
     };
     if !allowed {
         return Err(CoreError::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "stand owner helper only permits stand lifecycle and readback RPC methods",
         ));
     }
-    let absolute = std::path::absolute(data_dir)
-        .map_err(|error| CoreError::new("unavailable", format!("resolve stand root: {error}")))?;
+    let absolute = std::path::absolute(data_dir).map_err(|error| {
+        CoreError::new(
+            ErrorCode::Unavailable,
+            format!("resolve stand root: {error}"),
+        )
+    })?;
     eliot_daemon::operator::check_directory_chain(&absolute)?;
     // Never resolve the root component itself: a link there must not redirect.
     let canonical = eliot_daemon::operator::stand_key_root(&absolute)?;
     eliot_daemon::operator::check_directory_chain(&canonical)?;
     if eliot_daemon::operator::target_is_protected_from_stand_owner_auth(&absolute) {
         return Err(CoreError::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "a stand operation cannot target a daemon root this process resolves as its own",
         ));
     }
@@ -59,11 +68,11 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
     let registration = located.record;
     eliot_daemon::operator::verify_stand_marker(&canonical, &registration)?;
     let token = eliot_daemon::operator::verify_stand_target(&canonical, &registration)?
-        .ok_or_else(|| CoreError::new("not_allowed", "stand has no live owner binding"))?;
+        .ok_or_else(|| CoreError::new(ErrorCode::NotAllowed, "stand has no live owner binding"))?;
     if eliot_core::api::discovery::is_mutation_id_method(method) {
         let id = payload["id"]
             .as_str()
-            .ok_or_else(|| CoreError::new("invalid", "mutation requires an id"))?;
+            .ok_or_else(|| CoreError::new(ErrorCode::Invalid, "mutation requires an id"))?;
         super::render::mutation_id(id)?;
     }
     let value =
@@ -71,12 +80,16 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
             .await?;
     if !value.is_object() {
         return Err(CoreError::new(
-            "unknown",
+            ErrorCode::Unknown,
             "daemon returned a malformed typed result",
         ));
     }
-    serde_json::from_value(value)
-        .map_err(|_| CoreError::new("unknown", "daemon returned a malformed typed result"))
+    serde_json::from_value(value).map_err(|_| {
+        CoreError::new(
+            ErrorCode::Unknown,
+            "daemon returned a malformed typed result",
+        )
+    })
 }
 
 pub(super) async fn stop_and_drain_stand(
@@ -479,7 +492,7 @@ async fn start_owned_inner(
         .map_err(Failure::for_read)?;
         let birth = match eliot_daemon::operator::candidate_birth(pid) {
             Ok(birth) => birth,
-            Err(error) if error.code == "process_gone" => {
+            Err(error) if error.code == ErrorCode::ProcessGone => {
                 return Err(Failure::new(
                     1,
                     format!("replacement PID {pid} exited during startup"),

@@ -3,6 +3,7 @@
 use super::operator::{start_owned_stand, stop_and_drain_stand, verify_stand_daemon_exit};
 use super::support::{Failure, print_value};
 use eliot_client::{daemon_alive, daemon_info};
+use eliot_core::ErrorCode;
 use eliot_core::api::discovery::{IdentityRequest, IdentityResponse};
 use eliot_core::api::{
     ArtifactKind, ArtifactRegisterRequest, ArtifactView, DEFAULT_STAND_TTL_MS,
@@ -559,7 +560,7 @@ async fn down_inner(path: &Path, pruner: Option<&StandPruneAgent>) -> Result<Dow
 fn scan_registry() -> Result<StandRegistryScan, Failure> {
     let mut scan = match stand_registry(false) {
         Ok(registry) => list_stand_registrations(&registry).map_err(Failure::for_read)?,
-        Err(error) if error.code == "not_found" => StandRegistryScan::default(),
+        Err(error) if error.code == ErrorCode::NotFound => StandRegistryScan::default(),
         Err(error) => return Err(Failure::for_read(error)),
     };
     add_former_registrations(&mut scan);
