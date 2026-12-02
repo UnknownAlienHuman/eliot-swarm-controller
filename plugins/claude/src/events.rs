@@ -1,4 +1,5 @@
 mod hooks;
+use eliot_core::ErrorCode;
 pub(crate) use hooks::TOOL_HOOK_TIMEOUT_SECONDS;
 
 use self::hooks::{
@@ -548,13 +549,13 @@ impl EventHandle {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Claude event task ended before session proof",
                     ));
                 }
                 Err(_) => {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Claude session proof was not observed before readiness",
                     ));
                 }
@@ -589,7 +590,7 @@ impl EventHandle {
                 .await
                 .map_err(|_| {
                     Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "Claude event task closed before input registration",
                     )
                 })?;
@@ -608,7 +609,7 @@ impl EventHandle {
                 Ok(()) => return Ok(outcome_rx),
                 // The actor did not reserve this input. A wake that started
                 // after the watch check can only defer this pre-write step.
-                Err(error) if error.code == "wake_cancel_pending" => {}
+                Err(error) if error.code == ErrorCode::WakeCancelPending => {}
                 Err(error) => return Err(error),
             }
         }
@@ -694,13 +695,13 @@ impl EventHandle {
                 .await
                 .map_err(|_| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Claude compaction boundary was not observed before the deadline",
                     )
                 })?
                 .map_err(|_| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Claude event status stream closed during compaction",
                     )
                 })?;
@@ -882,7 +883,7 @@ async fn dispatch_control(
                     pending.context = context;
                 } else {
                     result = Err(Error::new(
-                        "internal",
+                        ErrorCode::Internal,
                         "Claude pending turn disappeared during context registration",
                     ));
                 }
@@ -1083,7 +1084,7 @@ impl EventProcessor {
     ) -> Result<()> {
         if self.status.ready || session_id.trim().is_empty() || !effective.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude readiness requires one exact session and effective settings",
             ));
         }
@@ -1096,19 +1097,19 @@ impl EventProcessor {
             self.record_gap("Claude stream announced a different session than the minted id")
                 .await?;
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Claude session identity did not match its minted session id",
             ));
         }
         if self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude event source acknowledgement is unresolved",
             ));
         }
         if let Some(failure) = self.status.failure.clone() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("Claude event source failed before readiness: {failure}"),
             ));
         }
@@ -1128,14 +1129,14 @@ impl EventProcessor {
         self.status.ready = true;
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude event source is incomplete before readiness",
             ));
         }
         self.flush_buffer().await?;
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude event stream has an unresolved gap",
             ));
         }
@@ -1154,7 +1155,7 @@ impl EventProcessor {
             || turn_id.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude turn association requires a ready exact session and turn",
             ));
         }
@@ -1162,25 +1163,25 @@ impl EventProcessor {
             || self.pending_turn.is_some()
         {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "Claude already has an associated active turn",
             ));
         }
         if self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude event source acknowledgement is unresolved",
             ));
         }
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude event source has an unresolved gap",
             ));
         }
         if self.status.wake_cancel_pending {
             return Err(Error::new(
-                "wake_cancel_pending",
+                ErrorCode::WakeCancelPending,
                 "Claude is cancelling a guarded native wake",
             ));
         }
@@ -1215,12 +1216,15 @@ impl EventProcessor {
     fn begin_compact(&mut self, uuid: String) -> Result<()> {
         if uuid.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude compact requires an exact native input id",
             ));
         }
         if self.compact_in_flight {
-            return Err(Error::new("busy", "Claude compact is already in flight"));
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "Claude compact is already in flight",
+            ));
         }
         self.compact_inputs.insert(uuid);
         self.compact_in_flight = true;
@@ -1359,7 +1363,9 @@ impl EventProcessor {
             .get("type")
             .and_then(Value::as_str)
             .filter(|kind| !kind.trim().is_empty())
-            .ok_or_else(|| Error::new("native_protocol", "Claude record omitted its type"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::NativeProtocol, "Claude record omitted its type")
+            })?;
         // Sidechains can outlive the parent's turn. Filter before session,
         // association and tool-table checks, never against a later active turn.
         if matches!(kind, "assistant" | "user") && !is_main_thread(&record) {
@@ -1461,7 +1467,7 @@ impl EventProcessor {
         };
         if session_id.trim().is_empty() {
             return Err(Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Claude system record carried an empty session id",
             ));
         }
@@ -1470,7 +1476,7 @@ impl EventProcessor {
                 self.record_gap("Claude stream announced a second session in one Agent generation")
                     .await?;
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Claude system record did not belong to the owned session",
                 ));
             }
@@ -1482,7 +1488,7 @@ impl EventProcessor {
         if self.status.ready {
             // Ready without a session id cannot happen; treat it as unknown.
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude session identity is unresolved",
             ));
         }
@@ -1608,7 +1614,10 @@ impl EventProcessor {
         self.publish_now();
         if cancel.is_some() {
             let native = self.native.as_ref().ok_or_else(|| {
-                Error::new("unknown", "Claude wake cancellation lost its native client")
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Claude wake cancellation lost its native client",
+                )
             })?;
             let deadline = Instant::now() + Duration::from_secs(5);
             if let Err(error) = native.control("interrupt", json!({}), deadline).await {
@@ -1662,13 +1671,13 @@ impl EventProcessor {
     async fn observe_lifecycle(&mut self, record: &Value) -> Result<()> {
         let parsed: CommandLifecycle = serde_json::from_value(record.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Claude command_lifecycle did not match its envelope",
             )
         })?;
         if parsed.command_uuid.trim().is_empty() || parsed.state.trim().is_empty() {
             return Err(Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Claude command_lifecycle omitted its turn association",
             ));
         }
@@ -1778,7 +1787,7 @@ impl EventProcessor {
                         ),
                     );
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Claude event source acknowledgement is unresolved",
                     ));
                 }
@@ -2479,7 +2488,7 @@ impl EventProcessor {
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Claude hook_callback omitted its exact native request id",
                 )
             })?;
@@ -2496,7 +2505,7 @@ impl EventProcessor {
         let deadline = hook_deadline(body.as_ref().and_then(|body| body.deadline_ms));
         let Some(native) = self.native.clone() else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude hook_callback arrived before the native session was ready",
             ));
         };
@@ -2637,7 +2646,9 @@ impl EventProcessor {
             let result = match host.call("hook.event", params, callback_deadline).await {
                 Ok(response) => serde_json::from_value::<HookResponse>(response)
                     .map(|response| response.context)
-                    .map_err(|_| Error::new("invalid", "Claude hook response was malformed")),
+                    .map_err(|_| {
+                        Error::new(ErrorCode::Invalid, "Claude hook response was malformed")
+                    }),
                 Err(error) => Err(error),
             };
             control_actor
@@ -2716,7 +2727,7 @@ impl EventProcessor {
             self.pending_hooks.remove(request_id);
             self.finish_tool_use_hook(&tool_use_id, hook, &consumer_id);
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "Claude hook context exceeds the 1 MiB encoded response bound",
             ));
         }
@@ -2733,7 +2744,7 @@ impl EventProcessor {
             .await
         {
             Ok(()) => {}
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 self.pending_hooks.remove(request_id);
                 self.finish_tool_use_hook(&tool_use_id, hook, &consumer_id);
                 return self.write_hook_pass(&native, request_id, deadline).await;
@@ -2742,28 +2753,28 @@ impl EventProcessor {
                 self.pending_hooks.remove(request_id);
                 self.finish_tool_use_hook(&tool_use_id, hook, &consumer_id);
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Claude hook response write outcome is unknown",
                 ));
             }
         }
         let Some(pending) = self.pending_hooks.remove(request_id) else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude hook binding disappeared after the native response write",
             ));
         };
         if !self.hook_context_was_claimed(&context, &pending) {
             self.finish_tool_use_hook(&pending.tool_use_id, pending.hook, &pending.consumer_id);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude hook context was written without an exact live binding",
             ));
         }
         self.finish_tool_use_hook(&pending.tool_use_id, pending.hook, &pending.consumer_id);
         let Some(session_id) = self.status.session_id.as_deref() else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude session identity disappeared after the hook response write",
             ));
         };
@@ -2775,8 +2786,12 @@ impl EventProcessor {
             application_point: InjectPoint::TurnSafePoint,
             consumer_id: pending.consumer_id.clone(),
         };
-        let context_outcome = serde_json::to_value(outcome)
-            .map_err(|_| Error::new("internal", "Claude context outcome could not be encoded"))?;
+        let context_outcome = serde_json::to_value(outcome).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Claude context outcome could not be encoded",
+            )
+        })?;
         let mut data = json!({
             "turn_id": pending.turn_id,
             "consumer_id": pending.consumer_id,
@@ -2814,7 +2829,7 @@ impl EventProcessor {
             .await
         {
             Ok(()) => {}
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 self.pending_hooks.remove(request_id);
                 self.finish_tool_use_hook(tool_use_id, hook, consumer_id);
                 return Ok(());
@@ -2823,21 +2838,21 @@ impl EventProcessor {
                 self.pending_hooks.remove(request_id);
                 self.finish_tool_use_hook(tool_use_id, hook, consumer_id);
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Claude hook pass response write outcome is unknown",
                 ));
             }
         }
         let Some(pending) = self.pending_hooks.remove(request_id) else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude hook binding disappeared after the native pass write",
             ));
         };
         if !self.hook_empty_selection_was_claimed(&pending) {
             self.finish_tool_use_hook(&pending.tool_use_id, pending.hook, &pending.consumer_id);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude empty hook selection lost its exact callback binding",
             ));
         }
@@ -2922,7 +2937,7 @@ impl EventProcessor {
         };
         let Some(session_id) = self.status.session_id.as_deref() else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude session identity disappeared after the native pass write",
             ));
         };
@@ -2961,9 +2976,9 @@ impl EventProcessor {
             .await
         {
             Ok(()) => Ok(()),
-            Err(error) if native_no_write(&error.code) => Ok(()),
+            Err(error) if native_no_write(error.code.as_str()) => Ok(()),
             Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude hook pass response outcome is unknown",
             )),
         }
@@ -3044,7 +3059,7 @@ impl EventProcessor {
             .unwrap_or_default();
         if subtype.trim().is_empty() {
             return Err(Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Claude control_request omitted its subtype",
             ));
         }
@@ -3058,7 +3073,7 @@ impl EventProcessor {
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Claude control_request omitted its exact native request id",
                 )
             })?;
@@ -3068,7 +3083,7 @@ impl EventProcessor {
             {
                 let Some(native) = self.native.clone() else {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Claude could not refuse an unsupported control request",
                     ));
                 };
@@ -3099,25 +3114,25 @@ impl EventProcessor {
             .map(serde_json::from_value::<CanUseToolBody>)
             .ok_or_else(|| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Claude control_request omitted its request body",
                 )
             })?
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Claude control_request did not match its envelope",
                 )
             })?;
         if body.tool_name.trim().is_empty() || body.input.is_none() {
             return Err(Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Claude can_use_tool omitted its tool name or input",
             ));
         }
         if self.permission_admission_fenced {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude native permission admission is fenced",
             ));
         }
@@ -3149,7 +3164,7 @@ impl EventProcessor {
                 updated_input: body.input.clone().unwrap_or(Value::Null),
             },
         ) {
-            if error.code == "frame_too_large" {
+            if error.code == ErrorCode::FrameTooLarge {
                 self.deny_stray_request_with_message(
                     request_id,
                     "Claude permission input exceeds the outbound allow-response limit; denied without truncation",
@@ -3187,8 +3202,12 @@ impl EventProcessor {
             feedback_allowed: false,
             guard_refusal: None,
         };
-        let details = serde_json::to_value(&approval)
-            .map_err(|_| Error::new("internal", "Claude approval details could not be encoded"))?;
+        let details = serde_json::to_value(&approval).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Claude approval details could not be encoded",
+            )
+        })?;
         let data = json!({
             "command_id": command_id.clone(),
             "request_id": request_id,
@@ -3224,7 +3243,7 @@ impl EventProcessor {
             .is_some_and(|refusal| refusal.request_id != request_id || refusal.turn_id != turn_id)
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude guard refusal did not bind to its exact permission request",
             ));
         }
@@ -3257,7 +3276,7 @@ impl EventProcessor {
     ) -> Result<()> {
         if self.status.active_turn_id.as_deref() != Some(turn_id) {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude guard refusal lost its exact turn",
             ));
         }
@@ -3269,14 +3288,14 @@ impl EventProcessor {
         if let Some(entry) = self.pending_requests.get_mut(request_id) {
             if entry.turn_id != turn_id || entry.reply_state != NativeReplyState::Available {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Claude guarded permission binding changed",
                 ));
             }
             entry.reply_state = NativeReplyState::Writing;
         } else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude guarded permission was not retained",
             ));
         }
@@ -3304,7 +3323,7 @@ impl EventProcessor {
                 }
                 self.pending_requests.remove(request_id);
             }
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 if let Some(entry) = self.pending_requests.get_mut(request_id) {
                     entry.reply_state = NativeReplyState::Available;
                 }
@@ -3430,7 +3449,7 @@ impl EventProcessor {
         if command_id.trim().is_empty() || request_id.trim().is_empty() || turn_id.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude request reply requires exact command, request, and turn ids",
             ));
         }
@@ -3541,7 +3560,7 @@ impl EventProcessor {
     async fn complete_turn(&mut self, record: &Value) -> Result<()> {
         let parsed: ResultRecord = serde_json::from_value(record.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Claude result did not match its envelope",
             )
         })?;
@@ -3715,7 +3734,7 @@ impl EventProcessor {
             }
             if error
                 .as_ref()
-                .is_some_and(|error| error.code == "quota_exhausted")
+                .is_some_and(|error| error.code == ErrorCode::QuotaExhausted)
             {
                 data["native_error"] =
                     json!({"code":"quota_exhausted", "message":"provider billing/quota refusal"});
@@ -3875,13 +3894,13 @@ impl EventProcessor {
     fn check_session(&self, session_id: &str) -> Result<()> {
         if session_id.trim().is_empty() {
             return Err(Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Claude record carried an empty session id",
             ));
         }
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Claude record did not belong to the owned native session",
             ));
         }
@@ -4074,7 +4093,10 @@ impl EventProcessor {
         }
         let sequence = self.unclassified_sequence;
         self.unclassified_sequence = sequence.checked_add(1).ok_or_else(|| {
-            Error::new("internal", "Claude unclassified observation id exhausted")
+            Error::new(
+                ErrorCode::Internal,
+                "Claude unclassified observation id exhausted",
+            )
         })?;
         let native_id = format!("claude:g{}:native_unclassified:{sequence}", self.generation);
         self.commit_event(

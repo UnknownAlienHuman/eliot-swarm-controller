@@ -11,6 +11,7 @@
 //! workspace project/local scopes. Managed files, installed plugins and
 //! enabled account connectors are refused when they cannot be enumerated.
 
+use eliot_core::ErrorCode;
 use std::path::{Path, PathBuf};
 
 use eliot_core::Result;
@@ -185,7 +186,7 @@ fn refuse_owner_entries(
 
 fn incomplete(source: &str) -> eliot_core::Error {
     eliot_core::Error::new(
-        "profile_error",
+        ErrorCode::ProfileError,
         format!("Claude cannot verify inherit MCP sources: {source}; use minimal MCP"),
     )
 }

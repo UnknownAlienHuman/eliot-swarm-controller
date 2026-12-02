@@ -3,6 +3,7 @@
 //! candidates and selects the newest verified `--version`.
 
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use eliot_plugin::install::{
     InstallDiscovery, InstallStrategy, is_native_executable, local_roots, native_exe_name,
     parse_cli_version, path_search_dirs, roaming_roots, user_profile,
@@ -289,7 +290,7 @@ fn not_found_error(any_candidates: bool, searched: &[String]) -> core::Error {
         "Claude CLI executables were found, but none had a successful parseable --version result"
     };
     core::Error::new(
-        "profile_error",
+        ErrorCode::ProfileError,
         format!(
             "{detail}; searched {}. Install Claude Code or select a native executable explicitly with --cmd",
             searched.join(", ")
@@ -299,7 +300,7 @@ fn not_found_error(any_candidates: bool, searched: &[String]) -> core::Error {
 
 fn timeout_newer_error() -> core::Error {
     core::Error::new(
-        "timeout",
+        ErrorCode::Timeout,
         "a newer installed Claude CLI timed out during --version",
     )
 }

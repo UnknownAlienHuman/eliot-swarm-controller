@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use std::{
     ffi::OsString,
     fs,
@@ -46,7 +47,7 @@ impl ClaudeMcpConfigFile {
     ) -> Result<Self> {
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Claude MCP config requires the private Agent instance directory",
             ));
         }
@@ -56,16 +57,19 @@ impl ClaudeMcpConfigFile {
             || !data_root.is_dir()
         {
             return Err(Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 "Claude MCP requires the current Eliot executable and data root",
             ));
         }
-        let command = swarm_binary
-            .to_str()
-            .ok_or_else(|| Error::new("invalid", "Claude MCP executable path is not UTF-8"))?;
-        let data_dir = data_root
-            .to_str()
-            .ok_or_else(|| Error::new("invalid", "Claude MCP data-root path is not UTF-8"))?;
+        let command = swarm_binary.to_str().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Claude MCP executable path is not UTF-8",
+            )
+        })?;
+        let data_dir = data_root.to_str().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "Claude MCP data-root path is not UTF-8")
+        })?;
         let token_reference = format!("${{{MCP_TOKEN_ENV}}}");
         let environment_json = environment
             .iter()
@@ -89,10 +93,16 @@ impl ClaudeMcpConfigFile {
                     .map(|(_, value)| value.to_string_lossy().into_owned())
             };
             let agent_id = find("ELIOT_AGENT_ID").ok_or_else(|| {
-                Error::new("not_allowed", "Claude Agent MCP identity is incomplete")
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Claude Agent MCP identity is incomplete",
+                )
             })?;
             let generation = find("ELIOT_AGENT_GENERATION").ok_or_else(|| {
-                Error::new("not_allowed", "Claude Agent MCP identity is incomplete")
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Claude Agent MCP identity is incomplete",
+                )
             })?;
             json!({"type":"http", "url":url, "headers":{
                 "x-eliot-agent-id":agent_id,
@@ -103,14 +113,18 @@ impl ClaudeMcpConfigFile {
             json!({"command":command,"args":worker_swarm_mcp_args(data_dir),"env":environment_json})
         };
         let config = json!({"mcpServers": {WORKER_SWARM_MCP_SERVER_NAME: server}});
-        let contents = serde_json::to_vec(&config)
-            .map_err(|_| Error::new("internal", "Claude MCP config could not be encoded"))?;
+        let contents = serde_json::to_vec(&config).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Claude MCP config could not be encoded",
+            )
+        })?;
         let path = instance_dir.join("claude-mcp-config.json");
         eliot_plugin::install::write_new_file(
             &path,
             &contents,
-            || Error::new("platform_io", "could not create Claude MCP config"),
-            || Error::new("platform_io", "could not write Claude MCP config"),
+            || Error::new(ErrorCode::PlatformIo, "could not create Claude MCP config"),
+            || Error::new(ErrorCode::PlatformIo, "could not write Claude MCP config"),
         )?;
         Ok(Self { path })
     }
@@ -128,7 +142,7 @@ fn validate_agent_mcp_url(url: &str) -> Result<()> {
         .and_then(|port| port.parse::<u16>().ok());
     if port.is_none_or(|port| port == 0) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Claude Agent MCP bridge URL must target 127.0.0.1 with an explicit port and /mcp path",
         ));
     }

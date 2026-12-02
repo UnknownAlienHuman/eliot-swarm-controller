@@ -1,6 +1,7 @@
 //! Fresh, tool-free print invocation; separate from the Agent session adapter.
 //! Native CLI 2.1.325 --help and https://code.claude.com/docs/en/cli-reference,
 //! inspected 2026-11-15. No upstream code is copied.
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::text_inference::TextInferenceAdapter;
 pub use eliot_plugin::text_inference::TextResult;
@@ -82,7 +83,7 @@ struct PrintResult {
 pub fn result(bytes: &[u8], max: usize) -> Result<TextResult> {
     let value: PrintResult = serde_json::from_slice(bytes).map_err(|_| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "native print result was not a complete result DTO",
         )
     })?;
@@ -92,17 +93,22 @@ pub fn result(bytes: &[u8], max: usize) -> Result<TextResult> {
         || value.num_turns != 1
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "native one-shot outcome was not one successful text turn",
         ));
     }
     if value.session_id.is_empty() || value.session_id.len() > 128 {
-        return Err(Error::new("unknown", "native session identity was invalid"));
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "native session identity was invalid",
+        ));
     }
-    let text = value
-        .result
-        .filter(|s| s.len() <= max)
-        .ok_or_else(|| Error::new("unknown", "native text result was absent or oversized"))?;
+    let text = value.result.filter(|s| s.len() <= max).ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unknown,
+            "native text result was absent or oversized",
+        )
+    })?;
     Ok(TextResult {
         text,
         session_id: value.session_id,
