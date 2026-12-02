@@ -8,6 +8,7 @@
 //! resolution proof. Native I/O runs outside the Store lock; the resolving
 //! transaction re-checks the stored terminality and the proof binding.
 use super::{Principal, Router, contains_known_secret_including_keys, require_owner};
+use super::{RpcParams, RpcReply};
 use crate::{common::now_ms, router::SecretSet};
 use eliot_core::{
     Agent, Error, Result,
@@ -242,17 +243,19 @@ impl Router {
 
     pub(super) async fn failed_custody_resolve(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::FailedCustodyResolveRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request = decode_resolve_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "agent.custody.resolve",
-            "failed custody resolution",
-            FailedCustodyResolveRequest::validate,
-        )?;
+    ) -> Result<RpcReply<eliot_core::api::FailedCustodyResolveResponse>> {
+        let request = params.decode_with(|raw| {
+            decode_resolve_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "agent.custody.resolve",
+                "failed custody resolution",
+                FailedCustodyResolveRequest::validate,
+            )
+        })?;
         let change = self
             .inner
             .plugin_host
@@ -261,23 +264,25 @@ impl Router {
         self.publish_locked(&change.events);
         self.signal_progress();
         self.signal_launch_arbitration();
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "custody resolution could not be encoded"))
     }
 
     pub(super) async fn command_settle_stopped(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::SettleStoppedRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request = decode_resolve_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "command.settle_stopped",
-            "stop settlement",
-            SettleStoppedRequest::validate,
-        )?;
+    ) -> Result<RpcReply<eliot_core::api::SettleStoppedResponse>> {
+        let request = params.decode_with(|raw| {
+            decode_resolve_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "command.settle_stopped",
+                "stop settlement",
+                SettleStoppedRequest::validate,
+            )
+        })?;
         let change = {
             let mut store = self.inner.store.lock().await;
             super::owner_inbox::check_binding(&store)?;
@@ -288,27 +293,29 @@ impl Router {
         if change.value.applied {
             self.signal_progress();
         }
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "stop settlement could not be encoded"))
     }
 
     pub(super) async fn command_resolve(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::CommandResolveRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: CommandResolveRequest = decode_resolve_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "command.resolve",
-            "command resolution",
-            CommandResolveRequest::validate,
-        )?;
+    ) -> Result<RpcReply<eliot_core::api::CommandResolveResponse>> {
+        let request: CommandResolveRequest = params.decode_with(|raw| {
+            decode_resolve_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "command.resolve",
+                "command resolution",
+                CommandResolveRequest::validate,
+            )
+        })?;
         let command = {
             let store = self.inner.store.lock().await;
             if let Some(value) = store.stored_command_resolution("owner", &request)? {
-                return serde_json::to_value(value).map_err(|_| {
+                return RpcReply::encode(value).map_err(|_| {
                     Error::new("internal", "command resolution could not be encoded")
                 });
             }
@@ -349,7 +356,7 @@ impl Router {
                 .resolve_workspace_resolution(&request, &preparation)
                 .await?;
             self.signal_progress();
-            return serde_json::to_value(value)
+            return RpcReply::encode(value)
                 .map_err(|_| Error::new("internal", "command resolution could not be encoded"));
         }
         let live_agent = if request.resolution == eliot_core::api::CommandResolution::Applied {
@@ -395,7 +402,7 @@ impl Router {
             change
         };
         self.signal_progress();
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "command resolution could not be encoded"))
     }
 
@@ -426,17 +433,19 @@ impl Router {
 
     pub(super) async fn turn_resolve(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::TurnResolveRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: TurnResolveRequest = decode_resolve_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "turn.resolve",
-            "turn resolution",
-            TurnResolveRequest::validate,
-        )?;
+    ) -> Result<RpcReply<eliot_core::api::TurnResolveResponse>> {
+        let request: TurnResolveRequest = params.decode_with(|raw| {
+            decode_resolve_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "turn.resolve",
+                "turn resolution",
+                TurnResolveRequest::validate,
+            )
+        })?;
         // Replay first: a write id already bound to this exact assertion
         // returns its stored response without any plugin readback. A
         // conflicting binding fails here exactly as the resolving
@@ -447,7 +456,7 @@ impl Router {
         };
         if let Some(value) = replay {
             self.signal_progress();
-            return serde_json::to_value(value)
+            return RpcReply::encode(value)
                 .map_err(|_| Error::new("internal", "turn resolution could not be encoded"));
         }
         // Read the stored generation and the readback binding first; the
@@ -497,7 +506,7 @@ impl Router {
             change
         };
         self.signal_progress();
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "turn resolution could not be encoded"))
     }
 

@@ -1,14 +1,14 @@
 //! Project overview routing and its principal boundary.
 use super::*;
-use eliot_core::api::{ProjectOverviewRequest, discovery::decode_params};
+use eliot_core::api::ProjectOverviewRequest;
 
 impl Router {
     pub(super) async fn project_overview(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProjectOverviewRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: ProjectOverviewRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::ProjectOverviewResponse>> {
+        let request: ProjectOverviewRequest = params.decode()?;
         request.validate()?;
         if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
             return Err(Error::new(
@@ -22,7 +22,7 @@ impl Router {
             let store = self.inner.store.lock().await;
             store.project_overview(&limits, &request, &principal, now_ms())?
         };
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "project overview could not be encoded"))
     }
 }

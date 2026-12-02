@@ -3,6 +3,7 @@
 use super::{
     Principal, Router, WaitScope, coordination::decode_coordination_request, principal_name,
 };
+use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::{
     Command, CommandState, Error, ProcessState, Result, SecretPolicy, StderrSnapshot,
@@ -28,13 +29,19 @@ const WAKE_RUN_STDERR_TAIL_BYTES: usize = 512;
 const WAKE_FACT_MAX_BYTES: usize = 1_024;
 
 impl Router {
-    pub(super) async fn agent_wake(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: AgentWakeRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "agent.wake",
-            AgentWakeRequest::validate,
-        )?;
+    pub(super) async fn agent_wake(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentWakeRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentWakeResponse>> {
+        let request: AgentWakeRequest = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "agent.wake",
+                AgentWakeRequest::validate,
+            )
+        })?;
         let Principal::Agent { id, generation } = principal else {
             return Err(Error::new("not_allowed", "agent.wake is Agent-only"));
         };
@@ -48,7 +55,7 @@ impl Router {
             .monitoring
             .release_background_wake_pin(id, *generation);
         self.signal_progress();
-        serde_json::to_value(response).map_err(|_| {
+        RpcReply::encode(response).map_err(|_| {
             Error::new(
                 "internal",
                 "Agent wake acknowledgement could not be encoded",

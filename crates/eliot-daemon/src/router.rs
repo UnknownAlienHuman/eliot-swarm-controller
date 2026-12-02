@@ -104,22 +104,22 @@ use eliot_core::{
         AgentProcessesResponse, AgentResultRequest, AgentStatsRequest, AgentStatsResponse,
         AgentSummary, CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest,
         CommandSubmitRequest, CommandSubmitResponse, CrashMarker, DaemonShutdownRequest,
-        DaemonShutdownResponse, DaemonStatusRequest, DiscoverPage, DoctorHarnessEntry,
-        EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest,
-        EventsReadResponse, EventsSubscribeRequest, EventsSubscribeResponse, FrozenGitPublish,
-        GitFetchDefinitionArgs, GitPublishTrigger, GitView, HarnessCheckOutcome,
-        HarnessDoctorRequest, HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView,
-        HeavySummaryView, LaunchCommandArgs, MAX_OBSERVATION_PAGE_BYTES, MAX_SWARM_WAIT_MS,
-        MAX_SWARM_WAIT_TARGETS, MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES,
-        MaintenancePurgeLegacyAttentionRequest, MaintenancePurgeLegacyAttentionResponse,
-        MaintenanceRunRequest, MaintenanceRunResponse, ObservationPage, ObservationQuery,
-        ObservationView, ObserveHeavyRequest, ObserveHeavyResponse, ProcessPageCursor,
-        ProjectCheckConfiguration, ProjectCheckPassed, ProjectDiscoverRequest,
-        ProjectRegistrationView, ProviderClearHoldRequest, ProviderHoldsRequest, RuleGetRequest,
-        RuleStateView, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SessionGrowthView,
-        ShutdownMode, SourceState, SwarmWaitRequest, SwarmWaitResponse, TimerGetRequest,
-        TimerStateView, TurnGetRequest, UsageScopeView, UsageSummaryRequest, UsageSummaryResponse,
-        WaitEntryResult, WorkSummaryView, WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap,
+        DaemonShutdownResponse, DiscoverPage, DoctorHarnessEntry, EventsBoundsRequest,
+        EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
+        EventsSubscribeRequest, EventsSubscribeResponse, FrozenGitPublish, GitFetchDefinitionArgs,
+        GitPublishTrigger, GitView, HarnessCheckOutcome, HarnessDoctorRequest,
+        HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView, HeavySummaryView,
+        LaunchCommandArgs, MAX_OBSERVATION_PAGE_BYTES, MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS,
+        MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES, MaintenancePurgeLegacyAttentionRequest,
+        MaintenancePurgeLegacyAttentionResponse, MaintenanceRunRequest, MaintenanceRunResponse,
+        ObservationPage, ObservationQuery, ObservationView, ObserveHeavyRequest,
+        ObserveHeavyResponse, ProcessPageCursor, ProjectCheckConfiguration, ProjectCheckPassed,
+        ProjectDiscoverRequest, ProjectRegistrationView, ProviderClearHoldRequest,
+        ProviderHoldsRequest, RuleGetRequest, RuleStateView, SWITCH_BLANK_SCOPE_ARG,
+        SWITCH_PROJECT_REVISION_ARG, SessionGrowthView, ShutdownMode, SourceState,
+        SwarmWaitRequest, SwarmWaitResponse, TimerGetRequest, TimerStateView, TurnGetRequest,
+        UsageScopeView, UsageSummaryRequest, UsageSummaryResponse, WaitEntryResult,
+        WorkSummaryView, WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap,
         is_supported_harness,
     },
 };
@@ -497,7 +497,9 @@ enum SubmissionScope {
     DirectRpc,
 }
 
-use eliot_core::api::discovery::{ProjectGetRequest, ProjectListViewRequest};
+use eliot_core::api::discovery::{
+    Method, MethodHandler, ProjectGetRequest, ProjectListViewRequest, method as registered_method,
+};
 
 /// One locked snapshot of a frozen wait set: per-entry results plus the
 /// wake filter (watched Agents and commands, and the caller's mailbox for a
@@ -603,6 +605,135 @@ struct WaitScope<'a> {
 struct UnknownMarks {
     causes: HashMap<String, String>,
     memory: Vec<String>,
+}
+
+/// A request retains its original JSON until the handler's existing validation
+/// gate decodes the registry's request type.
+struct RpcParams<'a, T> {
+    value: &'a Value,
+    request: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<'a, T> RpcParams<'a, T> {
+    fn new(value: &'a Value) -> Self {
+        Self {
+            value,
+            request: std::marker::PhantomData,
+        }
+    }
+
+    fn as_value(&self) -> &'a Value {
+        self.value
+    }
+
+    fn decode_with(&self, decode: impl FnOnce(&Value) -> Result<T>) -> Result<T> {
+        decode(self.value)
+    }
+
+    fn decode(&self) -> Result<T>
+    where
+        T: serde::de::DeserializeOwned + schemars::JsonSchema,
+    {
+        eliot_core::api::discovery::decode_params(self.value.clone())
+    }
+}
+
+/// A handler can keep its serialization errors and wire redaction at the
+/// original boundary while the dispatcher checks which response it encodes.
+struct RpcReply<T> {
+    value: Value,
+    response: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T> RpcReply<T> {
+    fn encode(value: T) -> serde_json::Result<Self>
+    where
+        T: serde::Serialize,
+    {
+        serde_json::to_value(value).map(|value| Self {
+            value,
+            response: std::marker::PhantomData,
+        })
+    }
+
+    fn from_stored(value: Value) -> Result<Self>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        T::deserialize(&value)
+            .map_err(|_| Error::new("source_integrity", "stored RPC response is invalid"))?;
+        Ok(Self {
+            value,
+            response: std::marker::PhantomData,
+        })
+    }
+
+    fn as_value(&self) -> &Value {
+        &self.value
+    }
+
+    fn as_value_mut(&mut self) -> &mut Value {
+        &mut self.value
+    }
+
+    fn into_value(self) -> Value {
+        self.value
+    }
+}
+
+macro_rules! rpc_argument {
+    (request, $request:ident, $principal:ident, $context:ident, $name:expr) => {
+        $request
+    };
+    (principal, $request:ident, $principal:ident, $context:ident, $name:expr) => {
+        $principal
+    };
+    (context, $request:ident, $principal:ident, $context:ident, $name:expr) => {
+        $context
+    };
+    (owner_process, $request:ident, $principal:ident, $context:ident, $name:expr) => {
+        $context.owner_process
+    };
+    (name, $request:ident, $principal:ident, $context:ident, $name:expr) => {
+        $name
+    };
+    (aged, $request:ident, $principal:ident, $context:ident, $name:expr) => {
+        true
+    };
+    (current, $request:ident, $principal:ident, $context:ident, $name:expr) => {
+        false
+    };
+    (no_profile_authority, $request:ident, $principal:ident, $context:ident, $name:expr) => {
+        None
+    };
+}
+
+macro_rules! await_rpc {
+    (direct, $call:expr) => {
+        $call.await
+    };
+    (boxed, $call:expr) => {
+        Box::pin($call).await
+    };
+}
+
+macro_rules! dispatch_rpc {
+    ($router:ident, $binding:ident, $params:ident, $principal:ident, $context:ident,
+        $($(#[$attr:meta])* $variant:ident: $name:literal, $request:ty => $response:ty,
+            $mutates:literal, [$($allowed:ident),+], $remote:literal, $deadline:literal,
+            $style:ident $handler:ident($($argument:ident),*),
+            $summary:literal, $example:tt;)*) => {{
+        match $binding {
+            $($(#[$attr])* MethodHandler::$variant => {
+                let request = RpcParams::<$request>::new($params);
+                let response: Result<RpcReply<$response>> = await_rpc!(
+                    $style,
+                    $router.$handler($(rpc_argument!($argument, request, $principal, $context, $name)),*)
+                );
+                response.map(RpcReply::into_value)
+            },)*
+        }
+    }};
 }
 
 impl Router {
@@ -759,7 +890,7 @@ impl Router {
         *log_principal = diagnostic_principal(&principal);
         auth_login::authorize_local(method, &principal, owner_peer.as_ref(), remote.is_some())?;
         let owner_process = (matches!(principal, Principal::Owner)
-            && discovery::is_mutation(method))
+            && registered_method(method).is_some_and(|method| method.mutates))
         .then(|| self.owner_process(owner_peer.as_ref()));
         let remote: Option<eliot_core::RemoteCallContext> = remote
             .map(serde_json::from_value)
@@ -790,7 +921,7 @@ impl Router {
         {
             self.note_rpc_failure(
                 log_principal,
-                discovery::canonical_method(method).unwrap_or("unsupported"),
+                registered_method(method).map_or("unsupported", |method| method.name),
                 remote.as_ref(),
                 error,
             );
@@ -829,6 +960,96 @@ impl Router {
         OwnerProcess { pid, image_path }
     }
 
+    async fn rpc_restart_status(
+        &self,
+        params: RpcParams<'_, eliot_core::api::DaemonRestartStatusRequest>,
+    ) -> Result<RpcReply<eliot_core::api::DaemonRestartStatusResponse>> {
+        let request = params.decode()?;
+        let response = self.restart_status(&request.restart_id)?;
+        RpcReply::encode(response)
+            .map_err(|_| Error::new("internal", "restart status could not be encoded"))
+    }
+
+    #[cfg(debug_assertions)]
+    async fn panic_test(
+        &self,
+        params: RpcParams<'_, eliot_core::api::DaemonPanicTestRequest>,
+    ) -> Result<RpcReply<eliot_core::api::DaemonPanicTestResponse>> {
+        params.decode()?.validate()?;
+        // IPC triggers the panic after sending this acknowledgement.
+        RpcReply::encode(eliot_core::api::DaemonPanicTestResponse {
+            state: "panicking".to_owned(),
+        })
+        .map_err(|_| Error::new("internal", "panic acknowledgement could not be encoded"))
+    }
+
+    async fn rpc_agent_archive(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentArchiveRequest>,
+    ) -> Result<RpcReply<eliot_core::api::AgentTreeResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let mut store = self.inner.store.lock().await;
+        let change =
+            store.archive_agent_tree(&request.id, &request.agent, request.archived, now_ms())?;
+        self.publish_locked(&change.events);
+        RpcReply::encode(change.value)
+            .map_err(|_| Error::new("internal", "Agent tree result encoding failed"))
+    }
+
+    async fn rpc_command_submit(
+        &self,
+        params: RpcParams<'_, CommandSubmitRequest>,
+        principal: &Principal,
+        context: SubmissionContext<'_>,
+    ) -> Result<RpcReply<CommandSubmitResponse>> {
+        let request = params.decode();
+        let result = match request {
+            Ok(request) => {
+                let result = self.submit_decoded(request, principal, context).await;
+                self.note_command_submission(principal, context.remote, "command.submit", &result);
+                result
+            }
+            Err(error) => Err(error),
+        };
+        // Mark a preflight refusal only when this exact ID was never admitted.
+        let result = match result {
+            Err(error) => Err(self
+                .mark_admission_preflight(params.as_value(), error)
+                .await),
+            ok => ok,
+        };
+        if let Err(error) = &result
+            && eliot_core::AdmissionRefusal::of(error).is_some()
+            && let Some(id) = params.as_value().get("id").and_then(Value::as_str)
+            && ulid::Ulid::from_string(id).is_ok()
+        {
+            let log_principal = diagnostic_principal(principal);
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                crate::logging::ADMISSION_REFUSAL_CODE,
+                &[
+                    ("principal", log_principal.as_str()),
+                    ("method", "command.submit"),
+                    ("command", id),
+                ],
+                Some(error),
+            );
+        }
+        RpcReply::from_stored(result?)
+    }
+
+    async fn dispatch_registered(
+        &self,
+        operation: &Method,
+        params: &Value,
+        principal: &Principal,
+        context: SubmissionContext<'_>,
+    ) -> Result<Value> {
+        let binding = operation.handler;
+        eliot_core::swarm_methods!(dispatch_rpc, self, binding, params, principal, context)
+    }
+
     async fn handle_authorized(
         &self,
         method: &str,
@@ -836,8 +1057,11 @@ impl Router {
         principal: Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
-        authorize_rpc_method(&principal, method)?;
-        let _write = if method != "daemon.shutdown" && discovery::is_mutation(method) {
+        let operation = registered_method(method);
+        authorize_rpc_method(&principal, method, operation)?;
+        let operation =
+            operation.ok_or_else(|| discovery::unavailable_method(method, &principal))?;
+        let _write = if method != "daemon.shutdown" && operation.mutates {
             let guard = self.inner.restart_writes.read().await;
             if self.is_restart_requested() {
                 if matches!(method, "launch.enqueue" | "project.assignment.launch")
@@ -891,265 +1115,9 @@ impl Router {
         // mode pays one Instant read and a branch; no parameters, prompts or
         // results ever enter the record.
         let started = std::time::Instant::now();
-        let result = match method {
-            "client.identity" => self.inference_identity(&params, &principal).await,
-            "inference.client.install" => {
-                self.inference_credential(method, &params, &principal).await
-            }
-            "inference.client.rotate" => {
-                self.inference_credential(method, &params, &principal).await
-            }
-            "inference.client.promote" => {
-                self.inference_credential(method, &params, &principal).await
-            }
-            "inference.client.retire" => {
-                self.inference_credential(method, &params, &principal).await
-            }
-            "inference.text" => self.inference_text(&params, &principal).await,
-            "inference.get" => self.inference_get(&params, &principal).await,
-            "inference.write.get" => self.inference_write_get(&params, &principal).await,
-            "inference.high_water" => self.inference_high_water(&params, &principal).await,
-            "inference.list" => self.inference_list(&params, &principal).await,
-            "inference.retention.advance" => self.inference_retention(&params, &principal).await,
-            "inference.result.read" => self.inference_result_read(&params, &principal).await,
-            "inference.cancel" => self.inference_cancel(&params, &principal).await,
-            "inference.release" => self.inference_release(&params, &principal).await,
-            "api.methods" => self.methods(&params, &principal).await,
-            "api.help" => self.method_help(&params, &principal).await,
-            "api.identity" => self.caller_identity(&params, &principal).await,
-            "daemon.update.health" => self.update_health(params, &principal).await,
-            "daemon.status" => {
-                require_owner(&principal)?;
-                let request: DaemonStatusRequest =
-                    eliot_core::api::discovery::decode_params(params.clone())?;
-                request.validate()?;
-                self.status(request).await
-            }
-            "daemon.sidebar" => {
-                require_owner(&principal)?;
-                let _: eliot_core::api::DaemonSidebarRequest =
-                    eliot_core::api::discovery::decode_params(params)?;
-                self.sidebar_status().await
-            }
-            "autonomy.get" => {
-                require_owner(&principal)?;
-                self.autonomy(eliot_core::api::discovery::decode_params(params)?)
-                    .await
-            }
-            "daemon.shutdown" => {
-                require_owner(&principal)?;
-                self.shutdown(&params, &principal).await
-            }
-            "daemon.restart_status" => {
-                require_owner(&principal)?;
-                let request: eliot_core::api::DaemonRestartStatusRequest =
-                    eliot_core::api::discovery::decode_params(params)?;
-                let response = self.restart_status(&request.restart_id)?;
-                serde_json::to_value(response)
-                    .map_err(|_| Error::new("internal", "restart status could not be encoded"))
-            }
-            #[cfg(debug_assertions)]
-            crate::crash::DAEMON_PANIC_TEST_METHOD => {
-                use eliot_core::api::{DaemonPanicTestRequest, DaemonPanicTestResponse};
-
-                require_owner(&principal)?;
-                let request: DaemonPanicTestRequest =
-                    eliot_core::api::discovery::decode_params(params.clone())?;
-                request.validate()?;
-                // IPC triggers the panic after sending this acknowledgement.
-                Ok(json!(DaemonPanicTestResponse {
-                    state: "panicking".to_owned()
-                }))
-            }
-            "maintenance.run" => self.maintenance_run(&params, &principal).await,
-            "maintenance.purge_legacy_attention_advisories" => {
-                self.maintenance_purge_legacy_attention_advisories(&params, &principal)
-                    .await
-            }
-            "artifact.register" => self.artifact_register(&params, &principal).await,
-            "artifact.reconcile" => self.artifact_reconcile(&params, &principal).await,
-            "cleanup.plan" => self.cleanup_plan(&params, &principal).await,
-            "cleanup.apply" => self.cleanup_apply(&params, &principal).await,
-            "cleanup.apply_all" => self.cleanup_apply_all(&params, &principal).await,
-            "cleanup.status" => self.cleanup_status(&params, &principal).await,
-            "command.submit" => {
-                let result = match self
-                    .submit_bound(&params, &principal, context, Some("command.submit"))
-                    .await
-                {
-                    // Admission preflight call site: a typed refusal is
-                    // marked only when no command was admitted for this ID.
-                    Err(error) => Err(self.mark_admission_preflight(&params, error).await),
-                    ok => ok,
-                };
-                // An explicit admission preflight refusal (capacity, a missing
-                // profile executable) happens before a command exists. Retain
-                // diagnostic metadata under the caller's exact ID in the
-                // existing bounded log; this grants no replay authority.
-                if let Err(error) = &result
-                    && eliot_core::AdmissionRefusal::of(error).is_some()
-                    && let Some(id) = params.get("id").and_then(Value::as_str)
-                    && ulid::Ulid::from_string(id).is_ok()
-                {
-                    let log_principal = diagnostic_principal(&principal);
-                    crate::logging::record(
-                        &self.secret_policy_snapshot(),
-                        crate::logging::ADMISSION_REFUSAL_CODE,
-                        &[
-                            ("principal", log_principal.as_str()),
-                            ("method", "command.submit"),
-                            ("command", id),
-                        ],
-                        Some(error),
-                    );
-                }
-                result
-            }
-            "launch.enqueue" => self.enqueue_launch(&params, &principal, context).await,
-            "launch.intent.get" => self.read_launch_intent(&params, &principal).await,
-            "launch.queue" => self.read_launch_queue(&params, &principal).await,
-            "project.budget.set" => self.set_manager_budget(&params, &principal).await,
-            "command.get" => self.command_get(&params, &principal).await,
-            "inject.wait" => self.inject_wait(&params, &principal).await,
-            "command.children" => self.command_children(&params, &principal).await,
-            "command.resolve" => self.command_resolve(&params, &principal).await,
-            "command.settle_stopped" => self.command_settle_stopped(&params, &principal).await,
-            "agent.custody.resolve" => self.failed_custody_resolve(&params, &principal).await,
-            "agent.get" => self.agent_get(&params, &principal).await,
-            "agent.discover" => self.agent_discover(&params, &principal).await,
-            "harness.list" => self.harness_list(&params, &principal).await,
-            "harness.models" => self.harness_models(&params, &principal).await,
-            "harness.quota" => self.harness_quota(&params, &principal).await,
-            "auth.login" => self.auth_login(&params).await,
-            "auth.desktop.poll" => self.auth_desktop_poll(&params).await,
-            "auth.desktop.claim" => self.auth_desktop_claim(&params).await,
-            "auth.desktop.report" => self.auth_desktop_report(&params).await,
-            "harness.doctor" => self.harness_doctor(&params, &principal).await,
-            "models.catalog" => self.models_catalog(&params, &principal).await,
-            "models.catalog.watch" => self.models_catalog_watch(&params, &principal).await,
-            "agent.history" => self.agent_history(&params, &principal).await,
-            "agent.archive" => {
-                require_owner(&principal)?;
-                let request: eliot_core::api::AgentArchiveRequest =
-                    eliot_core::api::discovery::decode_params(params.clone())?;
-                request.validate()?;
-                let mut store = self.inner.store.lock().await;
-                let change = store.archive_agent_tree(
-                    &request.id,
-                    &request.agent,
-                    request.archived,
-                    now_ms(),
-                )?;
-                self.publish_locked(&change.events);
-                serde_json::to_value(change.value)
-                    .map_err(|_| Error::new("internal", "Agent tree result encoding failed"))
-            }
-            "agent.delete" => self.agent_delete(&params, &principal).await,
-            "agent.list" => self.agent_list(&params, &principal).await,
-            "agent.result" => self.agent_result(&params, &principal).await,
-            "agent.processes" => self.agent_processes(&params, &principal).await,
-            "agent.stats" => self.agent_stats(&params, &principal).await,
-            "usage.summary" => self.usage_summary(&params, &principal).await,
-            "observe.heavy" => self.observe_heavy(&params, &principal).await,
-            "agent.git" => self.agent_git(&params, &principal).await,
-            "agent.diff" => Box::pin(self.agent_diff(&params, &principal)).await,
-            "checkpoint.restore" => self.checkpoint_restore(&params, &principal).await,
-            "checkpoint.list" => self.checkpoint_list(&params, &principal).await,
-            "checkpoint.get" => self.checkpoint_get(&params, &principal).await,
-            "task.list" => self.task_list(&params, &principal).await,
-            "task.get" => self.task_get(&params, &principal).await,
-            "agent.patch_digest" => self.agent_patch_digest(&params, &principal).await,
-            "agent.edits" => self.agent_edits(&params, &principal).await,
-            "turn.get" => self.turn_get(&params, &principal).await,
-            "turn.preview.watch" => self.turn_preview_watch(&params, &principal).await,
-            "turn.resolve" => self.turn_resolve(&params, &principal).await,
-            "diagnose" => self.diagnose(&params, &principal).await,
-            "events.bounds" => self.events_bounds(&params, &principal).await,
-            "events.read" => self.events_read(&params, &principal).await,
-            "events.subscribe" => self.events_subscribe(&params, &principal).await,
-            "child.run" => self.child_run(&params, &principal).await,
-            "agent.wake" => self.agent_wake(&params, &principal).await,
-            "swarm.wait" => self.swarm_wait(&params, &principal).await,
-            "swarm.digest" => self.swarm_digest(&params, &principal).await,
-            "swarm.reparent" => self.swarm_reparent(&params, &principal).await,
-            "swarm.handoff" => {
-                self.swarm_handoff(&params, &principal, context.owner_process)
-                    .await
-            }
-            "swarm.switch" => {
-                self.swarm_switch(&params, &principal, context.owner_process, None)
-                    .await
-            }
-            "chat.organization" => self.chat_organization(&params, &principal).await,
-            "chat.attach" => self.chat_attach(&params, &principal).await,
-            "chat.detach" => self.chat_detach(&params, &principal).await,
-            "chat.tag" => self.chat_tag(&params, &principal).await,
-            "chat.group" => self.chat_group(&params, &principal).await,
-            "command.cancel" => self.command_cancel(&params, &principal).await,
-            "project.transfer" => {
-                self.project_transfer(&params, &principal, context.owner_process)
-                    .await
-            }
-            "project.assignment.get" => self.project_assignment_get(&params, &principal).await,
-            "project.assignment.usage" => self.project_assignment_usage(&params, &principal).await,
-            "project.assignment.claim" => self.project_assignment_claim(&params, &principal).await,
-            "project.assignment.launch" => {
-                self.project_assignment_launch(&params, &principal, context.owner_process)
-                    .await
-            }
-            "project.assignment.release" => {
-                self.project_assignment_release(&params, &principal).await
-            }
-            "project.broadcast" => {
-                self.project_broadcast(&params, &principal, context.owner_process)
-                    .await
-            }
-            "project.get" => self.project_get(&params, &principal).await,
-            "project.overview" => self.project_overview(&params, &principal).await,
-            "project.list" => self.project_list(&params, &principal).await,
-            "workspace.list" => self.workspace_list(&params, &principal).await,
-            "project.discover" => self.project_discover(&params, &principal).await,
-            "profile.list" => self.profile_list(&params, &principal).await,
-            "settings.read" => self.settings_read(&params, &principal).await,
-            "settings.save" => self.settings_save(&params, &principal).await,
-            "routing.preview" => self.routing_preview(&params, &principal).await,
-            "rule.list" => self.rule_list(&params, &principal).await,
-            "rule.read" => self.rule_read(&params, &principal).await,
-            "rule.save" => self.rule_save(&params, &principal).await,
-            "rule.delete" => self.rule_delete(&params, &principal).await,
-            "script.list" => self.script_list(&params, &principal).await,
-            "script.read" => self.script_read(&params, &principal).await,
-            "script.save" => self.script_save(&params, &principal).await,
-            "rule.get" => self.rule_get(&params, &principal).await,
-            "rule.catch_up" => self.rule_catch_up(&params, &principal).await,
-            "timer.get" => self.timer_get(&params, &principal).await,
-            "timer.run" => self.timer_run(&params, &principal).await,
-            "provider.holds" => self.provider_holds(&params, &principal).await,
-            "provider.clear_hold" => self.provider_clear_hold(&params, &principal).await,
-            "goal.set" => self.goal_set(&params, &principal).await,
-            "goal.get" => self.goal_get(&params, &principal).await,
-            "goal.pause" => self.goal_pause(&params, &principal).await,
-            "goal.clear" => self.goal_clear(&params, &principal).await,
-            "goal.resume" => self.goal_resume(&params, &principal).await,
-            "goal.round" => self.goal_round(&params, &principal).await,
-            "goal.round.close" => self.goal_round_close(&params, &principal).await,
-            "owner.inbox" => self.owner_inbox(&params, &principal, false).await,
-            "owner.inbox.aged" => self.owner_inbox(&params, &principal, true).await,
-            "owner.decide" => self.owner_decide(&params, &principal, context).await,
-            "owner.decide.bulk" => self.owner_decide_bulk(&params, &principal, context).await,
-            "mail.send" => self.mail_send(&params, &principal).await,
-            "mail.inbox" => self.mail_inbox(&params, &principal).await,
-            "mail.read" => self.mail_read(&params, &principal).await,
-            "mail.ack" => self.mail_ack(&params, &principal).await,
-            "var.set" => self.var_set(&params, &principal).await,
-            "var.get" => self.var_get(&params, &principal).await,
-            "var.list" => self.var_list(&params, &principal).await,
-            "who" => self.who(&params, &principal).await,
-            "claim.set" => self.claim_set(&params, &principal).await,
-            "claim.list" => self.claim_list(&params, &principal).await,
-            "claim.release" => self.claim_release(&params, &principal).await,
-            _ => Err(discovery::unavailable_method(method, &principal)),
-        };
+        let result = self
+            .dispatch_registered(operation, &params, &principal, context)
+            .await;
         let result = result.map_err(|mut error| {
             if error.code == "invalid" && method == "agent.get" {
                 let id = match &principal {
@@ -1158,11 +1126,6 @@ impl Router {
                 };
                 let example = json!({"method":"agent.get","params":{"id":id}});
                 error.message = format!("{}. Try {example}.", error.message).into();
-            } else if error.code == "not_allowed"
-                && matches!(principal, Principal::Agent { .. })
-                && discovery::owner_only_read(method)
-            {
-                error.message = "Owner-only read. For Agent-scoped information, use api.identity, who, or agent.get on yourself.".to_owned().into();
             }
             error
         });
@@ -1176,7 +1139,7 @@ impl Router {
                 fields[1].1 = 1;
             }
             let policy = SecretPolicy::new(self.daemon_secrets());
-            let method = discovery::canonical_method(method).unwrap_or("unsupported");
+            let method = registered_method(method).map_or("unsupported", |method| method.name);
             let log_principal = diagnostic_principal(&principal);
             let ids = [("principal", log_principal.as_str()), ("method", method)];
             match &result {
@@ -1194,8 +1157,8 @@ impl Router {
         request: &eliot_plugin::RpcRequest,
         peer: Option<crate::platform::custody::LocalPeer>,
     ) -> (Result<Value>, RpcLogContext) {
-        let method = discovery::canonical_method(&request.method)
-            .unwrap_or("unsupported")
+        let method = registered_method(&request.method)
+            .map_or("unsupported", |method| method.name)
             .to_owned();
         let mut principal = "unauthenticated".to_owned();
         let result = if let Some(remote) = request
@@ -1260,7 +1223,7 @@ impl Router {
     }
 
     pub(crate) fn rpc_latency_method(request: &eliot_plugin::RpcRequest) -> Option<&'static str> {
-        let method = discovery::canonical_method(&request.method)?;
+        let method = registered_method(&request.method)?.name;
         match method {
             "swarm.wait" | "events.subscribe" | "inject.wait" | "turn.preview.watch" => None,
             "child.run"
@@ -4599,10 +4562,13 @@ impl Router {
         Ok(false)
     }
 
-    async fn provider_holds(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn provider_holds(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ProviderHoldsRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ProviderHoldsResponse>> {
         require_owner(principal)?;
-        let request: ProviderHoldsRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ProviderHoldsRequest = params.decode()?;
         request.validate()?;
         let response = self
             .inner
@@ -4610,20 +4576,23 @@ impl Router {
             .lock()
             .await
             .list_provider_holds(request.after.as_deref(), request.effective_limit())?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "provider hold page could not be encoded"))
     }
 
-    async fn provider_clear_hold(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn provider_clear_hold(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ProviderClearHoldRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ProviderClearHoldResponse>> {
         require_owner(principal)?;
-        if contains_known_secret_including_keys(params, &self.inner.secrets) {
+        if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return Err(Error::new(
                 "secret_in_payload",
                 "provider correction contains a known credential",
             ));
         }
-        let request: ProviderClearHoldRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ProviderClearHoldRequest = params.decode()?;
         request.validate()?;
         let change = {
             let mut store = self.inner.store.lock().await;
@@ -4634,13 +4603,17 @@ impl Router {
         };
         self.signal_progress();
         self.signal_launch_arbitration();
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "provider correction could not be encoded"))
     }
 
-    async fn project_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn project_get(
+        &self,
+        params: RpcParams<'_, eliot_core::api::discovery::ProjectGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ProjectRegistrationView>> {
         require_owner(principal)?;
-        let request: ProjectGetRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ProjectGetRequest = params.decode()?;
         request.validate()?;
         let registration = {
             let store = self.inner.store.lock().await;
@@ -4656,14 +4629,17 @@ impl Router {
         display_project_registration(&mut registrations[0]);
         let [registration] = registrations;
         registration.validate()?;
-        serde_json::to_value(registration)
+        RpcReply::encode(registration)
             .map_err(|_| Error::new("internal", "project registration could not be encoded"))
     }
 
-    async fn project_list(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn project_list(
+        &self,
+        params: RpcParams<'_, eliot_core::api::discovery::ProjectListViewRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<Vec<eliot_core::api::ProjectRegistrationView>>> {
         require_owner(principal)?;
-        let request: ProjectListViewRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ProjectListViewRequest = params.decode()?;
         let mut registrations = {
             let store = self.inner.store.lock().await;
             let mut registrations = store.list_project_registrations("owner", None, PAGE_MAX)?;
@@ -4686,7 +4662,7 @@ impl Router {
         for registration in &registrations {
             registration.validate()?;
         }
-        serde_json::to_value(registrations)
+        RpcReply::encode(registrations)
             .map_err(|_| Error::new("internal", "project registrations could not be encoded"))
     }
 
@@ -4708,10 +4684,13 @@ impl Router {
 
     /// Owner page of the worktrees Swarm manages, from the retained
     /// workspace preparations (not from Agent project labels).
-    async fn workspace_list(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn workspace_list(
+        &self,
+        params: RpcParams<'_, eliot_core::api::WorkspaceListRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::WorkspaceListResponse>> {
         require_owner(principal)?;
-        let request: eliot_core::api::WorkspaceListRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: eliot_core::api::WorkspaceListRequest = params.decode()?;
         request.validate()?;
         let (rows, total, truncated) = self
             .inner
@@ -4738,14 +4717,17 @@ impl Router {
             workspaces,
         };
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "workspace.list could not be encoded"))
     }
 
-    async fn project_discover(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn project_discover(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ProjectDiscoverRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ProjectDiscoverResponse>> {
         require_owner(principal)?;
-        let request: ProjectDiscoverRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ProjectDiscoverRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let response = crate::bootstrap::discover_project(
@@ -4756,13 +4738,17 @@ impl Router {
         )
         .await?;
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "project discovery could not be encoded"))
     }
 
-    async fn rule_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn rule_get(
+        &self,
+        params: RpcParams<'_, eliot_core::api::RuleGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::RuleShowView>> {
         require_owner(principal)?;
-        let request: RuleGetRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: RuleGetRequest = params.decode()?;
         request.validate()?;
         let rule_principal = rule_principal(request.project.as_deref());
         let show = {
@@ -4785,22 +4771,26 @@ impl Router {
                 "stored rule namespace differs from the request",
             ));
         }
-        let mut result = serde_json::to_value(show)
+        let mut result = RpcReply::encode(show)
             .map_err(|_| Error::new("internal", "rule state could not be encoded"))?;
-        self.redact_native_value(&mut result);
+        self.redact_native_value(result.as_value_mut());
         Ok(result)
     }
 
-    async fn timer_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn timer_get(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TimerGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::TimerStateView>> {
         require_owner(principal)?;
-        let request: TimerGetRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: TimerGetRequest = params.decode()?;
         request.validate()?;
         let rule_principal = rule_principal(request.project.as_deref());
         let store = self.inner.store.lock().await;
         let state = rules::timer_readback(&store, &rule_principal, &request.id)?
             .ok_or_else(|| Error::new("not_found", "timer was not found"))?;
         request.validate_response(&state)?;
-        serde_json::to_value(state)
+        RpcReply::encode(state)
             .map_err(|_| Error::new("internal", "timer state could not be encoded"))
     }
 
@@ -5190,8 +5180,12 @@ impl Router {
         Ok(())
     }
 
-    async fn command_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: CommandGetRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn command_get(
+        &self,
+        params: RpcParams<'_, eliot_core::api::CommandGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::Command>> {
+        let request: CommandGetRequest = params.decode()?;
         request.validate()?;
         if let Principal::Run { run_command_id, .. } = principal
             && request.id.as_str() != run_command_id.as_str()
@@ -5214,7 +5208,7 @@ impl Router {
             command
         };
         self.adjust_command_for_read(&mut command);
-        serde_json::to_value(command)
+        RpcReply::encode(command)
             .map_err(|error| Error::new("internal", format!("encode command: {error}")))
     }
 
@@ -5246,10 +5240,13 @@ impl Router {
         }
     }
 
-    async fn agent_discover(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn agent_discover(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentDiscoverRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::DiscoverPage>> {
         require_owner(principal)?;
-        let request: AgentDiscoverRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: AgentDiscoverRequest = params.decode()?;
         request.validate()?;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
@@ -5306,7 +5303,7 @@ impl Router {
                 "plugin returned an invalid discovery page",
             )
         })?;
-        serde_json::to_value(page)
+        RpcReply::encode(page)
             .map_err(|_| Error::new("internal", "discovery page could not be encoded"))
     }
 
@@ -5314,9 +5311,12 @@ impl Router {
     /// episodes per Agent with totals, newest episodes first. The Owner reads
     /// every Agent; an Agent principal reads itself or one scope-authorized
     /// Agent, exactly like the other Agent reads.
-    async fn observe_heavy(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: ObserveHeavyRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn observe_heavy(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ObserveHeavyRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ObserveHeavyResponse>> {
+        let request: ObserveHeavyRequest = params.decode()?;
         request.validate()?;
         let filter: Option<Vec<String>> = match principal {
             Principal::Owner => request.agent.clone().map(|agent| vec![agent]),
@@ -5397,7 +5397,7 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new("internal", "heavy work is invalid"))?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "heavy work could not be encoded"))
     }
 
@@ -5408,10 +5408,13 @@ impl Router {
     /// Recording a changed installed version marks it "not checked"; a new
     /// version is never refused. Owner only, like `harness.list`; starts no
     /// model turn and performs no inference.
-    async fn harness_doctor(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn harness_doctor(
+        &self,
+        params: RpcParams<'_, eliot_core::api::HarnessDoctorRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::HarnessDoctorResponse>> {
         require_owner(principal)?;
-        let request: HarnessDoctorRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: HarnessDoctorRequest = params.decode()?;
         request.validate()?;
         let mut probes = Vec::new();
         for harness in eliot_core::api::harness::SUPPORTED_HARNESSES {
@@ -5541,14 +5544,17 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new("internal", "harness doctor is invalid"))?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "harness doctor could not be encoded"))
     }
 
-    async fn agent_history(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn agent_history(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentHistoryRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ObservationPage>> {
         require_owner(principal)?;
-        let request: AgentHistoryRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: AgentHistoryRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
         let generation = request.generation;
@@ -5688,9 +5694,9 @@ impl Router {
                 "observation page exceeds its byte bound",
             ));
         }
-        let mut value = serde_json::to_value(page)
+        let mut value = RpcReply::encode(page)
             .map_err(|_| Error::new("internal", "observation page could not be encoded"))?;
-        self.redact_native_value(&mut value);
+        self.redact_native_value(value.as_value_mut());
         Ok(value)
     }
 
@@ -5724,8 +5730,12 @@ impl Router {
             .map(Some)
     }
 
-    async fn agent_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: AgentGetRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn agent_get(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentGetResponse>> {
+        let request: AgentGetRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
         let (
@@ -5902,9 +5912,9 @@ impl Router {
             default_goal_objective,
         };
         display_agent_get_response(&mut response);
-        let mut value = serde_json::to_value(response)
+        let mut value = RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "Agent view could not be encoded"))?;
-        if let Some(message) = value.get_mut("first_owner_message") {
+        if let Some(message) = value.as_value_mut().get_mut("first_owner_message") {
             self.redact_native_value(message);
         }
         Ok(value)
@@ -5959,9 +5969,12 @@ impl Router {
         }
     }
 
-    async fn agent_processes(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: AgentProcessesRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn agent_processes(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentProcessesRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentProcessesResponse>> {
+        let request: AgentProcessesRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
         let generation = request.generation;
@@ -6030,7 +6043,7 @@ impl Router {
                 .encode()
             })
             .transpose()?;
-        serde_json::to_value(AgentProcessesResponse {
+        RpcReply::encode(AgentProcessesResponse {
             agent: id.to_owned(),
             generation,
             processes,
@@ -6041,8 +6054,12 @@ impl Router {
         .map_err(|_| Error::new("internal", "process page could not be encoded"))
     }
 
-    async fn agent_git(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: AgentGitRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn agent_git(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentGitRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentGitResponse>> {
+        let request: AgentGitRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
         let expected = request.generation;
@@ -6062,7 +6079,7 @@ impl Router {
             Ok(value) => value,
             Err(error) => GitView::unavailable(error.code),
         };
-        serde_json::to_value(AgentGitResponse {
+        RpcReply::encode(AgentGitResponse {
             agent: agent.id,
             generation: agent.generation,
             git,
@@ -6070,8 +6087,12 @@ impl Router {
         .map_err(|_| Error::new("internal", "Git view could not be encoded"))
     }
 
-    async fn agent_edits(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: AgentEditsRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn agent_edits(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentEditsRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentEditsResponse>> {
+        let request: AgentEditsRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
         let generation = request.generation;
@@ -6096,7 +6117,7 @@ impl Router {
             )
         };
         let next = edits.last().map(|edit| edit.path.clone());
-        serde_json::to_value(AgentEditsResponse {
+        RpcReply::encode(AgentEditsResponse {
             agent: id.to_owned(),
             generation,
             edits,
@@ -6105,8 +6126,12 @@ impl Router {
         .map_err(|_| Error::new("internal", "edit page could not be encoded"))
     }
 
-    async fn agent_stats(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: AgentStatsRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn agent_stats(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentStatsRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentStatsResponse>> {
+        let request: AgentStatsRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
         let expected = request.generation;
@@ -6125,7 +6150,7 @@ impl Router {
         let observation = self.observation_view(&agent).await;
         let session_usage = self.session_usage(&agent).await?;
         let (heavy, session_growth, work) = self.advisory_agent_readbacks(&agent).await;
-        serde_json::to_value(AgentStatsResponse {
+        RpcReply::encode(AgentStatsResponse {
             agent: agent.id,
             generation: agent.generation,
             observation,
@@ -6143,9 +6168,12 @@ impl Router {
     /// allows, exactly like the other Agent reads. Scope expansion reuses
     /// the Store hierarchy bound; truncation and retention coverage stay
     /// explicit so a partial subtotal never presents as complete.
-    async fn usage_summary(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: UsageSummaryRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn usage_summary(
+        &self,
+        params: RpcParams<'_, eliot_core::api::UsageSummaryRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::UsageSummaryResponse>> {
+        let request: UsageSummaryRequest = params.decode()?;
         request.validate()?;
         let response = {
             let store = self.inner.store.lock().await;
@@ -6236,7 +6264,7 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new("internal", "usage summary is invalid"))?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "usage summary could not be encoded"))
     }
 
@@ -6260,8 +6288,12 @@ impl Router {
         }
     }
 
-    async fn agent_list(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: AgentListRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn agent_list(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentListRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentListResponse>> {
+        let request: AgentListRequest = params.decode()?;
         request.validate()?;
         let agent_caller = match principal {
             Principal::Owner => None,
@@ -6337,7 +6369,7 @@ impl Router {
             )?
         };
         if !observations {
-            return serde_json::to_value(AgentListResponse {
+            return RpcReply::encode(AgentListResponse {
                 state_totals: page.state_totals,
                 agents: page
                     .summaries
@@ -6396,7 +6428,7 @@ impl Router {
                     .await?;
             }
         }
-        let mut response = serde_json::to_value(AgentListResponse {
+        let mut response = RpcReply::encode(AgentListResponse {
             state_totals: page.state_totals,
             agents: Vec::new(),
             next: observed.next,
@@ -6404,7 +6436,7 @@ impl Router {
             truncated: observed.truncated,
         })
         .map_err(|_| Error::new("internal", "Agent list could not be encoded"))?;
-        response["agents"] = Value::Array(observed.rows);
+        response.as_value_mut()["agents"] = Value::Array(observed.rows);
         Ok(response)
     }
 
@@ -6570,9 +6602,12 @@ impl Router {
         })
     }
 
-    async fn agent_result(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: AgentResultRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn agent_result(
+        &self,
+        params: RpcParams<'_, eliot_core::api::AgentResultRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::AgentResultResponse>> {
+        let request: AgentResultRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
         let mut response = {
@@ -6611,12 +6646,16 @@ impl Router {
             self.note_child_result_read(principal, id, turn.generation, &turn.turn_id)
                 .await;
         }
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "agent.result response could not be encoded"))
     }
 
-    async fn turn_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: TurnGetRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn turn_get(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TurnGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::Turn>> {
+        let request: TurnGetRequest = params.decode()?;
         request.validate()?;
         let agent = request.agent.as_str();
         let generation = request.generation;
@@ -6637,7 +6676,7 @@ impl Router {
         };
         self.mask_unknown_turns(agent, std::slice::from_mut(&mut turn))
             .await?;
-        serde_json::to_value(turn)
+        RpcReply::encode(turn)
             .map_err(|error| Error::new("internal", format!("encode turn: {error}")))
     }
 
@@ -6658,9 +6697,12 @@ impl Router {
         Ok(scopes)
     }
 
-    async fn events_bounds(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: EventsBoundsRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn events_bounds(
+        &self,
+        params: RpcParams<'_, eliot_core::api::EventsBoundsRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::EventsBoundsResponse>> {
+        let request: EventsBoundsRequest = params.decode()?;
         request.validate()?;
         let mut filter = authorize_event_filter(request.filter, principal)?;
         filter.var_scopes = self.readable_var_scopes(principal).await?;
@@ -6670,12 +6712,16 @@ impl Router {
             hi: store.high_water()?,
         };
         bounds.validate()?;
-        serde_json::to_value(bounds)
+        RpcReply::encode(bounds)
             .map_err(|_| Error::new("internal", "event bounds could not be encoded"))
     }
 
-    async fn events_read(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: EventsReadRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn events_read(
+        &self,
+        params: RpcParams<'_, eliot_core::api::EventsReadRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::EventsReadResponse>> {
+        let request: EventsReadRequest = params.decode()?;
         request.validate()?;
         let mut filter = authorize_event_filter(request.filter, principal)?;
         filter.var_scopes = self.readable_var_scopes(principal).await?;
@@ -6688,7 +6734,7 @@ impl Router {
                 &filter,
             )
             .await?;
-        serde_json::to_value(EventsReadResponse {
+        RpcReply::encode(EventsReadResponse {
             events,
             next,
             high_water,
@@ -6697,9 +6743,12 @@ impl Router {
         .map_err(|_| Error::new("internal", "events.read response could not be encoded"))
     }
 
-    async fn events_subscribe(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: EventsSubscribeRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn events_subscribe(
+        &self,
+        params: RpcParams<'_, eliot_core::api::EventsSubscribeRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::EventsSubscribeResponse>> {
+        let request: EventsSubscribeRequest = params.decode()?;
         request.validate()?;
         let limit = request.limit;
         let wait_ms = request.wait_ms.min(LIVE_WAIT_MAX_MS);
@@ -6766,7 +6815,7 @@ impl Router {
                 }
             }
         }
-        serde_json::to_value(EventsSubscribeResponse {
+        RpcReply::encode(EventsSubscribeResponse {
             events,
             next: cursor,
             high_water,
@@ -6776,8 +6825,12 @@ impl Router {
         .map_err(|_| Error::new("internal", "events.subscribe response could not be encoded"))
     }
 
-    async fn swarm_wait(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: SwarmWaitRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    async fn swarm_wait(
+        &self,
+        params: RpcParams<'_, eliot_core::api::SwarmWaitRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::SwarmWaitResponse>> {
+        let request: SwarmWaitRequest = params.decode()?;
         request.validate()?;
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
@@ -6861,7 +6914,7 @@ impl Router {
         results: Vec<WaitEntryResult>,
         timed_out: bool,
         mail_wake: bool,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<SwarmWaitResponse>> {
         let completed = Self::wait_mode_completed(request.mode.as_str(), &results);
         let response = SwarmWaitResponse {
             mode: request.mode.clone(),
@@ -6873,7 +6926,7 @@ impl Router {
         request
             .validate_response(&response)
             .map_err(|_| Error::new("internal", "swarm.wait response is invalid"))?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "swarm.wait response could not be encoded"))
     }
 
@@ -7370,10 +7423,13 @@ impl Router {
     /// Owner-triggered retention pass: reload the daemon retention settings
     /// and run the same bounded epochs as the hourly tick, returning the
     /// pruned counts and the retained-event watermark.
-    async fn maintenance_run(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn maintenance_run(
+        &self,
+        params: RpcParams<'_, eliot_core::api::MaintenanceRunRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::MaintenanceRunResponse>> {
         require_owner(principal)?;
-        let request: MaintenanceRunRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: MaintenanceRunRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         if let Err(error) = self.reconcile_retained_command_evidence(None).await {
@@ -7409,19 +7465,18 @@ impl Router {
             processes_deleted: report.processes_deleted,
         };
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "maintenance.run result could not be encoded"))
     }
 
     /// Preview or explicitly purge owner-sent legacy advisory-attention mail.
     async fn maintenance_purge_legacy_attention_advisories(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::MaintenancePurgeLegacyAttentionRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::MaintenancePurgeLegacyAttentionResponse>> {
         require_owner(principal)?;
-        let request: MaintenancePurgeLegacyAttentionRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: MaintenancePurgeLegacyAttentionRequest = params.decode()?;
         request.validate()?;
         let (matching_count, deleted_count) = self
             .inner
@@ -7435,7 +7490,7 @@ impl Router {
             applied: request.expected_message_count.is_some(),
         };
         request.validate_response(&response)?;
-        serde_json::to_value(response).map_err(|_| {
+        RpcReply::encode(response).map_err(|_| {
             Error::new(
                 "internal",
                 "legacy attention advisory purge result could not be encoded",
@@ -7447,10 +7502,13 @@ impl Router {
         *self.inner.previous_crash.lock_recover() = crash;
     }
 
-    async fn shutdown(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    async fn shutdown(
+        &self,
+        params: RpcParams<'_, eliot_core::api::DaemonShutdownRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::DaemonShutdownResponse>> {
         require_owner(principal)?;
-        let request: DaemonShutdownRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: DaemonShutdownRequest = params.decode()?;
         request.validate()?;
         let mode = request.mode;
         if matches!(
@@ -7559,7 +7617,7 @@ impl Router {
         self.inner.plugin_host.close_discovery_admission();
         self.finish_var_writes().await;
         self.signal_progress();
-        serde_json::to_value(response?)
+        RpcReply::encode(response?)
             .map_err(|_| Error::new("internal", "shutdown result could not be encoded"))
     }
 
@@ -7630,7 +7688,7 @@ impl Router {
         &self,
         request: DaemonShutdownRequest,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<DaemonShutdownResponse>> {
         // Older updaters use bound restart attempts as their heartbeat.
         if request.mode == ShutdownMode::Restart
             && let Some(lease) = self.inner.restart_lease.lock_recover().as_mut()
@@ -7773,7 +7831,7 @@ impl Router {
             }
         }
         self.signal_progress();
-        Ok(admission.result)
+        RpcReply::from_stored(admission.result)
     }
 
     async fn expire_restart_lease(&self, id: &str, mut expires: tokio::time::Instant) {

@@ -226,7 +226,7 @@ pub(super) fn skill_pointer(params: &AgentStartParams) -> Result<String> {
     })?;
     let skill_path = eliot_core::display_path(&skill_path.to_string_lossy());
     Ok(format!(
-        "The inherited `swarm` MCP tool is available for coordination.\n\
+        "Use `swarm_search` to find coordination methods, then `swarm_run` to call them.\n\
          Read the skill for delegation, mail, claims, variables, or artifacts. Skip it for solo work.\n\
          Skill file: {skill_path}"
     ))

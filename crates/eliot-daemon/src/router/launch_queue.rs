@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::api::{
     LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest, LaunchWaitReason,
-    ManagerBudgetRequest, discovery::decode_params,
+    ManagerBudgetRequest,
 };
 use eliot_store::{DirectLaunchArbitration, PendingLaunch, TimerWait};
 use std::collections::VecDeque;
@@ -222,11 +222,11 @@ impl Router {
 
     pub(super) async fn enqueue_launch(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::LaunchQueueRequest>,
         principal: &Principal,
         context: SubmissionContext<'_>,
-    ) -> Result<Value> {
-        let original: LaunchQueueRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::LaunchIntentView>> {
+        let original: LaunchQueueRequest = params.decode()?;
         original.validate()?;
         let mut request = original.command();
         let caller = principal_name(principal);
@@ -272,10 +272,10 @@ impl Router {
 
     pub(super) async fn read_launch_intent(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::LaunchIntentGetRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: LaunchIntentGetRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::LaunchIntentView>> {
+        let request: LaunchIntentGetRequest = params.decode()?;
         request.validate()?;
         encode(
             self.inner
@@ -288,10 +288,10 @@ impl Router {
 
     pub(super) async fn read_launch_queue(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::LaunchQueueListRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: LaunchQueueListRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::LaunchQueueView>> {
+        let request: LaunchQueueListRequest = params.decode()?;
         request.validate()?;
         encode(
             self.inner
@@ -304,10 +304,10 @@ impl Router {
 
     pub(super) async fn set_manager_budget(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ManagerBudgetRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: ManagerBudgetRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::ManagerBudgetView>> {
+        let request: ManagerBudgetRequest = params.decode()?;
         request.validate()?;
         let view = {
             let mut store = self.inner.store.lock().await;
@@ -692,7 +692,7 @@ pub(crate) fn checked_route(
     Ok(Some(route))
 }
 
-fn encode(value: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(value)
+fn encode<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
+    RpcReply::encode(value)
         .map_err(|_| Error::new("internal", "cannot encode launch arbitration readback"))
 }

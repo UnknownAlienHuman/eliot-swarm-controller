@@ -253,12 +253,11 @@ impl Router {
     /// evaluates the candidates again and may decide differently.
     pub(super) async fn routing_preview(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::RoutingPreviewRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::RoutingPreviewResponse>> {
         require_owner(principal)?;
-        let request: eliot_core::api::RoutingPreviewRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: eliot_core::api::RoutingPreviewRequest = params.decode()?;
         request.validate()?;
         let mut probe = SubmitCommand::new(String::new(), "launch");
         if let Some(role) = &request.role {
@@ -284,7 +283,7 @@ impl Router {
         };
         let reply = eliot_core::api::RoutingPreviewResponse { decision };
         request.validate_response(&reply)?;
-        serde_json::to_value(reply)
+        RpcReply::encode(reply)
             .map_err(|_| Error::new("internal", "routing preview could not be encoded"))
     }
 

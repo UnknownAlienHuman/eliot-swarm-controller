@@ -5,20 +5,20 @@ use eliot_core::api::{CommandCancelRequest, HandoffRequest};
 impl Router {
     pub(super) async fn swarm_handoff(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::HandoffRequest>,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::HandoffResponse>> {
         // Authority lives in the Store: Owner anywhere with claims/Goal/children,
         // or a manager for two workers (never itself) in its own controlled scope
         // for caller-issued task inputs only, never moving children.
-        let request: HandoffRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: HandoffRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         {
             let store = self.inner.store.lock().await;
             if let Some(value) = store.replay_handoff(&principal_name(principal), &request)? {
-                return serde_json::to_value(value)
+                return RpcReply::encode(value)
                     .map_err(|_| Error::new("internal", "cannot encode handoff replay"));
             }
             store.check_handoff_caller(&principal_name(principal), &request)?;
@@ -38,13 +38,13 @@ impl Router {
         let change = {
             let mut store = self.inner.store.lock().await;
             if let Some(value) = store.replay_handoff(&principal_name(principal), &request)? {
-                return serde_json::to_value(value)
+                return RpcReply::encode(value)
                     .map_err(|_| Error::new("internal", "cannot encode handoff replay"));
             }
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Err(Error::new("unavailable", "drain prevents new handoffs"));
             }
-            if policy.contains_value(params) {
+            if policy.contains_value(params.as_value()) {
                 return Err(Error::new(
                     "secret_in_payload",
                     "handoff request contains a known credential",
@@ -83,20 +83,18 @@ impl Router {
             )
             .await;
         }
-        serde_json::to_value(change.value)
-            .map_err(|_| Error::new("internal", "cannot encode handoff"))
+        RpcReply::encode(change.value).map_err(|_| Error::new("internal", "cannot encode handoff"))
     }
 
     pub(super) async fn command_cancel(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::CommandCancelRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::CommandCancelResponse>> {
         // Authority lives in the Store: Owner withdraws handoff inputs, or a
         // manager cancels a send it issued itself in its controlled scope
         // (handoff child, ordinary SEND or own selector SEND child).
-        let request: CommandCancelRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: CommandCancelRequest = params.decode()?;
         request.validate()?;
         let change = {
             let mut store = self.inner.store.lock().await;
@@ -107,7 +105,7 @@ impl Router {
             change
         };
         self.signal_progress();
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "cannot encode cancellation"))
     }
 }

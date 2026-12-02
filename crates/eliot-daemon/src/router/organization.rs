@@ -5,18 +5,18 @@
 //! Store transactions.
 use super::*;
 use eliot_core::api::{
-    ChatAttachRequest, ChatDetachRequest, ChatGroupRequest, ChatOrganizationRequest, ChatTagRequest,
+    ChatAttachRequest, ChatDetachRequest, ChatGroupRequest, ChatOrganizationMutationResponse,
+    ChatOrganizationRequest, ChatOrganizationResponse, ChatTagRequest,
 };
 
 impl Router {
     pub(super) async fn chat_organization(
         &self,
-        params: &Value,
+        params: RpcParams<'_, ChatOrganizationRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<ChatOrganizationResponse>> {
         require_owner(principal)?;
-        let request: ChatOrganizationRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ChatOrganizationRequest = params.decode()?;
         request.validate()?;
         // Registered groups carry their project slot use beside the Owner
         // limit, read before the Store lock.
@@ -26,68 +26,83 @@ impl Router {
             let store = self.inner.store.lock().await;
             store.chat_organization(&principal, &request, &limits, now_ms())?
         };
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "organization could not be encoded"))
     }
 
-    async fn organization_mutation(
+    async fn organization_mutation<T>(
         &self,
-        params: &Value,
         principal: &Principal,
-        method: &str,
-    ) -> Result<Value> {
-        require_owner(principal)?;
+        request: T,
+        apply: impl FnOnce(
+            &mut eliot_store::Store,
+            &str,
+            &T,
+            i64,
+        ) -> Result<eliot_store::Change<ChatOrganizationMutationResponse>>,
+    ) -> Result<RpcReply<ChatOrganizationMutationResponse>> {
         let change = {
             let mut store = self.inner.store.lock().await;
-            let change = match method {
-                "chat.attach" => {
-                    let request: ChatAttachRequest =
-                        eliot_core::api::discovery::decode_params(params.clone())?;
-                    request.validate()?;
-                    store.attach_chats(&principal_name(principal), &request, now_ms())?
-                }
-                "chat.detach" => {
-                    let request: ChatDetachRequest =
-                        eliot_core::api::discovery::decode_params(params.clone())?;
-                    request.validate()?;
-                    store.detach_chats(&principal_name(principal), &request, now_ms())?
-                }
-                "chat.group" => {
-                    let request: ChatGroupRequest =
-                        eliot_core::api::discovery::decode_params(params.clone())?;
-                    store.group_by_content(&principal_name(principal), &request, now_ms())?
-                }
-                _ => {
-                    let request: ChatTagRequest =
-                        eliot_core::api::discovery::decode_params(params.clone())?;
-                    request.validate()?;
-                    store.tag_agents(&principal_name(principal), &request, now_ms())?
-                }
-            };
+            let change = apply(&mut store, &principal_name(principal), &request, now_ms())?;
             self.publish_locked(&change.events);
             change
         };
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "organization mutation could not be encoded"))
     }
 
-    pub(super) async fn chat_attach(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        self.organization_mutation(params, principal, "chat.attach")
-            .await
+    pub(super) async fn chat_attach(
+        &self,
+        params: RpcParams<'_, ChatAttachRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<ChatOrganizationMutationResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        self.organization_mutation(principal, request, |store, name, request, now| {
+            store.attach_chats(name, request, now)
+        })
+        .await
     }
 
-    pub(super) async fn chat_detach(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        self.organization_mutation(params, principal, "chat.detach")
-            .await
+    pub(super) async fn chat_detach(
+        &self,
+        params: RpcParams<'_, ChatDetachRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<ChatOrganizationMutationResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        self.organization_mutation(principal, request, |store, name, request, now| {
+            store.detach_chats(name, request, now)
+        })
+        .await
     }
 
-    pub(super) async fn chat_tag(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        self.organization_mutation(params, principal, "chat.tag")
-            .await
+    pub(super) async fn chat_tag(
+        &self,
+        params: RpcParams<'_, ChatTagRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<ChatOrganizationMutationResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        request.validate()?;
+        self.organization_mutation(principal, request, |store, name, request, now| {
+            store.tag_agents(name, request, now)
+        })
+        .await
     }
 
-    pub(super) async fn chat_group(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        self.organization_mutation(params, principal, "chat.group")
-            .await
+    pub(super) async fn chat_group(
+        &self,
+        params: RpcParams<'_, ChatGroupRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<ChatOrganizationMutationResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        self.organization_mutation(principal, request, |store, name, request, now| {
+            store.group_by_content(name, request, now)
+        })
+        .await
     }
 }

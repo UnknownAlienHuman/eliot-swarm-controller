@@ -8,13 +8,16 @@
 //! presentation fits; otherwise it carries the unread count. Every suppression
 //! gate simply skips it.
 
-use super::{Principal, Router, contains_known_secret_including_keys, principal_name};
+use super::{
+    Principal, Router, RpcParams, RpcReply, contains_known_secret_including_keys, principal_name,
+};
 use crate::common::now_ms;
 use eliot_core::{
     AgentState, Error, Event, Result,
     api::{
-        MailAckRequest, MailDelivery, MailInboxRequest, MailReadRequest, MailSendRequest,
-        MailSendResponse, VarGetRequest, VarListRequest, VarSetRequest, VarSetResponse,
+        MailAckRequest, MailAckResponse, MailDelivery, MailInboxRequest, MailInboxResponse,
+        MailReadRequest, MailSendRequest, MailSendResponse, VarGetRequest, VarGetResponse,
+        VarListRequest, VarListResponse, VarSetRequest, VarSetResponse,
     },
 };
 use eliot_plugin::sync::LockExt;
@@ -98,11 +101,23 @@ fn wake_enabled(snapshot: &Value) -> bool {
 }
 
 impl Router {
-    pub(super) async fn mail_send(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn mail_send(
+        &self,
+        params: RpcParams<'_, MailSendRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<MailSendResponse>> {
+        let _request = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "mail.send",
+                MailSendRequest::validate,
+            )
+        })?;
         let response = self
-            .mail_send_from(params, &principal_name(principal))
+            .mail_send_from(params.as_value(), &principal_name(principal))
             .await?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "mail delivery could not be encoded"))
     }
 
@@ -169,13 +184,19 @@ impl Router {
         Ok(change.value)
     }
 
-    pub(super) async fn mail_inbox(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: MailInboxRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "mail.inbox",
-            MailInboxRequest::validate,
-        )?;
+    pub(super) async fn mail_inbox(
+        &self,
+        params: RpcParams<'_, MailInboxRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<MailInboxResponse>> {
+        let request = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "mail.inbox",
+                MailInboxRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         // An Agent reads its own mailbox (it may omit `agent`); the owner
         // names it. The long-poll wakes on bodyless deliveries to it and the
@@ -205,17 +226,23 @@ impl Router {
             }
         };
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "mail inbox could not be encoded"))
     }
 
-    pub(super) async fn mail_read(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: MailReadRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "mail.read",
-            MailReadRequest::validate,
-        )?;
+    pub(super) async fn mail_read(
+        &self,
+        params: RpcParams<'_, MailReadRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<MailDelivery>> {
+        let request = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "mail.read",
+                MailReadRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         let response: MailDelivery =
             self.inner
@@ -224,17 +251,23 @@ impl Router {
                 .await
                 .mail_read(&name, &request, now_ms())?;
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "mail delivery could not be encoded"))
     }
 
-    pub(super) async fn mail_ack(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: MailAckRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "mail.ack",
-            MailAckRequest::validate,
-        )?;
+    pub(super) async fn mail_ack(
+        &self,
+        params: RpcParams<'_, MailAckRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<MailAckResponse>> {
+        let request = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "mail.ack",
+                MailAckRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         let change = {
             let mut store = self.inner.store.lock().await;
@@ -244,17 +277,23 @@ impl Router {
         };
         self.signal_progress();
         request.validate_response(&change.value)?;
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "mail acknowledgement could not be encoded"))
     }
 
-    pub(super) async fn var_set(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: VarSetRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "var.set",
-            VarSetRequest::validate,
-        )?;
+    pub(super) async fn var_set(
+        &self,
+        params: RpcParams<'_, VarSetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<VarSetResponse>> {
+        let request = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "var.set",
+                VarSetRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         let (reply, received) = oneshot::channel();
         {
@@ -297,7 +336,7 @@ impl Router {
             .await
             .map_err(|_| Error::new("unknown", "variable write result was not delivered"))??;
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "variable write could not be encoded"))
     }
 
@@ -360,30 +399,42 @@ impl Router {
         owned.take();
     }
 
-    pub(super) async fn var_list(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: VarListRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "var.list",
-            VarListRequest::validate,
-        )?;
+    pub(super) async fn var_list(
+        &self,
+        params: RpcParams<'_, VarListRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<VarListResponse>> {
+        let request = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "var.list",
+                VarListRequest::validate,
+            )
+        })?;
         let page = self
             .inner
             .store
             .lock()
             .await
             .var_list(&principal_name(principal), &request)?;
-        serde_json::to_value(page)
+        RpcReply::encode(page)
             .map_err(|_| Error::new("internal", "variable list could not be encoded"))
     }
 
-    pub(super) async fn var_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: VarGetRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "var.get",
-            VarGetRequest::validate,
-        )?;
+    pub(super) async fn var_get(
+        &self,
+        params: RpcParams<'_, VarGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<VarGetResponse>> {
+        let request = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "var.get",
+                VarGetRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         // `after_version` waits until the version differs; an absent row
         // reads as version 0, so only `not_found` is a waitable state.
@@ -416,7 +467,7 @@ impl Router {
         };
         let response = read?;
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "variable read could not be encoded"))
     }
 

@@ -1,16 +1,13 @@
 //! Narrow Memory authority and call-owned artifact lifecycle. Vendor protocol is
 //! in the Claude plugin; this module owns Store-before-effect and publication.
 
-use super::{MODE_OPEN, Principal, Router, require_owner};
+use super::{MODE_OPEN, Principal, Router, RpcParams, RpcReply, require_owner};
 use crate::{
     common::{now_ms, secure_eq},
     platform::data_dir::{ensure_private_root, read_private_bytes, replace_private_file},
     scripts::process::{ProcessOutcome, run_owned_process},
 };
-use eliot_core::{
-    Error, Result,
-    api::{discovery::decode_params, inference::*},
-};
+use eliot_core::{Error, Result, api::inference::*};
 use eliot_plugin::{sync::LockExt, text_inference};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,8 +44,8 @@ fn scope(principal: &Principal) -> Result<(&str, i64)> {
         )),
     }
 }
-fn encode(value: impl Serialize) -> Result<Value> {
-    serde_json::to_value(value)
+fn encode<T: Serialize>(value: T) -> Result<RpcReply<T>> {
+    RpcReply::encode(value)
         .map_err(|_| Error::new("internal", "inference DTO could not be encoded"))
 }
 fn unknown() -> Error {
@@ -99,10 +96,10 @@ impl Router {
 
     pub(super) async fn inference_identity(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceIdentityRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let _: InferenceIdentityRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceIdentityResponse>> {
+        let _request = params.decode()?;
         let (client, version) = scope(principal)?;
         encode(InferenceIdentityResponse {
             controller_id: self.inner.store.lock().await.inference_controller_id()?,
@@ -116,23 +113,23 @@ impl Router {
     pub(super) async fn inference_credential(
         &self,
         method: &str,
-        params: &Value,
+        params: RpcParams<'_, InferenceCredentialRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<InferenceCredentialResponse>> {
         require_owner(principal)?;
-        let request: InferenceCredentialRequest = decode_params(params.clone())?;
+        let request = params.decode()?;
         request.validate()?;
         let _operation = self.inner.inference_ops.lock().await;
         let mut store = self.inner.store.lock().await;
         if let Some(value) = store.inference_owner_replay(method, &request)? {
             if method == "inference.client.retire" {
                 self.reconcile_credential_retirement(&mut store, &request, &value)?;
-                return Ok(value);
+                return RpcReply::from_stored(value).map_err(|_| unknown());
             }
             let result: InferenceCredentialResponse =
                 serde_json::from_value(value.clone()).map_err(|_| unknown())?;
             self.check_credential_file(&store, &result)?;
-            return Ok(value);
+            return RpcReply::from_stored(value).map_err(|_| unknown());
         }
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new("unavailable", "daemon admission is closed"));
@@ -159,7 +156,7 @@ impl Router {
             };
             let value = store.inference_credential(method, &request, "", &result, now_ms())?;
             self.reconcile_credential_retirement(&mut store, &request, &value)?;
-            return Ok(value);
+            return RpcReply::from_stored(value).map_err(|_| unknown());
         }
         let file_name = if method == "inference.client.promote" {
             store.inference_pending_file(&request.client_id)?
@@ -220,13 +217,14 @@ impl Router {
             }
             .to_owned(),
         };
-        store.inference_credential(
+        let value = store.inference_credential(
             method,
             &request,
             &sha256_hex(record.credential.as_bytes()),
             &response,
             now_ms(),
-        )
+        )?;
+        RpcReply::from_stored(value)
     }
 
     /// Reconcile a committed retirement intent by deleting only its fixed,
@@ -314,15 +312,15 @@ impl Router {
 
     pub(super) async fn inference_text(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceTextRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<InferenceReceipt>> {
         let (client, version) = scope(principal)?;
-        let request: InferenceTextRequest = decode_params(params.clone())?;
+        let request = params.decode()?;
         request.validate()?;
         if self
             .secret_policy_snapshot()
-            .contains_payload_secret(params)
+            .contains_payload_secret(params.as_value())
         {
             return Err(Error::new(
                 "secret_in_payload",
@@ -391,7 +389,9 @@ impl Router {
                 ));
             }
         }
-        let frozen = serde_json::json!({(adapter.executable_key): encode(&executable)?});
+        let frozen_executable = serde_json::to_value(&executable)
+            .map_err(|_| Error::new("internal", "inference DTO could not be encoded"))?;
+        let frozen = serde_json::json!({(adapter.executable_key): frozen_executable});
         let mut store = self.inner.store.lock().await;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new("unavailable", "daemon admission is closed"));
@@ -624,10 +624,10 @@ impl Router {
 
     pub(super) async fn inference_get(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceGetRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: InferenceGetRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceCall>> {
+        let request = params.decode()?;
         request.validate()?;
         let (client, version) = scope(principal)?;
         let mut store = self.inner.store.lock().await;
@@ -637,10 +637,10 @@ impl Router {
     }
     pub(super) async fn inference_write_get(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceWriteGetRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: InferenceWriteGetRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceWriteResponse>> {
+        let request = params.decode()?;
         request.validate()?;
         let (client, _) = scope(principal)?;
         encode(
@@ -653,20 +653,20 @@ impl Router {
     }
     pub(super) async fn inference_high_water(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceHighWaterRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let _: InferenceHighWaterRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceHighWaterResponse>> {
+        let _request = params.decode()?;
         let (client, _) = scope(principal)?;
         encode(self.inner.store.lock().await.inference_high_water(client)?)
     }
 
     pub(super) async fn inference_list(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceListRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: InferenceListRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceListResponse>> {
+        let request = params.decode()?;
         request.validate()?;
         let (client, _) = scope(principal)?;
         encode(
@@ -680,27 +680,28 @@ impl Router {
 
     pub(super) async fn inference_retention(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceRetentionRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: InferenceRetentionRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceRetentionResponse>> {
+        let request = params.decode()?;
         request.validate()?;
         let (client, version) = scope(principal)?;
         let _operation = self.inner.inference_ops.lock().await;
-        self.inner.store.lock().await.inference_retention_advance(
+        let value = self.inner.store.lock().await.inference_retention_advance(
             client,
             version,
             &request,
             now_ms(),
-        )
+        )?;
+        RpcReply::from_stored(value)
     }
 
     pub(super) async fn inference_result_read(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceResultRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: InferenceResultRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceResultResponse>> {
+        let request = params.decode()?;
         request.validate()?;
         let (client, _) = scope(principal)?;
         let _operation = self.inner.inference_ops.lock().await;
@@ -740,25 +741,27 @@ impl Router {
     }
     pub(super) async fn inference_cancel(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceCancelRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: InferenceCancelRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceMutationResponse>> {
+        let request = params.decode()?;
         request.validate()?;
         let (client, version) = scope(principal)?;
         let _operation = self.inner.inference_ops.lock().await;
-        self.inner
-            .store
-            .lock()
-            .await
-            .inference_cancel(client, version, &request, now_ms())
+        let value =
+            self.inner
+                .store
+                .lock()
+                .await
+                .inference_cancel(client, version, &request, now_ms())?;
+        RpcReply::from_stored(value)
     }
     pub(super) async fn inference_release(
         &self,
-        params: &Value,
+        params: RpcParams<'_, InferenceReleaseRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: InferenceReleaseRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<InferenceMutationResponse>> {
+        let request = params.decode()?;
         request.validate()?;
         let (client, version) = scope(principal)?;
         let _operation = self.inner.inference_ops.lock().await;
@@ -779,7 +782,7 @@ impl Router {
         if !active && !self.is_inference_unquiescent(&request.call_id) {
             let _ = self.cleanup_inference(client, &request.call_id).await;
         }
-        Ok(result)
+        RpcReply::from_stored(result)
     }
     fn mark_inference_unquiescent(&self, id: &str) {
         self.inner

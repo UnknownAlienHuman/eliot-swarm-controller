@@ -2,7 +2,8 @@
 use super::routing::HandoffRoute;
 use super::*;
 use eliot_core::api::{
-    HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchLaunch, SwitchRequest,
+    HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchLaunch,
+    SwitchRequest, SwitchResponse,
 };
 use eliot_store::{SwitchLaunchCheckout, SwitchLiveCheckout, SwitchReservation};
 
@@ -213,46 +214,50 @@ impl Router {
                 ..SwitchLaunch::default()
             },
         };
-        let params = serde_json::to_value(request)
-            .map_err(|_| Error::new("internal", "cannot encode Goal audit switch"))?;
-        self.swarm_switch_inner(&params, &Principal::Owner, None, None, Some(revision))
+        self.swarm_switch_inner(&request, &Principal::Owner, None, None, Some(revision))
             .await?;
         Ok(())
     }
 
     pub(super) async fn swarm_switch(
         &self,
-        params: &Value,
+        params: RpcParams<'_, SwitchRequest>,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
         profile_authority: Option<[u8; 32]>,
-    ) -> Result<Value> {
-        self.swarm_switch_inner(params, principal, owner_process, profile_authority, None)
-            .await
-    }
-
-    async fn swarm_switch_inner(
-        &self,
-        params: &Value,
-        principal: &Principal,
-        owner_process: Option<&OwnerProcess>,
-        profile_authority: Option<[u8; 32]>,
-        audit_revision: Option<i64>,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<SwitchResponse>> {
         if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
             return Err(Error::new(
                 "not_allowed",
                 "only the Owner or a manager may switch Agents",
             ));
         }
-        let request: SwitchRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request = params.decode()?;
+        self.swarm_switch_inner(&request, principal, owner_process, profile_authority, None)
+            .await
+    }
+
+    async fn swarm_switch_inner(
+        &self,
+        request: &SwitchRequest,
+        principal: &Principal,
+        owner_process: Option<&OwnerProcess>,
+        profile_authority: Option<[u8; 32]>,
+        audit_revision: Option<i64>,
+    ) -> Result<RpcReply<SwitchResponse>> {
+        if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
+            return Err(Error::new(
+                "not_allowed",
+                "only the Owner or a manager may switch Agents",
+            ));
+        }
         request.validate()?;
         let replay = {
             let store = self.inner.store.lock().await;
-            store.replay_switch(&principal_name(principal), &request)?
+            store.replay_switch(&principal_name(principal), request)?
         };
         if let Some(value) = replay {
-            return serde_json::to_value(value)
+            return RpcReply::encode(value)
                 .map_err(|_| Error::new("internal", "cannot encode switch replay"));
         }
         let source = {
@@ -272,8 +277,8 @@ impl Router {
         let policy = self.secret_policy_snapshot();
         let change = {
             let mut store = self.inner.store.lock().await;
-            if let Some(value) = store.replay_switch(&principal_name(principal), &request)? {
-                return serde_json::to_value(value)
+            if let Some(value) = store.replay_switch(&principal_name(principal), request)? {
+                return RpcReply::encode(value)
                     .map_err(|_| Error::new("internal", "cannot encode switch replay"));
             }
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
@@ -282,7 +287,7 @@ impl Router {
             let change = store
                 .reserve_switch(
                     &principal_name(principal),
-                    &request,
+                    request,
                     &policy,
                     SwitchReservation {
                         owner_process,
@@ -307,8 +312,7 @@ impl Router {
         };
         self.signal_progress();
         self.signal_launch_arbitration();
-        serde_json::to_value(change.value)
-            .map_err(|_| Error::new("internal", "cannot encode switch"))
+        RpcReply::encode(change.value).map_err(|_| Error::new("internal", "cannot encode switch"))
     }
 
     pub(super) async fn process_switch(&self, id: &str) {

@@ -414,10 +414,10 @@ path = "crates/eliot-core/src/api/discovery.rs"
 fate = "keep"
 stage = 1
 target = "cli-mcp.md"
-take = "DTO discovery остаются; сюда переезжают METHODS/MethodDefinition и производный is_mutation_id_method(name), проверка формы и typed handler metadata"
-why = "router/discovery.rs уже содержит один METHOD table; общий реестр должен жить в core, а lookup мутации с id нельзя дублировать в MCP/CLI"
+take = "Discovery DTOs and a single operation registry with typed bindings, request and response schemas, mutation flags, principals, remote eligibility, deadlines and examples."
+why = "All RPC frontends share the registry and read-only and caller-retained mutation-ID queries."
 src = "checked"
-edits = [{ stage = 1, what = "перенести METHODS из daemon router; is_mutation_id_method выводить из mutation flag и request JSON Schema field id, без ручного списка", refs = ["crates/eliot-daemon/src/router/discovery.rs:40", "crates/eliot-daemon/src/router/discovery.rs:418-455", "crates/eliot/src/mcp.rs:357-394"], symbols = ["mutation_id_methods", "is_mutation_id_method", "request_takes_id"] }]
+edits = [{ stage = 1, what = "Derive is_read_only and is_mutation_id_method from METHODS and the request schema. Expand the same declarations into typed daemon dispatch bindings.", symbols = ["is_read_only", "is_mutation_id_method"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/api/agent_lifecycle.rs"
@@ -1510,7 +1510,7 @@ target = "daemon.md"
 take = "матч диспетчера генерируется из METHODS (router.rs:894-1152); на этапе 6 убрать убийство групп при рестарте (1335-1340)"
 why = "реестр METHODS уже покрывает матч диспетчера; сам файл остаётся"
 src = "migration"
-edits = [{ stage = 3, what = "mod repeat_failures; (router.rs:49) и mod tool_incident; (router.rs:59) убираются: сигналы повтора падений и ошибок инструмента входят в детектор (этап 3)" }, { stage = 7, what = "mod attention (router.rs:2), mod digests (router.rs:19), mod organization (router.rs:38), pub(crate) mod owner_inbox (router.rs:40), mod owner_inbox_bulk (router.rs:41), mod project_broadcast (router.rs:45), mod session_growth (router.rs:53) убираются на этапе 7; use eliot_core::{...} (router.rs:95: digests и waits), StuckStates из owner_decisions (router.rs:252) и scripts::auth (router.rs:86) переходят на этапе 7" }, { stage = 8, what = "mod insertion_facts; (router.rs:30) убирается вместе с файлом на этапе 8 (NoCheckBeforeEnd переходит в Stop hook)" }, { stage = 12, what = "mod agent_retirement (router.rs:1), mod checkpoint_reads (router.rs:9), mod checkpoint_restore (router.rs:10) убираются на этапе 12; use eliot_core::{...scripts, timers} (router.rs:95), use crate::{...definition} (router.rs:86) и use eliot_store::{...rule_timers} (router.rs:127) переходят на этапе 12" }]
+edits = [{ stage = 1, what = "Generate the dispatcher match from Core METHODS and check the registered handler request and response types during compilation.", symbols = ["dispatch_registered"] }, { stage = 3, what = "mod repeat_failures; (router.rs:49) и mod tool_incident; (router.rs:59) убираются: сигналы повтора падений и ошибок инструмента входят в детектор (этап 3)" }, { stage = 7, what = "mod attention (router.rs:2), mod digests (router.rs:19), mod organization (router.rs:38), pub(crate) mod owner_inbox (router.rs:40), mod owner_inbox_bulk (router.rs:41), mod project_broadcast (router.rs:45), mod session_growth (router.rs:53) убираются на этапе 7; use eliot_core::{...} (router.rs:95: digests и waits), StuckStates из owner_decisions (router.rs:252) и scripts::auth (router.rs:86) переходят на этапе 7" }, { stage = 8, what = "mod insertion_facts; (router.rs:30) убирается вместе с файлом на этапе 8 (NoCheckBeforeEnd переходит в Stop hook)" }, { stage = 12, what = "mod agent_retirement (router.rs:1), mod checkpoint_reads (router.rs:9), mod checkpoint_restore (router.rs:10) убираются на этапе 12; use eliot_core::{...scripts, timers} (router.rs:95), use crate::{...definition} (router.rs:86) и use eliot_store::{...rule_timers} (router.rs:127) переходят на этапе 12" }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/agent_retirement.rs"
@@ -1594,6 +1594,7 @@ target = "cli-mcp.md"
 take = "список ролей генерировать из METHODS (auth.rs:242-287)"
 why = "этап 1 генерирует роли из реестра"
 src = "migration"
+edits = [{ stage = 1, what = "Derive admitted principals and remote eligibility from Core METHODS, before invoking a registered handler.", symbols = ["authorize_rpc_method"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/auth_login.rs"
@@ -1785,10 +1786,10 @@ path = "crates/eliot-daemon/src/router/discovery.rs"
 fate = "keep"
 stage = 1
 target = "cli-mcp.md"
-take = "handler implementations remain daemon-side; METHODS schemas/flags and derived is_read_only/is_mutation_id_method move to core once; principals/remote and typed binding generate the same dispatch interface"
-why = "реестр уже есть; генерация из него на этапе 1"
+take = "Keep the authenticated discovery handlers and project diagnostics. Use the Core METHODS schemas, flags, docs and derived queries."
+why = "Daemon discovery uses the same Core method metadata and authorization as dispatch."
 src = "migration"
-edits = [{ stage = 1, what = "move metadata and mutation-id query to core; delete daemon copy/re-export where callers have moved; no fixed method count or second list", refs = ["crates/eliot-daemon/src/router/discovery.rs:412-455", "crates/eliot/src/mcp.rs:357-394"], symbols = ["is_mutation_id_method", "mutation_id_methods", "request_takes_id"] }]
+edits = [{ stage = 1, what = "Keep handlers daemon-side. Move metadata and mutation-ID lookup to Core with typed bindings and principal and remote flags. Remove the daemon metadata, query and re-export.", symbols = ["method_help", "caller_identity"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/disk_usage.rs"
@@ -3546,10 +3547,10 @@ path = "crates/eliot/src/mcp.rs"
 fate = "rewrite"
 stage = 1
 target = "cli-mcp.md"
-take = "два инструмента swarm_search и swarm_run поверх api.help и api.methods; старый инструмент swarm с method и params уходит"
-why = "MCP-инструмент без схем (mcp.rs:67, 465-478) заменяется на этапе 1 (reuse-map)"
+take = "Expose swarm_search and swarm_run over the authorized api.methods and api.help catalogue and the common RPC dispatcher."
+why = "Replace the old swarm tool and its method and params envelope with searchable method schemas and a typed command and args envelope."
 src = "reuse-map"
-edits = [{ stage = 1, what = "call core mutation-id query after registry move; retain caller id across timeout/readback and include it in response; do not import daemon discovery", refs = ["crates/eliot/src/mcp.rs:357-394"], symbols = ["is_mutation_id_method"] }]
+edits = [{ stage = 1, what = "Use the Core mutation-ID query and retain and echo the caller ID across timeout and readback. Update the bundled Swarm skill for the two tools.", symbols = ["is_mutation_id_method", "search_methods"] }]
 
 [[entry]]
 path = "crates/eliot/src/mcp/"

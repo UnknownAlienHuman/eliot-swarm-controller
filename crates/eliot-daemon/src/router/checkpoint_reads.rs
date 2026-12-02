@@ -4,11 +4,10 @@ use eliot_core::api::{CheckpointGetRequest, CheckpointListRequest};
 impl Router {
     pub(super) async fn checkpoint_list(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::CheckpointListRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: CheckpointListRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::CheckpointListResponse>> {
+        let request: CheckpointListRequest = params.decode()?;
         request.validate()?;
         let pending = self
             .checkpoint_read_binding(principal, &request.agent, request.generation)
@@ -30,17 +29,16 @@ impl Router {
                 "checkpoint inventory changed during the read",
             ));
         }
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "checkpoint list response cannot be encoded"))
     }
 
     pub(super) async fn checkpoint_get(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::CheckpointGetRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: CheckpointGetRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::CheckpointGetResponse>> {
+        let request: CheckpointGetRequest = params.decode()?;
         request.validate()?;
         let pending = self
             .checkpoint_read_binding(principal, &request.agent, request.generation)
@@ -64,7 +62,7 @@ impl Router {
                 "checkpoint publication is still settling",
             ));
         }
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "checkpoint response cannot be encoded"))
     }
 

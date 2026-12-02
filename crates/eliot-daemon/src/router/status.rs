@@ -1,11 +1,12 @@
 //! Daemon status, retention and drain readbacks over the existing Router state.
 
-use super::{Router, STATUS_BLOCKER_MAX};
+use super::{Router, RpcParams, RpcReply, STATUS_BLOCKER_MAX};
 use eliot_core::{
     Agent, AgentState, Command, CommandState, Error, Result, SecretPolicy,
     api::{
-        AutonomyRequest, DaemonHealthSummary, DaemonSidebarResponse, DaemonStatusResponse,
-        DrainReport, OwnedProcessKind, OwnedProcessSummary, OwnerInboxKind, RetainedUnknownSummary,
+        AutonomyRequest, AutonomyResponse, DaemonHealthSummary, DaemonSidebarRequest,
+        DaemonSidebarResponse, DaemonStatusRequest, DaemonStatusResponse, DrainReport,
+        OwnedProcessKind, OwnedProcessSummary, OwnerInboxKind, RetainedUnknownSummary,
         RetentionView, RunningTurnSummary, StatusBlocker, UnsettledCommandSummary,
         WorkspaceCustodyView,
     },
@@ -27,9 +28,13 @@ struct ControlFacts {
 }
 
 impl Router {
-    pub(super) async fn sidebar_status(&self) -> Result<Value> {
+    pub(super) async fn rpc_sidebar(
+        &self,
+        params: RpcParams<'_, DaemonSidebarRequest>,
+    ) -> Result<RpcReply<DaemonSidebarResponse>> {
+        params.decode()?;
         let owner_inbox = self.read_owner_inbox_counts().await?;
-        serde_json::to_value(self.sidebar_fields(owner_inbox))
+        RpcReply::encode(self.sidebar_fields(owner_inbox))
             .map_err(|_| Error::new("internal", "daemon sidebar could not be encoded"))
     }
 
@@ -44,7 +49,11 @@ impl Router {
         }
     }
 
-    pub(super) async fn autonomy(&self, request: AutonomyRequest) -> Result<Value> {
+    pub(super) async fn rpc_autonomy(
+        &self,
+        params: RpcParams<'_, AutonomyRequest>,
+    ) -> Result<RpcReply<AutonomyResponse>> {
+        let request = params.decode()?;
         let until = super::now_ms();
         let since = request.since(until)?;
         let permit = self
@@ -61,14 +70,16 @@ impl Router {
         })
         .await
         .map_err(|_| Error::new("internal", "autonomy reader failed"))??;
-        serde_json::to_value(report)
+        RpcReply::encode(report)
             .map_err(|_| Error::new("internal", "autonomy report could not be encoded"))
     }
 
-    pub(super) async fn status(
+    pub(super) async fn rpc_status(
         &self,
-        request: eliot_core::api::DaemonStatusRequest,
-    ) -> Result<Value> {
+        params: RpcParams<'_, DaemonStatusRequest>,
+    ) -> Result<RpcReply<DaemonStatusResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
         let (projection, (blockers, drain)) =
             tokio::try_join!(self.read_owner_projection(None), self.blockers_and_drain(),)?;
         let eliot_store::OwnerProjection {
@@ -164,7 +175,7 @@ impl Router {
             }
             (status.markers.clone(), status.truncated)
         };
-        serde_json::to_value(DaemonStatusResponse {
+        RpcReply::encode(DaemonStatusResponse {
             rpc_latency: request
                 .rpc_latency
                 .then(|| self.inner.rpc_latencies.report()),

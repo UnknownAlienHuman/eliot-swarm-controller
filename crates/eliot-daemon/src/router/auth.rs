@@ -11,6 +11,7 @@ use super::{
 };
 use crate::common::secure_eq;
 use crate::platform::custody::LocalPeer;
+use eliot_core::api::discovery::{Method, MethodHandler, MethodPrincipal};
 use eliot_core::{Command, Error, Result, SubmitCommand};
 use eliot_core::{is_coordination_verb, is_request_reply_verb, is_user_event_verb};
 use eliot_plugin::sync::LockExt;
@@ -239,59 +240,54 @@ impl Router {
     }
 }
 
-pub(super) fn authorize_rpc_method(principal: &Principal, method: &str) -> Result<()> {
-    if matches!(principal, Principal::MemoryInference { .. }) {
-        if method == "client.identity"
-            || method.starts_with("inference.") && !method.starts_with("inference.client.")
+pub(super) fn authorize_rpc_method(
+    principal: &Principal,
+    method: &str,
+    operation: Option<&Method>,
+) -> Result<()> {
+    use MethodPrincipal as Role;
+
+    let role = match principal {
+        Principal::Owner => Role::Owner,
+        Principal::RemoteManager(_) => Role::RemoteManager,
+        Principal::Swarm(_) => Role::Swarm,
+        Principal::MemoryInference { .. } => Role::MemoryInference,
+        Principal::Agent { .. } => Role::Agent,
+        Principal::ProjectRule { .. } => Role::ProjectRule,
+        Principal::Run { .. } => Role::Run,
+    };
+    if operation.is_some_and(|op| {
+        op.principals.contains(&role) && (role != Role::RemoteManager || op.remote)
+    }) {
+        return Ok(());
+    }
+    // Preserve the existing refusal for unknown names in the reserved inference namespace.
+    let memory_only = operation.map_or_else(
+        || method.starts_with("inference.") && !method.starts_with("inference.client."),
+        |op| op.principals == [Role::MemoryInference],
+    );
+    let message = match role {
+        Role::MemoryInference if memory_only => return Ok(()),
+        Role::MemoryInference => "Memory credentials grant inference methods only",
+        _ if memory_only => "inference requires a Memory principal",
+        Role::Swarm => "Swarm service principals cannot invoke RPC methods",
+        Role::Agent
+            if operation.is_some_and(|op| op.principals == [Role::Owner] && !op.mutates) =>
         {
-            return Ok(());
+            "Owner-only read. For Agent-scoped information, use api.identity, who, or agent.get on yourself."
         }
-        return Err(Error::new(
-            "not_allowed",
-            "Memory credentials grant inference methods only",
-        ));
-    }
-    if method == "client.identity"
-        || method.starts_with("inference.") && !method.starts_with("inference.client.")
-    {
-        return Err(Error::new(
-            "not_allowed",
-            "inference requires a Memory principal",
-        ));
-    }
-    if matches!(principal, Principal::Swarm(_)) {
-        return Err(Error::new(
-            "not_allowed",
-            "Swarm service principals cannot invoke RPC methods",
-        ));
-    }
-    if matches!(principal, Principal::Run { .. }) && method != "command.get" {
-        return Err(Error::new(
-            "not_allowed",
-            "Run credentials may call only command.get",
-        ));
-    }
-    if matches!(principal, Principal::RemoteManager(_))
-        && !matches!(
-            method,
-            "api.identity"
-                | "api.methods"
-                | "api.help"
-                | "project.assignment.get"
-                | "project.assignment.claim"
-                | "command.submit"
-                | "command.get"
-                | "agent.get"
-                | "turn.get"
-                | "turn.preview.watch"
-        )
-    {
-        return Err(Error::new(
-            "not_allowed",
-            "method is outside the remote manager grant",
-        ));
-    }
-    Ok(())
+        Role::Run => "Run credentials may call only command.get",
+        Role::RemoteManager => "method is outside the remote manager grant",
+        _ if operation.is_none() => return Ok(()),
+        _ if operation.is_some_and(|op| op.handler == MethodHandler::ChildRun) => {
+            "child.run requires a current Agent principal"
+        }
+        _ if operation.is_some_and(|op| op.handler == MethodHandler::ArtifactRegister) => {
+            "only Agents register artifacts"
+        }
+        _ => "method requires the owner principal",
+    };
+    Err(Error::new("not_allowed", message))
 }
 
 fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> bool {

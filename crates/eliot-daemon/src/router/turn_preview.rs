@@ -1,19 +1,19 @@
 use super::{Principal, Router, hierarchy, principal_name};
+use super::{RpcParams, RpcReply};
 use eliot_core::{
     Error, Result,
-    api::{TurnPreviewWatchRequest, TurnPreviewWatchResponse, discovery::decode_params},
+    api::{TurnPreviewWatchRequest, TurnPreviewWatchResponse},
 };
-use serde_json::Value;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 impl Router {
     pub(super) async fn turn_preview_watch(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::TurnPreviewWatchRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: TurnPreviewWatchRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::TurnPreviewWatchResponse>> {
+        let request: TurnPreviewWatchRequest = params.decode()?;
         request.validate()?;
         let previews = &self.inner.bus.previews;
         let principal_key = match principal {
@@ -99,7 +99,7 @@ fn ended() -> TurnPreviewWatchResponse {
     }
 }
 
-fn encoded(response: TurnPreviewWatchResponse) -> Result<Value> {
-    serde_json::to_value(response)
+fn encoded(response: TurnPreviewWatchResponse) -> Result<RpcReply<TurnPreviewWatchResponse>> {
+    RpcReply::encode(response)
         .map_err(|_| Error::new("internal", "turn preview could not be encoded"))
 }

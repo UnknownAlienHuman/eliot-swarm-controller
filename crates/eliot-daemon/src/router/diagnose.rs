@@ -7,12 +7,13 @@
 //! with the failure origin when a failure was observed.
 
 use super::{Principal, Router, require_owner};
+use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::{
     Command, Error, Event, Result, Turn,
     api::{
         CrashMarker, DiagnoseRequest, DiagnoseResponse, DiagnoseStep, MAX_DIAGNOSE_STEPS,
-        MAX_DIAGNOSE_SUMMARY_CHARS, discovery::decode_params,
+        MAX_DIAGNOSE_SUMMARY_CHARS,
     },
 };
 use eliot_plugin::sync::LockExt;
@@ -22,16 +23,20 @@ const MAX_TURNS_PER_DIAGNOSIS: usize = 8;
 const MAX_LOSS_EVENTS_PER_DIAGNOSIS: usize = 2;
 
 impl Router {
-    pub(super) async fn diagnose(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn diagnose(
+        &self,
+        params: RpcParams<'_, eliot_core::api::DiagnoseRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::DiagnoseResponse>> {
         require_owner(principal)?;
-        let request: DiagnoseRequest = decode_params(params.clone())?;
+        let request: DiagnoseRequest = params.decode()?;
         request.validate()?;
         let target = request.target.trim().to_owned();
         let response = self.diagnose_target(&target).await?;
         request
             .validate_response(&response)
             .map_err(|_| Error::new("internal", "diagnose response failed validation"))?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "diagnose response could not be encoded"))
     }
 

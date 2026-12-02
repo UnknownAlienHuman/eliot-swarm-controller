@@ -2,8 +2,12 @@ use super::*;
 use eliot_core::api::{TaskGetRequest, TaskGetResponse, TaskListRequest, TaskListResponse};
 
 impl Router {
-    pub(super) async fn task_list(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: TaskListRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    pub(super) async fn task_list(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TaskListRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::TaskListResponse>> {
+        let request: TaskListRequest = params.decode()?;
         request.validate()?;
         let response = {
             let store = self.inner.store.lock().await;
@@ -22,12 +26,16 @@ impl Router {
                 next_cursor: page.next_cursor,
             }
         };
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "task list response encoding failed"))
     }
 
-    pub(super) async fn task_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: TaskGetRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+    pub(super) async fn task_get(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TaskGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::TaskGetResponse>> {
+        let request: TaskGetRequest = params.decode()?;
         request.validate()?;
         let offset = request.offset.unwrap_or(0);
         let (task_ref, store_revision) = {
@@ -86,7 +94,7 @@ impl Router {
             text,
             next_offset,
         };
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "task record response encoding failed"))
     }
 }

@@ -1,4 +1,5 @@
 use super::{Principal, Router, require_owner};
+use super::{RpcParams, RpcReply};
 use eliot_core::{
     Agent, Command, CommandState, Error, FailureOrigin, Result,
     api::{
@@ -59,11 +60,11 @@ fn sample_kind(agent: &Agent) -> UpdateProbeKind {
 impl Router {
     pub(super) async fn update_health(
         &self,
-        params: Value,
+        params: RpcParams<'_, eliot_core::api::UpdateHealthRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::UpdateHealthResponse>> {
         require_owner(principal)?;
-        let request: UpdateHealthRequest = eliot_core::api::discovery::decode_params(params)?;
+        let request: UpdateHealthRequest = params.decode()?;
         request.validate()?;
         let response = match request {
             UpdateHealthRequest::Inventory => {
@@ -134,7 +135,7 @@ impl Router {
                 }
             }
         };
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "update health cannot be encoded"))
     }
 

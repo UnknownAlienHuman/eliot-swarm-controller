@@ -1,16 +1,19 @@
 use super::*;
-use eliot_core::api::{ProjectBroadcastRequest, discovery::decode_params};
+use eliot_core::api::ProjectBroadcastRequest;
 
 impl Router {
     pub(super) async fn project_broadcast(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProjectBroadcastRequest>,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
-    ) -> Result<Value> {
-        let request: ProjectBroadcastRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::ProjectBroadcastResponse>> {
+        let request: ProjectBroadcastRequest = params.decode()?;
         request.validate()?;
-        if self.secret_policy_snapshot().contains_value(params) {
+        if self
+            .secret_policy_snapshot()
+            .contains_value(params.as_value())
+        {
             return Err(Error::new(
                 "secret_in_payload",
                 "broadcast contains a known credential",
@@ -34,7 +37,7 @@ impl Router {
             }
             self.signal_progress();
         }
-        serde_json::to_value(change.value).map_err(|_| {
+        RpcReply::encode(change.value).map_err(|_| {
             Error::new(
                 "internal",
                 "project broadcast response could not be encoded",

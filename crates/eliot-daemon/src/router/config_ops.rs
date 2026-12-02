@@ -8,6 +8,7 @@
 //! parser and resolution. `rule.list` pages the stored rule states of one namespace with
 //! their canonical definitions and timer states; it changes nothing.
 use super::{PAGE_MAX, Principal, Router, require_owner, rule_principal};
+use super::{RpcParams, RpcReply};
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{
@@ -61,35 +62,33 @@ fn post_write_validation(what: &str, error: Error) -> Error {
     )
 }
 
-fn encode<T: serde::Serialize>(value: &T, what: &str) -> Result<Value> {
-    serde_json::to_value(value)
+fn encode<T: serde::Serialize>(value: T, what: &str) -> Result<RpcReply<T>> {
+    RpcReply::encode(value)
         .map_err(|_| Error::new("internal", format!("{what} could not be encoded")))
 }
 
 impl Router {
     pub(super) async fn profile_list(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProfileListRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::ProfileListResponse>> {
         require_owner(principal)?;
-        let request: ProfileListRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ProfileListRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let reply = crate::config::profiles_edit::list(&self.inner.data_root, &policy)?;
         request.validate_response(&reply)?;
-        encode(&reply, "profile list")
+        encode(reply, "profile list")
     }
 
     pub(super) async fn settings_read(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::SettingsReadRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::SettingsReadResponse>> {
         require_owner(principal)?;
-        let request: SettingsReadRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: SettingsReadRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         // File read, parses and validation run before the Store lock; only
@@ -101,17 +100,16 @@ impl Router {
         )?;
         let reply = snapshot.into_response(&*self.inner.store.lock().await)?;
         request.validate_response(&reply)?;
-        encode(&reply, "settings read")
+        encode(reply, "settings read")
     }
 
     pub(super) async fn settings_save(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::SettingsSaveRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::SettingsSaveResponse>> {
         require_owner(principal)?;
-        let request: SettingsSaveRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: SettingsSaveRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         // Resolve the candidate before publication, including dry runs. Keep
@@ -183,12 +181,16 @@ impl Router {
         request
             .validate_response(&reply)
             .map_err(|error| post_write_validation("settings save", error))?;
-        encode(&reply, "settings save")
+        encode(reply, "settings save")
     }
 
-    pub(super) async fn rule_list(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn rule_list(
+        &self,
+        params: RpcParams<'_, eliot_core::api::RuleListRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::RuleListResponse>> {
         require_owner(principal)?;
-        let request: RuleListRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: RuleListRequest = params.decode()?;
         request.validate()?;
         let namespace = rule_principal(request.project.as_deref());
         let limit = request.limit.min(PAGE_MAX);
@@ -224,34 +226,46 @@ impl Router {
         let next = rules.last().map(|entry| entry.state.id.clone());
         let reply = RuleListResponse { rules, next };
         request.validate_response(&reply)?;
-        encode(&reply, "rule list")
+        encode(reply, "rule list")
     }
 
-    pub(super) async fn rule_read(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn rule_read(
+        &self,
+        params: RpcParams<'_, eliot_core::api::RuleReadRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::RuleReadResponse>> {
         require_owner(principal)?;
-        let request: RuleReadRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: RuleReadRequest = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let reply =
             crate::automation::rule_edit::read(&self.inner.data_root, &request, &policy).await?;
-        encode(&reply, "rule read")
+        encode(reply, "rule read")
     }
 
-    pub(super) async fn rule_save(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn rule_save(
+        &self,
+        params: RpcParams<'_, eliot_core::api::RuleSaveRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::RuleSaveResponse>> {
         require_owner(principal)?;
-        let request: RuleSaveRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: RuleSaveRequest = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let reply =
             crate::automation::rule_edit::save(&self.inner.data_root, &request, &policy).await?;
-        encode(&reply, "rule save")
+        encode(reply, "rule save")
     }
 
-    pub(super) async fn rule_delete(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn rule_delete(
+        &self,
+        params: RpcParams<'_, eliot_core::api::RuleDeleteRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::RuleDeleteResponse>> {
         require_owner(principal)?;
-        let request: RuleDeleteRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: RuleDeleteRequest = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let reply =
             crate::automation::rule_edit::delete(&self.inner.data_root, &request, &policy).await?;
-        encode(&reply, "rule delete")
+        encode(reply, "rule delete")
     }
 
     /// Registered projects whose `.eliot/scripts/` roots scripts may live in.
@@ -272,9 +286,13 @@ impl Router {
         }
     }
 
-    pub(super) async fn script_list(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn script_list(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ScriptListRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ScriptListResponse>> {
         require_owner(principal)?;
-        let request: ScriptListRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ScriptListRequest = params.decode()?;
         request.validate()?;
         let (root_index, _) = request.position()?;
         let store = self.inner.store.lock().await;
@@ -297,7 +315,7 @@ impl Router {
             }
             if page.is_empty() {
                 return encode(
-                    &eliot_core::api::ScriptListResponse {
+                    eliot_core::api::ScriptListResponse {
                         roots: Vec::new(),
                         next_cursor: None,
                     },
@@ -317,12 +335,16 @@ impl Router {
             &policy,
         )?;
         request.validate_response(&reply)?;
-        encode(&reply, "script list")
+        encode(reply, "script list")
     }
 
-    pub(super) async fn script_read(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn script_read(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ScriptReadRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ScriptReadResponse>> {
         require_owner(principal)?;
-        let request: ScriptReadRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ScriptReadRequest = params.decode()?;
         request.validate()?;
         let registrations = self
             .script_registrations(request.project.as_deref())
@@ -331,12 +353,16 @@ impl Router {
         let reply =
             crate::scripts::edit::read(&self.inner.data_root, &registrations, &request, &policy)?;
         request.validate_response(&reply)?;
-        encode(&reply, "script read")
+        encode(reply, "script read")
     }
 
-    pub(super) async fn script_save(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn script_save(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ScriptSaveRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ScriptSaveResponse>> {
         require_owner(principal)?;
-        let request: ScriptSaveRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ScriptSaveRequest = params.decode()?;
         request.validate()?;
         let registrations = self
             .script_registrations(request.project.as_deref())
@@ -345,7 +371,7 @@ impl Router {
         let reply =
             crate::scripts::edit::save(&self.inner.data_root, &registrations, &request, &policy)?;
         request.validate_response(&reply)?;
-        encode(&reply, "script save")
+        encode(reply, "script save")
     }
 }
 

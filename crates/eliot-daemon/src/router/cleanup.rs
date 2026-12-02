@@ -204,6 +204,10 @@ fn encoded(value: impl serde::Serialize) -> Result<Value> {
         .map_err(|_| Error::new("internal", "cleanup response cannot encode"))
 }
 
+fn cleanup_reply<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
+    RpcReply::encode(value).map_err(|_| Error::new("internal", "cleanup response cannot encode"))
+}
+
 fn check_worktree_binding<'a>(
     artifact: &'a ArtifactView,
     workspace: &eliot_core::WorkspacePreparation,
@@ -1374,22 +1378,27 @@ impl Router {
 
     pub(super) async fn artifact_register(
         &self,
-        params: &Value,
+        params: RpcParams<'_, ArtifactRegisterRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: ArtifactRegisterRequest = coordination::decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "artifact.register",
-            ArtifactRegisterRequest::validate,
-        )?;
+    ) -> Result<RpcReply<ArtifactView>> {
+        let request: ArtifactRegisterRequest = params.decode_with(|raw| {
+            coordination::decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "artifact.register",
+                ArtifactRegisterRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         let store = self.inner.store.lock().await;
         // Replay precedes filesystem reads, including after successful cleanup.
-        if let Some(value) =
-            store.cleanup_replay::<ArtifactView>(&name, &request.id, "artifact.register", params)?
-        {
-            return encoded(value);
+        if let Some(value) = store.cleanup_replay::<ArtifactView>(
+            &name,
+            &request.id,
+            "artifact.register",
+            params.as_value(),
+        )? {
+            return cleanup_reply(value);
         }
         let Principal::Agent { id, generation } = principal else {
             return Err(Error::new("not_allowed", "only Agents register artifacts"));
@@ -1405,7 +1414,7 @@ impl Router {
         let identity = directory_identity(&path)?;
         self.cleanup_check_git(&agent, &path, false).await?;
         let mut store = self.inner.store.lock().await;
-        encoded(
+        cleanup_reply(
             store.register_artifact(
                 &name,
                 &request,
@@ -1419,11 +1428,19 @@ impl Router {
 
     pub(super) async fn cleanup_plan(
         &self,
-        params: &Value,
+        params: RpcParams<'_, CleanupPlanRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        encoded(
-            self.cleanup_plan_page(params, principal, None, false, None)
+    ) -> Result<RpcReply<CleanupPlan>> {
+        let request = params.decode_with(|raw| {
+            coordination::decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "cleanup.plan",
+                CleanupPlanRequest::validate,
+            )
+        })?;
+        cleanup_reply(
+            self.cleanup_plan_page(request, principal, None, false, None)
                 .await?,
         )
     }
@@ -1434,8 +1451,14 @@ impl Router {
         retention_ms: i64,
         retain_for_apply: bool,
     ) -> Result<CleanupPlan> {
-        self.cleanup_plan_page(
+        let request = coordination::decode_coordination_request(
             params,
+            &self.inner.secrets,
+            "cleanup.plan",
+            CleanupPlanRequest::validate,
+        )?;
+        self.cleanup_plan_page(
+            request,
             &Principal::Owner,
             Some(retention_ms),
             retain_for_apply,
@@ -1446,7 +1469,7 @@ impl Router {
 
     async fn cleanup_plan_page(
         &self,
-        params: &Value,
+        mut request: CleanupPlanRequest,
         principal: &Principal,
         auto_cleanup_after_ms: Option<i64>,
         retain_automatic_plan: bool,
@@ -1455,12 +1478,7 @@ impl Router {
         let bulk = bulk_tally.is_some();
         let auto_cleanup = auto_cleanup_after_ms.is_some();
         let call_deadline = Instant::now() + Duration::from_secs(25);
-        let mut request: CleanupPlanRequest = coordination::decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "cleanup.plan",
-            CleanupPlanRequest::validate,
-        )?;
+        request.validate()?;
         if request.scope == CleanupScope::Default {
             request.scope = if matches!(principal, Principal::Owner) {
                 CleanupScope::All
