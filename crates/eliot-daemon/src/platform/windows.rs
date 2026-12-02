@@ -19,6 +19,7 @@ use eliot_client::platform::windows::{
     validate_current_user_acl, validate_private_root, validate_store_file_acl, verbatim_file_path,
     verified_process, wide_path,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState, Result,
 };
@@ -94,13 +95,13 @@ pub(crate) fn acquire_start_removal_event(data_dir: &Path) -> Result<OwnedHandle
         return try_acquire_global_event(&format!(r"Global\EliotSwarmStartRemoval.{hash}"))?
             .ok_or_else(|| {
                 Error::new(
-                    "operator_busy",
+                    ErrorCode::OperatorBusy,
                     "daemon startup or stand removal is in progress",
                 )
             });
     }
     Err(Error::new(
-        "unavailable",
+        ErrorCode::Unavailable,
         "daemon startup root has no existing ancestor",
     ))
 }
@@ -176,7 +177,7 @@ fn create_private_directories(path: &Path) -> Result<()> {
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
                     return Err(Error::new(
-                        "unsafe_data_dir",
+                        ErrorCode::UnsafeDataDir,
                         "data directory component is not a real directory",
                     ));
                 }
@@ -188,7 +189,7 @@ fn create_private_directories(path: &Path) -> Result<()> {
                     .map_err(|error| io_error("inspect created data directory", error))?;
                 if metadata.file_type().is_symlink() || !metadata.is_dir() {
                     return Err(Error::new(
-                        "unsafe_data_dir",
+                        ErrorCode::UnsafeDataDir,
                         "created data directory component is not a real directory",
                     ));
                 }
@@ -237,7 +238,7 @@ pub(crate) fn ensure_private_root(path: &Path) -> Result<()> {
         fs::symlink_metadata(path).map_err(|error| io_error("inspect data directory", error))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             "data directory must be a real directory, not a reparse point or file",
         ));
     }
@@ -249,7 +250,7 @@ pub(crate) fn ensure_private_file(path: &Path) -> Result<()> {
         fs::symlink_metadata(path).map_err(|error| io_error("inspect private file", error))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(Error::new(
-            "unsafe_private_file",
+            ErrorCode::UnsafePrivateFile,
             "private data files must be regular files, not reparse points or devices",
         ));
     }
@@ -370,7 +371,7 @@ pub(crate) fn create_pipe_server(
         || endpoint.contains('\0')
     {
         return Err(Error::new(
-            "invalid_endpoint",
+            ErrorCode::InvalidEndpoint,
             "invalid named-pipe endpoint",
         ));
     }
@@ -528,7 +529,7 @@ impl LocalPeer {
         // SAFETY: the process handle has synchronize access and outlives the wait.
         if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
             return Err(Error::new(
-                "process_identity",
+                ErrorCode::ProcessIdentity,
                 "named-pipe client is no longer live",
             ));
         }
@@ -543,7 +544,7 @@ impl JobMembership {
         let query = self.0.lock_recover();
         let job = query.as_ref().ok_or_else(|| {
             Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "owned Job query handle is closed",
             )
         })?;
@@ -554,7 +555,7 @@ impl JobMembership {
             }
             if !complete {
                 return Err(Error::new(
-                    "process_custody_unknown",
+                    ErrorCode::ProcessCustodyUnknown,
                     "owned Job member list is incomplete",
                 ));
             }
@@ -617,7 +618,7 @@ impl Job {
             .as_ref()
             .ok_or_else(|| {
                 Error::new(
-                    "process_custody_unknown",
+                    ErrorCode::ProcessCustodyUnknown,
                     "owned Job query handle is closed",
                 )
             })?
@@ -626,7 +627,7 @@ impl Job {
         let (sample, contained) = read_job_process(Some(handle), pid, &boot_id, "", "plugin", 0)?;
         if !contained || sample.record.state != ProcessState::Running {
             return Err(Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "plugin is no longer live in its owned Job",
             ));
         }
@@ -688,7 +689,7 @@ impl Job {
             // SAFETY: handle was opened above and is not shared.
             unsafe { CloseHandle(handle) };
             return Err(Error::new(
-                "process_custody_conflict",
+                ErrorCode::ProcessCustodyConflict,
                 "a Job Object with this custody name already exists",
             ));
         }
@@ -753,7 +754,7 @@ impl Job {
             // SAFETY: the Job owns the suspended process and kills its members.
             unsafe { TerminateJobObject(self.handle, 1) };
             return Err(Error::new(
-                "process_resume_failed",
+                ErrorCode::ProcessResumeFailed,
                 format!("NtResumeProcess returned status {status:#x}"),
             ));
         }
@@ -830,7 +831,7 @@ fn terminate_named_job(name: &str, expected: Option<&eliot_core::ProcessIdentity
                 return Ok(true);
             }
             Err(Error::new(
-                "custody_unproven",
+                ErrorCode::CustodyUnproven,
                 "restore Job does not contain the exact recorded Git writer",
             ))
         });
@@ -868,7 +869,7 @@ fn terminate_named_job(name: &str, expected: Option<&eliot_core::ProcessIdentity
     }
     if !empty {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "terminated generation Job did not confirm empty before its deadline",
         ));
     }
@@ -946,7 +947,7 @@ pub(crate) fn lock_owner_process_alive(pid: u32) -> bool {
         let mut code: u32 = 0;
         let ok = GetExitCodeProcess(process, &mut code) != 0;
         CloseHandle(process);
-        ok && code == STILL_ACTIVE as u32
+        ok && code.as_str() == STILL_ACTIVE as u32
     }
 }
 
@@ -956,7 +957,7 @@ pub(crate) fn process_start_time(pid: u32) -> Result<u64> {
     let (sample, _) = read_job_process(None, pid, "", "", "", 0)?;
     if sample.record.state == ProcessState::Exited {
         return Err(Error::new(
-            "process_gone",
+            ErrorCode::ProcessGone,
             "the launched process already exited",
         ));
     }
@@ -965,8 +966,12 @@ pub(crate) fn process_start_time(pid: u32) -> Result<u64> {
 
 pub(crate) fn recorded_process_argv(pid: u32, start_time: u64) -> Result<Vec<String>> {
     let process = verified_process(pid, start_time, 0)?;
-    let command_line = process_command_line(process.raw())
-        .ok_or_else(|| Error::new("process_identity", "the daemon command line is unavailable"))?;
+    let command_line = process_command_line(process.raw()).ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProcessIdentity,
+            "the daemon command line is unavailable",
+        )
+    })?;
     Ok(eliot_core::split_windows_command_line(&command_line))
 }
 
@@ -974,7 +979,12 @@ pub(crate) fn recorded_process_image(pid: u32, start_time: u64) -> Result<PathBu
     let process = verified_process(pid, start_time, 0)?;
     process_image_path(process.raw())
         .map(PathBuf::from)
-        .ok_or_else(|| Error::new("process_identity", "the daemon executable is unavailable"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProcessIdentity,
+                "the daemon executable is unavailable",
+            )
+        })
 }
 
 pub(crate) fn terminate_recorded_process(pid: u32, start_time: u64) -> Result<()> {
@@ -994,7 +1004,7 @@ pub(crate) fn terminate_recorded_process(pid: u32, start_time: u64) -> Result<()
         }
     }
     Err(Error::new(
-        "process_identity",
+        ErrorCode::ProcessIdentity,
         "the replacement process did not exit",
     ))
 }
@@ -1374,19 +1384,19 @@ impl ProcessObserver {
         let query = self.query.lock_recover();
         let job = query
             .as_ref()
-            .ok_or_else(|| Error::new("not_allowed", "owned Job has been released"))?
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "owned Job has been released"))?
             .0;
         let (sample, contained) =
             read_job_process(Some(job), pid, &self.root.host_boot_id, owner, role, now)?;
         if !contained || sample.record.state != ProcessState::Running {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "registered process is not running in the owned Job",
             ));
         }
         if (role == "plugin") != same_identity(&sample.record.identity, &self.root) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "only the owned root has the plugin role",
             ));
         }
@@ -1424,7 +1434,7 @@ impl ProcessObserver {
             }
             Ok((sample, true)) => sample,
             Ok((sample, false)) if sample.record.state == ProcessState::Exited => sample,
-            Err(error) if error.code == "process_gone" => exited_sample(old, now),
+            Err(error) if error.code == ErrorCode::ProcessGone => exited_sample(old, now),
             _ => unknown_sample(old, now),
         }
     }
@@ -1455,7 +1465,7 @@ fn job_members(job: HANDLE) -> Result<(Vec<u32>, bool)> {
     let count = info.NumberOfProcessIdsInList as usize;
     if count > MAX_PROCESS_SAMPLES {
         return Err(Error::new(
-            "process_observation",
+            ErrorCode::ProcessObservation,
             "Job process list exceeded its buffer",
         ));
     }
@@ -1470,7 +1480,12 @@ fn job_members(job: HANDLE) -> Result<(Vec<u32>, bool)> {
         .iter()
         .map(|pid| u32::try_from(*pid))
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| Error::new("process_identity", "Job returned an invalid process id"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::ProcessIdentity,
+                "Job returned an invalid process id",
+            )
+        })?;
     Ok((
         pids,
         ok != 0 && count == info.NumberOfAssignedProcesses as usize,
@@ -1595,7 +1610,7 @@ fn write_protected_dacl(
         && !dacl.is_null();
     if !dacl_ok {
         return Err(Error::new(
-            "platform_acl",
+            ErrorCode::PlatformAcl,
             format!(
                 "Windows did not produce a private data DACL for {}",
                 eliot_core::display_path(&path.to_string_lossy())

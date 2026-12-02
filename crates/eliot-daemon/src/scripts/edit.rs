@@ -12,6 +12,7 @@
 //! directory, then renames it over the entry. A script admitted before the
 //! save fails its digest check at dispatch instead of running new bytes.
 
+use eliot_core::ErrorCode;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -42,7 +43,7 @@ fn root_for(
             let registration = registrations
                 .iter()
                 .find(|r| r.id == id)
-                .ok_or_else(|| Error::new("not_found", "project is not registered"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "project is not registered"))?;
             PathBuf::from(&registration.checkout)
                 .join(".eliot")
                 .join("scripts")
@@ -213,7 +214,7 @@ pub(crate) fn list(
         // Include the continuation in the measured bytes.
         reply.next_cursor = Some(format!("{root_index}:{}", index + 1));
         if serde_json::to_vec(&reply)
-            .map_err(|_| Error::new("internal", "script page encoding failed"))?
+            .map_err(|_| Error::new(ErrorCode::Internal, "script page encoding failed"))?
             .len()
             > MAX_SCRIPT_PAGE_BYTES
         {
@@ -295,7 +296,7 @@ pub(crate) fn read(
     request.validate()?;
     if unsafe_value(policy, &(request.project.as_ref(), &request.path)) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "script identity contains a known secret",
         ));
     }
@@ -320,7 +321,7 @@ pub(crate) fn read(
     };
     if unsafe_value(policy, &reply) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "script response contains a known secret",
         ));
     }
@@ -355,7 +356,7 @@ pub(crate) fn save(
     request.validate()?;
     if unsafe_value(policy, &(request.project.as_ref(), &request.path)) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "script identity contains a known secret",
         ));
     }
@@ -363,20 +364,20 @@ pub(crate) fn save(
     let loaded = load(&root, &request.path)?;
     if loaded.revision != request.expected_revision {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "the script changed since it was read; read it again and reapply the edit",
         ));
     }
     // The same gate as read: an entry the editor may not show is never replaced.
     if let Err(reason) = editable_text(&loaded, policy) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             format!("script is not editable here: {reason}"),
         ));
     }
     if known_secret(policy, &request.content) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "the script contains a known secret value or redaction marker",
         ));
     }
@@ -385,10 +386,16 @@ pub(crate) fn save(
     if known_secret(policy, &display_path(&loaded.canonical))
         || known_secret(policy, &String::from_utf8_lossy(&bytes))
     {
-        return Err(Error::new("not_allowed", "script contains a known secret"));
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "script contains a known secret",
+        ));
     }
     if bytes.len() > MAX_SCRIPT_EDIT_BYTES {
-        return Err(Error::new("invalid", "script content exceeds 256 KiB"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "script content exceeds 256 KiB",
+        ));
     }
     if request.dry_run {
         return Ok(ScriptSaveResponse {

@@ -1,6 +1,7 @@
 //! React to a retained size warning at the next quiescent session boundary.
 use super::*;
 use eliot_core::AttentionStep;
+use eliot_core::ErrorCode;
 use eliot_core::api::{SwitchLaunch, SwitchRequest};
 
 const SESSION_GROWTH_CEILING_REASON: &str = "session_growth_ceiling";
@@ -82,10 +83,9 @@ impl Router {
                 let mut request = SubmitCommand::new(action_id.clone(), "compact");
                 request.target = Some(agent.id.clone());
                 request.expected_generation = Some(agent.generation);
-                Some(
-                    serde_json::to_value(request)
-                        .map_err(|_| Error::new("internal", "cannot encode session compaction"))?,
-                )
+                Some(serde_json::to_value(request).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "cannot encode session compaction")
+                })?)
             } else {
                 self.prepare_growth_switch(agent, &action_id).await?
             };
@@ -180,7 +180,7 @@ impl Router {
             request.target = Some(agent.id.clone());
             request.expected_generation = Some(agent.generation);
             let action = serde_json::to_value(request)
-                .map_err(|_| Error::new("internal", "cannot encode session compaction"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode session compaction"))?;
             ("compact_for_session_growth", Some(action), "")
         } else if switch {
             let action = self.prepare_growth_switch(agent, &id).await?;
@@ -347,7 +347,7 @@ impl Router {
         };
         serde_json::to_value(request)
             .map(Some)
-            .map_err(|_| Error::new("internal", "cannot encode session growth switch"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode session growth switch"))
     }
 }
 

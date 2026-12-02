@@ -9,6 +9,7 @@
 
 use super::{Router, goals::program};
 use crate::git_monitor::{GitProbe, scope_digests};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{
@@ -53,7 +54,9 @@ impl Router {
             .await
             .get_agent(agent)?
             .and_then(|agent| agent.workspace)
-            .ok_or_else(|| Error::new("invalid", "a scoped Goal needs an Agent workspace"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "a scoped Goal needs an Agent workspace")
+            })?;
         self.goal_scope_base_for_workspace(&workspace, definition)
             .await
             .map(Some)
@@ -68,13 +71,13 @@ impl Router {
     ) -> Result<GoalScopeBase> {
         if !definition.tracks_changes() {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "an unscoped Goal cannot capture a Git starting point",
             ));
         }
         let unavailable = |error: Error| {
             Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 format!(
                     "the Goal's starting point cannot be recorded: {}",
                     error.message
@@ -88,7 +91,7 @@ impl Router {
             .map_err(unavailable)?;
         if state.changed.len() > MAX_GOAL_SCOPE_BASE_PATHS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!(
                     "{} paths already differ from HEAD; a scoped Goal records at most {MAX_GOAL_SCOPE_BASE_PATHS}",
                     state.changed.len()
@@ -106,12 +109,12 @@ impl Router {
             Ok::<_, Error>((check_files, identity, changed))
         })
         .await
-        .map_err(|_| Error::new("internal", "scope read task failed"))??;
+        .map_err(|_| Error::new(ErrorCode::Internal, "scope read task failed"))??;
         Ok(GoalScopeBase {
             root: state
                 .root
                 .to_str()
-                .ok_or_else(|| Error::new("unavailable", "workspace is not UTF-8"))?
+                .ok_or_else(|| Error::new(ErrorCode::Unavailable, "workspace is not UTF-8"))?
                 .to_owned(),
             head: state.head,
             changed,
@@ -140,17 +143,17 @@ async fn scope_changes(
     base: &GoalScopeBase,
     definition: &GoalDefinition,
 ) -> Result<BTreeSet<String>> {
-    let workspace =
-        workspace.ok_or_else(|| Error::new("unavailable", "the Agent has no workspace"))?;
+    let workspace = workspace
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "the Agent has no workspace"))?;
     let git = GitProbe::new()?;
     let state = git.scope_state(workspace).await?;
     let state_root = state
         .root
         .to_str()
-        .ok_or_else(|| Error::new("unavailable", "workspace root is not UTF-8"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "workspace root is not UTF-8"))?;
     if !same_path_text(state_root, &base.root) {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "the workspace is not the Git root recorded at goal set",
         ));
     }
@@ -165,7 +168,7 @@ async fn scope_changes(
         }
         Some(_) => {
             return Err(Error::new(
-                "scope_unverified",
+                ErrorCode::ScopeUnverified,
                 "the Goal's checker identity version is not supported",
             ));
         }
@@ -181,7 +184,7 @@ async fn scope_changes(
         (Some(_), Some(_)) | (None, None) => Vec::new(),
         _ => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "HEAD was unborn at goal set or is unborn now",
             ));
         }
@@ -205,7 +208,7 @@ async fn scope_changes(
         Ok::<_, Error>((now, changed_check_files))
     })
     .await
-    .map_err(|_| Error::new("internal", "scope read task failed"))??;
+    .map_err(|_| Error::new(ErrorCode::Internal, "scope read task failed"))??;
     let committed: BTreeSet<String> = committed.into_iter().collect();
     let mut changed: BTreeSet<String> = committed.iter().cloned().chain(state.changed).collect();
     // A pre-existing change is the Goal's work once its content moved or
@@ -408,7 +411,7 @@ fn check_files(
             && previous != resolution
         {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "a check argv path changed while its starting point was recorded",
             ));
         }
@@ -426,7 +429,7 @@ fn check_files(
 
 fn checker_entry_unverified() -> Error {
     Error::new(
-        "scope_unverified",
+        ErrorCode::ScopeUnverified,
         "the checker interpreter entry point could not be verified",
     )
 }
@@ -696,7 +699,12 @@ fn absolute_check_path(path: &Path) -> Result<PathBuf> {
     }
     std::env::current_dir()
         .map(|current| current.join(path))
-        .map_err(|_| Error::new("unavailable", "the check argv path cannot be resolved"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "the check argv path cannot be resolved",
+            )
+        })
 }
 
 /// Convert an absolute lexical path to a normalized workspace-relative path
@@ -704,10 +712,10 @@ fn absolute_check_path(path: &Path) -> Result<PathBuf> {
 fn lexical_workspace_relative(root: &Path, path: &Path) -> Result<Option<String>> {
     let root = root
         .to_str()
-        .ok_or_else(|| Error::new("unavailable", "workspace root is not UTF-8"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "workspace root is not UTF-8"))?;
     let path = path
         .to_str()
-        .ok_or_else(|| Error::new("unavailable", "a check argv path is not UTF-8"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "a check argv path is not UTF-8"))?;
     let root = display_path_key(root);
     let path = display_path_key(path);
     let Some(relative) = strip_workspace_prefix(&root, &path) else {
@@ -742,7 +750,7 @@ fn check_file_resolution(lexical: &Path) -> Result<GoalScopeCheckResolution> {
         }
         Err(_) => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "a check argv path cannot be inspected",
             ));
         }
@@ -751,9 +759,13 @@ fn check_file_resolution(lexical: &Path) -> Result<GoalScopeCheckResolution> {
     let link_target = if metadata.file_type().is_symlink() {
         Some(
             fs::read_link(lexical)
-                .map_err(|_| Error::new("unavailable", "a check argv link cannot be read"))?
+                .map_err(|_| {
+                    Error::new(ErrorCode::Unavailable, "a check argv link cannot be read")
+                })?
                 .to_str()
-                .ok_or_else(|| Error::new("unavailable", "a check argv link is not UTF-8"))?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Unavailable, "a check argv link is not UTF-8")
+                })?
                 .to_owned(),
         )
     } else {
@@ -763,7 +775,7 @@ fn check_file_resolution(lexical: &Path) -> Result<GoalScopeCheckResolution> {
         Ok(target) => Ok(GoalScopeCheckResolution::Resolved {
             target: target
                 .to_str()
-                .ok_or_else(|| Error::new("unavailable", "a check target is not UTF-8"))?
+                .ok_or_else(|| Error::new(ErrorCode::Unavailable, "a check target is not UTF-8"))?
                 .to_owned(),
             link_target,
         }),
@@ -776,7 +788,7 @@ fn check_file_resolution(lexical: &Path) -> Result<GoalScopeCheckResolution> {
             Ok(GoalScopeCheckResolution::Unresolved { link_target })
         }
         Err(_) => Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "a check argv target cannot be resolved",
         )),
     }

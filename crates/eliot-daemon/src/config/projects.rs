@@ -10,6 +10,7 @@ use eliot_client::data_dir::{
     chats_root_error, path_comparison_key, resolve_chat_directory, resolve_existing_prefix,
 };
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     ProjectPolicyConfig, normalize_project_command_argv, normalize_project_policy,
 };
@@ -67,7 +68,10 @@ fn fallback_home() -> Option<std::path::PathBuf> {
 
 fn owner_chats_root() -> core::Result<std::path::PathBuf> {
     let home = user_home().ok_or_else(|| {
-        core::Error::new("profile_error", "user home is unavailable for chats_root")
+        core::Error::new(
+            ErrorCode::ProfileError,
+            "user home is unavailable for chats_root",
+        )
     })?;
     Ok(home.join("Eliot").join("chats"))
 }
@@ -77,7 +81,7 @@ fn owner_chats_root() -> core::Result<std::path::PathBuf> {
 fn home_namespaced_chats_root(data_root: &Path) -> core::Result<std::path::PathBuf> {
     let home = user_home().ok_or_else(|| {
         core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "data dir needs an explicit disjoint daemon.chats_root",
         )
     })?;
@@ -142,7 +146,7 @@ pub(crate) fn validate_chats_location(
 ) -> core::Result<PathBuf> {
     let data_root = resolve_existing_prefix(data_root).map_err(|error| {
         core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("cannot resolve the daemon data root: {error}"),
         )
     })?;
@@ -298,7 +302,7 @@ pub(super) fn project_registrations_in(
     }
     if config.profiles.len() > MAX_PROFILES {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: profiles: profile count exceeds 256 entries",
         ));
     }

@@ -1,4 +1,5 @@
 use super::{RpcParams, RpcReply, *};
+use eliot_core::ErrorCode;
 use eliot_core::api::{CheckpointRestoreRequest, CheckpointRestoreResponse};
 use eliot_store::{CheckpointRestoreAdmission, CheckpointRestoreIntent};
 
@@ -138,7 +139,7 @@ impl Router {
                     &[("restore_id", id)],
                     Some(&error),
                 );
-                (false, Some(error.code))
+                (false, Some(error.code.as_str().to_owned()))
             }
         };
         self.inner.store.lock().await.recover_checkpoint_restore(
@@ -167,7 +168,7 @@ impl Router {
                 .filter(|_| request.confirm == Some(true))
                 .ok_or_else(|| {
                     Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "abandoning restore requires explicit confirmation and a reason",
                     )
                 })
@@ -220,12 +221,15 @@ impl Router {
             if !admission.is_new {
                 if admission.result.is_null() {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "restore writer stop outcome is unrecorded",
                     ));
                 }
                 return serde_json::from_value(admission.result).map_err(|_| {
-                    Error::new("source_integrity", "restore writer stop receipt is invalid")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "restore writer stop receipt is invalid",
+                    )
                 })?;
             }
             store
@@ -237,13 +241,13 @@ impl Router {
                 .await
                 .unwrap_or_else(|_| {
                     Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "restore writer stop task did not settle",
                     ))
                 })
         } else {
             Err(Error::new(
-                "stale_item",
+                ErrorCode::StaleItem,
                 "checkpoint restore no longer needs a writer stop",
             ))
         };
@@ -281,6 +285,10 @@ impl Router {
 fn encode_outcome(
     outcome: CheckpointRestoreResponse,
 ) -> Result<RpcReply<CheckpointRestoreResponse>> {
-    RpcReply::encode(outcome)
-        .map_err(|_| Error::new("internal", "checkpoint restore result cannot be encoded"))
+    RpcReply::encode(outcome).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "checkpoint restore result cannot be encoded",
+        )
+    })
 }

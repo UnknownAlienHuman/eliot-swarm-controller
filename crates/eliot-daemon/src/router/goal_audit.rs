@@ -1,6 +1,7 @@
 //! Drive blocked Goals through the existing launch and switch paths.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_store::GoalAuditStep;
 
 pub(super) fn prepare_audit_profile(source: &Agent, harness: &str, snapshot: &mut Value) -> bool {
@@ -119,7 +120,7 @@ impl Router {
                     &source.id,
                     source.generation,
                     revision,
-                    &error.code,
+                    error.code.as_str(),
                 )?
             {
                 crate::logging::record(
@@ -154,7 +155,7 @@ impl Router {
         let (_, changes) =
             crate::work_truth::handoff_facts(workspace, Some(&base), None, None, &policy).await?;
         let check = serde_json::to_string(&evidence.definition.check)
-            .map_err(|_| Error::new("internal", "cannot encode audit check"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode audit check"))?;
         let observations = evidence
             .observations
             .iter()
@@ -221,7 +222,7 @@ impl Router {
                 Ok(())
             }
             Err(error) => {
-                if error.code != "unknown" {
+                if error.code != ErrorCode::Unknown {
                     store.release_unadmitted_goal_audit(
                         &source.id,
                         source.generation,
@@ -247,7 +248,7 @@ impl Router {
             let auditor = store
                 .get_agent(auditor)?
                 .filter(Agent::is_goal_auditor)
-                .ok_or_else(|| Error::new("unknown", "auditor identity is missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Unknown, "auditor identity is missing"))?;
             match store.get_command(stop_id)?.map(|command| command.state) {
                 Some(CommandState::Applied) => {}
                 Some(CommandState::Accepted | CommandState::Queued | CommandState::Dispatched) => {
@@ -255,7 +256,7 @@ impl Router {
                 }
                 Some(CommandState::Unknown) => {
                     return Err(Error::new(
-                        "audit_stop_unknown",
+                        ErrorCode::AuditStopUnknown,
                         "auditor stop is unresolved",
                     ));
                 }
@@ -300,7 +301,7 @@ impl Router {
                 &source.id,
                 source.generation,
                 revision,
-                &error.code,
+                error.code.as_str(),
                 true,
                 now_ms(),
             )?;

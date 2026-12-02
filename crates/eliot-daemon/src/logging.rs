@@ -14,6 +14,7 @@ use crate::platform::{
     DataDir,
     data_dir::{DaemonLock, open_private_log_file, rotate_private_log_file},
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, MAX_STDERR_DIAGNOSTIC_BYTES, Result, SecretPolicy, bound_stderr_diagnostics,
 };
@@ -51,7 +52,7 @@ impl LogLevel {
             "standard" => Ok(Self::Standard),
             "debug" => Ok(Self::Debug),
             _ => Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.log_level must be standard or debug",
             )),
         }
@@ -78,7 +79,7 @@ pub(crate) fn init(data: &DataDir, lock: &DaemonLock) -> Result<DaemonLog> {
     let mut current = LOG.lock_recover();
     if current.is_some() {
         return Err(Error::new(
-            "daemon_log_busy",
+            ErrorCode::DaemonLogBusy,
             "this process already owns a daemon log",
         ));
     }
@@ -534,7 +535,7 @@ fn encode_record(
     }
     if let Some(error) = error {
         value["cause"] = json!(bounded_text(policy, &error.message, 1024));
-        value["error_code"] = json!(bounded_text(policy, &error.code, 64));
+        value["error_code"] = json!(bounded_text(policy, error.code.as_str(), 64));
         let where_ = error.failure_where.as_deref().unwrap_or(code);
         value["where"] = json!(bounded_text(policy, where_, 128));
         if let Some(details) = error.details.as_deref() {
@@ -727,5 +728,5 @@ fn cap_existing(file: &mut File) -> Result<u64> {
 }
 
 fn log_io() -> Error {
-    Error::new("daemon_log_io", "private daemon log I/O failed")
+    Error::new(ErrorCode::DaemonLogIo, "private daemon log I/O failed")
 }

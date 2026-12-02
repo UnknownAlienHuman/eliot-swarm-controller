@@ -1,6 +1,7 @@
 //! Explicit cleanup jobs outlive their admission RPC, while the Store owns
 //! the original binding, every attempt fence and the visible progress.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_store::CleanupJobReceipt;
 
 const APPLY: &str = "cleanup.apply";
@@ -131,7 +132,10 @@ impl Router {
                 .run_bulk_cleanup(request.plan_request(), &mut status)
                 .await;
             status.state = settlement_state(&result);
-            status.reason = result.as_ref().err().map(|error| error.code.clone());
+            status.reason = result
+                .as_ref()
+                .err()
+                .map(|error| error.code.as_str().to_owned());
             let settle = router.persist_bulk_status(&status).await;
             router.log_cleanup_error(&status.id, result.and(settle));
         });
@@ -157,10 +161,16 @@ impl Router {
 
     pub(super) fn check_cleanup_admission(&self) -> Result<()> {
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Err(Error::new("bad_state", "daemon admission is closed"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "daemon admission is closed",
+            ));
         }
         if self.inner.cleanup_worker.lock_recover().is_some() {
-            return Err(Error::new("busy", "a cleanup apply is already running"));
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "a cleanup apply is already running",
+            ));
         }
         Ok(())
     }
@@ -207,9 +217,12 @@ impl Router {
                     .tally
                     .count(&apply, status.state == CleanupJobState::Running),
                 Ok(CleanupJobReceipt::Bulk(_)) => {
-                    return Err(Error::new("source_integrity", "invalid cleanup receipt"));
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "invalid cleanup receipt",
+                    ));
                 }
-                Err(error) if error.code == "not_found" => {}
+                Err(error) if error.code == ErrorCode::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
@@ -263,7 +276,7 @@ impl Router {
             self.apply_bulk_page(page, status, &mut native_kept).await?;
             let Some(after) = after else { break Ok(()) };
             if request.continuation.as_ref() == Some(&after) {
-                let error = Error::new("internal", "cleanup inventory did not advance");
+                let error = Error::new(ErrorCode::Internal, "cleanup inventory did not advance");
                 record_page_error(&mut status.tally, &error);
                 break Err(error);
             }
@@ -369,7 +382,9 @@ impl Router {
                 )
                 .await
             {
-                if error.code == "interrupted" || self.inner.store.lock().await.is_write_faulted() {
+                if error.code == ErrorCode::Interrupted
+                    || self.inner.store.lock().await.is_write_faulted()
+                {
                     return Err(error);
                 }
                 record_page_error(&mut status.tally, &error);
@@ -406,7 +421,7 @@ impl Router {
     pub(super) fn check_cleanup_worker_shutdown(&self) -> Result<()> {
         if self.is_force_requested() {
             return Err(Error::new(
-                "interrupted",
+                ErrorCode::Interrupted,
                 "forced shutdown interrupted cleanup",
             ));
         }
@@ -426,7 +441,10 @@ impl Router {
 }
 
 pub(super) fn record_page_error(tally: &mut CleanupTally, error: &Error) {
-    *tally.page_errors.entry(error.code.clone()).or_default() += 1;
+    *tally
+        .page_errors
+        .entry(error.code.as_str().to_owned())
+        .or_default() += 1;
 }
 
 fn count_unstarted_page(
@@ -469,7 +487,7 @@ fn keep_native_workspace(native_kept: &mut HashSet<String>, artifact: &ArtifactV
 fn settlement_state(result: &Result<()>) -> CleanupJobState {
     match result {
         Ok(()) => CleanupJobState::Completed,
-        Err(error) if error.code == "interrupted" => CleanupJobState::Interrupted,
+        Err(error) if error.code == ErrorCode::Interrupted => CleanupJobState::Interrupted,
         Err(_) => CleanupJobState::Failed,
     }
 }

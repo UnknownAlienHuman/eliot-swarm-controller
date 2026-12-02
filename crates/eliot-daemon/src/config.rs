@@ -12,6 +12,7 @@ use crate::harness_capabilities::ProfileCapabilities;
 use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -182,8 +183,12 @@ pub(crate) fn native_route_identity(selectors: JsonMap<String, Value>) -> core::
 }
 
 fn route_digest(value: &Value) -> core::Result<String> {
-    let digest = core::canonical_json_sha256(value)
-        .map_err(|_| core::Error::new("internal", "native route identity could not be encoded"))?;
+    let digest = core::canonical_json_sha256(value).map_err(|_| {
+        core::Error::new(
+            ErrorCode::Internal,
+            "native route identity could not be encoded",
+        )
+    })?;
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -206,10 +211,10 @@ pub(crate) fn native_route_fingerprints(
                         return Ok((name.clone(), Value::String("invalid_url".to_owned())));
                     }
                     url.set_password(None).map_err(|()| {
-                        core::Error::new("internal", "remove private route URL password")
+                        core::Error::new(ErrorCode::Internal, "remove private route URL password")
                     })?;
                     url.set_username("").map_err(|()| {
-                        core::Error::new("internal", "remove private route URL username")
+                        core::Error::new(ErrorCode::Internal, "remove private route URL username")
                     })?;
                     url.set_query(None);
                     url.set_fragment(None);
@@ -298,7 +303,7 @@ pub(crate) fn stand_store_root(data_root: &Path) -> core::Result<Option<PathBuf>
         Ok(_) => Ok(Some(data_root.to_owned())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(core::Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!("inspect stand marker: {error}"),
         )),
     }
@@ -361,7 +366,7 @@ fn verify_stand_native_store(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Ok(_) => {
             return Err(core::Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!(
                     "stand {} {} must be a regular file without links",
                     native.display_name, native.guard_file
@@ -370,7 +375,7 @@ fn verify_stand_native_store(
         }
         Err(error) => {
             return Err(core::Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 format!("inspect stand {} config: {error}", native.display_name),
             ));
         }
@@ -396,7 +401,10 @@ fn verify_stand_native_store(
     {
         return Ok(());
     }
-    Err(core::Error::new("profile_error", native.binding_refusal))
+    Err(core::Error::new(
+        ErrorCode::ProfileError,
+        native.binding_refusal,
+    ))
 }
 
 /// Capture selectors for launch or a route-bound metadata operation.
@@ -431,12 +439,15 @@ fn capture_store_inputs(
             && error.kind() != std::io::ErrorKind::AlreadyExists
         {
             return Err(core::Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 format!("create stand {} home: {error}", native.display_name),
             ));
         }
         let names = profile["pass_env"].as_array_mut().ok_or_else(|| {
-            core::Error::new("invalid", "resolved profile pass_env must be an array")
+            core::Error::new(
+                ErrorCode::Invalid,
+                "resolved profile pass_env must be an array",
+            )
         })?;
         for &selector in native.selectors {
             if admitted_selector(names, selector).is_none() {
@@ -451,7 +462,12 @@ fn capture_store_inputs(
     let names = profile
         .get("pass_env")
         .and_then(Value::as_array)
-        .ok_or_else(|| core::Error::new("invalid", "resolved profile pass_env must be an array"))?;
+        .ok_or_else(|| {
+            core::Error::new(
+                ErrorCode::Invalid,
+                "resolved profile pass_env must be an array",
+            )
+        })?;
     let mut values = serde_json::Map::new();
     for selector in frozen_store_selectors() {
         let selected = home
@@ -466,7 +482,10 @@ fn capture_store_inputs(
         let value = selected
             .map(|value| {
                 value.into_string().map(Value::String).map_err(|_| {
-                    core::Error::new("invalid", "native store selector is not valid Unicode")
+                    core::Error::new(
+                        ErrorCode::Invalid,
+                        "native store selector is not valid Unicode",
+                    )
                 })
             })
             .transpose()?
@@ -511,7 +530,10 @@ fn capture_store_inputs(
             std::env::var_os(name)
                 .map(|value| {
                     value.into_string().map_err(|_| {
-                        core::Error::new("invalid", "native route selector is not valid Unicode")
+                        core::Error::new(
+                            ErrorCode::Invalid,
+                            "native route selector is not valid Unicode",
+                        )
                     })
                 })
                 .transpose()
@@ -534,7 +556,7 @@ fn capture_store_inputs(
     }
     if policy.contains_value(&snapshot) {
         return Err(core::Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "frozen profile metadata contains a known credential",
         ));
     }
@@ -548,7 +570,7 @@ fn canonical_stand_native_home(path: &Path, display_name: &str) -> core::Result<
     crate::stand_cleanup::check_directory_chain(path)?;
     path.canonicalize().map_err(|error| {
         core::Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!("resolve stand {display_name} home: {error}"),
         )
     })
@@ -566,7 +588,12 @@ pub(crate) fn capture_build_inputs(
     let names = profile
         .get("pass_env")
         .and_then(Value::as_array)
-        .ok_or_else(|| core::Error::new("invalid", "resolved profile pass_env must be an array"))?;
+        .ok_or_else(|| {
+            core::Error::new(
+                ErrorCode::Invalid,
+                "resolved profile pass_env must be an array",
+            )
+        })?;
     let admitted = names
         .iter()
         .any(|name| name.as_str() == Some("CARGO_TARGET_DIR"));
@@ -589,7 +616,7 @@ pub(crate) fn capture_build_inputs(
     }
     profile
         .as_object_mut()
-        .ok_or_else(|| core::Error::new("invalid", "resolved profile must be an object"))?
+        .ok_or_else(|| core::Error::new(ErrorCode::Invalid, "resolved profile must be an object"))?
         .insert("target_dir".to_owned(), Value::String(value));
     Ok(())
 }
@@ -830,7 +857,7 @@ fn desktop_key_valid(value: &str) -> bool {
 }
 
 fn desktop_error(message: &str) -> core::Error {
-    core::Error::new("profile_error", format!("config.toml: {message}"))
+    core::Error::new(ErrorCode::ProfileError, format!("config.toml: {message}"))
 }
 
 impl DesktopSettings {
@@ -839,7 +866,7 @@ impl DesktopSettings {
             !desktop_window_in_bounds(window.width, window.height, window.x, window.y)
         }) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: desktop window must be 640 by 480 to 32768 by 32768, with x and y within -32768 to 32768",
             ));
         }
@@ -853,19 +880,19 @@ impl DesktopSettings {
         }
         if self.favorite_models.len() > MAX_DESKTOP_FAVORITES {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: desktop favorite_models exceeds 50 entries",
             ));
         }
         if self.recent_models.len() > MAX_DESKTOP_RECENTS {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: desktop recent_models exceeds 20 entries",
             ));
         }
         if self.collapsed_projects.len() > MAX_DESKTOP_COLLAPSED {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: desktop collapsed_projects exceeds 100 entries",
             ));
         }
@@ -873,7 +900,7 @@ impl DesktopSettings {
             let harness = entry.harness.as_str();
             if !core::api::is_supported_harness(harness) {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "config.toml: desktop model harness must be codex, claude, muse, opencode or antigravity",
                 ));
             }
@@ -884,7 +911,7 @@ impl DesktopSettings {
                 || model != model.trim()
             {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "config.toml: desktop model must be 1-256 bytes with no controls or surrounding whitespace",
                 ));
             }
@@ -895,7 +922,7 @@ impl DesktopSettings {
                     || effort != effort.trim())
             {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "config.toml: desktop model effort must be 1-128 characters with no controls",
                 ));
             }
@@ -907,7 +934,7 @@ impl DesktopSettings {
                 || project != project.trim()
             {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "config.toml: desktop collapsed_projects entries must be 1-256 characters with no controls",
                 ));
             }
@@ -916,7 +943,7 @@ impl DesktopSettings {
             && !matches!(access, "ask" | "auto" | "full")
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: desktop last_access must be ask, auto or full",
             ));
         }
@@ -1063,25 +1090,25 @@ impl RetentionConfig {
     pub(crate) fn validate(self) -> core::Result<Self> {
         if self.events_days.is_some() && self.events_seconds.is_some() {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: set only one of daemon.retention.events_days and events_seconds",
             ));
         }
         if self.events_days.is_some_and(|days| days <= 0) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.retention.events_days must be a positive integer",
             ));
         }
         if self.events_seconds.is_some_and(|seconds| seconds <= 0) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.retention.events_seconds must be a positive integer",
             ));
         }
         if self.processes_seconds.is_some_and(|seconds| seconds <= 0) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.retention.processes_seconds must be a positive integer",
             ));
         }
@@ -1090,19 +1117,19 @@ impl RetentionConfig {
             .is_some_and(|seconds| seconds <= 0 || seconds > MAX_RETENTION_INTERVAL_SECONDS)
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.retention.interval_seconds must be within 1..=86400",
             ));
         }
         if self.commands_days.is_some_and(|days| days <= 0) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.retention.commands_days must be a positive integer",
             ));
         }
         if self.mail_days.is_some_and(|days| days <= 0) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.retention.mail_days must be a positive integer",
             ));
         }
@@ -1135,13 +1162,13 @@ impl MailConfig {
     fn validate(self) -> core::Result<Self> {
         if self.max_unread_bytes_per_agent <= 0 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: mail.max_unread_bytes_per_agent must be a positive integer",
             ));
         }
         if self.max_unread_messages_per_agent <= 0 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: mail.max_unread_messages_per_agent must be a positive integer",
             ));
         }
@@ -1277,7 +1304,7 @@ impl AttentionConfig {
             let threshold = config.get_or_insert(legacy_secs);
             if *threshold <= 0 || *threshold > i64::MAX / 1_000 {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!(
                         "config.toml: daemon.attention.{name}.threshold_secs must be a positive integer whose millisecond value fits in i64",
                     ),
@@ -1435,35 +1462,41 @@ impl DaemonConfig {
     fn validate(self) -> core::Result<Self> {
         self.agent_retirement.validate().map_err(|error| {
             core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("config.toml: daemon.agent_retirement: {}", error.message),
             )
         })?;
         if let Some(path) = &self.chats_root {
             validate_absolute_setting_path(path).map_err(|reason| {
-                core::Error::new("profile_error", format!("daemon.chats_root {reason}"))
+                core::Error::new(
+                    ErrorCode::ProfileError,
+                    format!("daemon.chats_root {reason}"),
+                )
             })?;
         }
         if self.artifact_roots.len() > 32 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "daemon.artifact_roots must contain at most 32 paths",
             ));
         }
         for (index, path) in self.artifact_roots.iter().enumerate() {
             validate_absolute_setting_path(path).map_err(|reason| {
                 core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!("daemon.artifact_roots[{index}] {reason}"),
                 )
             })?;
         }
         self.limits.validate().map_err(|error| {
-            core::Error::new("profile_error", format!("config.toml: {}", error.message))
+            core::Error::new(
+                ErrorCode::ProfileError,
+                format!("config.toml: {}", error.message),
+            )
         })?;
         if self.attention_suspicion_secs <= 0 || self.attention_suspicion_secs > i64::MAX / 1_000 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.attention_suspicion_secs must be a positive integer whose millisecond value fits in i64",
             ));
         }
@@ -1476,31 +1509,31 @@ impl DaemonConfig {
         crate::logging::LogLevel::parse(&self.log_level)?;
         if self.heavy_wall_secs <= 0 || self.heavy_wall_secs > 31_536_000 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.heavy_wall_secs must be a positive integer within one year",
             ));
         }
         if self.heavy_cpu_secs <= 0 || self.heavy_cpu_secs > 31_536_000 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.heavy_cpu_secs must be a positive integer within one year",
             ));
         }
         if self.heavy_rss_bytes <= 0 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.heavy_rss_bytes must be a positive integer",
             ));
         }
         if self.session_growth_ratio_permille <= 0 || self.session_growth_ratio_permille > 1000 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.session_growth_ratio_permille must be within (0, 1000]",
             ));
         }
         if self.session_file_bytes <= 0 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: daemon.session_file_bytes must be a positive integer",
             ));
         }
@@ -1508,7 +1541,7 @@ impl DaemonConfig {
             || self.background_wake_max_wait_secs > core::MAX_BACKGROUND_WAKE_MAX_WAIT_SECS
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!(
                     "config.toml: daemon.background_wake_max_wait_secs must be between 1 and {}",
                     core::MAX_BACKGROUND_WAKE_MAX_WAIT_SECS
@@ -1520,7 +1553,7 @@ impl DaemonConfig {
             || self.checkpoint_max_total_bytes > MAX_CHECKPOINT_TOTAL_BYTES
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!(
                     "config.toml: daemon.checkpoint_max_file_bytes must be positive and at most checkpoint_max_total_bytes, which must be at most {MAX_CHECKPOINT_TOTAL_BYTES}"
                 ),
@@ -1560,19 +1593,19 @@ impl DaemonConfig {
         let thresholds = core::HeavyThresholds {
             wall_secs: u64::try_from(self.heavy_wall_secs).map_err(|_| {
                 core::Error::new(
-                    "config_error",
+                    ErrorCode::ConfigError,
                     "observe heavy wall threshold is out of range",
                 )
             })?,
             cpu_secs: u64::try_from(self.heavy_cpu_secs).map_err(|_| {
                 core::Error::new(
-                    "config_error",
+                    ErrorCode::ConfigError,
                     "observe heavy CPU threshold is out of range",
                 )
             })?,
             rss_bytes: u64::try_from(self.heavy_rss_bytes).map_err(|_| {
                 core::Error::new(
-                    "config_error",
+                    ErrorCode::ConfigError,
                     "observe heavy RSS threshold is out of range",
                 )
             })?,
@@ -1588,7 +1621,7 @@ impl DaemonConfig {
             ) / 1000.0,
             file_bytes: u64::try_from(self.session_file_bytes).map_err(|_| {
                 core::Error::new(
-                    "config_error",
+                    ErrorCode::ConfigError,
                     "observe session file threshold is out of range",
                 )
             })?,
@@ -1850,7 +1883,7 @@ pub(crate) fn resolve_profile_cached(
     {
         let guard = cache
             .lock()
-            .map_err(|_| core::Error::new("internal", "profile cache poisoned"))?;
+            .map_err(|_| core::Error::new(ErrorCode::Internal, "profile cache poisoned"))?;
         if let Some(cached) = guard.cached.as_ref()
             && cached.revision == current_revision
         {
@@ -1862,7 +1895,7 @@ pub(crate) fn resolve_profile_cached(
                 return Ok(snapshot);
             }
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("config.toml: profiles.{name}: profile not found"),
             ));
         }
@@ -1870,7 +1903,7 @@ pub(crate) fn resolve_profile_cached(
     let Some(source) = current_source else {
         let mut guard = cache
             .lock()
-            .map_err(|_| core::Error::new("internal", "profile cache poisoned"))?;
+            .map_err(|_| core::Error::new(ErrorCode::Internal, "profile cache poisoned"))?;
         guard.cached = Some(CachedProfileConfig {
             revision: None,
             source: String::new(),
@@ -1878,7 +1911,7 @@ pub(crate) fn resolve_profile_cached(
             snapshots: HashMap::new(),
         });
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("config.toml: profiles.{name}: profile not found"),
         ));
     };
@@ -1886,7 +1919,7 @@ pub(crate) fn resolve_profile_cached(
     let snapshot = resolve_profile_in(&config, &source, name)?;
     let mut guard = cache
         .lock()
-        .map_err(|_| core::Error::new("internal", "profile cache poisoned"))?;
+        .map_err(|_| core::Error::new(ErrorCode::Internal, "profile cache poisoned"))?;
     match guard.cached.as_mut() {
         Some(cached) if cached.revision == current_revision => {
             cached.snapshots.insert(name.to_owned(), snapshot.clone());
@@ -1912,7 +1945,7 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
     validate_profile_name(name)?;
     if config.profiles.len() > MAX_PROFILES {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: profiles: profile count exceeds 256 entries",
         ));
     }
@@ -1951,7 +1984,7 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
     }
     let entry = config.profiles.get(name).ok_or_else(|| {
         core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("config.toml: profiles.{name}: profile not found"),
         )
     })?;
@@ -2055,7 +2088,10 @@ fn freeze_profile_quota_policy(
     .map_err(|error| site.error(error.field, &error.reason, error.code))?
     .unwrap_or("admit");
     let snapshot = snapshot.as_object_mut().ok_or_else(|| {
-        core::Error::new("internal", "resolved profile snapshot must be an object")
+        core::Error::new(
+            ErrorCode::Internal,
+            "resolved profile snapshot must be an object",
+        )
     })?;
     if reserve_percent > 0 {
         snapshot.insert(
@@ -2236,7 +2272,7 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
         || config.owner_rules.text.contains('\0')
     {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: owner_rules.text exceeds 64 KiB or contains NUL",
         ));
     }
@@ -2253,7 +2289,7 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
     );
     if config.capacity.projects.len() > MAX_PROFILES {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: capacity projects exceed 256 entries",
         ));
     }
@@ -2265,13 +2301,13 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
                 || minimum > i64::MAX as u64
         }) {
             return Err(core::Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "manager_min_live requires a manager_max_live at least as large",
             ));
         }
         if name.is_empty() || name.len() > 1024 || name.contains(char::is_control) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: capacity project name is invalid",
             ));
         }
@@ -2282,7 +2318,7 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
         }
         if profiles.len() > 64 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: routing roles allow at most 64 candidates",
             ));
         }
@@ -2291,13 +2327,13 @@ fn validate_config_shape(config: &FileConfig) -> core::Result<()> {
             validate_profile_name(profile)?;
             if !seen.insert(profile) {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "config.toml: routing role contains a duplicate candidate profile",
                 ));
             }
             if !config.profiles.contains_key(profile) {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "config.toml: routing candidate names an unknown profile",
                 ));
             }
@@ -2319,7 +2355,7 @@ pub(crate) fn validate_routing_role(role: &str) -> core::Result<()> {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
     {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: routing role names must be nonempty letters, digits, hyphen or underscore and cannot be a routing setting",
         ));
     }
@@ -2333,7 +2369,7 @@ fn read_config_source(data_root: &Path) -> core::Result<Option<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: cannot read configuration file",
             ));
         }
@@ -2342,19 +2378,19 @@ fn read_config_source(data_root: &Path) -> core::Result<Option<String>> {
     let mut bytes = Vec::with_capacity(MAX_CONFIG_BYTES + 1);
     reader.read_to_end(&mut bytes).map_err(|_| {
         core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: cannot read configuration file",
         )
     })?;
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: file exceeds the 128 KiB bound",
         ));
     }
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|_| core::Error::new("profile_error", "config.toml: invalid UTF-8"))
+        .map_err(|_| core::Error::new(ErrorCode::ProfileError, "config.toml: invalid UTF-8"))
 }
 
 pub(crate) fn load_routing_config(data_root: &Path) -> core::Result<RoutingConfig> {
@@ -2475,7 +2511,7 @@ pub(crate) fn load_cloud_mcp_config(
     };
     let http_mcp_executable = std::env::current_exe().map_err(|_| {
         core::Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             "cannot locate the daemon executable for cloud MCP",
         )
     })?;
@@ -2497,7 +2533,7 @@ pub(crate) fn load_cloud_mcp_config(
 pub fn load_cloud_access_config(data_root: &Path) -> core::Result<(String, String)> {
     let config = load_cloud_mcp_config(data_root)?.ok_or_else(|| {
         core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "HTTP MCP requires configured cloud_mcp Access authentication",
         )
     })?;
@@ -2564,7 +2600,7 @@ fn parse_remote_manager_grants(
             || !audiences.insert(grant.audience.clone())
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: cloud_mcp.manager_grants contains an invalid or duplicate grant",
             ));
         }
@@ -2877,8 +2913,9 @@ fn insert_profile_tail(
     if !setup.is_empty() {
         snapshot.insert(
             "setup".to_owned(),
-            serde_json::to_value(setup)
-                .map_err(|_| core::Error::new("profile_error", "setup could not be encoded"))?,
+            serde_json::to_value(setup).map_err(|_| {
+                core::Error::new(ErrorCode::ProfileError, "setup could not be encoded")
+            })?,
         );
     }
     Ok(())
@@ -3124,7 +3161,7 @@ fn default_scratch() -> Vec<String> {
 fn normalize_scratch(paths: &[String]) -> core::Result<Vec<String>> {
     if paths.len() > 64 {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "scratch exceeds 64 directories",
         ));
     }
@@ -3139,7 +3176,7 @@ fn normalize_scratch(paths: &[String]) -> core::Result<Vec<String>> {
             || portable.chars().any(char::is_control)
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "scratch entries must be bounded relative directories",
             ));
         }
@@ -3149,7 +3186,7 @@ fn normalize_scratch(paths: &[String]) -> core::Result<Vec<String>> {
             .collect();
         if parts.is_empty() || parts.iter().any(|part| matches!(*part, "." | "..")) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "scratch entries cannot name the root or contain dot traversal",
             ));
         }
@@ -3168,7 +3205,7 @@ fn normalize_scratch(paths: &[String]) -> core::Result<Vec<String>> {
 fn validate_profile_name(name: &str) -> core::Result<()> {
     if name.is_empty() || name.len() > MAX_PROFILE_NAME_LEN {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "profile name must be 1-128 characters",
         ));
     }
@@ -3177,7 +3214,7 @@ fn validate_profile_name(name: &str) -> core::Result<()> {
         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if !ok {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "profile name may only contain letters, digits, hyphen and underscore",
         ));
     }
@@ -3461,12 +3498,12 @@ fn map_toml_error(source: &str, error: toml::de::Error) -> core::Error {
     {
         if is_unsupported_field(&field) {
             return core::Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("{location}: {field}: unsupported configuration field"),
             );
         }
         return core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{location}: {field}: unknown configuration field"),
         );
     }
@@ -3475,7 +3512,7 @@ fn map_toml_error(source: &str, error: toml::de::Error) -> core::Error {
         .and_then(|range| key_at_offset(source, range.start))
         .unwrap_or("configuration");
     core::Error::new(
-        "profile_error",
+        ErrorCode::ProfileError,
         format!("{location}: {key}: invalid TOML syntax or value"),
     )
 }

@@ -2,6 +2,7 @@ use crate::{
     git_monitor::GitProbe,
     work_truth::{CheckpointManifest, MAX_CHECKPOINT_FILES, SnapshotFile},
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{
@@ -44,25 +45,31 @@ async fn retained_inventory(
         )
         .await?;
     if output.code != 0 {
-        return Err(Error::new("unavailable", "checkpoint inventory failed"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "checkpoint inventory failed",
+        ));
     }
     let raw = String::from_utf8(output.stdout)
-        .map_err(|_| Error::new("unavailable", "checkpoint inventory is unreadable"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "checkpoint inventory is unreadable"))?;
     let lines: Vec<_> = raw.lines().collect();
     if lines.len() > INVENTORY_LIMIT {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "checkpoint inventory exceeds the native output limit",
         ));
     }
     let mut refs = Vec::with_capacity(lines.len());
     for line in lines {
         let (reference, oid) = line.split_once(' ').ok_or_else(|| {
-            Error::new("source_integrity", "checkpoint inventory row is malformed")
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "checkpoint inventory row is malformed",
+            )
         })?;
         if !reference.starts_with(&prefix) || reference.len() > 512 || !is_git_oid(oid) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "checkpoint inventory identity is malformed",
             ));
         }
@@ -102,14 +109,17 @@ pub(crate) async fn list(
     };
     let start = if let Some(cursor) = &request.cursor {
         if cursor.revision != revision {
-            return Err(Error::new("stale_cursor", "checkpoint inventory changed"));
+            return Err(Error::new(
+                ErrorCode::StaleCursor,
+                "checkpoint inventory changed",
+            ));
         }
         let index = refs
             .iter()
             .position(|e| e.checkpoint_ref == cursor.after)
             .ok_or_else(|| {
                 Error::new(
-                    "invalid_cursor",
+                    ErrorCode::InvalidCursor,
                     "checkpoint cursor position does not exist",
                 )
             })?;
@@ -146,11 +156,11 @@ pub(crate) async fn get(
     let _lane = crate::work_truth_repo::read_lane(deadline).await?;
     let git = GitProbe::new()?;
     let actual = crate::work_truth::checkpoint_reference(root, &request.checkpoint_ref).await?;
-    let actual =
-        actual.ok_or_else(|| Error::new("not_found", "checkpoint ref is no longer retained"))?;
+    let actual = actual
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "checkpoint ref is no longer retained"))?;
     if actual != request.oid {
         return Err(Error::new(
-            "stale_revision",
+            ErrorCode::StaleRevision,
             "checkpoint ref no longer names the listed object",
         ));
     }
@@ -159,7 +169,7 @@ pub(crate) async fn get(
         .await?;
     if tree.code != 0 {
         return Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             "checkpoint manifest is unavailable",
         ));
     }
@@ -167,14 +177,28 @@ pub(crate) async fn get(
         .stdout
         .split(|b| *b == 0)
         .find(|row| row.ends_with(b"\tmanifest.json"))
-        .ok_or_else(|| Error::new("unavailable", "checkpoint manifest entry is missing"))?;
-    let text = std::str::from_utf8(row)
-        .map_err(|_| Error::new("unavailable", "checkpoint manifest entry is unreadable"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "checkpoint manifest entry is missing",
+            )
+        })?;
+    let text = std::str::from_utf8(row).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "checkpoint manifest entry is unreadable",
+        )
+    })?;
     let blob = text
         .split_whitespace()
         .nth(2)
         .filter(|oid| is_git_oid(oid))
-        .ok_or_else(|| Error::new("unavailable", "checkpoint manifest object is invalid"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "checkpoint manifest object is invalid",
+            )
+        })?;
     let size = git
         .workspace_command(root, &["cat-file", "-s", blob], deadline)
         .await?;
@@ -184,13 +208,13 @@ pub(crate) async fn get(
         .filter(|n| size.code == 0 && *n <= MANIFEST_LIMIT)
         .ok_or_else(|| {
             Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "checkpoint manifest exceeds its metadata limit",
             )
         })?;
     let bytes = git.workspace_blob(root, blob, bytes, deadline).await?;
     let manifest: CheckpointManifest = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::new("unavailable", "checkpoint manifest is unreadable"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "checkpoint manifest is unreadable"))?;
     if manifest.version != 1
         || manifest.agent != request.agent
         || manifest.generation != request.generation
@@ -198,7 +222,7 @@ pub(crate) async fn get(
         || manifest.staged.len().max(manifest.worktree.len()) > MAX_CHECKPOINT_FILES
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "checkpoint manifest binding is invalid",
         ));
     }
@@ -210,7 +234,7 @@ pub(crate) async fn get(
                     || f.oid.as_deref().is_some_and(|oid| !is_git_oid(oid))
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "checkpoint metadata path or object is invalid",
                     ));
                 }
@@ -228,7 +252,7 @@ pub(crate) async fn get(
     let after = request.cursor.as_ref().map_or(0, |cursor| cursor.after);
     if after > total {
         return Err(Error::new(
-            "invalid_cursor",
+            ErrorCode::InvalidCursor,
             "checkpoint metadata cursor is out of range",
         ));
     }
@@ -245,8 +269,9 @@ pub(crate) async fn get(
         .skip(after)
         .take(request.limit)
     {
-        let encoded = serde_json::to_vec(item)
-            .map_err(|_| Error::new("internal", "checkpoint metadata cannot be encoded"))?;
+        let encoded = serde_json::to_vec(item).map_err(|_| {
+            Error::new(ErrorCode::Internal, "checkpoint metadata cannot be encoded")
+        })?;
         encoded_bytes += encoded.len() + 1;
         if encoded_bytes > PAGE_BYTES {
             break;
@@ -260,7 +285,7 @@ pub(crate) async fn get(
     }
     if count == 0 && after < total {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "checkpoint metadata entry exceeds the response byte limit",
         ));
     }

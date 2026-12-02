@@ -6,6 +6,7 @@ use crate::daemon::workers::WorkerReporter;
 use crate::fs_invalidation::WatchChange;
 use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
 use crate::platform::is_reparse_point;
+use eliot_core::ErrorCode;
 use eliot_core::api::{ProjectCheckoutView, ProjectRegistrationView};
 use eliot_plugin::sync::LockExt;
 use futures_util::{StreamExt, stream};
@@ -339,7 +340,7 @@ impl ProjectReadCache {
             reporter.project_read_failed(
                 &common,
                 &Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     format!(
                         "project Git checkout revision changed during three consecutive observations ({count} invalidated observations)"
                     ),

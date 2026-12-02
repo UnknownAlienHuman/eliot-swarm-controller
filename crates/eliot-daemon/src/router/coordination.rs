@@ -12,6 +12,7 @@ use super::{
     Principal, Router, RpcParams, RpcReply, contains_known_secret_including_keys, principal_name,
 };
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::{
     AgentState, Error, Event, Result,
     api::{
@@ -64,7 +65,7 @@ impl Drop for VarWorkerGuard {
         queue.active = false;
         for write in queue.pending.drain(..) {
             let _ = write.reply.send(Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "variable writer ended without a result",
             )));
         }
@@ -84,7 +85,7 @@ where
 {
     if contains_known_secret_including_keys(params, secrets) {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             format!("{method} request contains a known credential"),
         ));
     }
@@ -118,7 +119,7 @@ impl Router {
             .mail_send_from(params.as_value(), &principal_name(principal))
             .await?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "mail delivery could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "mail delivery could not be encoded"))
     }
 
     pub(super) async fn mail_send_from(
@@ -227,7 +228,7 @@ impl Router {
         };
         request.validate_response(&response)?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "mail inbox could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "mail inbox could not be encoded"))
     }
 
     pub(super) async fn mail_read(
@@ -252,7 +253,7 @@ impl Router {
                 .mail_read(&name, &request, now_ms())?;
         request.validate_response(&response)?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "mail delivery could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "mail delivery could not be encoded"))
     }
 
     pub(super) async fn mail_ack(
@@ -277,8 +278,12 @@ impl Router {
         };
         self.signal_progress();
         request.validate_response(&change.value)?;
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "mail acknowledgement could not be encoded"))
+        RpcReply::encode(change.value).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "mail acknowledgement could not be encoded",
+            )
+        })
     }
 
     pub(super) async fn var_set(
@@ -300,13 +305,13 @@ impl Router {
             let mut pending = self.inner.var_writes.lock_recover();
             if pending.closed {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "variable write admission is closed",
                 ));
             }
             if pending.pending.len() >= eliot_store::MAX_VAR_WRITE_GROUP * 2 {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "variable write queue is full; nothing admitted",
                 ));
             }
@@ -332,12 +337,15 @@ impl Router {
                 }));
             }
         }
-        let response = received
-            .await
-            .map_err(|_| Error::new("unknown", "variable write result was not delivered"))??;
+        let response = received.await.map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "variable write result was not delivered",
+            )
+        })??;
         request.validate_response(&response)?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "variable write could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "variable write could not be encoded"))
     }
 
     async fn flush_var_writes(&self) {
@@ -391,7 +399,7 @@ impl Router {
             queue.active = false;
             for write in queue.pending.drain(..) {
                 let _ = write.reply.send(Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "variable writer task ended without a result",
                 )));
             }
@@ -419,7 +427,7 @@ impl Router {
             .await
             .var_list(&principal_name(principal), &request)?;
         RpcReply::encode(page)
-            .map_err(|_| Error::new("internal", "variable list could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "variable list could not be encoded"))
     }
 
     pub(super) async fn var_get(
@@ -447,7 +455,7 @@ impl Router {
         let mut poll = self.long_poll(request.wait_ms);
         let read = loop {
             let read = match self.inner.store.lock().await.var_get(&name, &request) {
-                Err(error) if error.code != "not_found" => return Err(error),
+                Err(error) if error.code != ErrorCode::NotFound => return Err(error),
                 read => read,
             };
             let version = read.as_ref().map_or(0, |response| response.version);
@@ -468,7 +476,7 @@ impl Router {
         let response = read?;
         request.validate_response(&response)?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "variable read could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "variable read could not be encoded"))
     }
 
     async fn wake_recipients(&self, response: &MailSendResponse) {

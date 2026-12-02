@@ -11,6 +11,7 @@ use super::{
 };
 use crate::common::secure_eq;
 use crate::platform::custody::LocalPeer;
+use eliot_core::ErrorCode;
 use eliot_core::api::discovery::{Method, MethodHandler, MethodPrincipal};
 use eliot_core::{Command, Error, Result, SubmitCommand};
 use eliot_core::{is_coordination_verb, is_request_reply_verb, is_user_event_verb};
@@ -25,34 +26,37 @@ impl Router {
     ) -> Result<(Principal, Value, Option<LocalPeer>)> {
         let mut envelope = wire_params.as_object().cloned().ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "daemon params must contain an authentication envelope",
             )
         })?;
-        let auth = envelope
-            .remove("_auth")
-            .ok_or_else(|| Error::new("not_allowed", "daemon call is missing credentials"))?;
+        let auth = envelope.remove("_auth").ok_or_else(|| {
+            Error::new(ErrorCode::NotAllowed, "daemon call is missing credentials")
+        })?;
         let payload = envelope
             .remove("_payload")
-            .ok_or_else(|| Error::new("invalid", "daemon call is missing its payload"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "daemon call is missing its payload"))?;
         if let Some(timing) = envelope.remove("_timing")
             && !timing.is_boolean()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "daemon timing option must be boolean",
             ));
         }
         if !envelope.is_empty() || !payload.is_object() {
-            return Err(Error::new("invalid", "daemon call envelope is malformed"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "daemon call envelope is malformed",
+            ));
         }
         let auth = auth
             .as_object()
-            .ok_or_else(|| Error::new("not_allowed", "daemon credentials are malformed"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "daemon credentials are malformed"))?;
         let kind = auth.get("kind").and_then(Value::as_str).unwrap_or_default();
         if !auth_fields_are_exact(auth, kind) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "daemon credential fields are incomplete or conflicting",
             ));
         }
@@ -62,7 +66,7 @@ impl Router {
             .unwrap_or_default();
         if credential.is_empty() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "daemon credentials are incomplete",
             ));
         }
@@ -79,7 +83,10 @@ impl Router {
                     .and_then(Value::as_i64)
                     .filter(|v| *v > 0)
                     .ok_or_else(|| {
-                        Error::new("not_allowed", "Memory credential version is invalid")
+                        Error::new(
+                            ErrorCode::NotAllowed,
+                            "Memory credential version is invalid",
+                        )
                     })?;
                 let hash = self
                     .inner
@@ -94,7 +101,7 @@ impl Router {
                     )
                 }) {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "Memory credential is invalid or revoked",
                     ));
                 }
@@ -115,8 +122,9 @@ impl Router {
                     owner_peer = self.inner.plugin_host.authorize_local_owner(peer).await?;
                     if let Some(remote) = auth.get("remote_call") {
                         let remote: eliot_core::RemoteCallContext =
-                            serde_json::from_value(remote.clone())
-                                .map_err(|_| Error::new("not_allowed", "invalid remote context"))?;
+                            serde_json::from_value(remote.clone()).map_err(|_| {
+                                Error::new(ErrorCode::NotAllowed, "invalid remote context")
+                            })?;
                         remote.validate()?;
                         let (issuer, audience) =
                             crate::config::load_cloud_access_config(&self.inner.data_root)?;
@@ -125,7 +133,7 @@ impl Router {
                                 <= crate::common::now_ms().max(0) as u64
                         {
                             return Err(Error::new(
-                                "not_allowed",
+                                ErrorCode::NotAllowed,
                                 "remote context is expired or has a different Access binding",
                             ));
                         }
@@ -139,7 +147,7 @@ impl Router {
                                     })
                                     .ok_or_else(|| {
                                         Error::new(
-                                            "not_allowed",
+                                            ErrorCode::NotAllowed,
                                             "Access identity has no matching remote manager grant",
                                         )
                                     })?;
@@ -148,7 +156,10 @@ impl Router {
                     }
                     Ok((Principal::Owner, payload))
                 } else {
-                    Err(Error::new("not_allowed", "owner credential is invalid"))
+                    Err(Error::new(
+                        ErrorCode::NotAllowed,
+                        "owner credential is invalid",
+                    ))
                 }
             }
             "agent" => {
@@ -156,13 +167,15 @@ impl Router {
                     .get("agent_id")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let generation = auth
-                    .get("generation")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| Error::new("not_allowed", "Agent generation is missing"))?;
+                let generation =
+                    auth.get("generation")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| {
+                            Error::new(ErrorCode::NotAllowed, "Agent generation is missing")
+                        })?;
                 if !self.inner.plugin_host.controls_generation(id, generation) {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "Agent generation has no live plugin owner",
                     ));
                 }
@@ -175,7 +188,7 @@ impl Router {
                     .is_some_and(|known| secure_eq(credential, known))
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "Agent credential is invalid or revoked",
                     ));
                 }
@@ -183,16 +196,18 @@ impl Router {
                     let store = self.inner.store.lock().await;
                     store.get_agent(id)?
                 }
-                .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+                })?;
                 if agent.generation != generation || agent.is_terminal() {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "Agent credential does not match a live generation",
                     ));
                 }
                 if !self.inner.plugin_host.controls_generation(id, generation) {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "Agent generation lost its live plugin owner during authentication",
                     ));
                 }
@@ -219,13 +234,18 @@ impl Router {
                     .get("run_command_id")
                     .and_then(Value::as_str)
                     .filter(|id| !id.trim().is_empty() && !id.contains('\0'))
-                    .ok_or_else(|| Error::new("not_allowed", "Run command id is invalid"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "Run command id is invalid")
+                    })?;
                 let _saved_principal = self
                     .inner
                     .run_credentials
                     .authenticate(run_command_id, credential)
                     .ok_or_else(|| {
-                        Error::new("not_allowed", "Run credential is invalid or revoked")
+                        Error::new(
+                            ErrorCode::NotAllowed,
+                            "Run credential is invalid or revoked",
+                        )
                     })?;
                 Ok((
                     Principal::Run {
@@ -234,7 +254,10 @@ impl Router {
                     payload,
                 ))
             }
-            _ => Err(Error::new("not_allowed", "daemon principal is unsupported")),
+            _ => Err(Error::new(
+                ErrorCode::NotAllowed,
+                "daemon principal is unsupported",
+            )),
         };
         authenticated.map(|(principal, payload)| (principal, payload, owner_peer))
     }
@@ -287,7 +310,7 @@ pub(super) fn authorize_rpc_method(
         }
         _ => "method requires the owner principal",
     };
-    Err(Error::new("not_allowed", message))
+    Err(Error::new(ErrorCode::NotAllowed, message))
 }
 
 fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> bool {
@@ -307,7 +330,7 @@ fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> b
 pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitCommand) -> Result<()> {
     if request.verb == "git.publish" && !matches!(principal, Principal::ProjectRule { .. }) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish is available only to an approved project rule",
         ));
     }
@@ -322,13 +345,13 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
                 .any(|action| action == &request.verb)
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     format!("project rule is not approved for {}", request.verb),
                 ));
             }
             if request.has_agent_bindings() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("{} command must be targetless and unbound", request.verb),
                 ));
             }
@@ -337,13 +360,13 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
         if request.verb == "run" {
             if !registration.actions.iter().any(|action| action == "run") {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project rule is not approved for run",
                 ));
             }
             if request.has_agent_bindings() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "Run command must be targetless and unbound",
                 ));
             }
@@ -356,13 +379,13 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
                 .any(|action| action == &request.verb)
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project rule is not approved for this action",
                 ));
             }
             if request.has_agent_bindings() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "notify/emit command must be targetless and unbound",
                 ));
             }
@@ -373,13 +396,13 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
                 action == &request.verb || (request.verb == "mail.send" && action == "msg.send")
             }) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project rule is not approved for this action",
                 ));
             }
             if request.has_agent_bindings() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "mail.send/var.set command must be targetless and unbound",
                 ));
             }
@@ -398,13 +421,13 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
                 .any(|action| action == &request.verb)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project rule is not approved for this action",
             ));
         }
         if request.target.is_none() || request.expected_generation.is_none() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project action requires its frozen Agent and generation",
             ));
         }
@@ -416,7 +439,7 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
                 || request.request_id.as_deref().is_none_or(str::is_empty))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project request reply requires its captured turn and request",
             ));
         }
@@ -424,13 +447,13 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
     }
     if matches!(principal, Principal::Owner) && request.verb == "run" {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "standalone Owner Run submission is unsupported",
         ));
     }
     if matches!(principal, Principal::Run { .. }) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Run credentials cannot submit commands",
         ));
     }
@@ -444,7 +467,7 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
             || request.probe
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Swarm service principal may submit only generation-bound send commands",
             ));
         }
@@ -457,7 +480,7 @@ pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitComma
         && !matches!(principal, Principal::Owner)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             format!("{} requires the Owner principal", request.verb),
         ));
     }
@@ -472,19 +495,19 @@ pub(super) fn authorize_command_read_self(principal: &Principal, command: &Comma
         && super::principal_name(principal) != command.principal
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "command is outside the remote manager grant",
         ));
     }
     if matches!(principal, Principal::ProjectRule { .. }) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project rule authority cannot read commands",
         ));
     }
     if matches!(principal, Principal::Swarm(_)) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Swarm service principal cannot read commands",
         ));
     }
@@ -492,7 +515,7 @@ pub(super) fn authorize_command_read_self(principal: &Principal, command: &Comma
         && command.id.as_str() != run_command_id.as_str()
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Run credentials are scoped to their own command",
         ));
     }
@@ -503,7 +526,7 @@ pub(super) fn authorize_command_read_self(principal: &Principal, command: &Comma
                 .is_some_and(|actual| actual != *generation))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "command is outside the caller's scope",
         ));
     }
@@ -517,19 +540,19 @@ pub(super) fn authorize_agent_read_self(
 ) -> Result<()> {
     if matches!(principal, Principal::Run { .. }) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Run credentials cannot read Agents",
         ));
     }
     if matches!(principal, Principal::ProjectRule { .. }) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project rule authority cannot read Agents",
         ));
     }
     if matches!(principal, Principal::Swarm(_)) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Swarm service principal cannot read Agents",
         ));
     }
@@ -540,7 +563,7 @@ pub(super) fn authorize_agent_read_self(
         && (id != own_id || generation.is_some_and(|actual| actual != *own_generation))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Agent read is outside the caller's scope",
         ));
     }

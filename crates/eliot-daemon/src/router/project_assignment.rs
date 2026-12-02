@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     ProjectAssignmentClaimRequest, ProjectAssignmentGetRequest, ProjectAssignmentLaunchRequest,
     ProjectAssignmentReleaseRequest, ProjectAssignmentUsageRequest, ProjectManagerIdentity,
@@ -32,10 +33,9 @@ impl Router {
             (ProjectTransferAction::Launch { profile, .. }, Some(source)) => Some(
                 async {
                     self.check_command_admission_mode("launch")?;
-                    let workspace = source
-                        .workspace
-                        .as_deref()
-                        .ok_or_else(|| Error::new("bad_state", "source workspace is missing"))?;
+                    let workspace = source.workspace.as_deref().ok_or_else(|| {
+                        Error::new(ErrorCode::BadState, "source workspace is missing")
+                    })?;
                     let mut launch = SubmitCommand::new(ulid::Ulid::new().to_string(), "launch");
                     launch.args = json!({"workspace": workspace, "profile": profile});
                     normalize_launch(&mut launch, principal)?;
@@ -50,7 +50,7 @@ impl Router {
                     super::project_checks::freeze_launch_goal(self, &mut launch, principal).await?;
                     if policy.contains_value(&launch.args) {
                         return Err(Error::new(
-                            "secret_in_payload",
+                            ErrorCode::SecretInPayload,
                             "replacement launch contains a known credential",
                         ));
                     }
@@ -68,7 +68,7 @@ impl Router {
             && self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
         {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "drain prevents new project transfer actions",
             ));
         }
@@ -160,7 +160,7 @@ impl Router {
                 Principal::RemoteManager(grant) => Some(grant),
                 _ => {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "remote claims require Owner or the verified grant",
                     ));
                 }
@@ -189,8 +189,12 @@ impl Router {
             .await
             .read_project_assignment_usage(&request)?;
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "project assignment usage could not be encoded"))
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "project assignment usage could not be encoded",
+            )
+        })
     }
 
     pub(super) async fn project_assignment_release(
@@ -224,13 +228,15 @@ impl Router {
             }
             store
                 .get_project_registration("owner", &request.project)?
-                .ok_or_else(|| Error::new("not_found", "project registration was not found"))?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "project registration was not found")
+                })?
         };
         let prepared = async {
             self.check_command_admission_mode("launch")?;
             if !registration.profiles.contains(&request.profile) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "manager launch profile is not approved for this project",
                 ));
             }
@@ -238,7 +244,7 @@ impl Router {
             let (checkout, common_dir) = git.repository_identity(&registration.checkout).await?;
             if checkout != registration.checkout || common_dir != registration.repo_common_dir {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "registered repository identity changed",
                 ));
             }
@@ -260,7 +266,7 @@ impl Router {
                 let (adopt_checkout, adopt_common) = git.repository_identity(canonical).await?;
                 if adopt_checkout != canonical || adopt_common != registration.repo_common_dir {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "adopted checkout is outside this project repository",
                     ));
                 }
@@ -286,7 +292,7 @@ impl Router {
                     .freeze_launch_admission(principal, &mut launch, false, false, routing::LaunchRouting::default())
                     .await?;
                 Some(input.ok_or_else(|| {
-                    Error::new("internal", "manager worktree was not frozen")
+                    Error::new(ErrorCode::Internal, "manager worktree was not frozen")
                 })?)
             };
             launch.args["registered_project"] = json!(registration.id);
@@ -309,7 +315,7 @@ impl Router {
                 .is_some_and(|current| current.revision == registration.revision)
             {
                 return Err(Error::new(
-                    "stale_assignment",
+                    ErrorCode::StaleAssignment,
                     "manager launch registration changed",
                 ));
             }
@@ -329,6 +335,10 @@ impl Router {
 }
 
 fn encode_assignment<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
-    RpcReply::encode(value)
-        .map_err(|_| Error::new("internal", "assignment result could not be encoded"))
+    RpcReply::encode(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "assignment result could not be encoded",
+        )
+    })
 }

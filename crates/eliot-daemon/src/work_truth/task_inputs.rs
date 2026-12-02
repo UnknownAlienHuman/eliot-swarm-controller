@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_store::{
     BriefFacts, CompactedTaskOmissions, MAX_HANDOFF_TASK_BYTES, TaskInstruction,
     TaskOmissionObservation,
@@ -21,12 +22,16 @@ async fn task_blob(
         .await?;
     if output.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             format!("saved task entry {path} is unreadable"),
         ));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| Error::new("source_integrity", "saved task entry is not valid UTF-8"))
+    String::from_utf8(output.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "saved task entry is not valid UTF-8",
+        )
+    })
 }
 
 pub(super) async fn entries(
@@ -39,14 +44,26 @@ pub(super) async fn entries(
         .workspace_command(root, &["ls-tree", "-z", tree], deadline)
         .await?;
     if output.code != 0 {
-        return Err(Error::new("unavailable", "saved task tree is unreadable"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "saved task tree is unreadable",
+        ));
     }
-    let output = String::from_utf8(output.stdout)
-        .map_err(|_| Error::new("source_integrity", "saved task tree is not valid UTF-8"))?;
+    let output = String::from_utf8(output.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "saved task tree is not valid UTF-8",
+        )
+    })?;
     output
         .split_terminator('\0')
         .map(|entry| {
-            let invalid = || Error::new("source_integrity", "saved task tree entry is malformed");
+            let invalid = || {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "saved task tree entry is malformed",
+                )
+            };
             let (meta, name) = entry.split_once('\t').ok_or_else(invalid)?;
             let mut fields = meta.split(' ');
             let mode = fields.next().ok_or_else(invalid)?;
@@ -74,7 +91,12 @@ pub(crate) async fn read_handoff_task(
     let deadline = Instant::now() + GIT_TIME;
     let commit = task_commit(&git, &root, task_ref, deadline)
         .await
-        .ok_or_else(|| Error::new("unavailable", "bound Git task record is unreadable"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "bound Git task record is unreadable",
+            )
+        })?;
     let files = entries(&git, &root, &commit, deadline).await?;
     let task_text =
         policy.redact_text(&task_blob(&git, &root, &commit, "task.md", deadline).await?);
@@ -125,7 +147,7 @@ pub(super) async fn read_inputs(
     if !files.iter().any(|entry| entry.3 == INSTRUCTIONS) {
         let card = task_blob(git, root, commit, "card.json", deadline).await?;
         let card: Value = serde_json::from_str(&card)
-            .map_err(|_| Error::new("source_integrity", "legacy task card is malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "legacy task card is malformed"))?;
         let original = match (
             card["task_command"].as_str(),
             card["agent"].as_str(),
@@ -150,8 +172,12 @@ pub(super) async fn read_inputs(
         });
     }
     let text = task_blob(git, root, commit, INSTRUCTIONS, deadline).await?;
-    serde_json::from_str(&text)
-        .map_err(|_| Error::new("source_integrity", "saved task instructions are malformed"))
+    serde_json::from_str(&text).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "saved task instructions are malformed",
+        )
+    })
 }
 
 pub(crate) async fn record_task_inputs(
@@ -168,7 +194,12 @@ pub(crate) async fn record_task_inputs(
     let deadline = Instant::now() + GIT_TIME;
     let commit = task_commit(&git, &root, task_ref, deadline)
         .await
-        .ok_or_else(|| Error::new("unavailable", "bound Git task record is unreadable"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "bound Git task record is unreadable",
+            )
+        })?;
     let mut files = entries(&git, &root, &commit, deadline).await?;
     let mut inputs = read_inputs(&git, &root, &commit, &files, deadline).await?;
     let previous = inputs.clone();
@@ -234,7 +265,7 @@ pub(crate) async fn record_task_inputs(
     while encoded.len() > MAX_INSTRUCTIONS_BYTES {
         if inputs.corrections.is_empty() {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "Git task instruction metadata exceeds its bound",
             ));
         }

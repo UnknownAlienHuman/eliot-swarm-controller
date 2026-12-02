@@ -1,6 +1,7 @@
 //! Daemon status, retention and drain readbacks over the existing Router state.
 
 use super::{Router, RpcParams, RpcReply, STATUS_BLOCKER_MAX};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, Error, Result, SecretPolicy,
     api::{
@@ -35,7 +36,7 @@ impl Router {
         params.decode()?;
         let owner_inbox = self.read_owner_inbox_counts().await?;
         RpcReply::encode(self.sidebar_fields(owner_inbox))
-            .map_err(|_| Error::new("internal", "daemon sidebar could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "daemon sidebar could not be encoded"))
     }
 
     fn sidebar_fields(
@@ -61,7 +62,12 @@ impl Router {
             .autonomy_reader
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Error::new("unavailable", "an autonomy report is already running"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "an autonomy report is already running",
+                )
+            })?;
         let readers = self.inner.projection_readers.clone();
         let confirmed = self.confirmed_stuck();
         let report = tokio::task::spawn_blocking(move || {
@@ -69,9 +75,9 @@ impl Router {
             readers.read(|store| store.autonomy_from_snapshot(since, until, &confirmed))
         })
         .await
-        .map_err(|_| Error::new("internal", "autonomy reader failed"))??;
+        .map_err(|_| Error::new(ErrorCode::Internal, "autonomy reader failed"))??;
         RpcReply::encode(report)
-            .map_err(|_| Error::new("internal", "autonomy report could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "autonomy report could not be encoded"))
     }
 
     pub(super) async fn rpc_status(
@@ -157,8 +163,9 @@ impl Router {
             })
             .collect::<Vec<_>>();
         let workspace_custody: WorkspaceCustodyView =
-            serde_json::from_value(crate::workspaces::custody_capability())
-                .map_err(|_| Error::new("internal", "workspace custody view is invalid"))?;
+            serde_json::from_value(crate::workspaces::custody_capability()).map_err(|_| {
+                Error::new(ErrorCode::Internal, "workspace custody view is invalid")
+            })?;
         let policy = self.secret_policy_snapshot();
         let (plugin_crashes, plugin_crashes_truncated) = {
             let mut status = self.inner.plugin_crashes.lock_recover();
@@ -194,7 +201,7 @@ impl Router {
             state: if mode == "open" { "running" } else { mode }.to_owned(),
             admission: mode.to_owned(),
             agents: usize::try_from(agent_count)
-                .map_err(|_| Error::new("internal", "Agent count is invalid"))?,
+                .map_err(|_| Error::new(ErrorCode::Internal, "Agent count is invalid"))?,
             store_write_faulted: write_faulted,
             owned_plugins: self.inner.plugin_host.live_count(),
             observer_readers: self.inner.plugin_host.observer_count(),
@@ -219,7 +226,7 @@ impl Router {
             plugin_crashes_truncated,
             previous_crash: self.inner.previous_crash.lock_recover().clone(),
         })
-        .map_err(|_| Error::new("internal", "daemon status could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "daemon status could not be encoded"))
     }
 
     /// Retention and store-size visibility for `daemon.status`: the effective

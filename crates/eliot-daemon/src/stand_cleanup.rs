@@ -12,6 +12,7 @@ use crate::platform::script_file::{CleanupTree, remove_cleanup_file, remove_guar
 use crate::platform::{OwnedChild, is_reparse_point, worktree_guard::WorktreeWriteGuard};
 use crate::workspace_git::{RemovalBranch, WorkspaceGit, containment::branch_rev_parse};
 use eliot_client::{daemon_alive, daemon_info};
+use eliot_core::ErrorCode;
 use eliot_core::api::{CleanupGitBinding, MAX_ARTIFACT_TTL_MS};
 use eliot_core::{
     Error, Result, WorkspacePreparation, WorkspaceRemovalOutcome, workspace_path_key,
@@ -295,13 +296,13 @@ pub struct SettledRegistration {
 pub fn parse_stand_ttl_ms(value: &str) -> Result<i64> {
     let ms = crate::automation::parse_positive_duration_ms(value).map_err(|_| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "TTL must be a positive duration (e.g. 30m, 24h, 7d)",
         )
     })?;
     if !(1_000..=MAX_ARTIFACT_TTL_MS).contains(&ms) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("TTL must be between 1s and 30d ({MAX_ARTIFACT_TTL_MS} ms)"),
         ));
     }
@@ -326,7 +327,7 @@ fn fixed_stand_home() -> Result<PathBuf> {
 #[cfg(not(any(windows, unix)))]
 fn fixed_stand_home() -> Result<PathBuf> {
     Err(Error::new(
-        "platform_unsupported",
+        ErrorCode::PlatformUnsupported,
         "private stands are unsupported on this platform",
     ))
 }
@@ -355,7 +356,7 @@ pub fn stand_registry(create: bool) -> Result<PathBuf> {
     }
     if !registry.exists() {
         return Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             "stand registry directory does not exist",
         ));
     }
@@ -367,7 +368,7 @@ pub fn stand_registry(create: bool) -> Result<PathBuf> {
 fn checked_stand_dir(base: PathBuf, create: bool) -> Result<PathBuf> {
     let base = std::path::absolute(base).map_err(|error| {
         Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!("resolve designated stand root: {error}"),
         )
     })?;
@@ -378,13 +379,13 @@ fn checked_stand_dir(base: PathBuf, create: bool) -> Result<PathBuf> {
     }
     if base.components().any(|part| part == Component::ParentDir) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "stand root must not contain parent-directory traversal",
         ));
     }
     if base.starts_with(std::env::temp_dir()) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "the designated stand root must be outside the temporary directory",
         ));
     }
@@ -393,7 +394,7 @@ fn checked_stand_dir(base: PathBuf, create: bool) -> Result<PathBuf> {
         .any(|path| path.join("daemon.lock").exists() || path.join(STAND_MARKER).exists())
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "the designated stand root cannot be inside daemon data",
         ));
     }
@@ -407,20 +408,20 @@ fn checked_stand_dir(base: PathBuf, create: bool) -> Result<PathBuf> {
         }
         fs::create_dir_all(&base).map_err(|error| {
             Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 format!("create designated stand root: {error}"),
             )
         })?;
     } else if fs::symlink_metadata(&base).is_err() {
         return Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             "designated stand root does not exist",
         ));
     }
     check_directory_chain(&base)?;
     let base = base.canonicalize().map_err(|error| {
         Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!("resolve designated stand root: {error}"),
         )
     })?;
@@ -429,7 +430,7 @@ fn checked_stand_dir(base: PathBuf, create: bool) -> Result<PathBuf> {
         .is_ok_and(|temp| base.starts_with(temp))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "the designated stand root must be outside the temporary directory",
         ));
     }
@@ -439,7 +440,7 @@ fn checked_stand_dir(base: PathBuf, create: bool) -> Result<PathBuf> {
 pub fn ensure_registry_is_external(root: &Path, registry: &Path) -> Result<()> {
     if registry.starts_with(root) || root.starts_with(registry) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "a stand and its registry must be in separate directories",
         ));
     }
@@ -465,7 +466,7 @@ pub fn write_stand_registration(
     registration: &StandRegistration,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(registration)
-        .map_err(|_| Error::new("internal", "encode stand registration"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "encode stand registration"))?;
     write_stand_record(registry, name, &bytes)
 }
 
@@ -477,7 +478,7 @@ pub fn read_stand_registration(
     let path = registry.join(name);
     let record: StandRegistration = read_record(&path).map_err(|failure| match failure {
         RecordFailure::Missing => Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             format!(
                 "directory is not registered by swarm stand up: no registration at {}",
                 path.display()
@@ -487,7 +488,7 @@ pub fn read_stand_registration(
     })?;
     if record.marker.format != 2 || registry_name(&record.marker.root) != registry_name(root) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "stand registration does not bind this directory",
         ));
     }
@@ -496,11 +497,17 @@ pub fn read_stand_registration(
 
 pub fn list_stand_registrations(registry: &Path) -> Result<StandRegistryScan> {
     let mut scan = StandRegistryScan::default();
-    for item in fs::read_dir(registry)
-        .map_err(|error| Error::new("platform_io", format!("list stand registry: {error}")))?
-    {
+    for item in fs::read_dir(registry).map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("list stand registry: {error}"),
+        )
+    })? {
         let item = item.map_err(|error| {
-            Error::new("platform_io", format!("read stand registry entry: {error}"))
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("read stand registry entry: {error}"),
+            )
         })?;
         let file_name = item.file_name();
         let Some(name) = file_name.to_str() else {
@@ -656,16 +663,16 @@ pub fn locate_stand_registration(root: &Path) -> Result<LocatedRegistration> {
                     former: false,
                 });
             }
-            Err(error) if error.code == "not_found" => {}
+            Err(error) if error.code == ErrorCode::NotFound => {}
             Err(error) => return Err(error),
         },
-        Err(error) if error.code == "not_found" => {}
+        Err(error) if error.code == ErrorCode::NotFound => {}
         Err(error) => return Err(error),
     }
     let current = fixed_stand_home()?.join(".registry").join(&name);
     let Some(former) = former_registry()? else {
         return Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             format!(
                 "directory is not registered by swarm stand up: no registration at {}",
                 current.display()
@@ -676,7 +683,7 @@ pub fn locate_stand_registration(root: &Path) -> Result<LocatedRegistration> {
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
         return Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             format!(
                 "directory is not registered by swarm stand up: no registration at {} or the former location {}",
                 current.display(),
@@ -732,7 +739,7 @@ pub fn settle_former_registration(
     if !same_stand {
         if located.former {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 format!(
                     "former stand registration at {} changed before it could be moved",
                     former_file.display()
@@ -783,7 +790,7 @@ fn move_former_registration(
             Ok(existing) if existing == *moved => {}
             Ok(_) => {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     format!(
                         "stand worktree record at {} differs from the former record",
                         path.display()
@@ -807,7 +814,7 @@ fn move_former_registration(
         validate_stand_directory(&dir)?;
         for (file, moved) in to_write {
             let bytes = serde_json::to_vec(moved)
-                .map_err(|_| Error::new("internal", "encode stand worktree record"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "encode stand worktree record"))?;
             write_stand_record(&dir, file, &bytes)?;
         }
     }
@@ -823,7 +830,7 @@ fn move_former_registration(
 fn read_former_worktree_records(dir: &Path) -> Result<Vec<(String, StandWorktreeRecord)>> {
     let list_failed = |error: std::io::Error| {
         Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!(
                 "list former stand worktree records at {}: {error}",
                 dir.display()
@@ -870,7 +877,7 @@ fn read_former_worktree_records(dir: &Path) -> Result<Vec<(String, StandWorktree
 /// as an uncertain outcome. Names the exact path, including any verbatim prefix.
 fn unusable_record(kind: &str, path: &Path, detail: &str) -> Error {
     Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         format!("{kind} at {} is unusable: {detail}", path.display()),
     )
 }
@@ -927,7 +934,7 @@ fn read_record<T: serde::de::DeserializeOwned>(
 pub fn check_directory_chain(path: &Path) -> Result<()> {
     if path.components().any(|part| part == Component::ParentDir) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "stand path must not contain a parent-directory component",
         ));
     }
@@ -947,7 +954,7 @@ pub fn check_directory_chain(path: &Path) -> Result<()> {
         })?;
         if !metadata.is_dir() || is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "stand path must name a directory without symbolic links or reparse points",
             ));
         }
@@ -977,7 +984,7 @@ pub fn verify_stand_marker(root: &Path, registration: &StandRegistration) -> Res
         _ => {}
     }
     Err(Error::new(
-        "identity_changed",
+        ErrorCode::IdentityChanged,
         "stand ownership marker does not match the external registration",
     ))
 }
@@ -990,16 +997,25 @@ fn owner_token_digest(token: &str) -> String {
 /// root's own name. The root component itself is never resolved, so a link
 /// planted at the root cannot redirect the lookup.
 pub fn stand_key_root(path: &Path) -> Result<PathBuf> {
-    let path = std::path::absolute(path)
-        .map_err(|error| Error::new("unavailable", format!("resolve stand root: {error}")))?;
+    let path = std::path::absolute(path).map_err(|error| {
+        Error::new(
+            ErrorCode::Unavailable,
+            format!("resolve stand root: {error}"),
+        )
+    })?;
     let name = path
         .file_name()
-        .ok_or_else(|| Error::new("invalid", "stand path has no directory name"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "stand path has no directory name"))?;
     let parent = path
         .parent()
-        .ok_or_else(|| Error::new("invalid", "stand path has no parent directory"))?
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "stand path has no parent directory"))?
         .canonicalize()
-        .map_err(|error| Error::new("unavailable", format!("resolve stand parent: {error}")))?;
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Unavailable,
+                format!("resolve stand parent: {error}"),
+            )
+        })?;
     Ok(parent.join(name))
 }
 
@@ -1019,7 +1035,7 @@ impl PinnedStandRoot {
     pub fn open(root: &Path) -> Result<Self> {
         let dir = Directory::open(root).map_err(|_| {
             Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "stand root must be a plain directory chain without links or reparse points",
             )
         })?;
@@ -1075,7 +1091,7 @@ impl PinnedStandRoot {
         }
         self.dir.file(name).map(Some).map_err(|_| {
             Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "stand file must be a plain single-link file inside the held root",
             )
         })
@@ -1086,13 +1102,13 @@ fn registered_stand_root(root: &Path, registration: &StandRegistration) -> Resul
     let pinned = PinnedStandRoot::open(root)?;
     let expected = registration.root_identity.as_deref().ok_or_else(|| {
         Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "stand registration carries no creation identity from stand up",
         )
     })?;
     if pinned.identity != expected {
         return Err(Error::new(
-            "identity_changed",
+            ErrorCode::IdentityChanged,
             "stand root is not the directory stand up created",
         ));
     }
@@ -1104,7 +1120,7 @@ fn pinned_stand_root(root: &Path, registration: &StandRegistration) -> Result<Pi
     let pinned = registered_stand_root(root, registration)?;
     let marker_changed = || {
         Error::new(
-            "identity_changed",
+            ErrorCode::IdentityChanged,
             "stand ownership marker does not match the external registration",
         )
     };
@@ -1144,7 +1160,7 @@ pub fn resume_empty_stand_removal(root: &Path, registration: &StandRegistration)
         .is_some()
     {
         return Err(Error::new(
-            "identity_changed",
+            ErrorCode::IdentityChanged,
             "markerless stand is not empty",
         ));
     }
@@ -1160,7 +1176,9 @@ impl PinnedStandRoot {
                 let bytes = crate::platform::script_file::read(&mut file)?;
                 String::from_utf8(bytes)
                     .map(|token| token.trim().to_owned())
-                    .map_err(|_| Error::new("not_allowed", "stand owner token is not UTF-8"))
+                    .map_err(|_| {
+                        Error::new(ErrorCode::NotAllowed, "stand owner token is not UTF-8")
+                    })
             })
             .transpose()
     }
@@ -1174,7 +1192,7 @@ impl PinnedStandRoot {
 pub fn bind_stand_owner_token(root: &Path) -> Result<bool> {
     if crate::operator::target_is_protected_from_stand_owner_auth(root) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "a stand operation cannot target a daemon root this process resolves as its own",
         ));
     }
@@ -1194,7 +1212,7 @@ pub fn bind_stand_owner_token(root: &Path) -> Result<bool> {
         Some(bound) if bound == digest => true,
         Some(_) => {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "stand owner token differs from its creation binding",
             ));
         }
@@ -1215,17 +1233,17 @@ pub fn bind_stand_owner_token(root: &Path) -> Result<bool> {
 pub fn verify_stand_owner_binding(root: &Path, registration: &StandRegistration) -> Result<String> {
     let bound = registration.owner_token_sha256.as_deref().ok_or_else(|| {
         Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "stand registration carries no owner binding from stand up",
         )
     })?;
     let pinned = pinned_stand_root(root, registration)?;
     let token = pinned
         .owner_token()?
-        .ok_or_else(|| Error::new("not_allowed", "stand has no owner token"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "stand has no owner token"))?;
     if owner_token_digest(&token) != bound {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "stand owner token does not match its creation binding",
         ));
     }
@@ -1250,7 +1268,7 @@ pub(crate) fn record_stand_worktree(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 format!("inspect stand marker: {error}"),
             ));
         }
@@ -1279,7 +1297,7 @@ pub(crate) fn record_stand_worktree(
         Ok(existing) if existing == record => return Ok(()),
         Ok(_) => {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "stand worktree record differs from this creation",
             ));
         }
@@ -1289,7 +1307,7 @@ pub(crate) fn record_stand_worktree(
         Err(RecordFailure::Missing) => {}
     }
     let bytes = serde_json::to_vec(&record)
-        .map_err(|_| Error::new("internal", "encode stand worktree record"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "encode stand worktree record"))?;
     write_stand_record(&dir, &file, &bytes)
 }
 
@@ -1319,7 +1337,7 @@ fn unusable_worktree_records(registry: &Path, registry_file: &str) -> Result<Vec
     let dir = worktree_records_dir(registry, registry_file);
     let list_failed = |error: std::io::Error| {
         Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!("list stand worktree records at {}: {error}", dir.display()),
         )
     };
@@ -1377,7 +1395,10 @@ pub fn remove_stand_registration(registry: &Path, registry_file: &str) -> Result
 }
 
 fn registry_remove_io(error: std::io::Error) -> Error {
-    Error::new("platform_io", format!("remove stand registration: {error}"))
+    Error::new(
+        ErrorCode::PlatformIo,
+        format!("remove stand registration: {error}"),
+    )
 }
 
 #[cfg(not(windows))]
@@ -1391,7 +1412,7 @@ pub fn remove_stand_registration(registry: &Path, registry_file: &str) -> Result
                 .is_file()
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "stand worktree records contain an unexpected entry",
                 ));
             }
@@ -1415,26 +1436,35 @@ pub fn check_nested_roots(root: &Path) -> Result<()> {
                 || (dir.join("owner.token").exists() && dir.join("daemon.lock").exists()))
         {
             return Err(Error::new(
-                "nested_daemon_lock",
+                ErrorCode::NestedDaemonLock,
                 format!(
                     "stand contains another daemon data directory at {}",
                     eliot_core::display_path(&dir.to_string_lossy())
                 ),
             ));
         }
-        for contents in fs::read_dir(&dir)
-            .map_err(|error| Error::new("platform_io", format!("inspect stand files: {error}")))?
-        {
+        for contents in fs::read_dir(&dir).map_err(|error| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("inspect stand files: {error}"),
+            )
+        })? {
             let entry = contents.map_err(|error| {
-                Error::new("platform_io", format!("inspect stand file: {error}"))
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    format!("inspect stand file: {error}"),
+                )
             })?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path).map_err(|error| {
-                Error::new("platform_io", format!("inspect stand file type: {error}"))
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    format!("inspect stand file type: {error}"),
+                )
             })?;
             if is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "stand directory contains a symbolic link or reparse point",
                 ));
             }
@@ -1470,7 +1500,7 @@ fn remove_pinned_offline_stand_root(
     let root = &pinned.root;
     let io_fail = |error| {
         Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!(
                 "remove stand {}; retry stand down: {error}",
                 eliot_core::display_path(&root.to_string_lossy())
@@ -1516,29 +1546,36 @@ pub(crate) fn stand_tree_bytes(root: &Path) -> Result<u64> {
     while let Some((dir, depth)) = stack.pop() {
         if depth >= MAX_STAND_DEPTH {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "stand directory exceeds depth bound",
             ));
         }
-        for entry in fs::read_dir(&dir)
-            .map_err(|error| Error::new("unavailable", format!("read stand directory: {error}")))?
-        {
+        for entry in fs::read_dir(&dir).map_err(|error| {
+            Error::new(
+                ErrorCode::Unavailable,
+                format!("read stand directory: {error}"),
+            )
+        })? {
             visited += 1;
             if visited > MAX_STAND_ENTRIES {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "stand directory exceeds entry bound",
                 ));
             }
-            let entry = entry
-                .map_err(|error| Error::new("unavailable", format!("read stand entry: {error}")))?;
+            let entry = entry.map_err(|error| {
+                Error::new(ErrorCode::Unavailable, format!("read stand entry: {error}"))
+            })?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path).map_err(|error| {
-                Error::new("unavailable", format!("inspect stand entry: {error}"))
+                Error::new(
+                    ErrorCode::Unavailable,
+                    format!("inspect stand entry: {error}"),
+                )
             })?;
             if is_reparse_point(&metadata) || metadata.file_type().is_symlink() {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "stand contains a symbolic link or reparse point",
                 ));
             }
@@ -1548,15 +1585,15 @@ pub(crate) fn stand_tree_bytes(root: &Path) -> Result<u64> {
                         || (path.join("owner.token").exists() && path.join("daemon.lock").exists()))
                 {
                     return Err(Error::new(
-                        "nested_daemon_lock",
+                        ErrorCode::NestedDaemonLock,
                         "stand contains another daemon data directory",
                     ));
                 }
                 stack.push((path, depth + 1));
             } else if metadata.is_file() {
-                bytes = bytes
-                    .checked_add(metadata.len())
-                    .ok_or_else(|| Error::new("unavailable", "stand size exceeds byte bound"))?;
+                bytes = bytes.checked_add(metadata.len()).ok_or_else(|| {
+                    Error::new(ErrorCode::Unavailable, "stand size exceeds byte bound")
+                })?;
             }
         }
     }
@@ -1564,13 +1601,20 @@ pub(crate) fn stand_tree_bytes(root: &Path) -> Result<u64> {
 }
 
 fn is_external_repo(stand_root: &Path, repo_common_dir: &str) -> Result<bool> {
-    let stand_canonical = fs::canonicalize(stand_root)
-        .map_err(|error| Error::new("unavailable", format!("resolve stand root: {error}")))?;
+    let stand_canonical = fs::canonicalize(stand_root).map_err(|error| {
+        Error::new(
+            ErrorCode::Unavailable,
+            format!("resolve stand root: {error}"),
+        )
+    })?;
     let stand_key = workspace_path_key(&stand_canonical.to_string_lossy()).into_owned();
     let repo_resolved = match fs::canonicalize(repo_common_dir) {
         Ok(path) => path,
         Err(_) => std::path::absolute(repo_common_dir).map_err(|error| {
-            Error::new("unavailable", format!("resolve repository path: {error}"))
+            Error::new(
+                ErrorCode::Unavailable,
+                format!("resolve repository path: {error}"),
+            )
         })?,
     };
     let repo_key = workspace_path_key(&repo_resolved.to_string_lossy()).into_owned();
@@ -1583,7 +1627,7 @@ fn load_external_workspaces(stand_root: &Path) -> Result<(Vec<StandWorkspaceReco
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
         Err(error) => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 format!("inspect stand database: {error}"),
             ));
         }
@@ -1593,7 +1637,7 @@ fn load_external_workspaces(stand_root: &Path) -> Result<(Vec<StandWorkspaceReco
                 || metadata.file_type().is_symlink()
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "stand database must be a regular file",
                 ));
             }
@@ -1620,14 +1664,14 @@ fn external_branch_key(common_dir: &str, branch: &str) -> String {
 fn canonical_stand_worktrees(stand_root: &Path) -> Result<PathBuf> {
     let worktrees = stand_root
         .canonicalize()
-        .map_err(|_| Error::new("source_integrity", "stand root is unavailable"))?
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "stand root is unavailable"))?
         .join("worktrees");
     reject_links(&worktrees)?;
     match worktrees.canonicalize() {
         Ok(root) => Ok(root),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(worktrees),
         Err(_) => Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stand worktree directory is unavailable",
         )),
     }
@@ -1672,7 +1716,7 @@ fn check_stand_worktree_location(stand_root: &Path, worktree_path: &str) -> Resu
     reject_links(path)?;
     if !stand_owns_worktree(&canonical_stand_worktrees(stand_root)?, path) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "recorded stand worktree escapes stand worktrees directory",
         ));
     }
@@ -1688,7 +1732,7 @@ async fn branch_exists(
     let branch_ref = format!("refs/heads/{branch}");
     match branch_rev_parse(probe, common, &branch_ref, "branch_absent", deadline).await {
         Ok(_) => Ok(true),
-        Err(error) if error.code == "branch_absent" => Ok(false),
+        Err(error) if error.code == ErrorCode::BranchAbsent => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -1701,15 +1745,24 @@ async fn worktree_registry_entries(
     let output = probe
         .workspace_command(common, &["worktree", "list", "--porcelain", "-z"], deadline)
         .await
-        .map_err(|_| Error::new("unavailable", "external worktree registry is unreadable"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "external worktree registry is unreadable",
+            )
+        })?;
     if output.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "external worktree registry could not be listed",
         ));
     }
-    let text = std::str::from_utf8(&output.stdout)
-        .map_err(|_| Error::new("unavailable", "external worktree registry is not UTF-8"))?;
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "external worktree registry is not UTF-8",
+        )
+    })?;
     let mut keys = BTreeSet::new();
     let mut attachments = Vec::new();
     for record in text.split("\0\0").filter(|record| !record.is_empty()) {
@@ -1719,7 +1772,7 @@ async fn worktree_registry_entries(
             .and_then(|field| field.strip_prefix("worktree "))
         else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "external worktree registry entry omitted its path",
             ));
         };
@@ -1746,7 +1799,7 @@ async fn worktree_present_or_registered(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 format!("inspect stand worktree: {error}"),
             ));
         }
@@ -1776,7 +1829,7 @@ fn checked_stand_scratch_file(
     #[cfg(windows)] guard: &WorktreeWriteGuard,
 ) -> Result<StandScratchFile> {
     let managed = fs::canonicalize(stand_root.join("worktrees"))
-        .map_err(|_| Error::new("not_allowed", "stand worktree root unavailable"))?;
+        .map_err(|_| Error::new(ErrorCode::NotAllowed, "stand worktree root unavailable"))?;
     let workspace = canonical_root(&preparation.worktree_path)?;
     let source = canonical_root(&preparation.repo_path)?;
     if workspace == managed
@@ -1788,7 +1841,7 @@ fn checked_stand_scratch_file(
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "scratch file is outside its stand worktree",
         ));
     }
@@ -1797,16 +1850,16 @@ fn checked_stand_scratch_file(
         let parent = Directory::open(
             candidate
                 .parent()
-                .ok_or_else(|| Error::new("invalid", "scratch file has no parent"))?,
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "scratch file has no parent"))?,
         )?;
         let name = candidate
             .file_name()
-            .ok_or_else(|| Error::new("invalid", "scratch file has no name"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "scratch file has no name"))?;
         let file = parent
             .open_guarded_cleanup_file(name)?
-            .ok_or_else(|| Error::new("unknown", "scratch file cannot be inspected"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Unknown, "scratch file cannot be inspected"))?;
         let path = eliot_plugin::file_final_path(&file)
-            .map_err(|_| Error::new("unknown", "scratch file cannot be resolved"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "scratch file cannot be resolved"))?;
         (
             StandScratchFile {
                 _parent: parent,
@@ -1819,19 +1872,19 @@ fn checked_stand_scratch_file(
     let file = {
         reject_links(candidate)?;
         let metadata = fs::symlink_metadata(candidate)
-            .map_err(|_| Error::new("unknown", "scratch file cannot be inspected"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "scratch file cannot be inspected"))?;
         if !metadata.file_type().is_file() || is_reparse_point(&metadata) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "scratch candidate is not a regular file",
             ));
         }
         fs::canonicalize(candidate)
-            .map_err(|_| Error::new("unknown", "scratch file cannot be resolved"))?
+            .map_err(|_| Error::new(ErrorCode::Unknown, "scratch file cannot be resolved"))?
     };
     if !file.starts_with(&workspace) || file == workspace {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "scratch file escaped its worktree",
         ));
     }
@@ -1850,7 +1903,9 @@ fn checked_stand_scratch_file(
                     .strip_prefix(&workspace)
                     .ok()
                     .and_then(Path::to_str)
-                    .ok_or_else(|| Error::new("not_allowed", "scratch file escaped its worktree"))?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "scratch file escaped its worktree")
+                    })?
                     .replace('\\', "/");
                 guard.require_entry_identity(&relative, &pinned.file)?;
                 return Ok(pinned);
@@ -1860,7 +1915,7 @@ fn checked_stand_scratch_file(
         }
     }
     Err(Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         "file is outside admitted scratch directories",
     ))
 }
@@ -1877,7 +1932,7 @@ async fn run_prepared_stand_command(mut command: Command, deadline: Instant) -> 
         .kill_on_drop(true);
     let mut child = OwnedChild::spawn(command).map_err(|error| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("stand worktree removal command could not start: {error}"),
         )
     })?;
@@ -1913,7 +1968,7 @@ async fn run_prepared_stand_command(mut command: Command, deadline: Instant) -> 
     };
     if !quiescent {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "stand worktree removal child custody did not settle",
         ));
     }
@@ -1947,14 +2002,14 @@ async fn drain_stand_output<R: AsyncRead + Unpin>(mut stream: R) -> Result<()> {
         let count = stream
             .read(&mut buffer)
             .await
-            .map_err(|_| Error::new("unknown", "stand removal output read failed"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "stand removal output read failed"))?;
         if count == 0 {
             return Ok(());
         }
         total = total.saturating_add(count);
         if total > STAND_OUTPUT_BYTES {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "stand removal output exceeds capture bound",
             ));
         }
@@ -1969,7 +2024,7 @@ pub(crate) async fn plan_external_git(
 ) -> Result<()> {
     if registration.pending_write_guard.is_some() {
         return Err(Error::new(
-            "pending_write_guard",
+            ErrorCode::PendingWriteGuard,
             "prior stand worktree removal requires stand recovery",
         ));
     }
@@ -1977,7 +2032,7 @@ pub(crate) async fn plan_external_git(
         .into_iter()
         .next()
     {
-        return Err(Error::new("not_allowed", message));
+        return Err(Error::new(ErrorCode::NotAllowed, message));
     }
     let (workspaces, _) = load_external_workspaces(stand_root)?;
     if workspaces.is_empty() {
@@ -2028,7 +2083,7 @@ pub(crate) async fn plan_external_git(
                 && !planned_worktrees.contains(wt_key)
         }) {
             return Err(Error::new(
-                "branch_checked_out",
+                ErrorCode::BranchCheckedOut,
                 "stand branch is checked out in another worktree",
             ));
         }
@@ -2105,7 +2160,7 @@ async fn cleanup_stand_external_git_with_policy(
                     repo_path: rec.preparation.repo_path.clone(),
                     branch: rec.preparation.requested_branch.clone(),
                     outcome: "kept".to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     detail: None,
                 });
                 continue;
@@ -2124,7 +2179,7 @@ async fn cleanup_stand_external_git_with_policy(
                 repo_path: rec.preparation.repo_path.clone(),
                 branch: rec.preparation.requested_branch.clone(),
                 outcome: "kept".to_owned(),
-                reason: Some(error.code),
+                reason: Some(error.code.as_str().to_owned()),
                 detail: Some(*error.message),
             });
             continue;
@@ -2140,7 +2195,7 @@ async fn cleanup_stand_external_git_with_policy(
                     repo_path: rec.preparation.repo_path.clone(),
                     branch: rec.preparation.requested_branch.clone(),
                     outcome: "kept".to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     detail: None,
                 });
                 continue;
@@ -2162,13 +2217,13 @@ async fn cleanup_stand_external_git_with_policy(
                     worktree_path: eliot_core::display_path(&rec.preparation.worktree_path),
                     repo_path: rec.preparation.repo_path.clone(),
                     branch: rec.preparation.requested_branch.clone(),
-                    outcome: if error.code == "unknown" {
+                    outcome: if error.code == ErrorCode::Unknown {
                         "unknown"
                     } else {
                         "kept"
                     }
                     .to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     detail: None,
                 });
             } else {
@@ -2295,7 +2350,7 @@ async fn cleanup_stand_external_git_with_policy(
                     repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
                     branch: rec.preparation.requested_branch.clone(),
                     outcome: "kept".to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     detail: None,
                 });
                 continue;
@@ -2312,7 +2367,7 @@ async fn cleanup_stand_external_git_with_policy(
                     repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
                     branch: rec.preparation.requested_branch.clone(),
                     outcome: "kept".to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     detail: None,
                 });
                 continue;
@@ -2324,7 +2379,7 @@ async fn cleanup_stand_external_git_with_policy(
                 repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
                 branch: rec.preparation.requested_branch.clone(),
                 outcome: "kept".to_owned(),
-                reason: Some(error.code),
+                reason: Some(error.code.as_str().to_owned()),
                 detail: Some(*error.message),
             });
             continue;
@@ -2343,7 +2398,7 @@ async fn cleanup_stand_external_git_with_policy(
                     repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
                     branch: rec.preparation.requested_branch.clone(),
                     outcome: "kept".to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     detail: Some(*error.message),
                 });
                 continue;
@@ -2374,7 +2429,7 @@ async fn cleanup_stand_external_git_with_policy(
                 report.branches.push(StandBranchOutcome {
                     repo_common_dir: eliot_core::display_path(&rec.preparation.repo_common_dir),
                     branch: rec.preparation.requested_branch.clone(),
-                    outcome: if error.code == "unknown" {
+                    outcome: if error.code == ErrorCode::Unknown {
                         "unknown"
                     } else {
                         "kept"
@@ -2433,7 +2488,7 @@ async fn remove_guarded_stand_worktree(
     } else {
         match Directory::open(Path::new(&rec.preparation.worktree_path)) {
             Ok(directory) => Some(directory),
-            Err(error) => return GuardedOutcome::Kept(error.code),
+            Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
         }
     };
     let (tip, files) = match timeout_at(
@@ -2443,7 +2498,7 @@ async fn remove_guarded_stand_worktree(
     .await
     {
         Ok(Ok(pair)) => pair,
-        Ok(Err(error)) => return GuardedOutcome::Kept(error.code),
+        Ok(Err(error)) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
         Err(_) => return GuardedOutcome::Kept("unavailable".to_owned()),
     };
     if require_merged
@@ -2451,7 +2506,7 @@ async fn remove_guarded_stand_worktree(
             .require_automatic_removal_merge(&rec.preparation, &tip, deadline)
             .await
     {
-        return GuardedOutcome::Kept(error.code);
+        return GuardedOutcome::Kept(error.code.as_str().to_owned());
     }
 
     let mut mutated = false;
@@ -2468,11 +2523,11 @@ async fn remove_guarded_stand_worktree(
             Err(error) => {
                 return if mutated {
                     GuardedOutcome::Unknown {
-                        code: error.code,
+                        code: error.code.as_str().to_owned(),
                         leave_guard_active: false,
                     }
                 } else {
-                    GuardedOutcome::Kept(error.code)
+                    GuardedOutcome::Kept(error.code.as_str().to_owned())
                 };
             }
         };
@@ -2506,11 +2561,11 @@ async fn remove_guarded_stand_worktree(
         Ok(Err(error)) => {
             return if mutated {
                 GuardedOutcome::Unknown {
-                    code: error.code,
+                    code: error.code.as_str().to_owned(),
                     leave_guard_active: false,
                 }
             } else {
-                GuardedOutcome::Kept(error.code)
+                GuardedOutcome::Kept(error.code.as_str().to_owned())
             };
         }
         Err(_) => {
@@ -2527,7 +2582,7 @@ async fn remove_guarded_stand_worktree(
 
     if let Err(error) = Box::pin(run_prepared_stand_command(command, deadline)).await {
         return GuardedOutcome::Unknown {
-            code: error.code,
+            code: error.code.as_str().to_owned(),
             leave_guard_active: true,
         };
     }
@@ -2556,7 +2611,7 @@ async fn remove_guarded_stand_worktree(
 
 fn unregistered_worktree() -> Error {
     Error::new(
-        "unregistered_worktree",
+        ErrorCode::UnregisteredWorktree,
         "stand Store worktree has no matching external creation record",
     )
 }
@@ -2570,7 +2625,7 @@ fn verify_stand_stopped(
         && daemon_alive(info)?
     {
         return Err(Error::new(
-            "daemon_lock_held",
+            ErrorCode::DaemonLockHeld,
             "a live stand daemon holds this directory",
         ));
     }
@@ -2582,13 +2637,13 @@ fn verify_stand_stopped(
     }
     let Some(daemon) = daemon else {
         return Err(Error::new(
-            "stand_unproven_exit",
+            ErrorCode::StandUnprovenExit,
             "stand lacks a clean exit record",
         ));
     };
     if eliot_client::last_daemon_phase(stand_root).as_deref() != Some("daemon.stopped") {
         return Err(Error::new(
-            "stand_unproven_exit",
+            ErrorCode::StandUnprovenExit,
             "stand exited without a clean shutdown record",
         ));
     }
@@ -2637,7 +2692,7 @@ fn require_stand_cleanup_custody_closed(stand_root: &Path) -> Result<()> {
     let store = Store::open_read_only(&store_path)?;
     let unsettled = || {
         Error::new(
-            "stand_custody_unsettled",
+            ErrorCode::StandCustodyUnsettled,
             "stand has live custody or unresolved work",
         )
     };
@@ -2657,7 +2712,7 @@ fn require_stand_cleanup_custody_closed(stand_root: &Path) -> Result<()> {
             && !is_external_repo(stand_root, &workspace.preparation.repo_common_dir)?
         {
             return Err(Error::new(
-                "stand_workspace_retained",
+                ErrorCode::StandWorkspaceRetained,
                 "stand still owns an internal managed worktree",
             ));
         }
@@ -2694,7 +2749,7 @@ async fn require_empty_stand_scratch(stand_root: &Path) -> Result<Option<Directo
         let result = probe.workspace_command(&scratch, args, deadline).await?;
         if result.code != 0 || String::from_utf8_lossy(&result.stdout).trim() != expected {
             return Err(Error::new(
-                "stand_scratch_retained",
+                ErrorCode::StandScratchRetained,
                 "stand scratch contains changes or retained commits",
             ));
         }
@@ -2709,7 +2764,7 @@ pub(crate) async fn plan_stand_artifact(
 ) -> Result<u64> {
     if directory_identity(stand_root)? != expected_identity {
         return Err(Error::new(
-            "identity_changed",
+            ErrorCode::IdentityChanged,
             "stand directory identity changed",
         ));
     }
@@ -2742,7 +2797,7 @@ pub(crate) async fn apply_stand_artifact(
 ) -> Result<u64> {
     if !cfg!(windows) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "handle deletion is unavailable on this platform",
         ));
     }
@@ -2770,7 +2825,7 @@ pub(crate) async fn apply_stand_artifact(
         && ((registration.removing_pid.is_none() && info.pid != pid) || daemon_alive(&info)?)
     {
         return Err(Error::new(
-            "daemon_lock_held",
+            ErrorCode::DaemonLockHeld,
             "stand daemon state changed before removal",
         ));
     }
@@ -2799,7 +2854,7 @@ pub(crate) async fn apply_stand_artifact(
     let pinned = pinned_stand_root(stand_root, &registration)?;
     if pinned.identity() != expected_identity {
         return Err(Error::new(
-            "identity_changed",
+            ErrorCode::IdentityChanged,
             "stand directory identity changed",
         ));
     }
@@ -2815,7 +2870,7 @@ pub(crate) async fn apply_stand_artifact(
         remove_stand_registration(&registry, &reg_name)
     })
     .await
-    .map_err(|_| Error::new("unknown", "stand deletion worker did not settle"))??;
+    .map_err(|_| Error::new(ErrorCode::Unknown, "stand deletion worker did not settle"))??;
     Ok(bytes)
 }
 
@@ -2828,7 +2883,7 @@ fn refuse_parent_root(daemon_data_root: &Path, stand_root: &Path) -> Result<()> 
             .is_some_and(|(left, right)| crate::operator::data_dirs_match(&left, &right))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "parent cleanup cannot treat its own data root as a stand",
         ));
     }

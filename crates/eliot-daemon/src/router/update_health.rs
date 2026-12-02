@@ -1,5 +1,6 @@
 use super::{Principal, Router, require_owner};
 use super::{RpcParams, RpcReply};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Command, CommandState, Error, FailureOrigin, Result,
     api::{
@@ -39,7 +40,7 @@ fn subject(agent: &Agent, kind: UpdateProbeKind) -> Result<UpdateStartSubject> {
         "agent":agent.id, "generation":agent.generation, "harness": agent.harness,
         "kind":kind, "profile":agent.profile,
         "workspace":agent.workspace.as_deref().map(eliot_core::workspace_path_key), "native_scope":agent.native_scope, "native_ref":agent.native_ref,
-    })).map_err(|_| Error::new("unknown", "update readiness subject cannot be bound"))?;
+    })).map_err(|_| Error::new(ErrorCode::Unknown, "update readiness subject cannot be bound"))?;
     Ok(UpdateStartSubject {
         agent: agent.id.clone(),
         generation: agent.generation,
@@ -96,7 +97,7 @@ impl Router {
                 let agent = self.inner.store.lock().await.get_agent(&expected.agent)?;
                 let Some(agent) = agent else {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "update readiness Agent disappeared",
                     ));
                 };
@@ -105,7 +106,7 @@ impl Router {
                     || subject(&agent, expected.kind)? != expected
                 {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "update readiness subject changed",
                     ));
                 }
@@ -121,7 +122,7 @@ impl Router {
                             } else {
                                 UpdateStartState::Refused
                             };
-                            (state, Some(error.code), error.origin)
+                            (state, Some(error.code.as_str().to_owned()), error.origin)
                         }
                     };
                 UpdateHealthResponse::AdapterProbe {
@@ -136,7 +137,7 @@ impl Router {
             }
         };
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "update health cannot be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "update health cannot be encoded"))
     }
 
     pub(super) async fn note_update_boot_request(&self, id: &str, generation: i64) {
@@ -191,7 +192,7 @@ impl Router {
             agent,
             generation,
             state,
-            Some(error.code.clone()),
+            Some(error.code.as_str().to_owned()),
             error.origin,
             None,
         );

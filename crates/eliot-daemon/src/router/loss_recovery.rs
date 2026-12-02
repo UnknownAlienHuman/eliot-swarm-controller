@@ -30,7 +30,7 @@ impl Router {
                 step: "resume_after_process_loss".to_owned(),
                 outcome: prepared.as_ref().err().map_or_else(
                     || "unknown".to_owned(),
-                    |error| eliot_core::bound_chars(&error.code, 64),
+                    |error| eliot_core::bound_chars(error.code.as_str(), 64),
                 ),
                 command_id: prepared
                     .as_ref()

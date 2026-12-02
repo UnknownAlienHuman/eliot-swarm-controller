@@ -1,6 +1,7 @@
 //! Bounded launch-time inventory of native project instruction files.
 
 use super::sources::{self, SourceReadError};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     HarnessCapabilities,
     inference::sha256_hex,
@@ -29,7 +30,7 @@ pub(super) fn validate_inventory(facts: &InstructionDeliveryView) -> eliot_core:
             .any(|entry| entry.path == facts.primary_path)
     {
         return Err(eliot_core::Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "instruction delivery view is malformed",
         ));
     }
@@ -39,7 +40,7 @@ pub(super) fn validate_inventory(facts: &InstructionDeliveryView) -> eliot_core:
         .any(|file| !inventory.iter().any(|entry| entry.path == file.path))
     {
         return Err(eliot_core::Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "instruction file fact is malformed",
         ));
     }
@@ -57,7 +58,7 @@ pub(super) fn append_owner_rules(
     let delivered = sources::append_block(input, &owner_rules_block(revision, digest, rules));
     if delivered.len() > MAX_EVENT_BYTES {
         return Err(eliot_core::Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "owner rules and first input exceed the 64 KiB persisted-text limit",
         ));
     }

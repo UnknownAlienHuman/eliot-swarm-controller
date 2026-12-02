@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{TaskGetRequest, TaskGetResponse, TaskListRequest, TaskListResponse};
 
 impl Router {
@@ -27,7 +28,7 @@ impl Router {
             }
         };
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "task list response encoding failed"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "task list response encoding failed"))
     }
 
     pub(super) async fn task_get(
@@ -48,7 +49,7 @@ impl Router {
             )?;
             let (task_ref, store_revision) = store
                 .task_record_binding(&request.agent, request.generation, &request.task_command)?
-                .ok_or_else(|| Error::new("not_found", "task record not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "task record not found"))?;
             (task_ref, store_revision)
         };
         let policy = SecretPolicy::new(self.daemon_secrets());
@@ -78,7 +79,7 @@ impl Router {
                 .is_none_or(|(r, version)| r != &task_ref || *version != store_revision)
             {
                 return Err(Error::new(
-                    "stale_revision",
+                    ErrorCode::StaleRevision,
                     "task record binding changed during read",
                 ));
             }
@@ -95,6 +96,6 @@ impl Router {
             next_offset,
         };
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "task record response encoding failed"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "task record response encoding failed"))
     }
 }

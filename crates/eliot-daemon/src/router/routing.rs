@@ -3,6 +3,7 @@ use super::*;
 use crate::config::{
     QuotaUnknownPolicy, profile_quota_reserve_percent, profile_quota_unknown_policy,
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
 use eliot_core::{RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision};
 
@@ -136,7 +137,7 @@ pub(super) fn handoff_waiting_message(
             .strip_prefix("settings.")
             .unwrap_or(&decision.source);
         format!("No eligible successor in {source}. {skipped}")
-    } else if error.code == "handoff_unavailable" {
+    } else if error.code == ErrorCode::HandoffUnavailable {
         (*error.message).clone()
     } else {
         return None;
@@ -157,7 +158,7 @@ fn automatic_fallback(routing: crate::config::RoutingConfig) -> Result<Vec<Strin
     } else {
         return Ok(routing.handoff_fallback);
     };
-    Err(Error::new("handoff_unavailable", reason))
+    Err(Error::new(ErrorCode::HandoffUnavailable, reason))
 }
 
 fn withheld_role(source: &Agent) -> Option<&str> {
@@ -195,7 +196,7 @@ struct RoutePreflight {
 
 impl RoutePreflight {
     fn record(&mut self, refusal: Error, harness: String, account: Value) -> RouteSkipReason {
-        if refusal.code == "capacity_unavailable" {
+        if refusal.code == ErrorCode::CapacityUnavailable {
             self.capacity_refusal.get_or_insert(refusal);
             RouteSkipReason::CapacityFull
         } else {
@@ -239,7 +240,7 @@ impl Router {
             || withheld.contains(&eliot_core::provider_profile_refusal_marker(candidate))
         {
             return Err(Error::new(
-                "provider_route_withheld",
+                ErrorCode::ProviderRouteWithheld,
                 format!(
                     "Preset {candidate} withheld a response for this task and is temporarily ineligible"
                 ),
@@ -274,17 +275,18 @@ impl Router {
             )
             .await
         {
-            Ok(_) => serde_json::from_value(probe.args["profile_choice"].take())
-                .map_err(|_| Error::new("internal", "routing preview decision is malformed"))?,
-            Err(error) if error.routing.is_some() => *error
-                .routing
-                .ok_or_else(|| Error::new("internal", "routing refusal lost its decision"))?,
+            Ok(_) => serde_json::from_value(probe.args["profile_choice"].take()).map_err(|_| {
+                Error::new(ErrorCode::Internal, "routing preview decision is malformed")
+            })?,
+            Err(error) if error.routing.is_some() => *error.routing.ok_or_else(|| {
+                Error::new(ErrorCode::Internal, "routing refusal lost its decision")
+            })?,
             Err(error) => return Err(error),
         };
         let reply = eliot_core::api::RoutingPreviewResponse { decision };
         request.validate_response(&reply)?;
         RpcReply::encode(reply)
-            .map_err(|_| Error::new("internal", "routing preview could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "routing preview could not be encoded"))
     }
 
     pub(super) async fn route_launch_profile(
@@ -298,7 +300,7 @@ impl Router {
             .get("role")
             .map(|role| {
                 role.as_str()
-                    .ok_or_else(|| Error::new("invalid", "routing role must be a name"))
+                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "routing role must be a name"))
             })
             .transpose()?
             .unwrap_or("default")
@@ -312,7 +314,7 @@ impl Router {
             Some(
                 store
                     .get_agent(id)?
-                    .ok_or_else(|| Error::new("not_found", "routing parent disappeared"))?,
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "routing parent disappeared"))?,
             )
         } else {
             None
@@ -417,7 +419,7 @@ impl Router {
             .harness_check_blocks_automatic(harness)?
         {
             return Err(Error::new(
-                "harness_check_failed",
+                ErrorCode::HarnessCheckFailed,
                 RouteSkipReason::HarnessCheckFailed.user_message(),
             ));
         }
@@ -432,7 +434,7 @@ impl Router {
         let refusal = policy.refusal(&quota);
         if quota.exhausted && refusal != Some(RouteSkipReason::QuotaReserve) {
             return Err(Error::new(
-                "provider_held",
+                ErrorCode::ProviderHeld,
                 format!("{profile}: quota used up"),
             ));
         }
@@ -465,16 +467,19 @@ impl Router {
     ) -> Result<(String, Value)> {
         if !self.inner.attention.provider_refusal.enabled {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "automatic provider reactions are disabled",
             ));
         }
         let mut decision = source.profile_choice.clone().ok_or_else(|| {
-            Error::new("source_integrity", "provider switch has no retained route")
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "provider switch has no retained route",
+            )
         })?;
         let frozen = decision.provider_failover.take().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "provider switch has no remaining policy",
             )
         })?;
@@ -534,13 +539,13 @@ impl Router {
         let mut list = if route.reason == HandoffReason::ProviderResponseWithheld {
             if !self.inner.attention.provider_refusal.enabled {
                 return Err(Error::new(
-                    "handoff_unavailable",
+                    ErrorCode::HandoffUnavailable,
                     "Automatic provider reactions are disabled",
                 ));
             }
             if !routing.auto_handoff() {
                 return Err(Error::new(
-                    "handoff_unavailable",
+                    ErrorCode::HandoffUnavailable,
                     "Automatic handoff is disabled",
                 ));
             }
@@ -550,7 +555,7 @@ impl Router {
             if let Some(role) = withheld_role(source) {
                 if !routing.provider_failover() {
                     return Err(Error::new(
-                        "handoff_unavailable",
+                        ErrorCode::HandoffUnavailable,
                         "Provider failover is disabled for role-routed launches",
                     ));
                 }
@@ -766,7 +771,7 @@ impl Router {
             }
             decision.quota_status = quota.status;
             request.args["profile_choice"] = serde_json::to_value(decision)
-                .map_err(|_| Error::new("internal", "routing decision encoding failed"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "routing decision encoding failed"))?;
             return Ok((name, harness, snapshot));
         }
         let quota_wait = decision
@@ -790,7 +795,7 @@ impl Router {
         let routing_error = Error::new(
             quota_wait.map_or("routing_unavailable", quota_wait_code),
             serde_json::to_string(&decision)
-                .map_err(|_| Error::new("internal", "routing refusal encoding failed"))?,
+                .map_err(|_| Error::new(ErrorCode::Internal, "routing refusal encoding failed"))?,
         );
         let mut error = wait
             .or(preflight.profile_command_refusal)
@@ -971,7 +976,7 @@ impl Router {
         }
         let deadline = preflight
             .discovery_deadline
-            .ok_or_else(|| Error::new("internal", "routing has no discovery deadline"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "routing has no discovery deadline"))?;
         if command_bound {
             if !native_installed(&harness, &snapshot) {
                 return Ok(Err(RouteSkipReason::NotInstalled));
@@ -984,7 +989,7 @@ impl Router {
                 }
                 Err(error) => {
                     let refusal = eliot_core::AdmissionRefusal::of_parts(
-                        &error.code,
+                        error.code.as_str(),
                         error.failure_where.as_deref(),
                         error.origin,
                     );
@@ -1021,7 +1026,10 @@ impl Router {
         if preflight.check_candidate_holds() && quota.exhausted {
             preflight.held_accounts.insert(harness, account);
             preflight.provider_refusal.get_or_insert_with(|| {
-                Error::new("provider_held", "routing candidate is quota exhausted")
+                Error::new(
+                    ErrorCode::ProviderHeld,
+                    "routing candidate is quota exhausted",
+                )
             });
             return Ok(Err(RouteSkipReason::QuotaExhausted));
         }

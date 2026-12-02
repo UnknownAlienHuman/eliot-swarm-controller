@@ -1,5 +1,6 @@
 //! A bounded, disposable view of committed live turns.
 
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Event, Result, SecretPolicy,
     api::{MAX_TURN_PREVIEW_BYTES, TurnPreview, TurnPreviewWatchRequest, valid_preview_id},
@@ -149,7 +150,10 @@ impl TurnPreviews {
             .copied()
             .unwrap_or(0);
         if state.waiters >= MAX_WAITERS || count >= MAX_WAITERS_PER_PRINCIPAL {
-            return Err(Error::new("busy", "turn preview watch limit reached"));
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "turn preview watch limit reached",
+            ));
         }
         let key = TurnKey {
             agent: request.agent.clone(),

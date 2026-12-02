@@ -3,6 +3,7 @@ use super::io_error;
 use crate::platform::data_dir::{DaemonLock, DataDir};
 #[cfg(unix)]
 use eliot_client::platform::unix::effective_uid;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -69,13 +70,13 @@ impl IpcListener {
             let socket_path = data_dir.path().join("daemon.sock");
             let endpoint = socket_path.to_str().ok_or_else(|| {
                 Error::new(
-                    "invalid_endpoint",
+                    ErrorCode::InvalidEndpoint,
                     "Unix socket path cannot be represented as UTF-8",
                 )
             })?;
             if endpoint.len() > 107 {
                 return Err(Error::new(
-                    "invalid_endpoint",
+                    ErrorCode::InvalidEndpoint,
                     format!(
                         "Unix socket path {endpoint} is {} bytes, over the 107-byte Linux limit; choose a shorter --data-dir or ELIOT_HOME",
                         endpoint.len()
@@ -91,7 +92,7 @@ impl IpcListener {
                 .map_err(|error| io_error("inspect Unix daemon socket", error))?;
             if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
                 return Err(Error::new(
-                    "unsafe_ipc_endpoint",
+                    ErrorCode::UnsafeIpcEndpoint,
                     "bound Unix endpoint is not an owned socket",
                 ));
             }
@@ -117,7 +118,7 @@ impl IpcListener {
         {
             let _ = (data_dir, lock);
             Err(Error::new(
-                "platform_unsupported",
+                ErrorCode::PlatformUnsupported,
                 "local IPC is implemented for Windows and Unix",
             ))
         }
@@ -151,7 +152,10 @@ impl IpcListener {
                 self.next_server = Some(super::windows::create_pipe_server(&self.endpoint, false)?);
             }
             let next = self.next_server.as_ref().ok_or_else(|| {
-                Error::new("platform_io", "named-pipe standby instance is unavailable")
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    "named-pipe standby instance is unavailable",
+                )
             })?;
             // Clients can reach either instance. A cancelled accept leaves
             // both stored, and only the instance with a completed wait is
@@ -161,7 +165,10 @@ impl IpcListener {
                 result = next.connect() => (result, true),
             };
             let next_server = self.next_server.take().ok_or_else(|| {
-                Error::new("platform_io", "named-pipe standby instance is unavailable")
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    "named-pipe standby instance is unavailable",
+                )
             })?;
             let connected_server = if standby {
                 next_server
@@ -176,7 +183,7 @@ impl IpcListener {
         #[cfg(not(any(unix, windows)))]
         {
             Err(Error::new(
-                "platform_unsupported",
+                ErrorCode::PlatformUnsupported,
                 "local IPC is implemented for Windows and Unix",
             ))
         }
@@ -216,14 +223,14 @@ async fn prepare_socket_path(path: &std::path::Path) -> Result<()> {
     };
     if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
         return Err(Error::new(
-            "unsafe_ipc_endpoint",
+            ErrorCode::UnsafeIpcEndpoint,
             "refusing to replace a non-socket or another user's endpoint",
         ));
     }
 
     match tokio::net::UnixStream::connect(path).await {
         Ok(_stream) => Err(Error::new(
-            "daemon_already_running",
+            ErrorCode::DaemonAlreadyRunning,
             "the existing Unix endpoint accepts connections",
         )),
         Err(error)

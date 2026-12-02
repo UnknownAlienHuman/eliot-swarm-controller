@@ -3,6 +3,7 @@ use crate::platform::data_dir::{
     DaemonLock, DataDir, create_new_private_file, replace_file, sync_directory,
     validate_private_file,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_store::Store;
 use std::fs::{self, File, OpenOptions};
@@ -13,9 +14,12 @@ use eliot_client::DaemonInfo;
 pub fn update_backup_path(root: &Path, id: &str) -> Result<PathBuf> {
     let ulid: ulid::Ulid = id
         .parse()
-        .map_err(|_| Error::new("invalid", "update id must be a ULID"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "update id must be a ULID"))?;
     if ulid.to_string() != id {
-        return Err(Error::new("invalid", "update id must be a canonical ULID"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "update id must be a canonical ULID",
+        ));
     }
     Ok(root.join(format!(".eliot.db.update-{id}.tmp")))
 }
@@ -32,7 +36,10 @@ pub(crate) fn copy_store_to_private_root(
     let data = DataDir::open_existing(source)?;
     let source = data.path().join("eliot.db");
     if !existing_store_file(&source)? {
-        return Err(Error::new("invalid_store", "the source Store is missing"));
+        return Err(Error::new(
+            ErrorCode::InvalidStore,
+            "the source Store is missing",
+        ));
     }
     let target = DataDir::open_existing(destination)?;
     let store = Store::open_read_only(&source)?;
@@ -46,10 +53,10 @@ pub fn check_update_store_copy(path: &Path) -> Result<()> {
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix(".eliot.db.update-"))
         .and_then(|name| name.strip_suffix(".tmp"))
-        .ok_or_else(|| Error::new("invalid", "expected an update Store copy"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "expected an update Store copy"))?;
     let root = path
         .parent()
-        .ok_or_else(|| Error::new("invalid", "Store copy has no parent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Store copy has no parent"))?;
     update_backup_path(root, id)?;
     validate_private_file(path)?;
     drop(Store::open(path)?);
@@ -66,7 +73,7 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
     let available = crate::platform::available_disk_space(root)?;
     if available < needed {
         return Err(Error::new(
-            "insufficient_space",
+            ErrorCode::InsufficientSpace,
             format!("Store backup needs {needed} bytes; {available} bytes available"),
         ));
     }
@@ -75,7 +82,7 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
         sync_directory(root)?;
         if Instant::now() >= deadline {
             return Err(Error::new(
-                "backup_timeout",
+                ErrorCode::BackupTimeout,
                 "Store backup and verification exceeded the restart budget",
             ));
         }
@@ -105,7 +112,7 @@ pub fn lock_update_publication(root: &Path, id: &str) -> Result<File> {
         .map_err(|error| io_error("open Store backup", error))?;
     file.try_lock().map_err(|_| {
         Error::new(
-            "operator_busy",
+            ErrorCode::OperatorBusy,
             "update admission publication is in progress",
         )
     })?;
@@ -128,7 +135,7 @@ pub fn restore_update_backup(
         != Some(previous)
     {
         return Err(Error::new(
-            "admission_unknown",
+            ErrorCode::AdmissionUnknown,
             "replacement admission cannot be ruled out; Store backup retained",
         ));
     }
@@ -178,7 +185,7 @@ fn require_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Ok(_) => Err(Error::new(
-            "sidecar_exists",
+            ErrorCode::SidecarExists,
             format!("Store sidecar path already exists: {}", path.display()),
         )),
         Err(error) => Err(io_error("inspect Store sidecar path", error)),
@@ -224,14 +231,14 @@ fn existing_store_file(path: &Path) -> Result<bool> {
         use std::os::windows::fs::MetadataExt;
         if metadata.file_attributes() & 0x400 != 0 {
             return Err(Error::new(
-                "unsafe_data_dir",
+                ErrorCode::UnsafeDataDir,
                 "Store file is a reparse point",
             ));
         }
     }
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             "Store path is not a regular file",
         ));
     }
@@ -260,5 +267,5 @@ pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
 }
 
 fn io_error(context: &str, error: std::io::Error) -> Error {
-    Error::new("platform_io", format!("{context}: {error}"))
+    Error::new(ErrorCode::PlatformIo, format!("{context}: {error}"))
 }

@@ -14,6 +14,7 @@ use eliot_client::platform::unix::effective_uid;
 use eliot_client::platform::unix::{
     check_path_components, require_current_owner, validate_private_root,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, ProcessSample, ProcessSnapshot, Result};
 #[cfg(target_os = "linux")]
 use eliot_core::{ProcessIdentity, ProcessRecord, ProcessState};
@@ -50,7 +51,7 @@ pub(crate) fn can_create_in(dir: &Path) -> bool {
 pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| Error::new("invalid", "Store directory contains NUL"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Store directory contains NUL"))?;
     let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: the path is NUL-terminated and the statvfs buffer is writable.
     if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
@@ -95,7 +96,7 @@ pub(crate) fn ensure_private_file(path: &Path) -> Result<()> {
         fs::symlink_metadata(path).map_err(|error| io_error("inspect private file", error))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(Error::new(
-            "unsafe_private_file",
+            ErrorCode::UnsafePrivateFile,
             "private data files must be regular files, not symlinks or devices",
         ));
     }
@@ -116,7 +117,7 @@ pub(crate) fn prepare_leaf_command(
         use std::os::unix::process::CommandExt;
         verify_unprivileged_leaf().map_err(|_| {
             Error::new(
-                "git_leaf_fence_unavailable",
+                ErrorCode::GitLeafFenceUnavailable,
                 "leaf execution requires verified unprivileged nonroot Linux credentials",
             )
         })?;
@@ -162,7 +163,7 @@ pub(crate) fn prepare_leaf_command(
     {
         let _ = &mut command;
         Err(Error::new(
-            "git_leaf_fence_unavailable",
+            ErrorCode::GitLeafFenceUnavailable,
             "leaf process restrictions are not verified on this Unix platform",
         ))
     }
@@ -263,7 +264,7 @@ pub(crate) fn host_boot_id() -> Result<String> {
     let boot_id = boot_id.trim();
     if boot_id.is_empty() || boot_id.chars().any(char::is_control) {
         return Err(Error::new(
-            "process_identity",
+            ErrorCode::ProcessIdentity,
             "Linux host boot identity is malformed",
         ));
     }
@@ -286,7 +287,7 @@ pub(crate) fn host_boot_id() -> Result<String> {
     let uptime = unsafe { uptime.assume_init() };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| Error::new("process_identity", error.to_string()))?
+        .map_err(|error| Error::new(ErrorCode::ProcessIdentity, error.to_string()))?
         .as_secs();
     Ok(format!(
         "unix-boot-estimate:{}",
@@ -298,9 +299,12 @@ pub(crate) fn host_boot_id() -> Result<String> {
 pub(crate) fn current_process_birth() -> Result<String> {
     let stat = fs::read_to_string("/proc/self/stat")
         .map_err(|error| io_error("read process birth identity", error))?;
-    let close = stat
-        .rfind(')')
-        .ok_or_else(|| Error::new("process_identity", "Linux process stat record is malformed"))?;
+    let close = stat.rfind(')').ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProcessIdentity,
+            "Linux process stat record is malformed",
+        )
+    })?;
     // The comm field may contain spaces and parentheses. Fields after its final
     // ')' begin with field 3; starttime is field 22 (index 19 in this suffix).
     let start_ticks = stat[close + 1..]
@@ -308,14 +312,19 @@ pub(crate) fn current_process_birth() -> Result<String> {
         .nth(19)
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
-        .ok_or_else(|| Error::new("process_identity", "Linux process start time is invalid"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProcessIdentity,
+                "Linux process start time is invalid",
+            )
+        })?;
     Ok(format!("linux-start-ticks:{start_ticks}"))
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn current_process_birth() -> Result<String> {
     Err(Error::new(
-        "process_identity_unsupported",
+        ErrorCode::ProcessIdentityUnsupported,
         "exact Unix process birth identity is currently implemented on Linux",
     ))
 }
@@ -397,7 +406,7 @@ impl LocalPeer {
             .map_err(|error| io_error("read Unix socket client identity", error))?;
         if stat.state != ProcessState::Running {
             return Err(Error::new(
-                "process_identity",
+                ErrorCode::ProcessIdentity,
                 "Unix socket client is no longer live",
             ));
         }
@@ -414,7 +423,7 @@ impl LocalPeer {
                 }
                 if stat.parent == pid || lineage.len() >= 256 {
                     return Err(Error::new(
-                        "process_identity",
+                        ErrorCode::ProcessIdentity,
                         "Unix socket client ancestry is incomplete",
                     ));
                 }
@@ -422,7 +431,7 @@ impl LocalPeer {
                     .map_err(|error| io_error("read Unix socket client ancestry", error))?;
                 if parent.start_ticks > stat.start_ticks {
                     return Err(Error::new(
-                        "process_identity",
+                        ErrorCode::ProcessIdentity,
                         "Unix socket client ancestry changed",
                     ));
                 }
@@ -454,7 +463,7 @@ impl InspectedLocalPeer {
                 != (expected.start_ticks, expected.parent, expected.pgid)
             {
                 return Err(Error::new(
-                    "process_identity",
+                    ErrorCode::ProcessIdentity,
                     "Unix socket client ancestry changed",
                 ));
             }
@@ -521,13 +530,13 @@ pub(crate) fn capture_process_group_identity(pid: u32) -> Result<ProcessGroupIde
         .map_err(|error| unknown_process_identity("cannot read spawned process identity", error))?;
     let expected_pgid = i32::try_from(pid).map_err(|_| {
         Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             "spawned process ID cannot be represented as a process group",
         )
     })?;
     if pid == 0 || pgid != expected_pgid {
         return Err(Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             "spawned process is not the leader of its requested process group",
         ));
     }
@@ -541,7 +550,7 @@ pub(crate) fn capture_process_group_identity(pid: u32) -> Result<ProcessGroupIde
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn capture_process_group_identity(_pid: u32) -> Result<ProcessGroupIdentity> {
     Err(Error::new(
-        "process_identity_unsupported",
+        ErrorCode::ProcessIdentityUnsupported,
         "exact process-group leader identity is currently implemented on Linux",
     ))
 }
@@ -573,7 +582,7 @@ pub(crate) fn terminate_process_group(identity: &ProcessGroupIdentity) -> Result
     {
         let _ = identity;
         Err(Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             "no exact Unix process-group identity is available; no signal was sent",
         ))
     }
@@ -583,7 +592,7 @@ pub(crate) fn terminate_process_group(identity: &ProcessGroupIdentity) -> Result
 fn validate_process_group_leader(identity: &ProcessGroupIdentity) -> Result<()> {
     if !process_group_leader_matches(identity)? {
         return Err(Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             "process-group leader PID birth or PGID changed; no signal was sent",
         ));
     }
@@ -636,7 +645,7 @@ pub(crate) fn process_group_leader_exited_unreaped(
         )
     {
         return Err(Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             "waitid returned an unexpected child identity or state",
         ));
     }
@@ -656,7 +665,7 @@ pub(crate) fn process_group_empty_except_leader(identity: &ProcessGroupIdentity)
     for (index, entry) in entries.enumerate() {
         if index >= MAX_PROC_SCAN_ENTRIES {
             return Err(Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "process-group scan exceeded its existing observation bound",
             ));
         }
@@ -718,7 +727,7 @@ pub(crate) fn lock_owner_process_alive(_pid: u32) -> bool {
 pub(crate) fn recorded_process_group_empty(leader: u32) -> Result<bool> {
     let pgid = i32::try_from(leader).map_err(|_| {
         Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             "recorded process-group leader cannot be a PGID",
         )
     })?;
@@ -733,7 +742,7 @@ fn process_group_empty(pgid: i32) -> Result<bool> {
     // https://pubs.opengroup.org/onlinepubs/9799919799/functions/kill.html
     if pgid <= 1 {
         return Err(Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             "process-group emptiness requires a PGID greater than one",
         ));
     }
@@ -766,7 +775,7 @@ impl ProcessObserver {
             .map_err(|error| unknown_process_identity("verify observed group leader", error))?;
         if current != (group.pgid, group.start_ticks) {
             return Err(Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "owned group leader identity changed",
             ));
         }
@@ -793,7 +802,7 @@ impl ProcessObserver {
     pub(crate) fn known_process_group_empty(&self) -> Result<bool> {
         if self.root_exit.is_none() {
             return Err(Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "known process-group emptiness requires recorded root exit",
             ));
         }
@@ -886,7 +895,7 @@ impl ProcessObserver {
     ) -> Result<ProcessSample> {
         if !self.group_is_current() {
             return Err(Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "owned group leader cannot be verified",
             ));
         }
@@ -897,14 +906,14 @@ impl ProcessObserver {
             || !self.group_is_current()
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "registered process is not live in the owned process group",
             ));
         }
         let is_root = pid == self.root.pid && stat.start_ticks == self.root.start_time;
         if (role == "plugin") != is_root {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "only the owned root has the plugin role",
             ));
         }
@@ -971,13 +980,13 @@ pub(crate) struct ProcessObserver;
 impl ProcessObserver {
     pub(crate) fn new(_group: ProcessGroupIdentity) -> Result<Self> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "process observation requires Linux boot and birth identity",
         ))
     }
     pub(crate) fn snapshot(&self, _owner: &str, _now: i64) -> Result<ProcessSnapshot> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "process observation requires Linux boot and birth identity",
         ))
     }
@@ -989,7 +998,7 @@ impl ProcessObserver {
         _now: i64,
     ) -> Result<ProcessSample> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "process observation requires Linux boot and birth identity",
         ))
     }
@@ -1000,7 +1009,7 @@ impl ProcessObserver {
 
     pub(crate) fn known_process_group_empty(&self) -> Result<bool> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "known process-group emptiness observation requires Linux",
         ))
     }
@@ -1009,7 +1018,7 @@ impl ProcessObserver {
 #[cfg(target_os = "linux")]
 fn unknown_process_identity(action: &str, error: std::io::Error) -> Error {
     Error::new(
-        "process_custody_unknown",
+        ErrorCode::ProcessCustodyUnknown,
         format!("{action}: {error}; no signal was sent"),
     )
 }

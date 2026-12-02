@@ -3,6 +3,7 @@
 
 use crate::git_monitor::{GitBinding, GitProbe, canonical_root, git_path_argument, reject_links};
 use crate::platform::script_file::Directory;
+use eliot_core::ErrorCode;
 use eliot_core::api::{is_git_oid, validate_integration_branch};
 use eliot_core::{
     Error, Result, WorkspaceCreationOutcome, WorkspacePhase, WorkspacePreparation,
@@ -1482,7 +1483,7 @@ impl WorkspaceGit {
         match self.inspect_removed(preparation, branch).await {
             Ok(outcome) => outcome,
             Err(error) => WorkspaceRemovalOutcome::Unknown {
-                code: error.code,
+                code: error.code.as_str().to_owned(),
                 message: *error.message,
             },
         }
@@ -1983,7 +1984,7 @@ impl WorkspaceGit {
         let output = self.git.workspace_command(root, args, deadline).await?;
         if output.code != 0 {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 format!("Git {} exited with code {}", args[0], output.code),
             ));
         }
@@ -1999,7 +2000,7 @@ impl WorkspaceGit {
 fn unknown_workspace_readback(error: Error) -> WorkspaceCreationOutcome {
     let origin = error.origin_or_unknown();
     WorkspaceCreationOutcome::Unknown {
-        code: error.code,
+        code: error.code.as_str().to_owned(),
         message: *error.message,
         failure_where: Some(
             error

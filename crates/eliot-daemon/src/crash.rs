@@ -23,6 +23,7 @@
 //! reads consume validated `plugin.panicked` markers. Plugin error
 //! settlement also reads only the exact owned plugin's stderr pipe.
 
+use eliot_core::ErrorCode;
 use eliot_core::{
     SecretPolicy,
     api::{CrashMarker, truncate_bytes},
@@ -277,7 +278,7 @@ fn take_markers(dir: &Path, code: &str, policy: &SecretPolicy) -> Vec<CrashMarke
             Ok(bytes) => serde_json::from_slice::<CrashMarker>(&bytes)
                 .ok()
                 .filter(|marker| marker.code == code && marker.validate().is_ok()),
-            Err(error) if error.code == "source_integrity" => None,
+            Err(error) if error.code == ErrorCode::SourceIntegrity => None,
             Err(_) => continue,
         };
         if std::fs::remove_file(path).is_ok() {

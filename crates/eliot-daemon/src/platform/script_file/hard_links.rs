@@ -3,6 +3,7 @@
 use super::{
     MAX_CLEANUP_TREE_ENTRIES, cleanup_file_size, cleanup_name, cleanup_open_error, native, plain,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -144,7 +145,7 @@ fn names(
         // folding could admit a sibling of a case-sensitive NTFS directory.
         let relative = name.strip_prefix(volume_root).map_err(|_| {
             Error::new(
-                "external_hard_link",
+                ErrorCode::ExternalHardLink,
                 "Cargo target has a hard link outside its root",
             )
         })?;
@@ -206,7 +207,7 @@ impl Group {
     pub(super) fn remove(mut self, cancelled: &impl Fn() -> bool) -> Result<()> {
         let unknown = || {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Cargo hard-link cleanup did not finish; no replay",
             )
         };
@@ -237,11 +238,14 @@ impl Group {
 
 pub(super) fn unverified() -> Error {
     Error::new(
-        "hard_link_unverified",
+        ErrorCode::HardLinkUnverified,
         "Cargo target hard-link names could not be verified",
     )
 }
 
 pub(super) fn refuse_multiple_links() -> Error {
-    Error::new("hard_link", "cleanup refuses files with multiple links")
+    Error::new(
+        ErrorCode::HardLink,
+        "cleanup refuses files with multiple links",
+    )
 }

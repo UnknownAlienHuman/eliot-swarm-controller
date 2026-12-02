@@ -1,6 +1,7 @@
 //! Bounded readiness reads for explicitly configured adopted routes.
 //! This module never sends client/admin credentials and never owns the service.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, RouteBinding};
 use reqwest::{Client, Url, redirect, retry};
 use serde_json::Value;
@@ -14,8 +15,12 @@ pub(crate) async fn check_profile_ready(profile: &Value) -> Result<()> {
     let Some(value) = profile.get("route_binding") else {
         return Ok(());
     };
-    let binding: RouteBinding = serde_json::from_value(value.clone())
-        .map_err(|_| Error::new("source_integrity", "frozen route binding is malformed"))?;
+    let binding: RouteBinding = serde_json::from_value(value.clone()).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "frozen route binding is malformed",
+        )
+    })?;
     check_ready(&binding, Instant::now() + READ_TIMEOUT).await
 }
 
@@ -26,19 +31,23 @@ async fn check_ready(binding: &RouteBinding, until: Instant) -> Result<()> {
         .redirect(redirect::Policy::none())
         .retry(retry::never())
         .build()
-        .map_err(|_| Error::new("unavailable", "cannot initialize route readiness client"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "cannot initialize route readiness client",
+            )
+        })?;
 
     timeout_at(until, async {
         // Readiness proves availability only, not authentication or inference.
         // It is a public GET; never attach the model key or management credentials.
-        let mut response = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| Error::new("unavailable", "route readiness request failed"))?;
+        let mut response =
+            client.get(url).send().await.map_err(|_| {
+                Error::new(ErrorCode::Unavailable, "route readiness request failed")
+            })?;
         if !response.status().is_success() {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 format!("route is not ready (HTTP {})", response.status().as_u16()),
             ));
         }
@@ -47,34 +56,42 @@ async fn check_ready(binding: &RouteBinding, until: Instant) -> Result<()> {
             .is_some_and(|length| length > MAX_READINESS_BYTES as u64)
         {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "route readiness response exceeds its byte bound",
             ));
         }
 
         let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| Error::new("unavailable", "cannot read route readiness response"))?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "cannot read route readiness response",
+            )
+        })? {
             if body.len().saturating_add(chunk.len()) > MAX_READINESS_BYTES {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "route readiness response exceeds its byte bound",
                 ));
             }
             body.extend_from_slice(&chunk);
         }
-        let status: Value = serde_json::from_slice(&body)
-            .map_err(|_| Error::new("unavailable", "route readiness response is malformed"))?;
+        let status: Value = serde_json::from_slice(&body).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "route readiness response is malformed",
+            )
+        })?;
         if !readiness_healthy(&status) {
-            return Err(Error::new("unavailable", "route has not reported ready"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "route has not reported ready",
+            ));
         }
         Ok(())
     })
     .await
-    .map_err(|_| Error::new("unavailable", "route readiness deadline elapsed"))?
+    .map_err(|_| Error::new(ErrorCode::Unavailable, "route readiness deadline elapsed"))?
 }
 
 /// Adopted-backend readiness: the OpenCodex contract (`status == "ready"`)
@@ -91,12 +108,22 @@ fn readiness_healthy(status: &Value) -> bool {
 }
 
 fn readiness_url(binding: &RouteBinding) -> Result<Url> {
-    binding
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "frozen route binding is invalid"))?;
-    let endpoint = Url::parse(&binding.endpoint)
-        .map_err(|_| Error::new("source_integrity", "frozen route endpoint is invalid"))?;
-    endpoint
-        .join(&binding.readiness_path)
-        .map_err(|_| Error::new("source_integrity", "frozen route readiness path is invalid"))
+    binding.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "frozen route binding is invalid",
+        )
+    })?;
+    let endpoint = Url::parse(&binding.endpoint).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "frozen route endpoint is invalid",
+        )
+    })?;
+    endpoint.join(&binding.readiness_path).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "frozen route readiness path is invalid",
+        )
+    })
 }

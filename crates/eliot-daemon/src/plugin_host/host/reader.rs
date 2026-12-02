@@ -8,6 +8,7 @@ use crate::{
     monitor::Monitoring,
     platform::{CustodyObserver, OwnedChild},
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Agent, Error, Result, SecretPolicy, StderrSnapshot};
 use eliot_plugin::{PluginManifest, StderrCapture, spawn_stderr, sync::LockExt};
 use serde_json::{Value, json};
@@ -164,7 +165,7 @@ impl PluginHost {
             remove_empty_instance_dir(&instance_dir);
             return ReaderOpen {
                 result: Err(Error::new(
-                    "process_pipes",
+                    ErrorCode::ProcessPipes,
                     "reader plugin pipes are unavailable",
                 )),
                 cleanup_confirmed: reaped && empty,
@@ -198,7 +199,7 @@ impl PluginHost {
                         .respond(
                             request.id,
                             Err(Error::new(
-                                "unsupported",
+                                ErrorCode::Unsupported,
                                 "discovery cannot publish Agent facts",
                             )),
                             deadline(),
@@ -235,7 +236,7 @@ impl ReaderTransport {
         #[cfg(windows)]
         if !crate::platform::windows::create_private_directory(&dir)? {
             return Err(Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 "model reader directory already exists",
             ));
         }
@@ -247,7 +248,7 @@ impl ReaderTransport {
                 .create(&dir)
                 .map_err(|_| {
                     Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         "could not create private model reader directory",
                     )
                 })?;
@@ -278,11 +279,11 @@ impl ReaderTransport {
             )
             .await?;
         let manifest: PluginManifest = serde_json::from_value(value)
-            .map_err(|_| Error::new("unsupported", "invalid reader manifest"))?;
+            .map_err(|_| Error::new(ErrorCode::Unsupported, "invalid reader manifest"))?;
         if manifest.protocol != "eliot-plugin/1" || manifest.name != harness || !manifest.available
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "plugin does not support the requested reader",
             ));
         }
@@ -296,7 +297,7 @@ impl ReaderTransport {
     ) -> Result<()> {
         let observer = self.observer.clone().ok_or_else(|| {
             Error::new(
-                "process_observation",
+                ErrorCode::ProcessObservation,
                 "reader custody observation is unavailable",
             )
         })?;

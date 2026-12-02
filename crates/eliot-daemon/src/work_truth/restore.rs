@@ -1,5 +1,6 @@
 use super::*;
 use crate::platform::{OwnedChild, data_dir::replace_file};
+use eliot_core::ErrorCode;
 use eliot_core::api::CheckpointRestoreRequest;
 use eliot_store::{CheckpointRestoreIntent, CheckpointRestoreWriterObservation};
 use std::io::Write;
@@ -44,7 +45,7 @@ impl CheckpointRestoreWriter<'_> {
                     Err(error)
                 }
                 Err(AgentSpawnError::Uncertain(_)) => Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "checkpoint restore writer startup did not settle",
                 )),
             }
@@ -55,8 +56,9 @@ impl CheckpointRestoreWriter<'_> {
             let boot = unix::host_boot_id()?;
             let mut store = self.store.lock().await;
             let key = format!("{}-{}", store.custody_namespace()?, self.id);
-            let custody = unix::restore_writer_custody(&key)
-                .map_err(|_| Error::new("unavailable", "cannot bind restore writer custody"))?;
+            let custody = unix::restore_writer_custody(&key).map_err(|_| {
+                Error::new(ErrorCode::Unavailable, "cannot bind restore writer custody")
+            })?;
             store.arm_checkpoint_restore_writer(self.id, &boot)?;
             let mut command = command;
             unix::inherit_restore_writer_custody(&mut command, &custody);
@@ -79,7 +81,7 @@ impl CheckpointRestoreWriter<'_> {
         {
             let _ = command;
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "checkpoint restore Git custody is unavailable",
             ))
         }
@@ -99,7 +101,7 @@ pub(crate) fn restore_writer_closed(intent: &CheckpointRestoreIntent) -> Result<
     };
     if !intent.writer_custody_bound {
         return Err(Error::new(
-            "custody_unproven",
+            ErrorCode::CustodyUnproven,
             "the restore writer has no custody binding to this Store",
         ));
     }
@@ -128,7 +130,7 @@ pub(crate) fn restore_writer_closed(intent: &CheckpointRestoreIntent) -> Result<
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(false),
             Err(_) => Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "restore writer custody could not be checked",
             )),
         }
@@ -136,7 +138,7 @@ pub(crate) fn restore_writer_closed(intent: &CheckpointRestoreIntent) -> Result<
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "checkpoint restore Git custody is unavailable on this platform",
         ))
     }
@@ -172,7 +174,7 @@ pub(crate) fn observe_restore_writer(
         let alive: Result<bool> = {
             let _ = identity;
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "restore writer observation is unavailable",
             ))
         };
@@ -194,7 +196,7 @@ pub(crate) fn stop_restore_writer(intent: &CheckpointRestoreIntent) -> Result<()
         use crate::platform::{custody::checkpoint_restore_job_name, windows};
         let identity = intent.writer_identity.as_ref().ok_or_else(|| {
             Error::new(
-                "custody_unproven",
+                ErrorCode::CustodyUnproven,
                 "restore writer identity was not recorded",
             )
         })?;
@@ -208,7 +210,7 @@ pub(crate) fn stop_restore_writer(intent: &CheckpointRestoreIntent) -> Result<()
         while !restore_writer_closed(intent)? {
             if std::time::Instant::now() >= deadline {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "restore writer exit could not be confirmed",
                 ));
             }
@@ -219,7 +221,7 @@ pub(crate) fn stop_restore_writer(intent: &CheckpointRestoreIntent) -> Result<()
     #[cfg(not(windows))]
     {
         Err(Error::new(
-            "custody_unproven",
+            ErrorCode::CustodyUnproven,
             "there is no verified restore writer signal target",
         ))
     }
@@ -247,7 +249,7 @@ pub(crate) async fn restore_checkpoint(
     let expected_prefix = format!("refs/eliot/checkpoints/{agent}/g{generation}/");
     let Some(label) = reference.strip_prefix(&expected_prefix) else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "checkpoint reference is outside the Agent generation",
         ));
     };
@@ -256,7 +258,10 @@ pub(crate) async fn restore_checkpoint(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     {
-        return Err(Error::new("invalid", "checkpoint reference is malformed"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "checkpoint reference is malformed",
+        ));
     }
     let git = GitProbe::new()?;
     let repository = crate::work_truth_repo::open(data_root, workspace).await?;
@@ -266,7 +271,7 @@ pub(crate) async fn restore_checkpoint(
         != Some(expected_oid)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "checkpoint ref differs from Store",
         ));
     }
@@ -279,17 +284,20 @@ pub(crate) async fn restore_checkpoint(
         )
         .await?;
     if stored.code != 0 {
-        return Err(Error::new("not_found", "checkpoint is no longer retained"));
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "checkpoint is no longer retained",
+        ));
     }
     let manifest: CheckpointManifest = serde_json::from_slice(&stored.stdout)
-        .map_err(|_| Error::new("unavailable", "checkpoint manifest is unreadable"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "checkpoint manifest is unreadable"))?;
     if manifest.version != 1
         || manifest.agent != *agent
         || manifest.generation != *generation
         || manifest.staged.len().max(manifest.worktree.len()) > MAX_CHECKPOINT_FILES
     {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "checkpoint manifest binding is invalid",
         ));
     }
@@ -328,7 +336,7 @@ pub(crate) async fn restore_checkpoint(
     paths.sort();
     if paths.is_empty() {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "checkpoint contains no restorable paths",
         ));
     }
@@ -348,7 +356,7 @@ pub(crate) async fn restore_checkpoint(
         || workspace_path_key(&root.to_string_lossy()) != workspace_path_key(workspace)
     {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "restore target belongs to a different Git repository",
         ));
     }
@@ -361,7 +369,7 @@ pub(crate) async fn restore_checkpoint(
     .await?;
     if current_head != manifest.head {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "restore target HEAD differs from the checkpoint",
         ));
     }
@@ -374,7 +382,7 @@ pub(crate) async fn restore_checkpoint(
         .await?;
     if status.code != 0 || !status.stdout.is_empty() {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "restore target worktree must be clean",
         ));
     }
@@ -383,11 +391,14 @@ pub(crate) async fn restore_checkpoint(
         let target = validate_restore_target(&root, path)?;
         match std::fs::symlink_metadata(&target) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                return Err(Error::new("conflict", "restore target path is a directory"));
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "restore target path is a directory",
+                ));
             }
             Ok(_) if !tracked.contains(path) => {
                 return Err(Error::new(
-                    "conflict",
+                    ErrorCode::Conflict,
                     "restore target has an untracked path collision",
                 ));
             }
@@ -395,7 +406,7 @@ pub(crate) async fn restore_checkpoint(
             Ok(_) => {}
             Err(_) => {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "restore target cannot be inspected",
                 ));
             }
@@ -431,7 +442,7 @@ pub(crate) async fn restore_checkpoint(
                 .await?;
             if written.code != 0 || first_line(&written.stdout)? != project_oid {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "checkpoint restore object import did not settle",
                 ));
             }
@@ -445,7 +456,7 @@ pub(crate) async fn restore_checkpoint(
     }
     if !staged_info.is_empty() && !cfg!(any(windows, target_os = "linux")) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "checkpoint restore Git custody is unavailable on this platform",
         ));
     }
@@ -470,7 +481,7 @@ pub(crate) async fn restore_checkpoint(
             .await?;
         if staged_index.code != 0 {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "checkpoint restore staged layer did not settle",
             ));
         }
@@ -484,7 +495,12 @@ pub(crate) async fn restore_checkpoint(
 /// Disk blobs already contain the original checkout representation.
 fn apply_disk_file(root: &Path, file: &RestoredFile) -> Result<()> {
     let target = validate_restore_target(root, &file.snapshot.path)?;
-    let unknown = || Error::new("unknown", "checkpoint restore file write did not settle");
+    let unknown = || {
+        Error::new(
+            ErrorCode::Unknown,
+            "checkpoint restore file write did not settle",
+        )
+    };
     let Some(bytes) = file.bytes.as_deref() else {
         return match std::fs::remove_file(&target) {
             Ok(()) => Ok(()),
@@ -552,7 +568,7 @@ async fn load_restore_layer(
             || !seen.insert(snapshot.path.clone())
         {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "checkpoint restore path validation failed",
             ));
         }
@@ -576,19 +592,25 @@ async fn load_restore_layer(
                     .await?
                     .parse::<u64>()
                     .map_err(|_| {
-                        Error::new("source_integrity", "checkpoint blob size is invalid")
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "checkpoint blob size is invalid",
+                        )
                     })?;
                 if tree_oid != *oid
                     || size > limits.file_bytes
                     || (*total_bytes).saturating_add(size) > limits.total_bytes
                 {
                     return Err(Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "checkpoint restore content validation failed",
                     ));
                 }
                 let size_bound = usize::try_from(size).map_err(|_| {
-                    Error::new("unavailable", "checkpoint blob size is out of range")
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "checkpoint blob size is out of range",
+                    )
                 })?;
                 let bytes = git
                     .workspace_blob(repository, oid, size_bound, deadline)
@@ -597,7 +619,7 @@ async fn load_restore_layer(
                     || contains_checkpoint_credential(&bytes, policy)
                 {
                     return Err(Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "checkpoint restore content validation failed",
                     ));
                 }
@@ -606,7 +628,7 @@ async fn load_restore_layer(
             }
             _ => {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "checkpoint restore layer is malformed",
                 ));
             }
@@ -630,7 +652,7 @@ fn append_restore_index_info(output: &mut Vec<u8>, file: &RestoredFile, zero: &s
         }
         _ => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "checkpoint restore index entry is malformed",
             ));
         }
@@ -647,7 +669,7 @@ async fn tracked_paths(git: &GitProbe, root: &Path, paths: &[String]) -> Result<
         .await?;
     if output.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "restore target index could not be read",
         ));
     }
@@ -659,13 +681,17 @@ async fn tracked_paths(git: &GitProbe, root: &Path, paths: &[String]) -> Result<
     {
         let Some(separator) = record.iter().position(|byte| *byte == b'\t') else {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "restore target index is unreadable",
             ));
         };
         let path = &record[separator + 1..];
-        let path = std::str::from_utf8(path)
-            .map_err(|_| Error::new("unavailable", "restore target index path is unreadable"))?;
+        let path = std::str::from_utf8(path).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "restore target index path is unreadable",
+            )
+        })?;
         tracked.insert(path.to_owned());
     }
     Ok(tracked)
@@ -673,14 +699,20 @@ async fn tracked_paths(git: &GitProbe, root: &Path, paths: &[String]) -> Result<
 
 fn validate_restore_target(root: &Path, path: &str) -> Result<PathBuf> {
     if !valid_relative_git_path(path) {
-        return Err(Error::new("invalid", "checkpoint restore path is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "checkpoint restore path is invalid",
+        ));
     }
     let target = root.join(path);
     let mut parent = root.to_owned();
     let mut components = Path::new(path).components().peekable();
     while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
-            return Err(Error::new("invalid", "checkpoint restore path is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "checkpoint restore path is invalid",
+            ));
         };
         parent.push(name);
         if components.peek().is_some() {
@@ -688,14 +720,14 @@ fn validate_restore_target(root: &Path, path: &str) -> Result<PathBuf> {
                 Ok(metadata) if metadata.is_dir() && !is_reparse_point(&metadata) => {}
                 Ok(_) => {
                     return Err(Error::new(
-                        "conflict",
+                        ErrorCode::Conflict,
                         "restore path crosses a non-directory",
                     ));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(_) => {
                     return Err(Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "restore parent cannot be inspected",
                     ));
                 }

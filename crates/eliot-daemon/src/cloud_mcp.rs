@@ -5,6 +5,7 @@
 //! external OAuth/JWT check; this module does not implement an auth framework.
 
 use crate::platform::{CustodyGuarantee, DataDir, OwnedChild};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy, StderrSnapshot, StderrSource,
     api::{CloudMcpCustody, CloudMcpHealth, CloudMcpStatus},
@@ -138,7 +139,7 @@ async fn supervise(
     let Some(http_stderr) = take_capture(&mut http, &policy) else {
         settle_child(&mut http, None, false, false).await?;
         return Err(Error::new(
-            "cloud_mcp_spawn",
+            ErrorCode::CloudMcpSpawn,
             "managed MCP stderr pipe is unavailable",
         ));
     };
@@ -147,19 +148,21 @@ async fn supervise(
         settle_child(&mut http, None, false, false).await?;
         let tail = http_stderr.view().snapshot();
         status.set_http_stderr(tail.clone());
-        return Err(
-            Error::new("cloud_mcp_spawn", "managed MCP stdin pipe is unavailable")
-                .with_stderr(StderrSource::Harness, tail),
-        );
+        return Err(Error::new(
+            ErrorCode::CloudMcpSpawn,
+            "managed MCP stdin pipe is unavailable",
+        )
+        .with_stderr(StderrSource::Harness, tail));
     };
     let Some(mut http_stdout) = http.take_stdout() else {
         settle_child(&mut http, Some(http_stdin), false, false).await?;
         let tail = http_stderr.view().snapshot();
         status.set_http_stderr(tail.clone());
-        return Err(
-            Error::new("cloud_mcp_spawn", "managed MCP stdout pipe is unavailable")
-                .with_stderr(StderrSource::Harness, tail),
-        );
+        return Err(Error::new(
+            ErrorCode::CloudMcpSpawn,
+            "managed MCP stdout pipe is unavailable",
+        )
+        .with_stderr(StderrSource::Harness, tail));
     };
 
     enum Startup {
@@ -173,7 +176,7 @@ async fn supervise(
         result = timeout(READY_TIMEOUT, read_ready(&mut http_stdout)) => {
             Startup::Ready(match result {
                 Ok(result) => result,
-                Err(_) => Err(Error::new("cloud_mcp_ready_timeout", "managed MCP readiness timed out")),
+                Err(_) => Err(Error::new(ErrorCode::CloudMcpReadyTimeout, "managed MCP readiness timed out")),
             })
         }
         result = http.wait() => Startup::HttpExited(result),
@@ -194,7 +197,7 @@ async fn supervise(
             let tail = http_stderr.view().snapshot();
             status.set_http_stderr(tail.clone());
             return Err(Error::new(
-                "cloud_mcp_http_exit",
+                ErrorCode::CloudMcpHttpExit,
                 "managed MCP HTTP child exited before readiness",
             )
             .with_stderr(StderrSource::Harness, tail));
@@ -233,7 +236,7 @@ async fn supervise(
         let http_result = settle_child(&mut http, Some(http_stdin), false, false).await;
         combine_cleanup(tunnel_result, http_result)?;
         return Err(Error::new(
-            "cloud_mcp_spawn",
+            ErrorCode::CloudMcpSpawn,
             "cloudflared stderr pipe is unavailable",
         ));
     };
@@ -270,7 +273,7 @@ async fn supervise(
             status.set_http_stderr(tail.clone());
             status.set_tunnel_stderr(tunnel_stderr.view().snapshot());
             Err(Error::new(
-                "cloud_mcp_http_exit",
+                ErrorCode::CloudMcpHttpExit,
                 "managed MCP HTTP child exited while the tunnel was running",
             )
             .with_stderr(StderrSource::Harness, tail))
@@ -283,7 +286,7 @@ async fn supervise(
             status.set_http_stderr(http_stderr.view().snapshot());
             status.set_tunnel_stderr(tail.clone());
             Err(Error::new(
-                "cloud_mcp_tunnel_exit",
+                ErrorCode::CloudMcpTunnelExit,
                 "cloudflared exited while the HTTP MCP child was running",
             )
             .with_stderr(StderrSource::Harness, tail))
@@ -410,7 +413,9 @@ fn add_minimal_os_environment(command: &mut Command) -> Result<()> {
     {
         let system_root = std::env::var_os("SystemRoot")
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| Error::new("cloud_mcp_environment", "SystemRoot is unavailable"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::CloudMcpEnvironment, "SystemRoot is unavailable")
+            })?;
         command.env("SystemRoot", system_root);
     }
     #[cfg(not(windows))]
@@ -424,7 +429,7 @@ async fn read_ready(stdout: &mut ChildStdout) -> Result<McpHttpReady> {
     loop {
         if length == frame.len() {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "managed MCP readiness frame exceeds 256 bytes",
             ));
         }
@@ -433,13 +438,13 @@ async fn read_ready(stdout: &mut ChildStdout) -> Result<McpHttpReady> {
             .await
             .map_err(|_| {
                 Error::new(
-                    "cloud_mcp_ready_read",
+                    ErrorCode::CloudMcpReadyRead,
                     "failed to read managed MCP readiness",
                 )
             })?;
         if read == 0 {
             return Err(Error::new(
-                "cloud_mcp_ready_read",
+                ErrorCode::CloudMcpReadyRead,
                 "managed MCP child closed stdout before readiness",
             ));
         }
@@ -450,16 +455,16 @@ async fn read_ready(stdout: &mut ChildStdout) -> Result<McpHttpReady> {
     }
 
     let line = std::str::from_utf8(&frame[..length])
-        .map_err(|_| Error::new("invalid", "managed MCP readiness is not UTF-8"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "managed MCP readiness is not UTF-8"))?;
     let ready = McpHttpReady::decode_frame(line)?;
     ready.validate()?;
     let address: SocketAddr = ready
         .address
         .parse()
-        .map_err(|_| Error::new("invalid", "managed MCP address is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "managed MCP address is invalid"))?;
     if address.port() == 0 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "managed MCP listener reported an unbound port",
         ));
     }
@@ -485,7 +490,7 @@ fn write_tunnel_config(
     let address: SocketAddr = ready
         .address
         .parse()
-        .map_err(|_| Error::new("invalid", "managed MCP address is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "managed MCP address is invalid"))?;
     let origin = format!("http://{address}");
     let contents = format!(
         "tunnel: {}\ncredentials-file: {}\ningress:\n  - hostname: {}\n    service: {}\n    originRequest:\n      access:\n        required: true\n        teamName: {}\n        audTag:\n          - {}\n  - service: http_status:404\n",
@@ -498,12 +503,21 @@ fn write_tunnel_config(
     );
 
     let path = data_root.join(format!(".cloud-mcp-{}.yml", ulid::Ulid::new()));
-    let mut file = create_private_file(&path)
-        .map_err(|_| Error::new("cloud_mcp_config", "failed to create private tunnel config"))?;
+    let mut file = create_private_file(&path).map_err(|_| {
+        Error::new(
+            ErrorCode::CloudMcpConfig,
+            "failed to create private tunnel config",
+        )
+    })?;
     let guard = PrivateTunnelConfig { path };
     file.write_all(contents.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|_| Error::new("cloud_mcp_config", "failed to write private tunnel config"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::CloudMcpConfig,
+                "failed to write private tunnel config",
+            )
+        })?;
     drop(file);
     Ok(guard)
 }
@@ -552,7 +566,7 @@ pub(crate) fn validate_config(config: &CloudMcpConfig) -> Result<String> {
             .all(|byte| byte.is_ascii_hexdigit())
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "cloud MCP configuration is malformed",
         ));
     }
@@ -565,11 +579,11 @@ pub(crate) fn validate_config(config: &CloudMcpConfig) -> Result<String> {
 fn credentials_path_scalar(path: &Path) -> Result<String> {
     let value = path
         .to_str()
-        .ok_or_else(|| Error::new("invalid", "credentials path must be valid Unicode"))?
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "credentials path must be valid Unicode"))?
         .replace('\\', "/");
     if value.chars().any(char::is_control) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "credentials path contains unsupported control characters",
         ));
     }
@@ -697,7 +711,7 @@ async fn settle_child(
             Err(_) => {
                 return Err(terminate_error.or(wait_error).unwrap_or_else(|| {
                     Error::new(
-                        "cloud_mcp_cleanup",
+                        ErrorCode::CloudMcpCleanup,
                         "managed child did not exit after termination",
                     )
                 }));
@@ -708,7 +722,7 @@ async fn settle_child(
     #[cfg(windows)]
     if !child.wait_family_empty(WINDOWS_JOB_DRAIN_TIMEOUT).await? {
         return Err(Error::new(
-            "process_custody_unknown",
+            ErrorCode::ProcessCustodyUnknown,
             "managed child Job did not become empty before the cleanup deadline",
         ));
     }
@@ -743,7 +757,7 @@ impl StatusGuard {
             )
         }) {
             return Err(Error::new(
-                "cloud_mcp_already_running",
+                ErrorCode::CloudMcpAlreadyRunning,
                 "a cloud MCP runtime is already active",
             ));
         }

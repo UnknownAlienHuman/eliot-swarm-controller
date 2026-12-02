@@ -11,6 +11,7 @@ use crate::{
     git_monitor::{GitProbe, scope_digests, work_fingerprint_from_snapshot},
     workspace_git::WorkspaceGit,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, CommandState, Error, GitSnapshot, Result, SecretPolicy, WorkspacePreparation,
     api::{
@@ -68,7 +69,7 @@ impl TemporaryGitIndex {
     pub(crate) fn create_with_prefix(data_root: &Path, prefix: &str) -> Result<Self> {
         let data_root = fs::canonicalize(data_root).map_err(|_| {
             Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "private Git publication data root cannot be resolved",
             )
         })?;
@@ -82,7 +83,7 @@ impl TemporaryGitIndex {
         let create = fs::create_dir(&directory);
         create.map_err(|_| {
             Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "private Git publication index cannot be created",
             )
         })?;
@@ -138,7 +139,7 @@ pub(crate) async fn freeze(
         .await?;
     if canonical_workspace != trigger.workspace || common_dir != registration.repo_common_dir {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project check workspace Git identity changed",
         ));
     }
@@ -146,7 +147,7 @@ pub(crate) async fn freeze(
     let fingerprint = work_fingerprint_from_snapshot(&snapshot)?;
     if fingerprint != trigger.check.fingerprint {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "project check fingerprint no longer matches its worktree",
         ));
     }
@@ -154,22 +155,27 @@ pub(crate) async fn freeze(
         .head
         .clone()
         .filter(|head| is_git_oid(head))
-        .ok_or_else(|| Error::new("unavailable", "project check worktree has no exact HEAD"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "project check worktree has no exact HEAD",
+            )
+        })?;
     let branch = snapshot
         .branch
         .clone()
         .filter(|branch| !branch.is_empty())
-        .ok_or_else(|| Error::new("not_allowed", "project check worktree is detached"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project check worktree is detached"))?;
     if !is_git_oid(&workspace.base_oid) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "managed project worktree has no exact base OID",
         ));
     }
     verify_base_ancestor(&trigger.workspace, &workspace.base_oid, &head_oid).await?;
     if branch != workspace.requested_branch {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project check branch differs from its managed worktree",
         ));
     }
@@ -179,23 +185,23 @@ pub(crate) async fn freeze(
     let mut github_cli = None;
     let mut credential_helper = None;
     if let Some(remote) = trigger.remote.as_deref() {
-        let git = registration
-            .git
-            .as_ref()
-            .ok_or_else(|| Error::new("not_allowed", "project has no publication approval"))?;
-        let publication = git
-            .publication
-            .as_ref()
-            .ok_or_else(|| Error::new("not_allowed", "project has no publication approval"))?;
-        let approved_endpoint = publication
-            .remotes
-            .get(remote)
-            .ok_or_else(|| Error::new("not_allowed", "publication remote is not approved"))?;
+        let git = registration.git.as_ref().ok_or_else(|| {
+            Error::new(ErrorCode::NotAllowed, "project has no publication approval")
+        })?;
+        let publication = git.publication.as_ref().ok_or_else(|| {
+            Error::new(ErrorCode::NotAllowed, "project has no publication approval")
+        })?;
+        let approved_endpoint = publication.remotes.get(remote).ok_or_else(|| {
+            Error::new(ErrorCode::NotAllowed, "publication remote is not approved")
+        })?;
         git_actions::validate_approved_endpoint(approved_endpoint)?;
         endpoint = Some(approved_endpoint.clone());
         if trigger.create_pr {
             let gh = publication.github_cli.as_ref().ok_or_else(|| {
-                Error::new("not_allowed", "GitHub CLI integration is not configured")
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "GitHub CLI integration is not configured",
+                )
             })?;
             verify_github_integration(gh, approved_endpoint)?;
             github_cli = Some(gh.clone());
@@ -965,7 +971,7 @@ fn verify_managed_workspace(
         || workspace.repo_common_dir != registration.repo_common_dir
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish requires the exact ready managed worktree generation",
         ));
     }
@@ -979,7 +985,7 @@ fn verify_frozen_registration(
     registration.validate()?;
     if !frozen.matches_registration(registration) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish registration snapshot is stale",
         ));
     }
@@ -1003,7 +1009,7 @@ fn verify_git_approval(
         (None, None) if !frozen.create_pr => {}
         _ => {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.publish remote is no longer approved",
             ));
         }
@@ -1012,7 +1018,7 @@ fn verify_git_approval(
         && approved.and_then(|approved| approved.github_cli.as_ref()) != frozen.github_cli.as_ref()
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish GitHub CLI integration is no longer approved",
         ));
     }
@@ -1024,7 +1030,7 @@ fn verify_git_approval(
             == Some(eliot_core::api::GitCredentialHelper::Manager);
     if helper_approved != frozen.credential_helper.is_some() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish credential helper approval changed",
         ));
     }
@@ -1036,7 +1042,7 @@ fn verify_git_approval(
         || trigger.source_event_seq != frozen.source_event_seq
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish check binding changed",
         ));
     }
@@ -1063,7 +1069,7 @@ async fn capture_workspace_snapshot(workspace: &str) -> Result<GitSnapshot> {
         .await?;
     if !snapshot.complete {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "Git cannot provide a complete publication snapshot",
         ));
     }
@@ -1073,7 +1079,7 @@ async fn capture_workspace_snapshot(workspace: &str) -> Result<GitSnapshot> {
 async fn verify_base_ancestor(workspace: &str, base_oid: &str, head_oid: &str) -> Result<()> {
     if !is_git_oid(base_oid) || !is_git_oid(head_oid) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "publication base or HEAD is not an exact OID",
         ));
     }
@@ -1090,11 +1096,11 @@ async fn verify_base_ancestor(workspace: &str, base_oid: &str, head_oid: &str) -
     match result.code {
         0 => Ok(()),
         1 => Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "managed publication branch no longer descends from its frozen base",
         )),
         _ => Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "Git could not verify the managed publication base",
         )),
     }
@@ -1107,7 +1113,7 @@ fn snapshot_matches_frozen(snapshot: &GitSnapshot, frozen: &FrozenGitPublish) ->
         || snapshot.branch.as_deref() != Some(frozen.branch.as_str())
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "managed worktree differs from the passed project check snapshot",
         ));
     }
@@ -1121,7 +1127,7 @@ fn reject_unmerged_paths(snapshot: &GitSnapshot) -> Result<()> {
         .any(|path| path.status.chars().take(2).any(|state| state == 'U'))
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "git.publish does not commit an unmerged worktree",
         ));
     }
@@ -1133,38 +1139,46 @@ fn verify_github_integration(gh: &ProjectGitHubCliView, endpoint: &str) -> Resul
     let program = Path::new(&gh.program);
     let config_dir = Path::new(&gh.config_dir);
     for (path, is_dir) in [(program, false), (config_dir, true)] {
-        let metadata = fs::symlink_metadata(path)
-            .map_err(|_| Error::new("unavailable", "configured GitHub CLI path is unavailable"))?;
+        let metadata = fs::symlink_metadata(path).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "configured GitHub CLI path is unavailable",
+            )
+        })?;
         if metadata.file_type().is_symlink() || crate::platform::is_reparse_point(&metadata) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "configured GitHub CLI path is a link or reparse point",
             ));
         }
         if metadata.is_dir() != is_dir || (!is_dir && !metadata.is_file()) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "configured GitHub CLI path has the wrong file type",
             ));
         }
     }
-    let canonical_program = fs::canonicalize(program)
-        .map_err(|_| Error::new("unavailable", "configured GitHub CLI is unavailable"))?;
+    let canonical_program = fs::canonicalize(program).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "configured GitHub CLI is unavailable",
+        )
+    })?;
     let canonical_config = fs::canonicalize(config_dir).map_err(|_| {
         Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "configured GitHub auth directory is unavailable",
         )
     })?;
     if !canonical_program.is_absolute() || !canonical_config.is_absolute() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "configured GitHub CLI paths are not canonical absolute paths",
         ));
     }
     if !endpoint_matches_github(endpoint, gh)? {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "publication remote does not match its Owner-selected GitHub repository",
         ));
     }
@@ -1176,7 +1190,7 @@ fn verify_github_snapshot(frozen: &FrozenGitPublish) -> Result<()> {
         let endpoint = frozen
             .endpoint
             .as_deref()
-            .ok_or_else(|| Error::new("not_allowed", "GitHub publication has no remote"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "GitHub publication has no remote"))?;
         verify_github_integration(gh, endpoint)?;
     }
     Ok(())
@@ -1185,7 +1199,7 @@ fn verify_github_snapshot(frozen: &FrozenGitPublish) -> Result<()> {
 fn endpoint_matches_github(endpoint: &str, gh: &ProjectGitHubCliView) -> Result<bool> {
     let url = reqwest::Url::parse(endpoint).map_err(|_| {
         Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "GitHub publication remote must be a direct URL",
         )
     })?;
@@ -1216,7 +1230,7 @@ fn changed_contents(root: &Path, snapshot: &GitSnapshot) -> Result<BTreeMap<Stri
     )?;
     if contents.values().any(|digest| digest == "other") {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "publication contains a non-file change",
         ));
     }
@@ -1233,10 +1247,13 @@ async fn checked_commit_tree(
 ) -> Result<String> {
     let deadline = Instant::now()
         .checked_add(timeout)
-        .ok_or_else(|| Error::new("invalid", "git.publish timeout is out of range"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "git.publish timeout is out of range"))?;
     let tree = read_git_line_with_index(git, root, &["write-tree"], index_file, deadline).await?;
     if !is_git_oid(&tree) {
-        return Err(Error::new("source_integrity", "Git staged tree is invalid"));
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git staged tree is invalid",
+        ));
     }
     let snapshot = capture_workspace_snapshot(&frozen.workspace).await?;
     let diff = git
@@ -1253,7 +1270,7 @@ async fn checked_commit_tree(
         || changed_contents(root, &snapshot)? != *contents
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "Git staged tree differs from the checked worktree",
         ));
     }
@@ -1267,7 +1284,7 @@ async fn read_branch_and_head(
 ) -> Result<(String, String)> {
     let deadline = Instant::now()
         .checked_add(timeout)
-        .ok_or_else(|| Error::new("invalid", "git.publish timeout is out of range"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "git.publish timeout is out of range"))?;
     let branch = read_git_line(
         git,
         root,
@@ -1278,7 +1295,7 @@ async fn read_branch_and_head(
     let head = read_git_line(git, root, &["rev-parse", "--verify", "HEAD"], deadline).await?;
     if !is_git_oid(&head) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "git.publish HEAD readback is invalid",
         ));
     }
@@ -1298,7 +1315,7 @@ async fn verify_commit_readback(
     }
     let deadline = Instant::now()
         .checked_add(timeout)
-        .ok_or_else(|| Error::new("invalid", "git.publish timeout is out of range"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "git.publish timeout is out of range"))?;
     let parent = read_git_line(git, root, &["rev-parse", "--verify", "HEAD^"], deadline).await?;
     let subject = read_git_line(git, root, &["log", "-1", "--format=%s"], deadline).await?;
     let worktree_diff = git
@@ -1325,7 +1342,7 @@ async fn verify_commit_readback(
         || !untracked.stdout.is_empty()
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "git.publish commit readback does not prove the exact checked tree",
         ));
     }
@@ -1343,7 +1360,7 @@ async fn verify_committed_workspace(
     let (actual_branch, actual_head) = read_branch_and_head(git, root, timeout).await?;
     let deadline = Instant::now()
         .checked_add(timeout)
-        .ok_or_else(|| Error::new("invalid", "git.publish timeout is out of range"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "git.publish timeout is out of range"))?;
     let diff_args = ["diff", "--quiet", commit_oid, "--"];
     let untracked_args = ["ls-files", "--others", "--exclude-standard", "-z"];
     let (worktree_diff, untracked) = match index_file {
@@ -1366,7 +1383,7 @@ async fn verify_committed_workspace(
         || !untracked.stdout.is_empty()
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "managed worktree changed after its publication commit",
         ));
     }
@@ -1398,17 +1415,20 @@ async fn read_git_line_with_index(
 
 fn parse_git_line(code: i32, stdout: &[u8]) -> Result<String> {
     if code != 0 {
-        return Err(Error::new("unavailable", "Git readback failed"));
+        return Err(Error::new(ErrorCode::Unavailable, "Git readback failed"));
     }
     let text = std::str::from_utf8(stdout)
-        .map_err(|_| Error::new("source_integrity", "Git readback is not UTF-8"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Git readback is not UTF-8"))?;
     let line = text.trim_end_matches(['\r', '\n']);
     if line.is_empty()
         || line
             .chars()
             .any(|character| matches!(character, '\r' | '\n'))
     {
-        return Err(Error::new("source_integrity", "Git readback is malformed"));
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git readback is malformed",
+        ));
     }
     Ok(line.to_owned())
 }
@@ -1484,13 +1504,22 @@ async fn lookup_pull_request(
         {
             capture
         }
-        _ => return Err(Error::new("unavailable", "GitHub PR readback failed")),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "GitHub PR readback failed",
+            ));
+        }
     };
-    let rows: Vec<Value> = serde_json::from_slice(&capture.stdout)
-        .map_err(|_| Error::new("source_integrity", "GitHub PR readback is malformed"))?;
+    let rows: Vec<Value> = serde_json::from_slice(&capture.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "GitHub PR readback is malformed",
+        )
+    })?;
     if rows.len() > 1 {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "multiple open PRs match the publication branch",
         ));
     }
@@ -1501,7 +1530,7 @@ async fn lookup_pull_request(
         || row.get("baseRefName").and_then(Value::as_str) != Some(gh.base_ref.as_str())
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "GitHub PR readback binding differs",
         ));
     }
@@ -1509,7 +1538,7 @@ async fn lookup_pull_request(
         .get("url")
         .and_then(Value::as_str)
         .filter(|url| url.starts_with("https://"))
-        .ok_or_else(|| Error::new("source_integrity", "GitHub PR URL is invalid"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "GitHub PR URL is invalid"))?;
     Ok(Some(url.to_owned()))
 }
 

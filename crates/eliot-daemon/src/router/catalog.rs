@@ -7,6 +7,7 @@
 use super::{MODE_OPEN, Principal, Router, catalog, now_ms, require_owner};
 use super::{RpcParams, RpcReply};
 use crate::adhoc::{DISCOVERY_RETRY_INTERVAL, DISCOVERY_RETRY_MAX, DiscoveryFailure};
+use eliot_core::ErrorCode;
 use eliot_core::api::harness::{
     CatalogueProvider, HARNESS_UI_PROTOCOL_VERSION, HarnessProfileField, HarnessUiCapabilities,
     ModelsCatalogWatchRequest, ModelsCatalogWatchResponse, NativeRoute, QuotaEvidence,
@@ -72,17 +73,20 @@ impl Router {
                 {
                     return Ok(Some(current));
                 }
-                updates
-                    .changed()
-                    .await
-                    .map_err(|_| Error::new("unknown", "model catalogue refresh worker stopped"))?;
+                updates.changed().await.map_err(|_| {
+                    Error::new(ErrorCode::Unknown, "model catalogue refresh worker stopped")
+                })?;
             }
         };
         let revision = tokio::time::timeout(Duration::from_secs(20), wait)
             .await
             .unwrap_or(Ok(None))?;
-        RpcReply::encode(ModelsCatalogWatchResponse { revision })
-            .map_err(|_| Error::new("internal", "catalogue revision could not be encoded"))
+        RpcReply::encode(ModelsCatalogWatchResponse { revision }).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "catalogue revision could not be encoded",
+            )
+        })
     }
 
     /// Read-only harness installation facts: no model turn, no inference.
@@ -97,7 +101,7 @@ impl Router {
         let response =
             Self::harness_inventory(Instant::now() + crate::adhoc::DISCOVERY_BUDGET).await?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "harness list could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "harness list could not be encoded"))
     }
 
     async fn harness_inventory(deadline: Instant) -> Result<HarnessListResponse> {
@@ -161,7 +165,7 @@ impl Router {
             )?;
             if snapshot.get("harness").and_then(Value::as_str) != Some(harness) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "harness does not match the selected profile",
                 ));
             }
@@ -290,16 +294,16 @@ impl Router {
             .lock()
             .await
             .get_agent(agent)?
-            .ok_or_else(|| Error::new("not_found", "Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent was not found"))?;
         if agent.observe_only || !agent.profile_snapshot.is_object() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "an observed Agent has no Eliot launch route",
             ));
         }
         if agent.harness != harness {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness does not match the selected Agent",
             ));
         }
@@ -326,7 +330,7 @@ impl Router {
         };
         let response = self.harness_models_until(request, deadline, mode).await?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "harness models could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "harness models could not be encoded"))
     }
 
     async fn harness_models_until(
@@ -341,13 +345,13 @@ impl Router {
             && !HarnessCapabilities::of(&harness).models_workspace_preview
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace requires an OpenCode catalogue preview and a valid path",
             ));
         }
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon is shutting down and rejects new discovery",
             ));
         }
@@ -402,7 +406,7 @@ impl Router {
                 .is_some_and(|agent| agent.generation == generation)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "Agent generation changed during its model read",
             ));
         }
@@ -430,7 +434,7 @@ impl Router {
         let scope = capabilities.launch_model_scope;
         if matches!(scope, LaunchModelScope::Unsupported) {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "this harness does not support named launch model or effort selection",
             ));
         }
@@ -453,7 +457,7 @@ impl Router {
                 };
                 if !stays_on_route(&saved, model)? {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "requested model would change the saved provider route",
                     ));
                 }
@@ -472,7 +476,7 @@ impl Router {
             .or(catalogue.default.as_deref());
         if catalogue.catalogue == "aliases" {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "the saved profile's native catalogue could not be verified",
             ));
         }
@@ -482,7 +486,7 @@ impl Router {
             .find(|entry| Some(entry.id.as_str()) == effective_model)
             .ok_or_else(|| {
                 Error::new(
-                    "unknown_model",
+                    ErrorCode::UnknownModel,
                     "selected model is absent from the saved profile's catalogue",
                 )
             })?;
@@ -493,7 +497,7 @@ impl Router {
                 .is_some_and(|efforts| efforts.iter().any(|allowed| allowed == effort))
         {
             return Err(Error::new(
-                "unsupported_effort",
+                ErrorCode::UnsupportedEffort,
                 "selected effort is absent from the model's catalogue entry",
             ));
         }
@@ -539,14 +543,14 @@ impl Router {
         let read = async {
             let mut profile = snapshot.ok_or_else(|| {
                 Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "native model catalogue executable was not discovered",
                 )
             })?;
             let route = crate::router::plugin_host::metadata_route(&profile)?;
             let unverified = || {
                 Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     documented_models
                         .map_or("model catalogue source could not be verified", |models| {
                             models.unverified_route
@@ -562,13 +566,13 @@ impl Router {
                         let input = std::path::Path::new(&path);
                         if !input.is_absolute() || !input.is_dir() {
                             return Err(Error::new(
-                                "invalid",
+                                ErrorCode::Invalid,
                                 "model preview workspace must be an existing absolute directory",
                             ));
                         }
                         let root = input.canonicalize().map_err(|_| {
                             Error::new(
-                                "unavailable",
+                                ErrorCode::Unavailable,
                                 "model preview workspace could not be verified",
                             )
                         })?;
@@ -585,7 +589,7 @@ impl Router {
             let verify = |cmd: String, version: Option<String>| {
                 let unversioned = || {
                     Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "model catalogue executable version could not be verified",
                     )
                 };
@@ -662,7 +666,7 @@ impl Router {
         match read {
             Ok(response) => Ok(response),
             Err(error) => {
-                self.note_harness_auth_required(harness, Some(&error.code))
+                self.note_harness_auth_required(harness, Some(error.code.as_str()))
                     .await;
                 if let Some(documented) =
                     documented_models.filter(|_| catalog::documented_fallback_eligible(&error))
@@ -730,7 +734,7 @@ impl Router {
                     }
                     if !cache.reserve_model_read(&key) {
                         return Err(Error::new(
-                            "busy",
+                            ErrorCode::Busy,
                             "model catalogue refresh capacity exhausted",
                         ));
                     }
@@ -797,7 +801,7 @@ impl Router {
             .and_then(|result| result.as_ref().cloned())
             .unwrap_or_else(|| {
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "shared model catalogue reader stopped",
                 ))
             })
@@ -860,7 +864,8 @@ impl Router {
             }
         }
         response.validate()?;
-        RpcReply::encode(response).map_err(|_| Error::new("internal", "quota encoding failed"))
+        RpcReply::encode(response)
+            .map_err(|_| Error::new(ErrorCode::Internal, "quota encoding failed"))
     }
 
     async fn harness_quota_until(
@@ -882,7 +887,7 @@ impl Router {
         let harness = request.harness.trim().to_owned();
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon is shutting down and rejects new discovery",
             ));
         }
@@ -905,8 +910,9 @@ impl Router {
             profile: None,
         };
         let (scope, credential) = catalog::describe_snapshot(&label, &harness, snapshot.as_ref());
-        let mut profile = snapshot
-            .ok_or_else(|| Error::new("profile_error", "quota requires a native profile"))?;
+        let mut profile = snapshot.ok_or_else(|| {
+            Error::new(ErrorCode::ProfileError, "quota requires a native profile")
+        })?;
         let route = crate::router::plugin_host::metadata_route(&profile)?;
         // Universal policy, decided before any reader spawns and before any
         // cache access: an external provider route never reports CLI/keyring
@@ -1008,7 +1014,7 @@ impl Router {
         let allowance_auth_reason = raw
             .as_ref()
             .err()
-            .filter(|error| retained_quota.is_some() && error.code == "auth_required")
+            .filter(|error| retained_quota.is_some() && error.code == ErrorCode::AuthRequired)
             .map(|error| eliot_core::bound_chars(&error.message, 512));
         match raw {
             Ok(None) => {}
@@ -1027,7 +1033,9 @@ impl Router {
                             serde_json::from_value(
                                 json!({"observedAtMs":now_ms(),"windows":windows}),
                             )
-                            .map_err(|_| Error::new("source_integrity", "quota windows invalid"))?;
+                            .map_err(|_| {
+                                Error::new(ErrorCode::SourceIntegrity, "quota windows invalid")
+                            })?;
                         observation.validate()?;
                     }
                     response.details = Some(details.clone());
@@ -1046,9 +1054,11 @@ impl Router {
             }
             // A local reader-capacity refusal says nothing about the provider:
             // return it uncached so the next read tries again.
-            Err(error) if retained_quota.is_none() && error.code == "busy" => return Err(error),
+            Err(error) if retained_quota.is_none() && error.code == ErrorCode::Busy => {
+                return Err(error);
+            }
             Err(error) => {
-                self.note_harness_auth_required(&harness, Some(&error.code))
+                self.note_harness_auth_required(&harness, Some(error.code.as_str()))
                     .await;
                 catalog::quota_read_error(&mut response, error);
             }
@@ -1194,8 +1204,12 @@ impl Router {
         require_owner(principal)?;
         let request: ModelsCatalogRequest = params.decode()?;
         let response = self.models_catalog_until(&request, deadline).await?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "unified catalogue could not be encoded"))
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "unified catalogue could not be encoded",
+            )
+        })
     }
 
     async fn models_catalog_until(
@@ -1206,7 +1220,7 @@ impl Router {
         request.validate()?;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon is shutting down and rejects new discovery",
             ));
         }
@@ -1274,9 +1288,14 @@ impl Router {
         tokio::time::timeout_at(deadline.into(), updates.changed())
             .await
             .map_err(|_| crate::adhoc::discovery_timeout())?
-            .map_err(|_| Error::new("unknown", "model catalogue refresh worker stopped"))?;
+            .map_err(|_| {
+                Error::new(ErrorCode::Unknown, "model catalogue refresh worker stopped")
+            })?;
         let snapshot = updates.borrow_and_update().clone().ok_or_else(|| {
-            Error::new("unknown", "model catalogue refresh produced no outcome")
+            Error::new(
+                ErrorCode::Unknown,
+                "model catalogue refresh produced no outcome",
+            )
         })??;
         if key.as_ref() != Some(&snapshot.key) && snapshot.key != self.catalog_key(deadline).await?
         {
@@ -1465,7 +1484,10 @@ impl Router {
             match std::fs::remove_file(root.join(CATALOG_SEED_FILE)) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(Error::new("io", format!("prune catalogue seed: {error}"))),
+                Err(error) => Err(Error::new(
+                    ErrorCode::Io,
+                    format!("prune catalogue seed: {error}"),
+                )),
             }
         })
         .await;
@@ -1504,7 +1526,7 @@ impl Router {
                 failures.push(ModelsCatalogFailure::from_error(
                     harness,
                     &Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "catalogue discovery budget elapsed; harness skipped",
                     ),
                 ));
@@ -1552,7 +1574,7 @@ impl Router {
                     failures.push(ModelsCatalogFailure::from_error(
                         harness,
                         &Error::new(
-                            "unavailable",
+                            ErrorCode::Unavailable,
                             "catalogue discovery budget elapsed; harness skipped",
                         ),
                     ));
@@ -1743,7 +1765,7 @@ impl Router {
 
         if !snapshot.is_usable() {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "model catalogue login freshness expired during refresh",
             ));
         }
@@ -1841,21 +1863,21 @@ const PARTIAL_AGGREGATE_TTL_MS: u64 = DISCOVERY_RETRY_INTERVAL.as_millis() as u6
 
 fn catalog_shutting_down() -> Error {
     Error::new(
-        "unavailable",
+        ErrorCode::Unavailable,
         "daemon is shutting down and rejects new discovery",
     )
 }
 
 fn catalog_source_changed() -> Error {
     Error::new(
-        "unavailable",
+        ErrorCode::Unavailable,
         "model catalogue source changed during refresh",
     )
 }
 
 fn invalid_catalog_cursor() -> Error {
     Error::new(
-        "invalid",
+        ErrorCode::Invalid,
         "catalogue cursor is no longer in the listing; restart from the first page",
     )
 }
@@ -2053,7 +2075,7 @@ pub(crate) fn launch_model_default(
         eliot_core::api::harness::LaunchDefaultPolicy::OmitForServerDefault => {
             if response.models.is_empty() {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!(
                         "Muse model catalogue (source {}, {} models) names no default model; use an explicit model",
                         response.catalogue,
@@ -2074,7 +2096,7 @@ pub(crate) fn launch_model_default(
 /// indefinitely. Harness reads past the deadline fail open into the partial
 /// aggregate, which the next first-page listing rebuilds.
 pub(super) fn quota_read_error(response: &mut HarnessQuotaResponse, error: eliot_core::Error) {
-    if error.code == "unsupported" {
+    if error.code == ErrorCode::Unsupported {
         response.status = "unsupported".to_owned();
         response.note = Some(
             HarnessCapabilities::of(&response.harness)
@@ -2417,7 +2439,12 @@ impl PersistedCatalogue {
         if models.is_empty() {
             return Ok(None);
         }
-        let encode_error = || Error::new("internal", "model catalogue seed could not be encoded");
+        let encode_error = || {
+            Error::new(
+                ErrorCode::Internal,
+                "model catalogue seed could not be encoded",
+            )
+        };
         let seed = serde_json::to_value(Self {
             version: 1,
             source: snapshot.key.digest().ok_or_else(encode_error)?,
@@ -2429,14 +2456,14 @@ impl PersistedCatalogue {
         .map_err(|_| encode_error())?;
         if policy.contains_value(&seed) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "model catalogue seed contains a configured secret",
             ));
         }
         let bytes = serde_json::to_vec(&seed).map_err(|_| encode_error())?;
         if bytes.len() > MAX_CATALOG_SEED_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "model catalogue seed exceeds its size bound",
             ));
         }
@@ -2524,7 +2551,7 @@ impl CatalogCache {
             });
             if self.discovery.len() >= MAX_CACHED_SCOPES {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "catalogue executable discovery capacity exhausted",
                 ));
             }
@@ -2622,7 +2649,7 @@ fn native_models_response(
         && entries.is_empty()
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             documented.empty_native_inventory,
         ));
     }
@@ -2794,7 +2821,7 @@ fn coalesced_preview_failure(
     }
     Some(ModelsCatalogFailure::from_error(
         harness,
-        &Error::new("unavailable", message),
+        &Error::new(ErrorCode::Unavailable, message),
     ))
 }
 

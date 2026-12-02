@@ -2,6 +2,7 @@ use super::{MODE_OPEN, Principal, Router, require_owner};
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use crate::platform::custody::LocalPeer;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Event, Result,
     api::{HarnessCapabilities, auth_login::*, harness::SUPPORTED_HARNESSES},
@@ -29,7 +30,7 @@ pub(super) fn authorize_local(
     require_owner(principal)?;
     if remote || peer.is_none() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "vendor sign-in requires a local Owner connection",
         ));
     }
@@ -42,7 +43,10 @@ pub(super) fn authorize_local(
     }
     #[cfg(windows)]
     note_desktop_refusal(method, peer.map(LocalPeer::process_id).unwrap_or(0));
-    Err(Error::new("not_allowed", INTERACTIVE_DESKTOP_REFUSAL))
+    Err(Error::new(
+        ErrorCode::NotAllowed,
+        INTERACTIVE_DESKTOP_REFUSAL,
+    ))
 }
 
 /// Wire-stable refusal when the peer is not the interactive Swarm desktop.
@@ -65,7 +69,7 @@ static DESKTOP_REFUSAL_LOGS: OnceLock<Mutex<HashMap<u32, (i64, u64)>>> = OnceLoc
 /// logs those once per peer (rate-limited) at the refusal site instead of on
 /// every call.
 pub(crate) fn is_interactive_desktop_refusal(error: &Error) -> bool {
-    error.code == "not_allowed" && error.message.as_str() == INTERACTIVE_DESKTOP_REFUSAL
+    error.code == ErrorCode::NotAllowed && error.message.as_str() == INTERACTIVE_DESKTOP_REFUSAL
 }
 
 /// Log a desktop guard refusal once per peer, rate-limited. Callers keep
@@ -108,7 +112,10 @@ fn note_desktop_refusal(method: &str, pid: u32) {
         &eliot_core::SecretPolicy::default(),
         "rpc.error",
         &ids,
-        Some(&Error::new("not_allowed", INTERACTIVE_DESKTOP_REFUSAL)),
+        Some(&Error::new(
+            ErrorCode::NotAllowed,
+            INTERACTIVE_DESKTOP_REFUSAL,
+        )),
     );
 }
 
@@ -151,7 +158,9 @@ impl Router {
                         .collect::<Vec<_>>()
                 })
                 .await
-                .map_err(|_| Error::new("internal", "could not observe sign-in consoles"))?
+                .map_err(|_| {
+                    Error::new(ErrorCode::Internal, "could not observe sign-in consoles")
+                })?
             };
             let mut store = self.inner.store.lock().await;
             let events = store.recover_harness_logins(now, |console| {
@@ -241,22 +250,28 @@ impl Router {
         inbox_decision: bool,
     ) -> Result<AuthLoginResponse> {
         if !SUPPORTED_HARNESSES.contains(&request.harness.as_str()) {
-            return Err(Error::new("invalid", "unknown vendor harness"));
+            return Err(Error::new(ErrorCode::Invalid, "unknown vendor harness"));
         }
         if !supports_login(&request.harness) {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "no verified interactive sign-in for this harness and platform",
             ));
         }
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Err(Error::new("unavailable", "daemon is shutting down"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "daemon is shutting down",
+            ));
         }
         self.recover_auth_attempts().await?;
         let status = {
             let mut store = self.inner.store.lock().await;
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Err(Error::new("unavailable", "daemon is shutting down"));
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "daemon is shutting down",
+                ));
             }
             let now = now_ms();
             if inbox_decision {
@@ -275,7 +290,7 @@ impl Router {
     }
 
     pub(super) async fn note_harness_auth_required(&self, harness: &str, code: Option<&str>) {
-        if code != Some("auth_required")
+        if code.as_str() != Some("auth_required")
             || !SUPPORTED_HARNESSES.contains(&harness)
             || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
         {
@@ -316,7 +331,7 @@ impl Router {
             .harness_auth_pending(now_ms())?;
         RpcReply::encode(AuthDesktopPollResponse { pending }).map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "auth desktop poll response could not be encoded",
             )
         })
@@ -357,7 +372,7 @@ impl Router {
         #[cfg(windows)]
         if let (AuthDesktopState::Prepared, Some(console)) = (request.state, request.console) {
             let start_time = u64::try_from(console.start_time)
-                .map_err(|_| Error::new("invalid", "invalid console creation time"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "invalid console creation time"))?;
             if !eliot_client::platform::windows::recorded_process_alive(console.pid, start_time)? {
                 return Ok(
                     RpcReply::encode(AuthDesktopReportResponse { accepted: false })

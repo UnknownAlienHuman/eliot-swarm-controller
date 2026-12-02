@@ -24,6 +24,7 @@ use crate::{
         local_process_command, run_owned_process,
     },
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::{UNSUCCESSFUL_TURN_NO_WORK, UNSUCCESSFUL_TURN_WORK_UNVERIFIED};
 use eliot_core::{
     AgentState, Error, Event, Result, SecretPolicy, StderrSnapshot,
@@ -189,7 +190,7 @@ impl Drop for ClaimedGoalRound {
                     let policy = router.secret_policy_snapshot();
                     error = match goal_check_result(outcome, &policy) {
                         Err(error) => error,
-                        Ok(_) => Error::new("unknown", "goal check cleanup is unproven"),
+                        Ok(_) => Error::new(ErrorCode::Unknown, "goal check cleanup is unproven"),
                     };
                     crate::logging::record(
                         &policy,
@@ -257,7 +258,7 @@ where
 fn require_eliot_mode(mode: GoalMode) -> Result<()> {
     if mode != GoalMode::Eliot {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "native Goal mode is not supported by the installed harness plugins",
         ));
     }
@@ -330,8 +331,8 @@ impl Router {
         let view = match replay {
             Some(view) => view,
             None => {
-                let agent =
-                    agent.ok_or_else(|| Error::new("not_found", "goal Agent was not found"))?;
+                let agent = agent
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "goal Agent was not found"))?;
                 let cwd = request
                     .definition
                     .check_cwd
@@ -346,7 +347,7 @@ impl Router {
                     current.generation != agent.generation || current.workspace != agent.workspace
                 }) {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "Goal Agent changed while its check was resolved",
                     ));
                 }
@@ -371,7 +372,7 @@ impl Router {
         }
         request.validate_response(&view)?;
         RpcReply::encode(view)
-            .map_err(|_| Error::new("internal", "goal state could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
     }
 
     pub(super) async fn goal_get(
@@ -398,7 +399,7 @@ impl Router {
             .goal_get(&request.agent, request.mode.as_str())?;
         request.validate_response(&view)?;
         RpcReply::encode(view)
-            .map_err(|_| Error::new("internal", "goal state could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
     }
 
     /// Read bounded effective Goal-check deadlines for current registered projects.
@@ -531,7 +532,7 @@ impl Router {
         };
         request.validate_response(&view)?;
         RpcReply::encode(view)
-            .map_err(|_| Error::new("internal", "goal state could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
     }
 
     pub(super) async fn goal_clear(
@@ -575,7 +576,7 @@ impl Router {
         };
         request.validate_response(&view)?;
         RpcReply::encode(view)
-            .map_err(|_| Error::new("internal", "goal state could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
     }
 
     pub(super) async fn goal_resume(
@@ -609,7 +610,7 @@ impl Router {
         }
         request.validate_response(&view)?;
         RpcReply::encode(view)
-            .map_err(|_| Error::new("internal", "goal state could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "goal state could not be encoded"))
     }
 
     pub(super) async fn goal_round_close(
@@ -630,8 +631,12 @@ impl Router {
         let change = store.goal_round_close(&request, now_ms())?;
         self.publish_locked(&change.events);
         request.validate_response(&change.value)?;
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "Goal round close receipt could not be encoded"))
+        RpcReply::encode(change.value).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Goal round close receipt could not be encoded",
+            )
+        })
     }
 
     pub(super) async fn goal_round(
@@ -651,10 +656,18 @@ impl Router {
         let response = self
             .goal_round_with(params.as_value(), principal, real_goal_check)
             .await?;
-        let response: GoalRoundResponse = serde_json::from_value(response)
-            .map_err(|_| Error::new("internal", "goal.round result could not be encoded"))?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "goal.round result could not be encoded"))
+        let response: GoalRoundResponse = serde_json::from_value(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "goal.round result could not be encoded",
+            )
+        })?;
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "goal.round result could not be encoded",
+            )
+        })
     }
 
     async fn goal_round_with(
@@ -689,8 +702,12 @@ impl Router {
         let mut store = self.inner.store.lock().await;
         super::owner_inbox::check_binding(&store)?;
         if let Some(response) = store.goal_round_replay(&principal, &request, now_ms())? {
-            return serde_json::to_value(response)
-                .map_err(|_| Error::new("internal", "goal.round result could not be encoded"));
+            return serde_json::to_value(response).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "goal.round result could not be encoded",
+                )
+            });
         }
         let key = goal_round_key(&request)?;
         let probe = store.goal_round_probe(&request.agent, request.mode.as_str(), key, now_ms())?;
@@ -713,10 +730,10 @@ impl Router {
             "revision": probe.view.revision,
             "round_key": key.text(),
         }))
-        .map_err(|_| Error::new("internal", "goal check input could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "goal check input could not be encoded"))?;
         if stdin.len() > MAX_FRAME_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "goal check input exceeds 1 MiB",
             ));
         }
@@ -726,7 +743,7 @@ impl Router {
             Some(tokio::select! {
                 biased;
                 _ = super::project_checks::wait_for_check_shutdown(&mut cancellation) => {
-                    return Err(Error::new("cancelled", "Goal cancelled before checking its worktree"));
+                    return Err(Error::new(ErrorCode::Cancelled, "Goal cancelled before checking its worktree"));
                 }
                 permit = lock.lock_owned() => permit,
             })
@@ -754,8 +771,12 @@ impl Router {
                 continuation_id,
             } => (seq, continuation_id),
             GoalRoundClaim::Replay(response) => {
-                return serde_json::to_value(response)
-                    .map_err(|_| Error::new("internal", "goal.round result could not be encoded"));
+                return serde_json::to_value(response).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "goal.round result could not be encoded",
+                    )
+                });
             }
         };
         let (check_cancellation, check_cancelled) = watch::channel(*cancellation.borrow());
@@ -764,7 +785,10 @@ impl Router {
             runtime: tokio::runtime::Handle::current(),
             principal: principal.clone(),
             request: request.clone(),
-            error: Error::new("unknown", "goal round task ended without a retained result"),
+            error: Error::new(
+                ErrorCode::Unknown,
+                "goal round task ended without a retained result",
+            ),
             armed: true,
             cancellation: check_cancellation,
             check: None,
@@ -846,7 +870,7 @@ impl Router {
             let program =
                 match program::resolve(definition.check[0].clone(), check_cwd.clone()).await {
                     Ok(path) => path,
-                    Err(error) if error.code == "check_unrunnable" => {
+                    Err(error) if error.code == ErrorCode::CheckUnrunnable => {
                         break ProcessOutcome::ProgramUnrunnable(error);
                     }
                     Err(error) => break ProcessOutcome::NotSpawned(error),
@@ -922,10 +946,10 @@ impl Router {
                 let message = format!("{}. Check argv: {:?}", error.message, definition.check);
                 let (observation, _) =
                     truncate_bytes(&policy.redact_text(&message), MAX_GOAL_OBSERVATION_BYTES);
-                let decision = if error.code == CHECK_SPAWN_RETRYABLE {
+                let decision = if error.code.as_str() == CHECK_SPAWN_RETRYABLE {
                     GoalRoundDecision::RetryCheck
                 } else {
-                    GoalRoundDecision::Block(error.code)
+                    GoalRoundDecision::Block(error.code.as_str().to_owned())
                 };
                 return claimed
                     .commit_decision(&probe, key, claim_seq, decision, Some(observation))
@@ -946,7 +970,7 @@ impl Router {
                 return claimed.complete(Err(retained));
             }
         };
-        if check.exit_code != Some(0) {
+        if check.exit_code.as_str() != Some(0) {
             // The next round's baseline includes whatever this check wrote.
             let fingerprint_after = work_fingerprint(probe.workspace.as_deref()).await;
             let (_, stage) = probe.view.counters.failure_stage(
@@ -1177,13 +1201,19 @@ impl Router {
         match retained {
             Ok(retained) => {
                 self.publish_locked(&retained.events);
-                if error.code == "unknown"
+                if error.code == ErrorCode::Unknown
                     && let Some(event) = retained.events.first()
                     && let Ok(Some(goal)) = store.goal_get(&request.agent, request.mode.as_str())
                     && event.generation == Some(goal.generation)
                     && event.data["revision"].as_i64() == Some(goal.revision)
                 {
-                    self.note_goal_failure(principal, &goal, "check", &error.code, &error.message);
+                    self.note_goal_failure(
+                        principal,
+                        &goal,
+                        "check",
+                        error.code.as_str(),
+                        &error.message,
+                    );
                 }
                 retained.value
             }
@@ -1195,7 +1225,10 @@ impl Router {
                     &[("agent", &request.agent)],
                     Some(&error),
                 );
-                Error::new("unknown", "goal round result could not be retained")
+                Error::new(
+                    ErrorCode::Unknown,
+                    "goal round result could not be retained",
+                )
             }
         }
     }
@@ -1233,7 +1266,7 @@ impl Router {
                                 Some(&abandon),
                             );
                             return Err(Error::new(
-                                "unknown",
+                                ErrorCode::Unknown,
                                 "goal round result could not be retained",
                             ));
                         }
@@ -1305,8 +1338,12 @@ impl Router {
         self.signal_progress();
         let response = result.response;
         request.validate_response(&response)?;
-        serde_json::to_value(response)
-            .map_err(|_| Error::new("internal", "goal.round result could not be encoded"))
+        serde_json::to_value(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "goal.round result could not be encoded",
+            )
+        })
     }
 }
 
@@ -1317,7 +1354,7 @@ fn goal_round_key(request: &GoalRoundRequest) -> Result<GoalRoundKey> {
         (Some(idle_seq), None) => Ok(GoalRoundKey::Idle(idle_seq)),
         (None, Some(slot)) => Ok(GoalRoundKey::Slot(slot)),
         _ => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "goal round needs exactly one of idle_seq, slot",
         )),
     }
@@ -1334,7 +1371,7 @@ fn goal_round_gates(probe: &eliot_store::GoalRoundProbe, key: GoalRoundKey) -> R
         && probe.max_seq != idle_seq
     {
         return Err(Error::new(
-            "stale_round",
+            ErrorCode::StaleRound,
             "round key is not the latest Agent event",
         ));
     }
@@ -1489,7 +1526,7 @@ pub(crate) async fn run_goal_driver(
                     .await;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    return Err(Error::new("unavailable", "event bus is closed"));
+                    return Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
                 }
             },
             changed = goal_changes.changed() => {
@@ -1883,7 +1920,7 @@ impl Router {
             // Only a live round marker refuses the probe as busy. When that
             // round ends, the driver runs on the newest unspent idle key: a
             // follow-up for its own round, a wake for an explicit one.
-            Err(error) => error.code == "busy",
+            Err(error) => error.code == ErrorCode::Busy,
         }
     }
 }
@@ -2245,7 +2282,10 @@ fn goal_check_result(outcome: ProcessOutcome, policy: &SecretPolicy) -> Result<G
             capture: Some(capture),
         } => {
             if !custody_proven_for_capture(&capture) {
-                return Err(Error::new("unknown", "goal check custody is unproven"));
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "goal check custody is unproven",
+                ));
             }
             goal_completed_check_result(
                 &capture.stdout,
@@ -2266,7 +2306,7 @@ fn goal_check_result(outcome: ProcessOutcome, policy: &SecretPolicy) -> Result<G
             failed_check_message(reason),
         )),
         ProcessOutcome::Unknown { reason, .. } => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("goal check outcome is unknown: {}", reason.stable_code()),
         )),
     }
@@ -2291,7 +2331,7 @@ fn goal_completed_check_result(
 ) -> Result<GoalCheckResult> {
     let Some(exit_code) = exit_code else {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "goal check has no exit code; its outcome is unknown",
         ));
     };

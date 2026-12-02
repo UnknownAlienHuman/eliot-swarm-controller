@@ -10,6 +10,7 @@
 use super::{Principal, Router, contains_known_secret_including_keys, require_owner};
 use super::{RpcParams, RpcReply};
 use crate::{common::now_ms, router::SecretSet};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Error, Result,
     api::{
@@ -44,7 +45,7 @@ where
     require_owner(principal)?;
     if contains_known_secret_including_keys(params, secrets) {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             format!("{noun} contains a known credential"),
         ));
     }
@@ -189,7 +190,7 @@ impl Router {
             return None;
         }
         let result = self.inner.plugin_host.historical_turn_evidence(turn).await;
-        if matches!(&result, Err(error) if error.code == STAND_LOGIN_UNSUPPORTED) {
+        if matches!(&result, Err(error) if error.code.as_str() == STAND_LOGIN_UNSUPPORTED) {
             self.inner
                 .turn_history_unsupported
                 .lock_recover()
@@ -216,7 +217,10 @@ impl Router {
                         ("generation", &turn.generation.to_string()),
                         ("turn_id", &turn.turn_id),
                         ("method", method),
-                        ("error_code", &policy.redact_bounded(&error.code, 64)),
+                        (
+                            "error_code",
+                            &policy.redact_bounded(error.code.as_str(), 64),
+                        ),
                     ],
                     None,
                 );
@@ -264,8 +268,12 @@ impl Router {
         self.publish_locked(&change.events);
         self.signal_progress();
         self.signal_launch_arbitration();
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "custody resolution could not be encoded"))
+        RpcReply::encode(change.value).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "custody resolution could not be encoded",
+            )
+        })
     }
 
     pub(super) async fn command_settle_stopped(
@@ -294,7 +302,7 @@ impl Router {
             self.signal_progress();
         }
         RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "stop settlement could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "stop settlement could not be encoded"))
     }
 
     pub(super) async fn command_resolve(
@@ -316,7 +324,10 @@ impl Router {
             let store = self.inner.store.lock().await;
             if let Some(value) = store.stored_command_resolution("owner", &request)? {
                 return RpcReply::encode(value).map_err(|_| {
-                    Error::new("internal", "command resolution could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "command resolution could not be encoded",
+                    )
                 });
             }
             store.get_command(&request.command_id)?
@@ -342,22 +353,28 @@ impl Router {
             let target = command
                 .target
                 .as_deref()
-                .ok_or_else(|| Error::new("bad_state", "workspace command has no Agent"))?;
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "workspace command has no Agent"))?;
             let preparation = self
                 .inner
                 .store
                 .lock()
                 .await
                 .get_workspace(target)?
-                .ok_or_else(|| Error::new("bad_state", "command has no workspace to read back"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::BadState, "command has no workspace to read back")
+                })?;
             let value = self
                 .inner
                 .workspaces
                 .resolve_workspace_resolution(&request, &preparation)
                 .await?;
             self.signal_progress();
-            return RpcReply::encode(value)
-                .map_err(|_| Error::new("internal", "command resolution could not be encoded"));
+            return RpcReply::encode(value).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "command resolution could not be encoded",
+                )
+            });
         }
         let live_agent = if request.resolution == eliot_core::api::CommandResolution::Applied {
             let store = self.inner.store.lock().await;
@@ -402,8 +419,12 @@ impl Router {
             change
         };
         self.signal_progress();
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "command resolution could not be encoded"))
+        RpcReply::encode(change.value).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "command resolution could not be encoded",
+            )
+        })
     }
 
     async fn configure_readback(
@@ -456,8 +477,9 @@ impl Router {
         };
         if let Some(value) = replay {
             self.signal_progress();
-            return RpcReply::encode(value)
-                .map_err(|_| Error::new("internal", "turn resolution could not be encoded"));
+            return RpcReply::encode(value).map_err(|_| {
+                Error::new(ErrorCode::Internal, "turn resolution could not be encoded")
+            });
         }
         // Read the stored generation and the readback binding first; the
         // resolving transaction below re-checks terminality and the proof.
@@ -507,7 +529,7 @@ impl Router {
         };
         self.signal_progress();
         RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "turn resolution could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "turn resolution could not be encoded"))
     }
 
     /// Prove one turn inactive through the owned plugin. Any readback

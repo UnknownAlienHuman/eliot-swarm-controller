@@ -9,6 +9,7 @@ use super::{
     plugin_host::{OWNER_INTERRUPT_TIMEOUT, PendingCommand},
 };
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Command, CommandState, Error, Event, FailureOrigin, Result, TurnOutcome, TurnState,
     api::{FrozenGitFetch, ProjectRegistrationView},
@@ -121,7 +122,8 @@ impl Router {
                         break;
                     }
                     Err(error)
-                        if error.code == "busy" && tokio::time::Instant::now() < deadline =>
+                        if error.code == ErrorCode::Busy
+                            && tokio::time::Instant::now() < deadline =>
                     {
                         #[expect(
                             clippy::disallowed_methods,
@@ -155,7 +157,7 @@ impl Router {
         let Some(registration) = registration else {
             let error = self.sanitized_failure(
                 &Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "git.fetch execution needs its project registration",
                 )
                 .with_where("router.dispatch.git_fetch_gate")
@@ -177,12 +179,15 @@ impl Router {
             Ok(frozen) => frozen,
             Err(_) => {
                 let error = self.sanitized_failure(
-                    &Error::new("invalid", "git.fetch args are not a valid frozen fetch")
-                        .with_where("router.dispatch.git_fetch_gate")
-                        .with_origin(
-                            FailureOrigin::Swarm,
-                            "git.fetch execution gate: frozen fetch args failed validation",
-                        ),
+                    &Error::new(
+                        ErrorCode::Invalid,
+                        "git.fetch args are not a valid frozen fetch",
+                    )
+                    .with_where("router.dispatch.git_fetch_gate")
+                    .with_origin(
+                        FailureOrigin::Swarm,
+                        "git.fetch execution gate: frozen fetch args failed validation",
+                    ),
                     "router.dispatch.git_fetch_gate",
                 );
                 self.settle(
@@ -387,7 +392,7 @@ impl Router {
                 };
                 self.settle(
                     id,
-                    coordination_commit_error_state(&error.code),
+                    coordination_commit_error_state(error.code.as_str()),
                     Some(json!({"code": error.code, "cause": cause})),
                 )
                 .await;
@@ -576,12 +581,12 @@ impl Router {
                 }
             }
             Err(crate::router::plugin_host::StartError::NotSpawned(error)) => {
-                self.note_harness_auth_required(&harness, Some(&error.code))
+                self.note_harness_auth_required(&harness, Some(error.code.as_str()))
                     .await;
                 self.settle_unspawned_start(id, &error).await;
             }
             Err(crate::router::plugin_host::StartError::Uncertain(error)) => {
-                self.note_harness_auth_required(&harness, Some(&error.code))
+                self.note_harness_auth_required(&harness, Some(error.code.as_str()))
                     .await;
                 self.settle_plugin_error(id, &error).await;
             }
@@ -630,7 +635,7 @@ impl Router {
                 }
                 if response_state != Some("applied") {
                     let error = Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "plugin send response omitted its command outcome",
                     );
                     self.settle_plugin_error(id, &error).await;
@@ -651,7 +656,7 @@ impl Router {
                     Ok(Some(command)) if command.state == CommandState::Unknown => {}
                     Ok(Some(_)) => {
                         let error = Error::new(
-                            "unknown",
+                            ErrorCode::Unknown,
                             "plugin returned without committed turn association",
                         );
                         self.settle_plugin_error(id, &error).await;
@@ -684,8 +689,10 @@ impl Router {
                     Some("failed") => CommandState::Failed,
                     Some("unknown") => CommandState::Unknown,
                     _ => {
-                        let error =
-                            Error::new("unknown", "plugin command response omitted its outcome");
+                        let error = Error::new(
+                            ErrorCode::Unknown,
+                            "plugin command response omitted its outcome",
+                        );
                         self.settle_plugin_error(id, &error).await;
                         return false;
                     }
@@ -733,7 +740,7 @@ impl Router {
         let native = match pending {
             Ok((_, pending)) => timeout_at(until, pending.wait()).await.unwrap_or_else(|_| {
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Harness did not acknowledge interrupt within 10 seconds",
                 ))
             }),
@@ -741,10 +748,10 @@ impl Router {
         };
         if !runtime_unavailable {
             match &native {
-                Err(error) if native_no_write(&error.code) => {
+                Err(error) if native_no_write(error.code.as_str()) => {
                     self.settle_plugin_error(
                         &command.id,
-                        &error.clone().with_code("native_not_dispatched"),
+                        &error.clone().with_code(ErrorCode::NativeNotDispatched),
                     )
                     .await;
                     return;
@@ -1030,7 +1037,7 @@ impl Router {
             self.settle_plugin_error(
                 id,
                 &Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "plugin configure response omitted its command outcome",
                 )
                 .with_where(format!("plugin.{}.command.configure", agent.harness))
@@ -1099,7 +1106,7 @@ impl Router {
             Err(error) => {
                 let error = self.sanitized_failure(
                     &Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!(
                             "Native configure may have applied; overlay commit failed: {}",
                             error.message
@@ -1287,7 +1294,7 @@ impl Router {
         };
         let refused = response
             .as_ref()
-            .is_err_and(|error| error.code == "native_not_dispatched");
+            .is_err_and(|error| error.code == ErrorCode::NativeNotDispatched);
         if self.execute_control_command(&id, agent, response).await {
             self.signal_progress();
         }

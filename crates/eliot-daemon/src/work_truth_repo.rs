@@ -1,6 +1,7 @@
 //! Private Git storage for daemon-owned work-truth snapshots and task records.
 
 use crate::git_monitor::{GitProbe, canonical_root};
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::{
     fs,
@@ -25,7 +26,7 @@ pub(crate) async fn read_lane(deadline: Instant) -> Result<tokio::sync::MutexGua
         .await
         .map_err(|_| {
             Error::new(
-                "repository_busy",
+                ErrorCode::RepositoryBusy,
                 "work-truth repository write lane is busy",
             )
         })
@@ -36,7 +37,7 @@ fn repository_path(data_root: &Path) -> Result<PathBuf> {
         .map(|root| root.join(REPOSITORY_NAME))
         .map_err(|_| {
             Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "private daemon data directory is unavailable",
             )
         })
@@ -47,7 +48,7 @@ fn require_plain_path(path: &Path) -> Result<()> {
         || !std::fs::canonicalize(path).is_ok_and(|actual| actual == path)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private work-truth repository path changed",
         ));
     }
@@ -71,7 +72,7 @@ async fn is_bare(git: &GitProbe, repository: &Path) -> Result<bool> {
 pub(crate) async fn existing(data_root: &Path) -> Result<PathBuf> {
     find(data_root).await?.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private work-truth repository path changed",
         )
     })
@@ -88,7 +89,7 @@ pub(crate) async fn find(data_root: &Path) -> Result<Option<PathBuf>> {
     require_plain_path(&repository)?;
     if !is_bare(&GitProbe::new()?, &repository).await? {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private checkpoint repository is missing",
         ));
     }
@@ -110,7 +111,7 @@ pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
         .await?;
     if common.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "project Git common directory is unavailable",
         ));
     }
@@ -118,7 +119,12 @@ pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
         .ok()
         .map(str::trim)
         .filter(|path| !path.is_empty())
-        .ok_or_else(|| Error::new("unavailable", "project Git common directory is unreadable"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "project Git common directory is unreadable",
+            )
+        })?;
     let common_root = canonical_root(common_path)?;
     let repository = repository_path(data_root)?;
     let _initialization = INITIALIZATION.lock().await;
@@ -126,7 +132,7 @@ pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
     match fs::symlink_metadata(&repository) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "private work-truth repository path is not a directory",
             ));
         }
@@ -137,14 +143,14 @@ pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
                     .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
             {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "private work-truth repository could not be created",
                 ));
             }
         }
         Err(_) => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "private work-truth repository could not be inspected",
             ));
         }
@@ -153,7 +159,7 @@ pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
     require_plain_path(&repository)?;
     if repository.starts_with(&project_root) || repository.starts_with(&common_root) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "private work-truth repository must be outside the project Git repository",
         ));
     }
@@ -162,12 +168,17 @@ pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
         return Ok(repository);
     }
     if fs::read_dir(&repository)
-        .map_err(|_| Error::new("unavailable", "private work-truth repository is unreadable"))?
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "private work-truth repository is unreadable",
+            )
+        })?
         .next()
         .is_some()
     {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "private work-truth repository directory is not an empty bare repository",
         ));
     }
@@ -180,13 +191,13 @@ pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
         .await?;
     if initialized.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "private work-truth repository initialization failed",
         ));
     }
     if !is_bare(&git, &repository).await? {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "private work-truth repository verification failed",
         ));
     }

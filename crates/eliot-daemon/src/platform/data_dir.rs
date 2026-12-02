@@ -10,6 +10,7 @@ use eliot_client::data_dir::{
 };
 pub(crate) use eliot_client::data_dir::{read_private_bytes, validate_private_file};
 use eliot_client::{DaemonInfo, ForeignDataDirAce, resolve_data_dir};
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 
 use std::fs::{self, File, OpenOptions};
@@ -44,7 +45,7 @@ pub(crate) fn repair_live_data_root(path: &Path) -> Result<Vec<ForeignDataDirAce
             validate_root_files_before_repair(path)?;
             repair_managed_dir_acl(path)
         }
-        Err(error) if error.code == "unsafe_data_dir" && error.failure_where.is_none() => {
+        Err(error) if error.code == ErrorCode::UnsafeDataDir && error.failure_where.is_none() => {
             Err(error.with_where(DATA_DIR_ACL_UNREPAIRABLE_LOCATION))
         }
         Err(error) => Err(error),
@@ -56,7 +57,7 @@ fn validate_root_files_before_repair(path: &Path) -> Result<()> {
         .and_then(|()| validate_existing_file(&path.join(DAEMON_LOCK_FILE), validate_private_file))
         .and_then(|()| validate_store_files(path));
     checked.map_err(|error| {
-        if error.code == "unsafe_private_file" {
+        if error.code == ErrorCode::UnsafePrivateFile {
             error.with_where(DATA_DIR_ACL_UNREPAIRABLE_LOCATION)
         } else {
             error
@@ -167,7 +168,7 @@ impl DataDir {
     pub(crate) fn initialize_retention_config(&self, lock: &DaemonLock) -> Result<()> {
         if lock.root != self.path {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "daemon lock belongs to another data directory",
             ));
         }
@@ -207,7 +208,7 @@ impl DataDir {
         refuse_package_redirected(&path)?;
         if read_only_stand_exists(&path)? {
             return Err(Error::new(
-                "read_only_stand",
+                ErrorCode::ReadOnlyStand,
                 "a read-only Store stand cannot start a daemon",
             ));
         }
@@ -224,7 +225,7 @@ impl DataDir {
             refuse_unverified_write(&token)?;
         }
         ensure_private_root(&path).map_err(|error| {
-            if error.code == "unsafe_data_dir" {
+            if error.code == ErrorCode::UnsafeDataDir {
                 unsafe_data_dir_error(&path, error)
             } else {
                 error
@@ -281,7 +282,7 @@ impl DataDir {
                 _start_removal: None,
             }),
             Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
-                "daemon_already_running",
+                ErrorCode::DaemonAlreadyRunning,
                 "another daemon holds this data-directory lock",
             )),
             Err(std::fs::TryLockError::Error(error)) => {
@@ -348,7 +349,7 @@ impl DataDir {
                 diagnostic_version: diagnostic_version.to_owned(),
             };
             let bytes = serde_json::to_vec_pretty(&info)
-                .map_err(|error| Error::new("daemon_metadata", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::DaemonMetadata, error.to_string()))?;
             let target = self.path.join(DAEMON_INFO_FILE);
             match fs::symlink_metadata(&target) {
                 Ok(_) => validate_private_file(&target)?,
@@ -385,7 +386,7 @@ impl DataDir {
         #[cfg(not(any(windows, unix)))]
         {
             Err(Error::new(
-                "platform_unsupported",
+                ErrorCode::PlatformUnsupported,
                 "daemon process identity is supported on Windows and Unix",
             ))
         }
@@ -396,7 +397,7 @@ impl DataDir {
             Ok(())
         } else {
             Err(Error::new(
-                "invalid_daemon_lock",
+                ErrorCode::InvalidDaemonLock,
                 "daemon lock belongs to another data directory",
             ))
         }
@@ -445,7 +446,7 @@ fn persist_selected_root_at(path: &Path, pointer_dir: &Path) -> Result<()> {
     validate_private_root(pointer_dir)?;
     let root = selected.path().to_str().ok_or_else(|| {
         Error::new(
-            "invalid_data_dir_selection",
+            ErrorCode::InvalidDataDirSelection,
             "selected data directory path is not valid UTF-8",
         )
     })?;
@@ -520,7 +521,7 @@ pub(crate) fn ensure_private_data_dir(path: impl AsRef<Path>) -> Result<PathBuf>
 pub(crate) fn open_private_log_file(path: &Path) -> Result<File> {
     let parent = path
         .parent()
-        .ok_or_else(|| Error::new("invalid_log_path", "log file has no private parent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::InvalidLogPath, "log file has no private parent"))?;
     validate_private_root(parent)?;
     match create_new_private_file(path) {
         Ok(file) => drop(file),
@@ -551,7 +552,7 @@ pub(crate) fn rotate_private_log_file(path: &Path, backup: &Path) -> Result<File
         .filter(|parent| Some(*parent) == backup.parent() && path != backup)
         .ok_or_else(|| {
             Error::new(
-                "invalid_log_path",
+                ErrorCode::InvalidLogPath,
                 "log rotation must stay in one directory",
             )
         })?;
@@ -655,7 +656,7 @@ fn open_or_create_lock_file(path: &Path) -> Result<File> {
     {
         let _ = path;
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "daemon locks are unsupported on this platform",
         ))
     }
@@ -680,7 +681,7 @@ pub(crate) fn ensure_private_root(path: &Path) -> Result<()> {
     {
         let _ = path;
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "private data-directory permissions are unsupported on this platform",
         ))
     }
@@ -699,7 +700,7 @@ pub(crate) fn ensure_private_file(path: &Path) -> Result<()> {
     {
         let _ = path;
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "private file permissions are unsupported on this platform",
         ))
     }
@@ -717,7 +718,7 @@ pub(crate) fn replace_private_file(dir: &Path, name: &str, bytes: &[u8]) -> Resu
 pub(crate) fn remove_abandoned_mcp_temps(data: &DataDir, lock: &DaemonLock) -> Result<()> {
     if lock.root != data.path {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "daemon lock belongs to another data directory",
         ));
     }
@@ -750,7 +751,10 @@ pub(crate) fn remove_abandoned_mcp_temps(data: &DataDir, lock: &DaemonLock) -> R
         Err(error) => return Err(io_error("inspect plugin directory", error)),
     };
     if !metadata.is_dir() || fs::canonicalize(&plugins).ok().as_ref() != Some(&plugins) {
-        return Err(Error::new("not_allowed", "plugin directory was redirected"));
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "plugin directory was redirected",
+        ));
     }
     let entries =
         fs::read_dir(&plugins).map_err(|error| io_error("read plugin directory", error))?;
@@ -829,7 +833,7 @@ pub(crate) fn replace_file_atomically(
     validate_text("file name", name, 255)?;
     if name.contains(['/', '\\', ':']) || name.starts_with('.') {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "replaced file name must be a plain file name",
         ));
     }
@@ -839,7 +843,7 @@ pub(crate) fn replace_file_atomically(
         match fs::symlink_metadata(&target) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "replaced file must not be a link",
                 ));
             }
@@ -877,7 +881,7 @@ pub(crate) fn replace_file_atomically(
             };
             after.and_then(|()| sync_directory(dir)).map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("{name} was replaced, then {}", error.message),
                 )
             })
@@ -891,7 +895,7 @@ pub(crate) fn replace_file_atomically(
     {
         let _ = (dir, bytes, private);
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "atomic file replacement is unsupported on this platform",
         ))
     }

@@ -1,6 +1,7 @@
 //! First-use configuration for a private Swarm installation.
 
 use crate::harness_capabilities::HarnessCapabilities;
+use eliot_core::ErrorCode;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -87,7 +88,7 @@ pub(crate) async fn discover_project(
     let mut store = store.lock().await;
     if settings::current_revision(data_root)? != revision {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "project settings changed during discovery",
         ));
     }
@@ -103,7 +104,7 @@ pub(crate) async fn discover_project(
         None => {
             let snapshot = registration_snapshot.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "project registration settings snapshot is missing",
                 )
             })?;
@@ -138,7 +139,7 @@ pub(crate) async fn resolve_registered_project(
     let matching = matching_project(configured, &checkout, &common_dir, linked).await?;
     if settings::current_revision(data_root)? != revision {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "project settings changed during resolution",
         ));
     }
@@ -162,7 +163,7 @@ async fn matching_project(
         let (registered_checkout, registered_common, registered_linked) =
             match git.discover_repository_identity(&project.path).await {
                 Ok(identity) => identity,
-                Err(error) if error.code == "unavailable" => continue,
+                Err(error) if error.code == ErrorCode::Unavailable => continue,
                 Err(error) => return Err(error),
             };
         if !same_git_path(&registered_common, common_dir) {
@@ -186,7 +187,7 @@ async fn matching_project(
     }
     if ambiguous {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "multiple project registrations match the checkout",
         ));
     }
@@ -211,15 +212,15 @@ fn same_git_path(left: &str, right: &str) -> bool {
 async fn workspace_identity(workspace: &Path) -> Result<Option<(String, String, bool)>> {
     let path = workspace
         .to_str()
-        .ok_or_else(|| Error::new("invalid", "project workspace path is not UTF-8"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "project workspace path is not UTF-8"))?;
     let git = match crate::workspace_git::WorkspaceGit::new() {
         Ok(git) => git,
-        Err(error) if error.code == "unavailable" => return Ok(None),
+        Err(error) if error.code == ErrorCode::Unavailable => return Ok(None),
         Err(error) => return Err(error),
     };
     match git.discover_repository_identity(path).await {
         Ok(identity) => Ok(Some(identity)),
-        Err(error) if error.code == "unavailable" => Ok(None),
+        Err(error) if error.code == ErrorCode::Unavailable => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -409,7 +410,7 @@ fn register_project(
     let read = snapshot.into_response(&*store)?;
     if read.revision.as_deref() != expected_revision {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "project settings changed during discovery",
         ));
     }
@@ -420,7 +421,12 @@ fn register_project(
         .unwrap_or_else(|| json!({}));
     let profile_names = profiles
         .as_object()
-        .ok_or_else(|| Error::new("source_integrity", "settings profiles are not an object"))?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "settings profiles are not an object",
+            )
+        })?
         .keys()
         .cloned()
         .collect::<Vec<_>>();
@@ -436,7 +442,7 @@ fn register_project(
     let id = project_id(checkout);
     if projects.contains_key(&id) {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "project registration ID already belongs to another checkout",
         ));
     }
@@ -461,7 +467,12 @@ fn register_project(
     let definition = crate::config::load_project_registration_config(data_root)?
         .into_iter()
         .find(|project| project.id == id)
-        .ok_or_else(|| Error::new("source_integrity", "saved project registration disappeared"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "saved project registration disappeared",
+            )
+        })?;
     upsert_discovered_project(store, definition, checkout, common_dir).map(Some)
 }
 
@@ -471,14 +482,18 @@ fn upsert_discovered_project(
     checkout: &str,
     common_dir: &str,
 ) -> Result<ProjectRegistrationView> {
-    let configured_checkout = std::fs::canonicalize(&definition.path)
-        .map_err(|_| Error::new("conflict", "project checkout changed during discovery"))?;
+    let configured_checkout = std::fs::canonicalize(&definition.path).map_err(|_| {
+        Error::new(
+            ErrorCode::Conflict,
+            "project checkout changed during discovery",
+        )
+    })?;
     if !configured_checkout
         .to_str()
         .is_some_and(|path| same_git_path(path, checkout))
     {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "project registration changed during discovery",
         ));
     }

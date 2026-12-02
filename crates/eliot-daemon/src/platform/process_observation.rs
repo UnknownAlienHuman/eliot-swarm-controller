@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 use eliot_client::platform::linux_process::LinuxProcessStat;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, ProcessIdentity, ProcessSample, ProcessSnapshot, ProcessState, Result};
 #[cfg(any(unix, windows))]
 use eliot_plugin::sync::LockExt;
@@ -87,7 +88,12 @@ impl CustodyObserver {
     pub fn known_process_group_empty(&self) -> Result<bool> {
         self.inner
             .lock()
-            .map_err(|_| Error::new("process_observation", "process observer lock was poisoned"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::ProcessObservation,
+                    "process observer lock was poisoned",
+                )
+            })?
             .platform
             .known_process_group_empty()
     }
@@ -129,10 +135,12 @@ impl CustodyObserver {
         sweep: &super::unix::LinuxProcessSweep,
         leader_before: bool,
     ) -> Result<ProcessSnapshot> {
-        let mut state = self
-            .inner
-            .lock()
-            .map_err(|_| Error::new("process_observation", "process observer lock was poisoned"))?;
+        let mut state = self.inner.lock().map_err(|_| {
+            Error::new(
+                ErrorCode::ProcessObservation,
+                "process observer lock was poisoned",
+            )
+        })?;
         state.bind_owner(owner)?;
         let snapshot = state
             .platform
@@ -144,7 +152,10 @@ impl CustodyObserver {
         #[cfg(any(unix, windows))]
         {
             let mut state = self.inner.lock().map_err(|_| {
-                Error::new("process_observation", "process observer lock was poisoned")
+                Error::new(
+                    ErrorCode::ProcessObservation,
+                    "process observer lock was poisoned",
+                )
             })?;
             state.bind_owner(owner)?;
             let snapshot = state.platform.snapshot(owner, now)?;
@@ -154,7 +165,7 @@ impl CustodyObserver {
         {
             let _ = (owner, now);
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "process observation is unsupported",
             ))
         }
@@ -171,10 +182,16 @@ impl CustodyObserver {
         #[cfg(any(unix, windows))]
         {
             if !matches!(role, "plugin" | "harness" | "child") {
-                return Err(Error::new("unsupported", "process role is unsupported"));
+                return Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "process role is unsupported",
+                ));
             }
             let mut state = self.inner.lock().map_err(|_| {
-                Error::new("process_observation", "process observer lock was poisoned")
+                Error::new(
+                    ErrorCode::ProcessObservation,
+                    "process observer lock was poisoned",
+                )
             })?;
             state.bind_owner(owner)?;
             let sample = state.platform.register_pid(pid, role, owner, now)?;
@@ -187,7 +204,7 @@ impl CustodyObserver {
             } else {
                 if state.known.len() >= MAX_PROCESS_SAMPLES {
                     return Err(Error::new(
-                        "busy",
+                        ErrorCode::Busy,
                         "process observation identity bound reached",
                     ));
                 }
@@ -199,7 +216,7 @@ impl CustodyObserver {
         {
             let _ = (pid, role, owner, now);
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "process observation is unsupported",
             ))
         }
@@ -269,11 +286,14 @@ impl ObservationState {
 
     fn bind_owner(&mut self, owner: &str) -> Result<()> {
         if owner.is_empty() || owner.chars().any(char::is_control) {
-            return Err(Error::new("invalid", "process owner is empty or malformed"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "process owner is empty or malformed",
+            ));
         }
         match self.owner.as_deref() {
             Some(previous) if previous != owner => Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "process observer belongs to another owner",
             )),
             Some(_) => Ok(()),

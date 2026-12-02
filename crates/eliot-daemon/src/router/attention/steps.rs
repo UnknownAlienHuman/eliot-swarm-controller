@@ -2,6 +2,7 @@ use super::super::Principal;
 use super::{AttentionReport, CapturedAgent, IncidentKey, IncidentKind, Router};
 use crate::common::now_ms;
 use crate::config::AttentionConfig;
+use eliot_core::ErrorCode;
 use eliot_core::{CommandState, Error, Result, api::CommandSubmitRequest};
 use serde_json::json;
 use std::{
@@ -54,8 +55,12 @@ pub(super) async fn advance_time_ladder(
         .get("data")
         .cloned()
         .unwrap_or_else(|| report_event.data.clone());
-    let report = serde_json::from_value::<AttentionReport>(report_value)
-        .map_err(|_| Error::new("source_integrity", "stored attention report is invalid"))?;
+    let report = serde_json::from_value::<AttentionReport>(report_value).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored attention report is invalid",
+        )
+    })?;
     if report.incident_id != incident.incident_id
         || report.agent_id != key.agent
         || report.generation != key.generation
@@ -295,8 +300,12 @@ async fn send_turn_notice(
 
 async fn submit_step(router: &Router, request: CommandSubmitRequest, wait: bool) -> Result<()> {
     let id = request.id.clone();
-    let params = serde_json::to_value(request)
-        .map_err(|_| Error::new("internal", "attention command could not be encoded"))?;
+    let params = serde_json::to_value(request).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "attention command could not be encoded",
+        )
+    })?;
     if let Err(error) = router
         .submit(&params, &Principal::Owner, "daemon.attention")
         .await

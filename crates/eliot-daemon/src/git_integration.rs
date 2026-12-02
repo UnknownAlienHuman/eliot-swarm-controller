@@ -11,6 +11,7 @@ use crate::{
 };
 pub(crate) use custody::{IntegrationLease, reconcile};
 use custody::{Scratch, boot_id};
+use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, Error, Result, SecretPolicy,
     api::{
@@ -42,14 +43,17 @@ pub(crate) async fn freeze(
     registration.validate()?;
     definition.validate()?;
     if timeout_ms < 1_000 {
-        return Err(Error::new("invalid", "git.integrate timeout is too small"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "git.integrate timeout is too small",
+        ));
     }
     let (checkout, common_dir) = WorkspaceGit::new()?
         .repository_identity(&registration.checkout)
         .await?;
     if checkout != registration.checkout || common_dir != registration.repo_common_dir {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.integrate repository identity differs from its saved registration",
         ));
     }
@@ -59,7 +63,7 @@ pub(crate) async fn freeze(
             .await?;
         if workspace != caller.workspace || caller_common_dir != registration.repo_common_dir {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.integrate caller workspace differs from its registered repository",
             ));
         }
@@ -125,7 +129,7 @@ async fn read_git_line(
 }
 
 fn unavailable(message: impl Into<String>) -> Error {
-    Error::new("unavailable", message)
+    Error::new(ErrorCode::Unavailable, message)
 }
 
 fn outcome(frozen: &FrozenGitIntegrate, status: GitIntegrateStatus) -> GitIntegrateOutcome {

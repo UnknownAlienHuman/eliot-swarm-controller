@@ -1,4 +1,5 @@
 use crate::common::secure_eq;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{ProjectRegistrationView, inference::sha256_hex},
@@ -41,7 +42,7 @@ impl RunCredentialRegistry {
     ) -> Result<RunCredentialGuard> {
         let run_command_id = run_command_id.into();
         if run_command_id.trim().is_empty() || run_command_id.contains('\0') {
-            return Err(Error::new("invalid", "run command id is invalid"));
+            return Err(Error::new(ErrorCode::Invalid, "run command id is invalid"));
         }
 
         let token = random_256_bit_token();
@@ -49,7 +50,7 @@ impl RunCredentialRegistry {
         let mut entries = self.entries.lock_recover();
         if entries.contains_key(&run_command_id) {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "run credential is already registered for this command",
             ));
         }

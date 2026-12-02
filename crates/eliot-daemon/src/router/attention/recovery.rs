@@ -1,5 +1,6 @@
 use super::{CapturedAgent, Router};
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::api::SourceState;
 use eliot_core::{Agent, Result, TurnOutcome};
 use eliot_store::{ActiveTurnRecovery, RecoveredTurn};
@@ -114,7 +115,10 @@ pub(super) async fn recover_active_turn(
                     Readback::Inconclusive => {}
                 }
             }
-            Err(error) if error.code == "busy" && defers_busy_read(captured, suspicion_window) => {
+            Err(error)
+                if error.code == ErrorCode::Busy
+                    && defers_busy_read(captured, suspicion_window) =>
+            {
                 return Ok(false);
             }
             Err(_) => {}

@@ -5,6 +5,7 @@ use crate::{
     daemon_process::{BoundedCapture, capture_bounded},
     git_integration::IntegrationLease,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, SecretPolicy, StderrSnapshot, limits::MAX_FRAME_BYTES};
 use eliot_plugin::{StderrCapture, spawn_stderr, spawn_stderr_prefix};
 use std::{ffi::OsStr, io, process::ExitStatus, process::Stdio, sync::Arc, time::Duration};
@@ -73,7 +74,7 @@ pub(crate) fn local_process_command(program: impl AsRef<OsStr>) -> eliot_core::R
         ("PATHEXT", "Windows PATHEXT is unavailable"),
     ] {
         if std::env::var_os(name).is_none() {
-            return Err(Error::new("unavailable", message));
+            return Err(Error::new(ErrorCode::Unavailable, message));
         }
     }
 

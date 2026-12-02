@@ -1,6 +1,7 @@
 use super::{MODE_OPEN, Principal, Router, insertion_facts::InsertionFact};
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, ContextWaitRequest, Error, Event, GitUpstreamMoved, Result,
     api::{HandoffResponse, MailMode, MailSendRequest, SWARM_MAIL_SENDER},
@@ -79,7 +80,7 @@ async fn retired_git_base(
     if moved.previous_oid != moved.upstream.oid
         && prove_containment(git, binding.common_dir, base, &moved.previous_oid, deadline)
             .await
-            .is_err_and(|error| error.code == "content_not_at_tip")
+            .is_err_and(|error| error.code == ErrorCode::ContentNotAtTip)
         && prove_containment(git, binding.common_dir, base, &moved.upstream.oid, deadline)
             .await
             .is_ok()
@@ -130,7 +131,7 @@ pub(crate) async fn run_context_notes(
                     "daemon.context_notes_retention_gap",
                     &[],
                     Some(&Error::new(
-                        "history_gap",
+                        ErrorCode::HistoryGap,
                         "context notes cursor fell behind event retention",
                     )),
                 );
@@ -170,7 +171,7 @@ pub(crate) async fn run_context_notes(
             }
             event = events.recv() => {
                 if matches!(event, Err(broadcast::error::RecvError::Closed)) {
-                    return Err(Error::new("unavailable", "context note event bus is closed"));
+                    return Err(Error::new(ErrorCode::Unavailable, "context note event bus is closed"));
                 }
             }
         }
@@ -276,11 +277,15 @@ impl Router {
         let (Some(agent), Some(generation)) = (event.agent.as_deref(), event.generation) else {
             return Ok(());
         };
-        let moved: GitUpstreamMoved = serde_json::from_value(event.data.clone())
-            .map_err(|_| Error::new("source_integrity", "invalid retained Git ref movement"))?;
+        let moved: GitUpstreamMoved = serde_json::from_value(event.data.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid retained Git ref movement",
+            )
+        })?;
         let Some(upstream_branch) = moved.upstream.branch() else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "invalid retained Git upstream tip",
             ));
         };
@@ -290,7 +295,7 @@ impl Router {
             || !eliot_core::api::valid_diff_path(&moved.branch)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "invalid retained Git ref movement",
             ));
         }
@@ -320,8 +325,14 @@ impl Router {
         let scope =
             eliot_core::workspace_path_key(&binding.common_dir.to_string_lossy()).into_owned();
         let key = eliot_core::api::inference::sha256_hex(
-            &serde_json::to_vec(&[scope.as_str(), &moved.branch, &moved.upstream.oid])
-                .map_err(|_| Error::new("internal", "Git notice identity could not be encoded"))?,
+            &serde_json::to_vec(&[scope.as_str(), &moved.branch, &moved.upstream.oid]).map_err(
+                |_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Git notice identity could not be encoded",
+                    )
+                },
+            )?,
         );
         let thread = format!("git-base:{key}");
         if self
@@ -581,12 +592,12 @@ impl Router {
             let value = response.as_value();
             if value["verb"] != "inject" {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "inject.wait requires an inject command",
                 ));
             }
             let state: CommandState = serde_json::from_value(value["state"].clone())
-                .map_err(|_| Error::new("internal", "invalid retained inject state"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "invalid retained inject state"))?;
             if state.is_terminal()
                 || state == CommandState::Unknown
                 || value["outcome"]["delivery"] == "moved"

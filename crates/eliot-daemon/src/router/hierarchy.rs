@@ -9,6 +9,7 @@
 use super::auth::{authorize_agent_read_self, authorize_command_read_self};
 use super::*;
 use eliot_core::AgentControl;
+use eliot_core::ErrorCode;
 use eliot_store::Store;
 
 /// Check the current Agent generation before preparing a fresh launch.
@@ -30,7 +31,10 @@ pub(super) fn bind_agent_submit(
         // Agents launch only their own children: default the parent to
         // self and reject any other parent.
         if !request.args.is_object() && !request.args.is_null() {
-            return Err(Error::new("invalid", "launch args must be an object"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "launch args must be an object",
+            ));
         }
         match request.args.get("parent") {
             None => {
@@ -39,7 +43,7 @@ pub(super) fn bind_agent_submit(
             Some(Value::String(parent)) if parent == id => {}
             Some(_) => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "Agents launch only their own children",
                 ));
             }
@@ -49,7 +53,7 @@ pub(super) fn bind_agent_submit(
     if request.verb == "git.integrate" {
         if request.selector.is_some() || request.has_agent_bindings() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.integrate is targetless and has no Agent command bindings",
             ));
         }
@@ -60,7 +64,7 @@ pub(super) fn bind_agent_submit(
         "send" | "stop" | "steer" | "inject" | "interrupt" | "approve" | "deny" | "answer"
     ) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             format!("managed Agent credentials cannot submit {}", request.verb),
         ));
     }
@@ -80,7 +84,7 @@ pub(super) fn bind_agent_submit(
         .is_some_and(|expected| expected != generation)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "command generation does not match the caller",
         ));
     }
@@ -135,7 +139,7 @@ fn child_snapshot_within_parent(
         Ok(())
     } else {
         Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "child profile snapshot differs outside the permitted profile fields",
         ))
     }
@@ -144,7 +148,7 @@ fn child_snapshot_within_parent(
 fn stripped_child_snapshot(snapshot: &Value, profile: &str) -> Result<Value> {
     let Some(object) = snapshot.as_object() else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "profile snapshot must be a JSON object",
         ));
     };
@@ -173,7 +177,7 @@ fn stripped_child_snapshot(snapshot: &Value, profile: &str) -> Result<Value> {
 fn without_own_and_daemon_scopes(scopes: &Value, profile: &str) -> Result<Value> {
     let Some(scopes) = scopes.as_array() else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "profile_snapshot.capacity_scopes must be an array",
         ));
     };
@@ -240,7 +244,7 @@ fn cross_harness_capacity_scopes(child: &Value, parent: &Agent) -> Result<Value>
                 .cloned()
                 .unwrap_or(json!([])),
         )
-        .map_err(|_| Error::new("invalid", "malformed profile capacity scopes"))
+        .map_err(|_| Error::new(ErrorCode::Invalid, "malformed profile capacity scopes"))
     };
     let mut scopes = decode(child)?;
     let parent_profile_scope = format!("profile:{}", parent.profile);
@@ -253,7 +257,7 @@ fn cross_harness_capacity_scopes(child: &Value, parent: &Agent) -> Result<Value>
         if let Some(existing) = scopes.iter().find(|scope| scope.scope == inherited.scope) {
             if existing != &inherited {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "child profile conflicts with its parent's frozen capacity bound",
                 ));
             }
@@ -261,8 +265,12 @@ fn cross_harness_capacity_scopes(child: &Value, parent: &Agent) -> Result<Value>
             scopes.push(inherited);
         }
     }
-    serde_json::to_value(scopes)
-        .map_err(|_| Error::new("internal", "child capacity scopes could not be encoded"))
+    serde_json::to_value(scopes).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "child capacity scopes could not be encoded",
+        )
+    })
 }
 
 /// Agent launch confinement (spec coordination.md "Authority": children
@@ -295,25 +303,25 @@ pub(super) fn check_agent_launch_authority(
     let snapshot = request
         .args
         .get("profile_snapshot")
-        .ok_or_else(|| Error::new("internal", "launch profile was not frozen"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "launch profile was not frozen"))?;
     let child_control = match snapshot.get("control") {
         None => AgentControl::Slf,
         Some(Value::String(control)) => AgentControl::parse(control).map_err(|_| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "profile_snapshot.control must be self, tree, or project",
             )
         })?,
         Some(_) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "profile_snapshot.control must be self, tree, or project",
             ));
         }
     };
     if child_control > parent.control {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "child control exceeds its parent's frozen control",
         ));
     }
@@ -339,7 +347,7 @@ pub(super) fn check_agent_launch_authority(
             });
         if !allowed || child_profile == parent.profile {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "cross-harness child profile is not allow-listed",
             ));
         }
@@ -347,7 +355,7 @@ pub(super) fn check_agent_launch_authority(
             != Some(&cross_harness_capacity_scopes(snapshot, &parent)?)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "child is missing inherited capacity scopes",
             ));
         }
@@ -370,7 +378,7 @@ pub(super) fn check_agent_launch_authority(
             .map(eliot_core::workspace_path_key)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Agent child launches must use their parent's workspace as the source",
         ));
     }
@@ -378,13 +386,19 @@ pub(super) fn check_agent_launch_authority(
 }
 
 fn caller_row(store: &Store, id: &str) -> Result<Agent> {
-    store
-        .get_agent(id)?
-        .ok_or_else(|| Error::new("not_allowed", "command is outside the caller's scope"))
+    store.get_agent(id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "command is outside the caller's scope",
+        )
+    })
 }
 
 fn not_allowed_scope() -> Error {
-    Error::new("not_allowed", "command is outside the caller's scope")
+    Error::new(
+        ErrorCode::NotAllowed,
+        "command is outside the caller's scope",
+    )
 }
 
 /// Submit scope for Agent principals past `authorize_command`. Targeted
@@ -465,7 +479,7 @@ pub(super) fn inherit_launch_project_scope(
     };
     let parent_agent = store
         .get_agent(parent)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {parent} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {parent} was not found")))?;
     request.args["project"] = Value::String(parent_agent.project_scope().to_owned());
     request.args["registered_project"] = Value::String(parent_agent.project.clone());
     Ok(parent_agent.workspace.as_deref() == request.args["workspace"].as_str())
@@ -583,7 +597,7 @@ pub(super) fn authorize_retained_work_read(
     authorize_agent_read(store, principal, id, Some(generation))?;
     let target = store
         .get_agent(id)?
-        .ok_or_else(|| Error::new("not_found", "Agent not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent not found"))?;
     if let Principal::Agent {
         id: caller,
         generation: expected,
@@ -595,7 +609,10 @@ pub(super) fn authorize_retained_work_read(
             store.get_agent(caller)?.map(|agent| agent.generation)
         };
         if current != Some(*expected) {
-            return Err(Error::new("stale_generation", "caller generation changed"));
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "caller generation changed",
+            ));
         }
     }
     Ok(())
@@ -618,7 +635,7 @@ impl Router {
         )?;
         self.publish_locked(&change.events);
         RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "cannot encode reparent response"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode reparent response"))
     }
 
     /// Post-admission scheduling: a selector parent schedules its admitted
@@ -657,11 +674,11 @@ impl Router {
                 matches!(principal, Principal::Owner) && eliot_store::history_expired(id, now_ms());
             return Err(if gap {
                 Error::new(
-                    "history_gap",
+                    ErrorCode::HistoryGap,
                     format!("command {id} children are no longer retained"),
                 )
             } else {
-                Error::new("not_found", format!("command {id} was not found"))
+                Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
             });
         };
         // Authorize before paging: cursor and membership errors must not
@@ -680,7 +697,11 @@ impl Router {
             children: page.children,
             next: page.next,
         };
-        RpcReply::encode(response)
-            .map_err(|error| Error::new("internal", format!("encode command children: {error}")))
+        RpcReply::encode(response).map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("encode command children: {error}"),
+            )
+        })
     }
 }

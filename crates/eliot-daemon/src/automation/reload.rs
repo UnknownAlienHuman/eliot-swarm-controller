@@ -1,6 +1,7 @@
 //! Bounded global-rule snapshots and coalesced filesystem wake hints.
 
 use super::definition::{self, RuleDefinition};
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_store::{RuleDefinitionInput, RuleProcessingState};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -158,14 +159,18 @@ fn load_project_with_file_override_unlocked(
     checkout: &Path,
     override_file: Option<(&str, &[u8])>,
 ) -> Result<RuleSnapshot> {
-    let checkout = fs::canonicalize(checkout)
-        .map_err(|_| Error::new("unavailable", "registered project checkout is unavailable"))?;
+    let checkout = fs::canonicalize(checkout).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "registered project checkout is unavailable",
+        )
+    })?;
     let requested = checkout.join(".eliot").join("rules");
     let rules = match fs::canonicalize(&requested) {
         Ok(rules) if rules.starts_with(&checkout) => rules,
         Ok(_) => {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "registered project rule directory escapes its checkout",
             ));
         }
@@ -173,7 +178,7 @@ fn load_project_with_file_override_unlocked(
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(empty_snapshot()),
         Err(_) => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "registered project rule directory is unavailable",
             ));
         }
@@ -197,17 +202,26 @@ fn load_rule_directory_with_override(
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == ErrorKind::NotFound && override_file.is_some() => None,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(empty_snapshot()),
-        Err(_) => return Err(Error::new("unavailable", "cannot enumerate rule files")),
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "cannot enumerate rule files",
+            ));
+        }
     };
 
     let mut paths = Vec::<PathBuf>::new();
     if let Some(entries) = entries {
         for entry in entries {
-            let entry =
-                entry.map_err(|_| Error::new("unavailable", "cannot read rule directory entry"))?;
-            let file_type = entry
-                .file_type()
-                .map_err(|_| Error::new("unavailable", "cannot inspect rule directory entry"))?;
+            let entry = entry.map_err(|_| {
+                Error::new(ErrorCode::Unavailable, "cannot read rule directory entry")
+            })?;
+            let file_type = entry.file_type().map_err(|_| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "cannot inspect rule directory entry",
+                )
+            })?;
             let path = entry.path();
             if file_type.is_file()
                 && path
@@ -229,8 +243,8 @@ fn load_rule_directory_with_override(
     let mut source_files = HashMap::new();
     for path in paths {
         let filename = path.file_name().and_then(|name| name.to_str());
-        let file =
-            File::open(&path).map_err(|_| Error::new("unavailable", "cannot open rule file"))?;
+        let file = File::open(&path)
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot open rule file"))?;
         let loaded = definition::load(file)?;
         if let Some(filename) = filename {
             for rule in &loaded {
@@ -252,7 +266,10 @@ fn load_rule_directory_with_override(
         .iter()
         .any(|definition| !ids.insert(definition.id.clone()))
     {
-        return Err(Error::new("invalid", "rule files contain duplicate IDs"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "rule files contain duplicate IDs",
+        ));
     }
     let mut snapshot = from_definitions(definitions)?;
     snapshot.source_files = source_files;
@@ -266,16 +283,20 @@ pub(crate) fn from_definitions(definitions: Vec<RuleDefinition>) -> Result<RuleS
         .any(|definition| !ids.insert(&definition.id))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "file rules and settings assignments contain duplicate IDs",
         ));
     }
     let mut inputs = Vec::with_capacity(definitions.len());
     for definition in &definitions {
         let canonical_value = serde_json::to_value(definition)
-            .map_err(|_| Error::new("invalid", "rule definition cannot be encoded"))?;
-        let canonical_definition = serde_json::to_string(&canonical_value)
-            .map_err(|_| Error::new("invalid", "rule definition cannot be canonicalized"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "rule definition cannot be encoded"))?;
+        let canonical_definition = serde_json::to_string(&canonical_value).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "rule definition cannot be canonicalized",
+            )
+        })?;
         inputs.push(RuleDefinitionInput {
             id: definition.id.clone(),
             canonical_definition,
@@ -297,7 +318,7 @@ pub(crate) fn from_processing(states: &[RuleProcessingState]) -> Result<RuleSnap
         let definition = from_canonical(&state.current_definition)?;
         if definition.id != state.view.id {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stored rule definition does not match its state ID",
             ));
         }
@@ -320,8 +341,12 @@ pub(crate) fn from_processing(states: &[RuleProcessingState]) -> Result<RuleSnap
 /// Reparse a Store-retained canonical definition through the same bounded rule
 /// parser used for files, including schedule reconstruction.
 pub(crate) fn from_canonical(canonical: &str) -> Result<RuleDefinition> {
-    definition::RuleDefinition::deserialize_saved(canonical)
-        .map_err(|_| Error::new("source_integrity", "stored rule definition is invalid"))
+    definition::RuleDefinition::deserialize_saved(canonical).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored rule definition is invalid",
+        )
+    })
 }
 
 pub(crate) struct RuleWatcher {
@@ -402,17 +427,21 @@ impl RuleWatcher {
     }
 
     pub(crate) fn watch_project(checkout: &Path) -> Result<Self> {
-        let checkout = fs::canonicalize(checkout)
-            .map_err(|_| Error::new("unavailable", "registered project checkout is unavailable"))?;
+        let checkout = fs::canonicalize(checkout).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "registered project checkout is unavailable",
+            )
+        })?;
         let rules_root = fs::canonicalize(checkout.join(".eliot").join("rules")).map_err(|_| {
             Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "registered project rule directory is unavailable",
             )
         })?;
         if !rules_root.starts_with(&checkout) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "registered project rule directory escapes its checkout",
             ));
         }
@@ -447,7 +476,7 @@ impl RuleWatcher {
         )
         .map_err(|_| {
             Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "global-rule filesystem watcher could not start",
             )
         })?;
@@ -456,7 +485,12 @@ impl RuleWatcher {
         // plugin data and build trees under the root cost no watch resources.
         watcher
             .watch(watched_root, RecursiveMode::NonRecursive)
-            .map_err(|_| Error::new("unavailable", "global-rule directory could not be watched"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "global-rule directory could not be watched",
+                )
+            })?;
         // A missing rules directory is normal (it is created later); the
         // worker re-arms it through `ensure_watches` instead of failing here.
         let distinct_rules = (rules_root != watched_root).then(|| rules_root.to_path_buf());

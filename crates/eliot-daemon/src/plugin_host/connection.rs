@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use eliot_core::{Error, FailureOrigin, Result, SecretPolicy};
 use eliot_plugin::protocol::{
     DecodeErrorKind, EncodeErrorKind, PrivateIncoming as Incoming, decode_private_frame,
@@ -205,7 +206,7 @@ impl PluginClient {
     ) -> Result<PendingCall> {
         if method.trim().is_empty() || !params.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "plugin RPC requires a method and object params",
             ));
         }
@@ -218,7 +219,7 @@ impl PluginClient {
             .next_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| {
-                Error::new("internal", "plugin RPC id space exhausted")
+                Error::new(ErrorCode::Internal, "plugin RPC id space exhausted")
                     .with_where("plugin.command.queue")
                     .with_origin(FailureOrigin::Swarm, "plugin RPC id space exhausted")
             })?;
@@ -234,7 +235,7 @@ impl PluginClient {
         // Errors from the awaited transport or plugin reply retain C1 uncertainty.
         let frame = encode_frame(&request).map_err(|_| {
             Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "plugin request could not be encoded within its frame bound before dispatch",
             )
         })?;
@@ -244,7 +245,7 @@ impl PluginClient {
             let mut pending = self.inner.pending.lock().await;
             if pending.len() >= MAX_PENDING_CALLS {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "plugin has reached its bounded in-flight request limit",
                 ));
             }
@@ -370,13 +371,13 @@ impl PluginClient {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "plugin input writer is already closed",
                 ));
             }
             Err(_) => {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "plugin input close was not queued before its deadline",
                 ));
             }
@@ -384,11 +385,11 @@ impl PluginClient {
         match timeout_at(deadline, closed_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "plugin input writer exited before close completed",
             )),
             Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "plugin input close exceeded its deadline",
             )),
         }
@@ -406,13 +407,13 @@ impl PluginClient {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "plugin connection closed before the frame was written",
                 ));
             }
             Err(_) => {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "plugin protocol writer did not accept the frame before its deadline",
                 ));
             }
@@ -421,11 +422,11 @@ impl PluginClient {
         let result = match timeout_at(deadline, written_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "plugin protocol writer stopped during a frame",
             )),
             Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "plugin protocol frame write exceeded its deadline",
             )),
         };
@@ -444,7 +445,7 @@ impl PendingCall {
             Err(_) => {
                 self.remove_pending().await;
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("plugin method {} timed out after dispatch", self.method),
                 )
                 .with_where(format!("plugin.command.{}", self.method))
@@ -465,7 +466,7 @@ impl PendingCall {
                 // plugin left a crash marker; otherwise the origin stays
                 // unknown with the missing evidence named.
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "plugin connection ended while a native outcome was pending",
                 )
                 .with_where("plugin.command.connection")
@@ -482,7 +483,7 @@ impl PendingCall {
 
         response.result.ok_or_else(|| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "plugin outcome unknown: plugin_response_missing_result",
             )
         })
@@ -543,14 +544,15 @@ async fn writer_loop<W>(
                 let result = match timeout_at(deadline, SinkExt::<String>::close(&mut writer)).await
                 {
                     Ok(Ok(())) => Ok(()),
-                    Ok(Err(_)) => Err(Error::new("unknown", "plugin stdin close failed")),
-                    Err(_) => Err(Error::new("unknown", "plugin stdin close timed out")),
+                    Ok(Err(_)) => Err(Error::new(ErrorCode::Unknown, "plugin stdin close failed")),
+                    Err(_) => Err(Error::new(
+                        ErrorCode::Unknown,
+                        "plugin stdin close timed out",
+                    )),
                 };
-                let close_error = result
-                    .as_ref()
-                    .err()
-                    .cloned()
-                    .unwrap_or_else(|| Error::new("unavailable", "plugin stdin was closed"));
+                let close_error = result.as_ref().err().cloned().unwrap_or_else(|| {
+                    Error::new(ErrorCode::Unavailable, "plugin stdin was closed")
+                });
                 let _ = closed.send(result);
                 fail_connection(&inner, close_error).await;
                 return;
@@ -559,11 +561,11 @@ async fn writer_loop<W>(
         let result = match timeout_at(outbound.deadline, writer.send(outbound.frame)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "plugin protocol write failed; the native outcome may be unknown",
             )),
             Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "plugin protocol write timed out; the native outcome may be unknown",
             )),
         };
@@ -573,7 +575,7 @@ async fn writer_loop<W>(
         if failed {
             fail_connection(
                 &inner,
-                failure.unwrap_or_else(|| Error::new("unknown", "plugin writer stopped")),
+                failure.unwrap_or_else(|| Error::new(ErrorCode::Unknown, "plugin writer stopped")),
             )
             .await;
             return;
@@ -581,7 +583,7 @@ async fn writer_loop<W>(
     }
     fail_connection(
         &inner,
-        Error::new("unknown", "plugin protocol writer was closed"),
+        Error::new(ErrorCode::Unknown, "plugin protocol writer was closed"),
     )
     .await;
 }
@@ -617,7 +619,7 @@ async fn reader_loop<R>(
                         let response_error = match requests.try_send((request, mark)) {
                             Ok(()) => None,
                             Err(mpsc::error::TrySendError::Full(_)) => Some(
-                                Error::new("busy", "plugin request queue is full")
+                                Error::new(ErrorCode::Busy, "plugin request queue is full")
                                     .with_where("plugin.command.queue")
                                     .with_origin(
                                         FailureOrigin::Swarm,
@@ -625,9 +627,9 @@ async fn reader_loop<R>(
                                     ),
                             ),
                             Err(mpsc::error::TrySendError::Closed(_)) => Some(if is_event_commit {
-                                Error::new("rejected", "plugin request queue is closed")
+                                Error::new(ErrorCode::Rejected, "plugin request queue is closed")
                             } else {
-                                Error::new("unavailable", "plugin request queue is closed")
+                                Error::new(ErrorCode::Unavailable, "plugin request queue is closed")
                             }),
                         };
                         if let Some(error) = response_error {
@@ -647,21 +649,24 @@ async fn reader_loop<R>(
                     }
                     Err(error) => {
                         break Error::new(
-                            "unavailable",
+                            ErrorCode::Unavailable,
                             format!("plugin sent an invalid protocol frame: {}", error.message),
                         );
                     }
                 }
             }
             Some(Ok(_)) => {
-                break Error::new("frame_too_large", "plugin frame exceeds 1 MiB");
+                break Error::new(ErrorCode::FrameTooLarge, "plugin frame exceeds 1 MiB");
             }
             Some(Err(_)) => {
-                break Error::new("unavailable", "plugin sent an invalid or oversized frame");
+                break Error::new(
+                    ErrorCode::Unavailable,
+                    "plugin sent an invalid or oversized frame",
+                );
             }
             None => {
                 break Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "plugin output closed while a native outcome may be pending",
                 );
             }
@@ -731,7 +736,7 @@ fn error_from_reply(error: RpcError) -> Error {
 }
 
 fn unknown_transport_error(error: Error) -> Error {
-    if error.code == "unknown"
+    if error.code == ErrorCode::Unknown
         && error
             .message
             .strip_prefix("plugin outcome unknown: ")
@@ -749,6 +754,7 @@ fn unknown_transport_error(error: Error) -> Error {
     // I/O diagnostic, or plugin error body into a persisted unknown cause.
     let cause: String = error
         .code
+        .as_str()
         .chars()
         .filter(|character| character.is_ascii_alphanumeric() || *character == '_')
         .take(40)
@@ -807,24 +813,30 @@ fn decode_frame(line: &str) -> Result<Incoming> {
                 "plugin response requires exactly one result or error"
             }
         };
-        Error::new("invalid", message)
+        Error::new(ErrorCode::Invalid, message)
     })
 }
 
 fn encode_frame<T: Serialize>(message: &T) -> Result<String> {
     encode_private_frame(message).map_err(|kind| match kind {
-        EncodeErrorKind::Unencodable => {
-            Error::new("internal", "plugin JSON-RPC frame could not be encoded")
-        }
-        EncodeErrorKind::TooLarge => {
-            Error::new("frame_too_large", "plugin JSON-RPC frame exceeds 1 MiB")
-        }
+        EncodeErrorKind::Unencodable => Error::new(
+            ErrorCode::Internal,
+            "plugin JSON-RPC frame could not be encoded",
+        ),
+        EncodeErrorKind::TooLarge => Error::new(
+            ErrorCode::FrameTooLarge,
+            "plugin JSON-RPC frame exceeds 1 MiB",
+        ),
     })
 }
 
 fn id_key(id: &Value) -> Result<String> {
     if !valid_private_id(id) {
-        return Err(Error::new("invalid", "JSON-RPC id must be a scalar"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "JSON-RPC id must be a scalar",
+        ));
     }
-    serde_json::to_string(id).map_err(|_| Error::new("invalid", "JSON-RPC id could not be encoded"))
+    serde_json::to_string(id)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "JSON-RPC id could not be encoded"))
 }

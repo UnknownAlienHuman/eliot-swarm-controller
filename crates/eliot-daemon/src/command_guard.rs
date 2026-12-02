@@ -1,5 +1,6 @@
 //! Static project command guards evaluated at native permission requests.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use globset::GlobMatcher;
 use serde::{Deserialize, Serialize};
@@ -51,13 +52,13 @@ impl CommandGuardPolicy {
         let entries: Vec<ProjectCommandGuard> =
             serde_json::from_value(value.clone()).map_err(|_| {
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "frozen project command guards are malformed",
                 )
             })?;
         if entries.len() > MAX_PROJECT_GUARDS {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "frozen project command guards exceed 64 entries",
             ));
         }
@@ -68,7 +69,7 @@ impl CommandGuardPolicy {
                 .build()
                 .map_err(|_| {
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "frozen project command guard pattern is invalid",
                     )
                 })?

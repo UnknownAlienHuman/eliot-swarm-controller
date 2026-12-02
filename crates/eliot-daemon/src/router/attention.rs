@@ -10,6 +10,7 @@ mod sweep;
 
 use super::{Router, StoreHandle};
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AttentionThreshold, AttentionThresholdPair, AttentionThresholdsResponse, SourceState,
 };
@@ -421,7 +422,7 @@ async fn pair_thresholds_for_agent(
         Ok(thresholds)
     })
     .await
-    .map_err(|_| eliot_core::Error::new("internal", "attention threshold reader failed"))?
+    .map_err(|_| eliot_core::Error::new(ErrorCode::Internal, "attention threshold reader failed"))?
 }
 
 impl Router {
@@ -450,7 +451,9 @@ impl Router {
             Ok::<_, eliot_core::Error>((pairs, truncated))
         })
         .await
-        .map_err(|_| eliot_core::Error::new("internal", "attention thresholds reader failed"))??;
+        .map_err(|_| {
+            eliot_core::Error::new(ErrorCode::Internal, "attention thresholds reader failed")
+        })??;
         let response = AttentionThresholdsResponse { pairs, truncated };
         response.validate()?;
         Ok(response)
@@ -583,7 +586,7 @@ pub(crate) async fn run_attention(
             {
                 liveness_result = None;
                 let result = result.unwrap_or_else(|_| Err(eliot_core::Error::new(
-                    "internal", "owner inbox sweep ended without a sample",
+                    ErrorCode::Internal, "owner inbox sweep ended without a sample",
                 )));
                 match result {
                     Ok(current) => {

@@ -6,6 +6,7 @@ use super::{
     valid_environment_name, validate_profile_name, validate_routing_role,
 };
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -107,7 +108,7 @@ impl AutomationConfig {
     ) -> core::Result<Self> {
         if self.max_event_backlog <= 0 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: automation.max_event_backlog must be a positive integer",
             ));
         }
@@ -117,7 +118,7 @@ impl AutomationConfig {
             || crate::automation::parse_positive_duration_ms(&self.auto_cleanup_after).is_err()
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: automation.auto_cleanup_after must be a positive duration",
             ));
         }
@@ -140,7 +141,7 @@ impl AutomationConfig {
                 || crate::automation::parse_positive_duration_ms(&assignment.interval).is_err()
             {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "config.toml: automation assignment has invalid identity, paths, capacity or interval",
                 ));
             }
@@ -148,7 +149,7 @@ impl AutomationConfig {
             if let Some(goal) = &assignment.goal {
                 goal.validate().map_err(|error| {
                     core::Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         format!("config.toml: automation assignment goal: {}", error.message),
                     )
                 })?;

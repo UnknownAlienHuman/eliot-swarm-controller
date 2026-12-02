@@ -1,5 +1,6 @@
 //! Temporary Windows write fencing for managed worktree removal.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::path::Path;
 
@@ -10,6 +11,7 @@ use std::path::Path;
 )]
 mod windows {
     use super::*;
+    use eliot_core::ErrorCode;
     use serde::{Deserialize, Serialize};
     use std::{
         collections::{BTreeMap, HashSet},
@@ -165,8 +167,9 @@ mod windows {
                 acls,
                 entries,
             };
-            let value = serde_json::to_value(journal)
-                .map_err(|_| Error::new("internal", "worktree ACL journal encoding failed"))?;
+            let value = serde_json::to_value(journal).map_err(|_| {
+                Error::new(ErrorCode::Internal, "worktree ACL journal encoding failed")
+            })?;
             if serde_json::to_vec(&value).map_err(|_| refused())?.len() > MAX_JOURNAL_BYTES {
                 return Err(refused());
             }
@@ -188,7 +191,7 @@ mod windows {
                 if read_acl(&entry.handle)? != (entry.fenced_acl.clone(), entry.original_protected)
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "worktree ACL fence could not be verified",
                     ));
                 }
@@ -212,7 +215,7 @@ mod windows {
                 return Ok(());
             }
             Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "guarded worktree entry changed",
             ))
         }
@@ -224,8 +227,12 @@ mod windows {
 
         /// Restore a journal left by restart. Missing entries were removed.
         pub(crate) fn recover(path: &Path, value: &serde_json::Value) -> Result<()> {
-            let journal: Journal = serde_json::from_value(value.clone())
-                .map_err(|_| Error::new("source_integrity", "worktree ACL journal is invalid"))?;
+            let journal: Journal = serde_json::from_value(value.clone()).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "worktree ACL journal is invalid",
+                )
+            })?;
             if serde_json::to_vec(value).map_err(|_| refused())?.len() > MAX_JOURNAL_BYTES
                 || journal.version != 1
                 || journal.entries.len() > MAX_ENTRIES
@@ -238,7 +245,7 @@ mod windows {
                     != 1
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "worktree ACL journal is invalid",
                 ));
             }
@@ -251,7 +258,7 @@ mod windows {
             for entry in &journal.entries {
                 if !seen.insert(entry.relative_path.as_str()) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "worktree ACL journal repeats a directory",
                     ));
                 }
@@ -270,12 +277,15 @@ mod windows {
                     || (entry.relative_path == "." && entry.identity != journal.root_identity)
                 {
                     return Err(Error::new(
-                        "identity_changed",
+                        ErrorCode::IdentityChanged,
                         "worktree directory was substituted",
                     ));
                 }
                 let acl = journal.acls.get(entry.acl_index).ok_or_else(|| {
-                    Error::new("source_integrity", "worktree ACL journal index is invalid")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "worktree ACL journal index is invalid",
+                    )
                 })?;
                 let original = unhex(&acl.original_acl)?;
                 let fenced = unhex(&acl.fenced_acl)?;
@@ -285,11 +295,17 @@ mod windows {
                 } else if current == (fenced, acl.original_protected) {
                     set_acl(&handle, &original, acl.original_protected)?;
                     if read_acl(&handle)? != (original, acl.original_protected) {
-                        return Err(Error::new("unknown", "worktree ACL restoration failed"));
+                        return Err(Error::new(
+                            ErrorCode::Unknown,
+                            "worktree ACL restoration failed",
+                        ));
                     }
                     handles.push(handle);
                 } else {
-                    return Err(Error::new("unknown", "worktree ACL changed unexpectedly"));
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "worktree ACL changed unexpectedly",
+                    ));
                 }
             }
             drop(handles);
@@ -362,7 +378,7 @@ mod windows {
             found.sort();
             if found != self.inventory {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "worktree entries changed while write fencing was installed",
                 ));
             }
@@ -376,7 +392,7 @@ mod windows {
                 }
                 if identity(&entry.handle)? != entry.identity {
                     return Err(Error::new(
-                        "identity_changed",
+                        ErrorCode::IdentityChanged,
                         "worktree directory was substituted",
                     ));
                 }
@@ -387,10 +403,16 @@ mod windows {
                     if read_acl(&entry.handle)?
                         != (entry.original_acl.clone(), entry.original_protected)
                     {
-                        return Err(Error::new("unknown", "worktree ACL restoration failed"));
+                        return Err(Error::new(
+                            ErrorCode::Unknown,
+                            "worktree ACL restoration failed",
+                        ));
                     }
                 } else {
-                    return Err(Error::new("unknown", "worktree ACL changed unexpectedly"));
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "worktree ACL changed unexpectedly",
+                    ));
                 }
             }
             Ok(())
@@ -452,7 +474,7 @@ mod windows {
                 Component::Normal(name) => path.push(name),
                 _ => {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "worktree ACL path is invalid",
                     ));
                 }
@@ -462,7 +484,7 @@ mod windows {
             Ok(path)
         } else {
             Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "worktree ACL path escaped root",
             ))
         }
@@ -668,7 +690,7 @@ mod windows {
     fn unhex(text: &str) -> Result<Vec<u8>> {
         if !text.len().is_multiple_of(2) || text.len() > u16::MAX as usize * 2 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "worktree ACL journal is invalid",
             ));
         }
@@ -683,7 +705,7 @@ mod windows {
                 ) {
                     (Some(a), Some(b)) => Ok(((a << 4) | b) as u8),
                     _ => Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "worktree ACL journal is invalid",
                     )),
                 }
@@ -693,7 +715,7 @@ mod windows {
 
     fn refused() -> Error {
         Error::new(
-            "busy",
+            ErrorCode::Busy,
             "worktree has a writer, unsafe entry, or could not be write-fenced",
         )
     }
@@ -709,21 +731,21 @@ pub(crate) struct WorktreeWriteGuard;
 impl WorktreeWriteGuard {
     pub(crate) fn prepare(_path: &Path) -> Result<Self> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "worktree write fencing is unavailable",
         ))
     }
 
     pub(crate) fn journal(&self) -> Result<serde_json::Value> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "worktree ACL journaling is unavailable",
         ))
     }
 
     pub(crate) fn activate(&mut self) -> Result<()> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "worktree write fencing is unavailable",
         ))
     }
@@ -732,14 +754,14 @@ impl WorktreeWriteGuard {
 
     pub(crate) fn restore(self) -> Result<()> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "worktree ACL restoration is unavailable",
         ))
     }
 
     pub(crate) fn recover(_path: &Path, _value: &serde_json::Value) -> Result<()> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "worktree ACL recovery is unavailable",
         ))
     }

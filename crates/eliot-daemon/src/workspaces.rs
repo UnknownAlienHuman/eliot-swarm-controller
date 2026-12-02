@@ -11,6 +11,7 @@ use crate::{
     setup,
     workspace_git::{MissingWorktreeRemoval, RemovalBranch, WorkspaceGit},
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::{CommandResolveRequest, CommandResolveResponse};
 use eliot_core::is_start_verb;
 use eliot_core::{
@@ -681,11 +682,11 @@ impl WorkspaceManager {
                             Err(error)
                                 if self.git_write_never_dispatched(&slot, &current).await? =>
                             {
-                                if error.code == "already_exists" {
+                                if error.code == ErrorCode::AlreadyExists {
                                     target_exists_refusal(&error)
                                 } else {
                                     WorkspaceCreationOutcome::Failed {
-                                        code: error.code,
+                                        code: error.code.as_str().to_owned(),
                                         message: *error.message,
                                         failure_where: Some(
                                             "store.dispatch.workspace_gate".to_owned(),
@@ -1800,7 +1801,9 @@ impl WorkspaceManager {
                             now_ms(),
                         ) {
                             Ok(change) => self.publish(&change.events),
-                            Err(error) if error.code == "stale_assignment" => return Ok(None),
+                            Err(error) if error.code == ErrorCode::StaleAssignment => {
+                                return Ok(None);
+                            }
                             Err(error) => return Err(error),
                         }
                     }
@@ -2614,7 +2617,7 @@ fn preserved_launch_cleanup(
         "dirty" | "workspace_commits" | "workspace_branch_preserved"
     )
     .then(|| WorkspaceLaunchCleanup::Preserved {
-        code: error.code.clone(),
+        code: error.code.as_str().to_owned(),
         message: (*error.message).clone(),
         failure_where: error
             .failure_where
@@ -2809,12 +2812,12 @@ pub(crate) fn require_managed_cleanup_path(data_root: &Path, path: &Path) -> Res
 fn removal_preflight_error(error: &Error, location: &str) -> WorkspaceRemovalOutcome {
     if matches!(error.code.as_str(), "unknown" | "timeout") {
         WorkspaceRemovalOutcome::Unknown {
-            code: error.code.clone(),
+            code: error.code.as_str().to_owned(),
             message: error.message.to_string(),
         }
     } else {
         WorkspaceRemovalOutcome::Failed {
-            code: error.code.clone(),
+            code: error.code.as_str().to_owned(),
             message: error.message.to_string(),
             failure_where: Some(error.failure_where.as_deref().map_or_else(
                 || format!("daemon.workspace.remove.{location}"),

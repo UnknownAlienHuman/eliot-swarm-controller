@@ -1,5 +1,6 @@
 //! Discover regenerable targets and private stands under durable artifact roots.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_plugin::FileIdentity;
 use std::fs::ReadDir;
 use std::time::UNIX_EPOCH;
@@ -105,7 +106,7 @@ impl Router {
                         .await;
                     if result
                         .as_ref()
-                        .is_err_and(|error| error.code == "owned_root_scan_stale")
+                        .is_err_and(|error| error.code == ErrorCode::OwnedRootScanStale)
                     {
                         restarted = true;
                         result = self
@@ -290,7 +291,12 @@ impl Router {
             (candidates, remaining)
         })
         .await
-        .map_err(|_| Error::new("internal", "artifact discovery worker did not settle"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "artifact discovery worker did not settle",
+            )
+        })?;
         let mut store = self.inner.store.lock().await;
         for artifact in candidates {
             if !store.cleanup_agent_quiescent(&artifact)? {
@@ -327,7 +333,7 @@ impl Router {
             || identity != root.identity
         {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "artifact root ownership changed",
             ));
         }
@@ -345,7 +351,12 @@ impl Router {
             .lock()
             .await
             .agent_artifact_root(&artifact.agent, artifact.generation)?
-            .ok_or_else(|| Error::new("not_allowed", "cleanup child has no exact owned root"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "cleanup child has no exact owned root",
+                )
+            })?;
         let root = self.verify_discovery_root(&root).await?;
         let source = Path::new(&artifact.path);
         validate_cleanup_path(source)?;
@@ -355,14 +366,17 @@ impl Router {
         let canonical = source.canonicalize().map_err(discovery_io)?;
         if canonical == root || !canonical.starts_with(&root) || identity != artifact.identity {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "owned cleanup child binding changed",
             ));
         }
         if artifact.purpose == SWARM_CARGO_TARGET_ARTIFACT_PURPOSE {
             check_cargo_ancestors(&canonical, &root)?;
             if !cargo_target(&directory) {
-                return Err(Error::new("not_allowed", "Cargo target evidence changed"));
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Cargo target evidence changed",
+                ));
             }
         }
         Ok(canonical)
@@ -371,7 +385,7 @@ impl Router {
 
 fn stale_scan() -> Error {
     Error::new(
-        "owned_root_scan_stale",
+        ErrorCode::OwnedRootScanStale,
         "saved owned artifact scan is stale",
     )
 }
@@ -403,7 +417,7 @@ impl OwnedRootWalk {
         } else {
             if directory.identity()? != root.identity {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "artifact root ownership changed",
                 ));
             }
@@ -524,7 +538,7 @@ fn check_cargo_ancestors(path: &Path, root: &Path) -> Result<()> {
         let _directory = Directory::open(parent)?;
         if protected_cargo_parent(parent) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Cargo target crosses a repository or stand boundary",
             ));
         }
@@ -534,7 +548,7 @@ fn check_cargo_ancestors(path: &Path, root: &Path) -> Result<()> {
 
 fn discovery_io(error: std::io::Error) -> Error {
     Error::new(
-        "platform_io",
+        ErrorCode::PlatformIo,
         format!("inspect owned artifact directory: {error}"),
     )
 }

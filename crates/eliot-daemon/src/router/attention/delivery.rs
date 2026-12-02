@@ -2,6 +2,7 @@
 
 use super::super::Principal;
 use super::{AttentionReport, FrozenReport, ReportPhase, Router};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     ATTENTION_TOPIC, AttentionEventBinding, EmitDefinitionArgs, MailMode, MailSendRequest,
     UserEventCommand,
@@ -116,7 +117,7 @@ pub(super) async fn persist_loss_delivery(
         // A retained binding without a command row is this incident's own
         // emit (deterministic ids collide only with themselves): continue
         // to settlement instead of duplicating it.
-        && (error.code != "id_conflict" || !is_own_loss_emit(router, delivery).await?)
+        && (error.code != ErrorCode::IdConflict || !is_own_loss_emit(router, delivery).await?)
     {
         return Err(error);
     }
@@ -168,13 +169,18 @@ async fn is_own_loss_emit(router: &Router, delivery: &FrozenReport) -> Result<bo
 
 fn report_args(report: &AttentionReport) -> Result<Value> {
     let data = serde_json::to_value(report)
-        .map_err(|_| Error::new("internal", "attention report could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "attention report could not be encoded"))?;
     serde_json::to_value(EmitDefinitionArgs {
         topic: ATTENTION_TOPIC.to_owned(),
         data,
         key: None,
     })
-    .map_err(|_| Error::new("internal", "attention event args could not be encoded"))
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "attention event args could not be encoded",
+        )
+    })
 }
 
 async fn wait_for_applied(router: &Router, command_id: &str) -> Result<()> {
@@ -222,14 +228,18 @@ async fn wait_for_applied(router: &Router, command_id: &str) -> Result<()> {
                 }
                 _ => {}
             }
-            progress
-                .changed()
-                .await
-                .map_err(|_| Error::new("unavailable", "router progress channel closed"))?;
+            progress.changed().await.map_err(|_| {
+                Error::new(ErrorCode::Unavailable, "router progress channel closed")
+            })?;
         }
     })
     .await
-    .map_err(|_| Error::new("unknown", "attention event settlement deadline elapsed"))?
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Unknown,
+            "attention event settlement deadline elapsed",
+        )
+    })?
 }
 
 pub(super) fn attention_thread(incident_id: &str) -> String {
@@ -301,7 +311,7 @@ async fn route_notice(
             reply_to_delivery: None,
         };
         let params = serde_json::to_value(request)
-            .map_err(|_| Error::new("internal", "attention mail could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "attention mail could not be encoded"))?;
         router
             .mail_send_from(&params, eliot_core::api::SWARM_MAIL_SENDER)
             .await?;
@@ -392,12 +402,14 @@ async fn send_loss_notice(router: &Router, delivery: &FrozenReport) -> Result<()
     .await
     {
         Err(error)
-            if error.code == "id_conflict" && loss_notice_exists(router, delivery).await? =>
+            if error.code == ErrorCode::IdConflict
+                && loss_notice_exists(router, delivery).await? =>
         {
             Ok(())
         }
         Err(error)
-            if error.code == "id_expired" && !loss_notice_exists(router, delivery).await? =>
+            if error.code == ErrorCode::IdExpired
+                && !loss_notice_exists(router, delivery).await? =>
         {
             // The old id was refused without dispatch after the retry window.
             let id = ulid::Ulid::new().to_string();

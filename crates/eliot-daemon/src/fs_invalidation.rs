@@ -4,6 +4,7 @@
 //! bounded reconciliation, and fallback polling.
 //! Uses notify 9.0.0 (CC0-1.0, Rust 1.91) with default features disabled.
 
+use eliot_core::ErrorCode;
 use eliot_core::{self as core, Error};
 use std::sync::{
     Arc,
@@ -162,7 +163,7 @@ impl WorkspaceInvalidation {
     #[cfg(not(any(windows, target_os = "linux")))]
     pub(crate) fn watch(_workspace: &str, _common: Option<&str>) -> core::Result<Self> {
         Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "native filesystem invalidation is unavailable on this platform; continue Git polling",
         ))
     }
@@ -239,7 +240,7 @@ impl WatchScope {
 #[cfg(any(windows, target_os = "linux"))]
 fn watch_unavailable() -> Error {
     Error::new(
-        "unavailable",
+        ErrorCode::Unavailable,
         "filesystem invalidation could not cover the checkout and Git metadata; continue Git polling",
     )
 }

@@ -1,6 +1,7 @@
 //! One-call Agent child launch, first input, durable wait and compact result.
 
 use super::{Principal, Router, RpcParams, RpcReply, hierarchy, principal_name};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Command, CommandState, Error, Result, SubmitCommand,
     api::{
@@ -44,7 +45,7 @@ impl Router {
         let text = request
             .text
             .as_deref()
-            .ok_or_else(|| Error::new("invalid", "child.run start requires text"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "child.run start requires text"))?;
 
         let mut args = json!({
             "parent": parent,
@@ -68,16 +69,17 @@ impl Router {
         // SEND in the same Store transaction as child creation.
         let mut launch = SubmitCommand::new(request.id.clone(), "launch");
         launch.args = args;
-        let params = serde_json::to_value(launch)
-            .map_err(|_| Error::new("internal", "child.run launch could not be encoded"))?;
+        let params = serde_json::to_value(launch).map_err(|_| {
+            Error::new(ErrorCode::Internal, "child.run launch could not be encoded")
+        })?;
         let submitted: CommandSubmitResponse = serde_json::from_value(
             self.submit_bound(&params, principal, Default::default(), None)
                 .await?,
         )
-        .map_err(|_| Error::new("internal", "child.run launch reply was invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "child.run launch reply was invalid"))?;
         if submitted.command_id != request.id {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "child.run launch reply did not match its retained id",
             ));
         }
@@ -85,14 +87,14 @@ impl Router {
         let (launch, linked) = self.load_child_run_commands(&request.id, principal).await?;
         if linked.is_none() && launch.state == CommandState::Applied {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "child.run launch applied without its linked first input",
             ));
         }
         if linked.is_none() && !launch.state.is_terminal() && launch.state != CommandState::Unknown
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "child.run launch has no retained first input; retry with the same id",
             ));
         }
@@ -115,14 +117,14 @@ impl Router {
         let (launch, linked) = self.load_child_run_commands(&request.id, principal).await?;
         if linked.is_none() && launch.state == CommandState::Applied {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "child.run launch applied without its linked first input",
             ));
         }
         if linked.is_none() && !launch.state.is_terminal() && launch.state != CommandState::Unknown
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "child.run first input is not yet retained; retry with the same id",
             ));
         }
@@ -150,13 +152,16 @@ impl Router {
         store.ensure_committed_reads()?;
         let launch = store
             .get_command(id)?
-            .ok_or_else(|| Error::new("not_found", "child.run operation was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "child.run operation was not found"))?;
         if launch.verb != "launch"
             || launch.target.is_none()
             || launch.principal != expected_principal
             || launch.args.get("parent").and_then(Value::as_str) != Some(caller)
         {
-            return Err(Error::new("not_found", "child.run operation was not found"));
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "child.run operation was not found",
+            ));
         }
 
         let linked = store.get_linked_send(id)?;
@@ -169,7 +174,7 @@ impl Router {
                 || send.generation.or(send.expected_generation) != Some(1))
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "child.run linked first input does not match its launch",
             ));
         }
@@ -206,20 +211,27 @@ impl Router {
         let wait_request =
             SwarmWaitRequest::new(vec![linked.id.clone()], Vec::new(), "all", wait_ms);
         let wait_params = serde_json::to_value(&wait_request)
-            .map_err(|_| Error::new("internal", "child.run wait could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "child.run wait could not be encoded"))?;
         let wait_response: SwarmWaitResponse = serde_json::from_value(
             self.swarm_wait(RpcParams::new(&wait_params), principal)
                 .await?
                 .into_value(),
         )
-        .map_err(|_| Error::new("internal", "child.run wait reply was invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "child.run wait reply was invalid"))?;
         wait_request
             .validate_response(&wait_response)
-            .map_err(|_| Error::new("internal", "child.run wait reply did not match its input"))?;
-        let entry = wait_response
-            .results
-            .first()
-            .ok_or_else(|| Error::new("internal", "child.run wait returned no input result"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "child.run wait reply did not match its input",
+                )
+            })?;
+        let entry = wait_response.results.first().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "child.run wait returned no input result",
+            )
+        })?;
 
         let mut status = status_from_wait(entry)?;
         if launch.state == CommandState::Unknown && status == ChildRunStatus::StillRunning {
@@ -244,7 +256,7 @@ impl Router {
         ) && (agent != bound_agent || generation != bound_generation)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "child.run wait resolved a different Agent generation",
             ));
         }
@@ -338,16 +350,20 @@ impl Router {
             vec![linked.id.clone()],
             Vec::new(),
         );
-        let params = serde_json::to_value(&request)
-            .map_err(|_| Error::new("internal", "child.run digest could not be encoded"))?;
+        let params = serde_json::to_value(&request).map_err(|_| {
+            Error::new(ErrorCode::Internal, "child.run digest could not be encoded")
+        })?;
         let response: SwarmDigestResponse = serde_json::from_value(
             self.swarm_digest(RpcParams::new(&params), principal)
                 .await?
                 .into_value(),
         )
-        .map_err(|_| Error::new("internal", "child.run digest reply was invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "child.run digest reply was invalid"))?;
         request.validate_response(&response).map_err(|_| {
-            Error::new("internal", "child.run digest reply did not match its input")
+            Error::new(
+                ErrorCode::Internal,
+                "child.run digest reply did not match its input",
+            )
         })?;
         Ok(if response.state == "delivered" {
             ChildRunWake::Delivered
@@ -565,7 +581,7 @@ fn require_agent(principal: &Principal) -> Result<(&str, i64)> {
     match principal {
         Principal::Agent { id, generation } => Ok((id.as_str(), *generation)),
         _ => Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "child.run requires a current Agent principal",
         )),
     }
@@ -594,13 +610,17 @@ fn status_from_wait(entry: &WaitEntryResult) -> Result<ChildRunStatus> {
         "not_found" => Ok(ChildRunStatus::NotFound),
         "not_visible" => Ok(ChildRunStatus::NotVisible),
         _ => Err(Error::new(
-            "internal",
+            ErrorCode::Internal,
             "child.run received an unknown wait status",
         )),
     }
 }
 
 fn encode_child_run(response: ChildRunResponse) -> Result<RpcReply<ChildRunResponse>> {
-    RpcReply::encode(response)
-        .map_err(|_| Error::new("internal", "child.run response could not be encoded"))
+    RpcReply::encode(response).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "child.run response could not be encoded",
+        )
+    })
 }

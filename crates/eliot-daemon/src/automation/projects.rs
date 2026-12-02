@@ -8,6 +8,7 @@ use crate::{
     git_monitor::reject_links,
     workspace_git::WorkspaceGit,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{ProjectGitView, ScriptInterpreter},
@@ -89,7 +90,7 @@ pub(super) async fn rule_edit_registration(
     let project = configured
         .into_iter()
         .find(|project| project.id == project_id)
-        .ok_or_else(|| Error::new("not_found", "project is not registered"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project is not registered"))?;
     let git = WorkspaceGit::new()?;
     let registration = resolve_registration(&git, project).await?;
     verify_registration(data_root, &registration).await?;
@@ -109,18 +110,31 @@ pub(super) fn validate_project_rule_actions(
     // The shared reload parser validates rule and trigger semantics. This
     // boundary checks only that every parsed action is owner-approved.
     for input in inputs {
-        let definition: Value = serde_json::from_str(&input.canonical_definition)
-            .map_err(|_| Error::new("source_integrity", "project rule definition is invalid"))?;
+        let definition: Value =
+            serde_json::from_str(&input.canonical_definition).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "project rule definition is invalid",
+                )
+            })?;
         let actions = definition
             .get("do")
             .and_then(Value::as_array)
-            .ok_or_else(|| Error::new("source_integrity", "project rule actions are missing"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "project rule actions are missing",
+                )
+            })?;
         for action in actions {
             let action_name = action
                 .get("action")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "project rule action kind is missing")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "project rule action kind is missing",
+                    )
                 })?;
             if !registration
                 .actions
@@ -128,7 +142,7 @@ pub(super) fn validate_project_rule_actions(
                 .any(|approved| approved == action_name)
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project rule action is not approved by its registration",
                 ));
             }
@@ -148,12 +162,17 @@ pub(super) async fn verify_registration(
     let project = configured
         .into_iter()
         .find(|project| project.id == expected.id)
-        .ok_or_else(|| Error::new("not_allowed", "project registration is no longer approved"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "project registration is no longer approved",
+            )
+        })?;
     let git = WorkspaceGit::new()?;
     let current = resolve_registration(&git, project).await?;
     if current != *expected {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration or approved authority changed",
         ));
     }
@@ -172,7 +191,7 @@ pub(super) async fn verify_managed_workspace_identity(
         || workspace.target_generation != expected_generation
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "managed project workspace snapshot differs from its registration",
         ));
     }
@@ -188,7 +207,7 @@ pub(super) async fn verify_managed_project_resume_workspace(
 ) -> Result<()> {
     let next_generation = agent.generation.checked_add(1).ok_or_else(|| {
         Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "managed project resume generation is out of range",
         )
     })?;
@@ -211,7 +230,7 @@ pub(super) async fn verify_managed_project_resume_workspace(
         || agent.workspace.as_deref() != Some(workspace.worktree_path.as_str())
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "managed project resume workspace snapshot does not match its accepted command",
         ));
     }
@@ -230,7 +249,7 @@ async fn verify_managed_workspace_git_identity(
         || workspace.worktree_path != target_workspace
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "managed project workspace snapshot differs from its registration",
         ));
     }
@@ -243,7 +262,7 @@ async fn verify_managed_workspace_git_identity(
         || repo_common_dir != registration.repo_common_dir
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "managed project workspace Git identity changed",
         ));
     }
@@ -272,10 +291,13 @@ fn reject_unsupported_project_overlay(checkout: &Path) -> Result<()> {
     reject_links(&config_path)?;
     match fs::symlink_metadata(&config_path) {
         Ok(_) => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "project configuration overlays are not implemented",
         )),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(Error::new("unavailable", "cannot inspect project metadata")),
+        Err(_) => Err(Error::new(
+            ErrorCode::Unavailable,
+            "cannot inspect project metadata",
+        )),
     }
 }

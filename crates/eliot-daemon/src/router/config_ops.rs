@@ -9,6 +9,7 @@
 //! their canonical definitions and timer states; it changes nothing.
 use super::{PAGE_MAX, Principal, Router, require_owner, rule_principal};
 use super::{RpcParams, RpcReply};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{
@@ -57,14 +58,14 @@ impl Router {
 /// validation: report `unknown`, never a pre-admission rejection code.
 fn post_write_validation(what: &str, error: Error) -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         format!("{what} applied but the response failed validation: {error}"),
     )
 }
 
 fn encode<T: serde::Serialize>(value: T, what: &str) -> Result<RpcReply<T>> {
     RpcReply::encode(value)
-        .map_err(|_| Error::new("internal", format!("{what} could not be encoded")))
+        .map_err(|_| Error::new(ErrorCode::Internal, format!("{what} could not be encoded")))
 }
 
 impl Router {
@@ -143,7 +144,7 @@ impl Router {
                 .and_then(|(revision, config)| {
                     if revision != reply.revision {
                         return Err(Error::new(
-                            "conflict",
+                            ErrorCode::Conflict,
                             "settings changed before the pause applied",
                         ));
                     }
@@ -154,7 +155,7 @@ impl Router {
                 })
                 .map_err(|_| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "settings were saved but assignment pause readback is uncertain",
                     )
                 })?
@@ -201,7 +202,10 @@ impl Router {
         for state in states {
             let definition: Value =
                 serde_json::from_str(&state.current_definition).map_err(|_| {
-                    Error::new("source_integrity", "stored rule definition is not JSON")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "stored rule definition is not JSON",
+                    )
                 })?;
             let timer = super::rules::timer_readback(&store, &namespace, &state.view.id)?;
             let source_file = if state.source_present {

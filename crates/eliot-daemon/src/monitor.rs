@@ -11,6 +11,7 @@ use crate::{
     router::SecretSet,
     workspace_git::DiffCheckout,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentEdit, AgentState, Error, FileChangeHint, GitBaseline, GitHintPage, GitSnapshot,
     ProcessIdentity, ProcessRecord, ProcessSample, ProcessSnapshot, ProcessState, Result,
@@ -426,7 +427,10 @@ impl Monitoring {
     pub(crate) async fn prepare_generation(&self, agent: &Agent) -> Result<()> {
         // Router admission already binds the canonical workspace, including on resume.
         let workspace = agent.workspace.as_deref().ok_or_else(|| {
-            Error::new("invalid", "Git observation requires an admitted workspace")
+            Error::new(
+                ErrorCode::Invalid,
+                "Git observation requires an admitted workspace",
+            )
         })?;
         let mut store = self.inner.store.lock().await;
         let events = store.ensure_process_source(&agent.id, agent.generation, now_ms())?;
@@ -469,7 +473,7 @@ impl Monitoring {
             let mut targets = self.inner.targets.lock_recover();
             if targets.contains_key(&key) {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "process observation is already attached",
                 ));
             }
@@ -543,7 +547,7 @@ impl Monitoring {
             let mut targets = self.inner.targets.lock_recover();
             if targets.contains_key(&key) {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "workspace process invocation is already observed",
                 ));
             }
@@ -564,7 +568,7 @@ impl Monitoring {
             match targets.get(&handle.target.key) {
                 Some(current) if !Arc::ptr_eq(current, &handle.target) => {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "workspace observer invocation changed",
                     ));
                 }
@@ -588,13 +592,13 @@ impl Monitoring {
     ) -> Result<Value> {
         if pid == 0 || role != "harness" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "process.put requires a nonzero harness PID",
             ));
         }
         let target = self.target(agent, generation).ok_or_else(|| {
             Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "process observation is not attached for this generation",
             )
         })?;
@@ -606,7 +610,12 @@ impl Monitoring {
             observer.register_pid(pid, "harness", &process_owner, sampled_at)
         })
         .await
-        .map_err(|_| Error::new("process_observation", "process verification task failed"))??;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::ProcessObservation,
+                "process verification task failed",
+            )
+        })??;
         if sample.record.owner != target.owner
             || sample.record.identity.pid != pid
             || sample.record.identity.host_boot_id.is_empty()
@@ -616,21 +625,21 @@ impl Monitoring {
             || sample.record.exit_code.is_some()
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "OS observation did not verify a live harness process",
             ));
         }
         {
             let mut store = self.inner.store.lock().await;
-            let current = store
-                .get_agent(agent)?
-                .ok_or_else(|| Error::new("not_found", "process.put Agent was not found"))?;
+            let current = store.get_agent(agent)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "process.put Agent was not found")
+            })?;
             if current.generation != generation
                 || current.is_terminal()
                 || store.get_agent_token(agent, generation)?.is_none()
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "process.put generation is no longer controlled",
                 ));
             }
@@ -642,8 +651,12 @@ impl Monitoring {
             )?;
             self.inner.bus.publish(&events);
         }
-        serde_json::to_value(sample.record)
-            .map_err(|_| Error::new("internal", "process acknowledgement could not be encoded"))
+        serde_json::to_value(sample.record).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "process acknowledgement could not be encoded",
+            )
+        })
     }
 
     /// Sample an exiting root before its native stdout is drained. Only the OS
@@ -752,7 +765,12 @@ impl Monitoring {
             inspected
         })
         .await
-        .map_err(|_| Error::new("process_observation", "background process inspect failed"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::ProcessObservation,
+                "background process inspect failed",
+            )
+        })?;
 
         struct QualifiedCandidate<'a> {
             sample: &'a ProcessSample,
@@ -973,7 +991,12 @@ impl Monitoring {
             crate::platform::exact_process_alive(&probe_identity)
         })
         .await
-        .map_err(|_| Error::new("process_observation", "background process probe failed"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::ProcessObservation,
+                "background process probe failed",
+            )
+        })?;
         match alive {
             Ok(true) => {
                 if let Some(target) = target
@@ -1075,7 +1098,7 @@ impl Monitoring {
             Ok(workspace) => workspace
                 .as_ref()
                 .map(|workspace| self.render_workspace(&facts.id, workspace)),
-            Err(error) => Some(WorkspaceView::unavailable(error.code.clone())),
+            Err(error) => Some(WorkspaceView::unavailable(error.code.as_str().to_owned())),
         };
         let git = facts
             .git
@@ -1115,7 +1138,12 @@ impl Monitoring {
             .find(|state| state.get("source").and_then(Value::as_str) == Some("workspace_process"))
             .map(serde_json::from_value::<SourceState>)
             .transpose()
-            .map_err(|_| Error::new("internal", "invalid workspace source-state projection"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "invalid workspace source-state projection",
+                )
+            })?;
         Ok(Some(WorkspaceFacts {
             generation,
             phase: preparation.phase,
@@ -1243,21 +1271,24 @@ impl Monitoring {
 
     fn read_git_facts(store: &Store, agent: &Agent) -> Result<GitFacts> {
         let workspace = agent.workspace.as_deref().ok_or_else(|| {
-            Error::new("invalid", "Git observation requires an admitted workspace")
+            Error::new(
+                ErrorCode::Invalid,
+                "Git observation requires an admitted workspace",
+            )
         })?;
         let baseline = store.git_baseline(workspace)?;
         let edits = store.list_agent_edits(&agent.id, agent.generation, None, PAGE_LIMIT)?;
         let source = store.read_source_state(&agent.id, agent.generation, "git");
         let source_checked = source.is_ok()
             || source.as_ref().err().is_some_and(|error| {
-                error.code == "source_integrity"
+                error.code == ErrorCode::SourceIntegrity
                     && error.message.as_str() == "source has no committed state"
             });
         let source = source
             .ok()
             .map(serde_json::from_value::<MonitoringSourceState>)
             .transpose()
-            .map_err(|_| Error::new("internal", "invalid Git source-state projection"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "invalid Git source-state projection"))?;
         Ok(GitFacts {
             workspace: workspace.to_owned(),
             baseline,
@@ -1347,7 +1378,7 @@ impl Monitoring {
         }));
         self.check_git_value(
             serde_json::to_value(&value)
-                .map_err(|_| Error::new("internal", "cannot encode Git observation"))?,
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode Git observation"))?,
         )?;
         Ok(value)
     }
@@ -1356,7 +1387,7 @@ impl Monitoring {
         let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
         if crate::redaction::redact_value(&mut value, &secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "Git observation contains a known credential",
             ));
         }
@@ -1554,7 +1585,7 @@ impl Monitoring {
         for chunk in ordered.chunks(GIT_INPUTS_PER_SNAPSHOT) {
             let store = self.inner.store.lock().await;
             let barrier = u64::try_from(store.high_water()?)
-                .map_err(|_| Error::new("internal", "Git high-water is invalid"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "Git high-water is invalid"))?;
             for (key, workspace) in chunk {
                 let Some(current) = store.get_agent(&key.0)? else {
                     retired.push(key.clone());
@@ -1562,7 +1593,7 @@ impl Monitoring {
                 };
                 if key.1 > current.generation {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "Git generation is not committed",
                     ));
                 }
@@ -1638,10 +1669,9 @@ impl Monitoring {
                     barrier: input.barrier,
                 };
                 let (hints, _) = verified_file_hints(workspace, &page_input);
-                self.check_git_value(
-                    serde_json::to_value(&hints)
-                        .map_err(|_| Error::new("internal", "Git hints could not be encoded"))?,
-                )?;
+                self.check_git_value(serde_json::to_value(&hints).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Git hints could not be encoded")
+                })?)?;
                 for hint in hints {
                     if paths.contains(&hint.path) {
                         continue;
@@ -1657,7 +1687,7 @@ impl Monitoring {
                 }
                 if page_input.page.through <= cursor {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Git hint cursor did not advance",
                     ));
                 }
@@ -1800,7 +1830,7 @@ impl Monitoring {
             Ok(groups) => groups,
             Err(error) => {
                 self.release_inactive_watchers(&HashSet::new(), false);
-                self.note_git_read_error(&error.code);
+                self.note_git_read_error(error.code.as_str());
                 self.retire_git_workspaces();
                 return;
             }
@@ -1916,10 +1946,9 @@ impl Monitoring {
                         });
                     snapshot.upstream = Some(tip);
                 }
-                self.check_git_value(
-                    serde_json::to_value(&snapshot)
-                        .map_err(|_| Error::new("internal", "Git snapshot could not be encoded"))?,
-                )?;
+                self.check_git_value(serde_json::to_value(&snapshot).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Git snapshot could not be encoded")
+                })?)?;
                 Ok::<_, Error>(snapshot)
             }
             .await;
@@ -1937,20 +1966,22 @@ impl Monitoring {
                         {
                             let _ = self.git_source_status(&key, "error", false).await;
                             if failed.as_deref() != Some("secret_in_payload") {
-                                failed = Some(error.code);
+                                failed = Some(error.code.as_str().to_owned());
                             }
                         } else if !final_binding {
                             observed_bindings.insert(key);
                         }
                     }
                     let cache_check = serde_json::to_value(&snapshot)
-                        .map_err(|_| Error::new("internal", "Git snapshot could not be encoded"))
+                        .map_err(|_| {
+                            Error::new(ErrorCode::Internal, "Git snapshot could not be encoded")
+                        })
                         .and_then(|value| self.check_git_value(value));
                     let cache_rejected = cache_check.is_err();
                     if let Err(error) = cache_check
                         && failed.as_deref() != Some("secret_in_payload")
                     {
-                        failed = Some(error.code);
+                        failed = Some(error.code.as_str().to_owned());
                     }
                     let mut cache = target.cache.lock_recover();
                     cache.watched = healthy
@@ -1973,7 +2004,7 @@ impl Monitoring {
                     cache.error = failed;
                 }
                 Err(error) => {
-                    if error.code == crate::git_monitor::GIT_LISTING_LIMIT
+                    if error.code.as_str() == crate::git_monitor::GIT_LISTING_LIMIT
                         && target.cache.lock_recover().error.as_deref() != Some(error.code.as_str())
                         && let Some(input) = group.inputs.first()
                     {
@@ -1981,7 +2012,7 @@ impl Monitoring {
                             eliot_core::SecretPolicy::new(self.inner.secrets.lock_recover().iter());
                         crate::logging::record(
                             &policy,
-                            &error.code,
+                            error.code.as_str(),
                             &[("agent", &input.key.0), ("method", "agent.git")],
                             Some(&error),
                         );
@@ -2000,10 +2031,10 @@ impl Monitoring {
                         }
                     }
                     let mut cache = target.cache.lock_recover();
-                    if error.code == "secret_in_payload" {
+                    if error.code == ErrorCode::SecretInPayload {
                         cache.snapshot = None;
                     }
-                    cache.error = Some(error.code);
+                    cache.error = Some(error.code.as_str().to_owned());
                     cache.backoff = cache.backoff.saturating_mul(2).min(GIT_MAX_BACKOFF);
                     cache.next_attempt = Instant::now() + cache.backoff;
                 }
@@ -2025,20 +2056,19 @@ impl Monitoring {
         loop {
             let (hints, metadata_gap) = verified_file_hints(&snapshot.workspace, &input);
             self.check_git_value(
-                serde_json::to_value(&hints)
-                    .map_err(|_| Error::new("internal", "Git hints could not be encoded"))?,
+                serde_json::to_value(&hints).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Git hints could not be encoded")
+                })?,
             )?;
             {
                 let mut store = self.inner.store.lock().await;
                 // Recheck at the persistence boundary against the current shared secret set.
-                self.check_git_value(
-                    serde_json::to_value(snapshot)
-                        .map_err(|_| Error::new("internal", "Git snapshot could not be encoded"))?,
-                )?;
-                self.check_git_value(
-                    serde_json::to_value(&hints)
-                        .map_err(|_| Error::new("internal", "Git hints could not be encoded"))?,
-                )?;
+                self.check_git_value(serde_json::to_value(snapshot).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Git snapshot could not be encoded")
+                })?)?;
+                self.check_git_value(serde_json::to_value(&hints).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Git hints could not be encoded")
+                })?)?;
                 if metadata_gap {
                     let change = store.record_source_gap(
                         SourceGap {
@@ -2073,7 +2103,7 @@ impl Monitoring {
             }
             if input.page.through <= input.cursor {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Git hint cursor did not advance",
                 ));
             }
@@ -2119,10 +2149,9 @@ impl Monitoring {
         };
         loop {
             let mut store = self.inner.store.lock().await;
-            self.check_git_value(
-                serde_json::to_value(&snapshot)
-                    .map_err(|_| Error::new("internal", "Git observation could not be encoded"))?,
-            )?;
+            self.check_git_value(serde_json::to_value(&snapshot).map_err(|_| {
+                Error::new(ErrorCode::Internal, "Git observation could not be encoded")
+            })?)?;
             let change = store.record_source_gap(
                 SourceGap {
                     gap_id: format!(
@@ -2164,7 +2193,7 @@ impl Monitoring {
             }
             if input.page.through <= input.cursor {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Git hint cursor did not advance",
                 ));
             }
@@ -2200,7 +2229,7 @@ impl Monitoring {
                     }
                 }
             }
-            Err(error) => self.mark_git_unavailable(&error.code),
+            Err(error) => self.mark_git_unavailable(error.code.as_str()),
         }
         self.retire_git_workspaces();
     }
@@ -2292,7 +2321,12 @@ impl Monitoring {
             enumerate().map(|sweep| (leaders_before, Some(sweep)))
         })
         .await
-        .map_err(|_| Error::new("process_observation", "process sampling task failed"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::ProcessObservation,
+                "process sampling task failed",
+            )
+        })
         .and_then(|result| result);
         let (leaders_before, sweep) = match scan {
             Ok((leaders, sweep)) => (leaders, sweep),
@@ -2328,7 +2362,12 @@ impl Monitoring {
                 observer.snapshot_with_sweep(&process_owner, sampled_at, &sweep, leader_before)
             })
             .await
-            .map_err(|_| Error::new("process_observation", "process sampling task failed"))
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::ProcessObservation,
+                    "process sampling task failed",
+                )
+            })
             .and_then(|result| result);
             built.push((target, result));
         }
@@ -2353,7 +2392,12 @@ impl Monitoring {
         let result =
             tokio::task::spawn_blocking(move || observer.snapshot(&process_owner, sampled_at))
                 .await
-                .map_err(|_| Error::new("process_observation", "process sampling task failed"))
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::ProcessObservation,
+                        "process sampling task failed",
+                    )
+                })
                 .and_then(|result| result);
         self.commit_snapshot(target, result, sampled_at).await
     }
@@ -2367,7 +2411,7 @@ impl Monitoring {
         let mut snapshot = match result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                target.cache.lock_recover().error = Some(error.code.clone());
+                target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
                 let _ = self.set_source_status(target, "error", false).await;
                 return Err(error);
             }
@@ -2415,7 +2459,7 @@ impl Monitoring {
             result
         };
         if let Err(error) = observed {
-            target.cache.lock_recover().error = Some(error.code.clone());
+            target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
             let _ = self.set_source_status(target, "error", false).await;
             return Err(error);
         }
@@ -2427,7 +2471,7 @@ impl Monitoring {
         // Workspace source lifetime includes subsequent setup steps/removal;
         // set_source_status keeps it open even after this owned scope exits.
         if let Err(error) = self.set_source_status(target, health, final_exit).await {
-            target.cache.lock_recover().error = Some(error.code.clone());
+            target.cache.lock_recover().error = Some(error.code.as_str().to_owned());
             return Err(error);
         }
         self.observe_sampled(target, &snapshot.samples, sampled_at)

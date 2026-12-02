@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::ProjectBroadcastRequest;
 
 impl Router {
@@ -15,7 +16,7 @@ impl Router {
             .contains_value(params.as_value())
         {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "broadcast contains a known credential",
             ));
         }
@@ -39,7 +40,7 @@ impl Router {
         }
         RpcReply::encode(change.value).map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "project broadcast response could not be encoded",
             )
         })

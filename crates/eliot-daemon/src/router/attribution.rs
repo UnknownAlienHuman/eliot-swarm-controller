@@ -15,6 +15,7 @@ use super::{
 };
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, Error, GitPathStatus, Result,
     api::{
@@ -87,7 +88,7 @@ impl Router {
             .await;
         }
         RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "claim could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "claim could not be encoded"))
     }
 
     pub(super) async fn claim_list(
@@ -112,7 +113,7 @@ impl Router {
                 .await
                 .claim_list(&name, &request, now_ms())?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "claim list could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "claim list could not be encoded"))
     }
 
     pub(super) async fn claim_release(
@@ -138,7 +139,7 @@ impl Router {
         self.signal_progress();
         // The Store proves the response binding before retaining it.
         RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "claim release could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "claim release could not be encoded"))
     }
 
     pub(super) async fn who(
@@ -182,7 +183,7 @@ impl Router {
             };
             let git = match self.inner.monitoring.git_view(agent).await {
                 Ok(value) => value,
-                Err(error) => GitView::unavailable(error.code),
+                Err(error) => GitView::unavailable(error.code.as_str().to_owned()),
             };
             record_workspace_dirty(&mut workspace_dirty, row.workspace.as_deref(), &git);
             let mut worker = build_who_worker(
@@ -194,12 +195,12 @@ impl Router {
             )?;
             worker.is_self = caller == Some(worker.agent.as_str());
             let row_bytes = serde_json::to_vec(&worker)
-                .map_err(|_| Error::new("internal", "cannot encode who worker"))?
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode who worker"))?
                 .len();
             if encoded_bytes.saturating_add(row_bytes + 1) > EVENT_RESPONSE_ENTRIES_MAX_BYTES {
                 if workers.is_empty() {
                     return Err(Error::new(
-                        "frame_too_large",
+                        ErrorCode::FrameTooLarge,
                         "who worker exceeds the page byte limit",
                     ));
                 }
@@ -221,7 +222,7 @@ impl Router {
         };
         request.validate_response(&response)?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "who response could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "who response could not be encoded"))
     }
 
     /// Roster, live claims, ownership counts and worker Agents under one
@@ -250,7 +251,7 @@ impl Router {
                 row.id.clone(),
                 store
                     .get_agent(&row.id)?
-                    .ok_or_else(|| Error::new("internal", "who worker vanished"))?,
+                    .ok_or_else(|| Error::new(ErrorCode::Internal, "who worker vanished"))?,
             );
         }
         Ok(WhoInputs {
@@ -439,7 +440,7 @@ fn build_shared_workspaces(
         };
         entry.validate()?;
         let row_bytes = serde_json::to_vec(&entry)
-            .map_err(|_| Error::new("internal", "cannot encode shared workspace"))?
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode shared workspace"))?
             .len();
         if encoded_bytes.saturating_add(row_bytes + 1) > EVENT_RESPONSE_ENTRIES_MAX_BYTES {
             return Ok((shared, true));

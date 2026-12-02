@@ -4,6 +4,7 @@
 //! The caller owns Router/Store admission, process custody, Run identity injection,
 //! stdout validation and action-child admission.
 
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, FrozenScriptContext, FrozenScriptInterpreter, FrozenScriptRun, FrozenSetupFile, Result,
     RunDefinitionArgs, SecretPolicy,
@@ -562,13 +563,13 @@ fn reject_known_secrets<T: serde::Serialize>(value: &T, policy: &SecretPolicy) -
 }
 
 fn invalid(message: &'static str) -> Error {
-    Error::new("invalid", message)
+    Error::new(ErrorCode::Invalid, message)
 }
 
 fn not_allowed(message: &'static str) -> Error {
-    Error::new("not_allowed", message)
+    Error::new(ErrorCode::NotAllowed, message)
 }
 
 fn source_changed(message: &'static str) -> Error {
-    Error::new("source_integrity", message)
+    Error::new(ErrorCode::SourceIntegrity, message)
 }

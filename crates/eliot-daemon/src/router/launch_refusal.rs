@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 impl Router {
     pub(super) async fn reconcile_launch_refusal(&self, event: &Event) -> Result<()> {
@@ -47,7 +48,7 @@ impl Router {
                     &self.secret_policy_snapshot(),
                     "daemon.launch_refused",
                     &[("agent", id), ("turn_id", turn)],
-                    Some(&Error::new("model_unavailable", reason)),
+                    Some(&Error::new(ErrorCode::ModelUnavailable, reason)),
                 );
                 let mut stop = SubmitCommand::new(ulid::Ulid::new().to_string(), "stop");
                 stop.args = json!({"refused_launch_turn": turn});

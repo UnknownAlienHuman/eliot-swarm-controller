@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use eliot_core::{Error, FailureOrigin, Result};
 use eliot_plugin::sync::LockExt;
 use std::process::ExitStatus;
@@ -111,7 +112,7 @@ impl AgentCustodies {
         #[cfg(target_os = "linux")]
         let membership = child.identity.ok_or_else(|| {
             Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "cannot read the Agent plugin's process-group identity",
             )
         });
@@ -180,7 +181,7 @@ impl AgentCustodies {
                 match agent.membership.contains(&process) {
                     Ok(true) => {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             format!(
                                 "This client runs inside Agent {}; use the Agent-scoped Swarm tool.",
                                 agent.agent
@@ -208,7 +209,7 @@ impl AgentCustodies {
 
 fn owner_peer_unknown() -> Error {
     Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         "The daemon could not verify this local client process; Owner access was refused.",
     )
 }
@@ -257,7 +258,10 @@ impl OwnedChild {
         #[cfg(windows)]
         {
             let pid = self.child.id().ok_or_else(|| {
-                Error::new("process_identity", "owned child has no live process id")
+                Error::new(
+                    ErrorCode::ProcessIdentity,
+                    "owned child has no live process id",
+                )
             })?;
             let observer = super::CustodyObserver::new(self.job.observer(pid)?);
             *retained = Some(observer.clone());
@@ -269,14 +273,14 @@ impl OwnedChild {
                 #[cfg(target_os = "linux")]
                 {
                     Error::new(
-                        "process_custody_unknown",
+                        ErrorCode::ProcessCustodyUnknown,
                         "owned process-group identity is unavailable",
                     )
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
                     Error::new(
-                        "unsupported",
+                        ErrorCode::Unsupported,
                         "process observation requires Linux boot and birth identity",
                     )
                 }
@@ -289,7 +293,7 @@ impl OwnedChild {
         #[cfg(not(any(windows, unix)))]
         {
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "process observation is unsupported",
             ))
         }
@@ -364,7 +368,7 @@ impl OwnedChild {
     pub fn try_wait_exit_unreaped(&self) -> Result<bool> {
         let identity = self.identity.ok_or_else(|| {
             Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "owned process-group identity is unavailable",
             )
         })?;
@@ -377,7 +381,7 @@ impl OwnedChild {
     pub async fn wait_group_empty_except_leader(&self, timeout: Duration) -> Result<bool> {
         let identity = self.identity.ok_or_else(|| {
             Error::new(
-                "process_custody_unknown",
+                ErrorCode::ProcessCustodyUnknown,
                 "owned process-group identity is unavailable",
             )
         })?;
@@ -433,7 +437,7 @@ impl OwnedChild {
             // of blaming the fence.
             let job = super::windows::Job::new_leaf().map_err(|_| {
                 Error::new(
-                    "git_leaf_fence_unavailable",
+                    ErrorCode::GitLeafFenceUnavailable,
                     "cannot start process with verified leaf restrictions",
                 )
             })?;
@@ -444,7 +448,7 @@ impl OwnedChild {
             let command = super::unix::prepare_leaf_command(command)?;
             Self::spawn_with_policy(command, true).map_err(|_| {
                 Error::new(
-                    "git_leaf_fence_unavailable",
+                    ErrorCode::GitLeafFenceUnavailable,
                     "cannot start process with verified leaf restrictions",
                 )
             })
@@ -453,7 +457,7 @@ impl OwnedChild {
         {
             let _ = command;
             Err(Error::new(
-                "git_leaf_fence_unavailable",
+                ErrorCode::GitLeafFenceUnavailable,
                 "leaf process restrictions are not verified on this platform",
             ))
         }
@@ -475,7 +479,7 @@ impl OwnedChild {
         Self::spawn_in_job_checked(command, job, false, |child| {
             let pid = child.id().ok_or_else(|| {
                 Error::new(
-                    "process_identity",
+                    ErrorCode::ProcessIdentity,
                     "suspended restore writer has no process id",
                 )
             })?;
@@ -547,7 +551,7 @@ impl OwnedChild {
         Self::spawn_in_job_checked(command, job, false, |child| {
             let pid = child.id().ok_or_else(|| {
                 Error::new(
-                    "process_identity",
+                    ErrorCode::ProcessIdentity,
                     "suspended integration child has no process id",
                 )
             })?;
@@ -592,7 +596,7 @@ impl OwnedChild {
             None => {
                 let _ = child.start_kill();
                 return Err(AgentSpawnError::Uncertain(Error::new(
-                    "process_handle_unavailable",
+                    ErrorCode::ProcessHandleUnavailable,
                     "Tokio did not expose the suspended child process handle",
                 )));
             }
@@ -649,7 +653,7 @@ impl OwnedChild {
         {
             let _ = (command, leaf);
             Err(AgentSpawnError::NotSpawned(Error::new(
-                "platform_unsupported",
+                ErrorCode::PlatformUnsupported,
                 "owned child custody is implemented for Windows and Unix",
             )))
         }
@@ -685,7 +689,7 @@ impl OwnedChild {
             match self.identity.as_ref() {
                 Some(identity) => super::unix::terminate_process_group(identity),
                 None => Err(Error::new(
-                    "process_custody_unknown",
+                    ErrorCode::ProcessCustodyUnknown,
                     "spawned child birth identity is unavailable; no signal was sent",
                 )),
             }
@@ -693,7 +697,7 @@ impl OwnedChild {
         #[cfg(not(any(windows, unix)))]
         {
             Err(Error::new(
-                "platform_unsupported",
+                ErrorCode::PlatformUnsupported,
                 "owned child termination is unsupported on this platform",
             ))
         }
@@ -726,7 +730,10 @@ impl OwnedChild {
     pub async fn wait_bounded(&mut self, timeout: Duration) -> Result<ExitStatus> {
         match tokio::time::timeout(timeout, self.wait()).await {
             Ok(status) => status,
-            Err(_) => Err(Error::new("unknown", "bounded owned-child reap timed out")),
+            Err(_) => Err(Error::new(
+                ErrorCode::Unknown,
+                "bounded owned-child reap timed out",
+            )),
         }
     }
 
@@ -789,7 +796,7 @@ pub(crate) fn check_failed_exit_assertion(
     let generation = &snapshot.retained;
     if generation.processes_truncated {
         return Err(Error::new(
-            "process_custody_unproven",
+            ErrorCode::ProcessCustodyUnproven,
             "retained process identities exceed the readback bound; use stop",
         ));
     }
@@ -808,7 +815,7 @@ pub(crate) fn check_failed_exit_assertion(
     #[cfg(not(any(windows, target_os = "linux")))]
     let live = if generation.processes.iter().any(|process| !process.exited) {
         return Err(Error::new(
-            "process_custody_unproven",
+            ErrorCode::ProcessCustodyUnproven,
             "this platform cannot check retained process identities",
         ));
     } else {
@@ -822,7 +829,7 @@ pub(crate) fn check_failed_exit_assertion(
 
 fn failed_custody_live(generation: &eliot_store::RetainedGeneration) -> Error {
     Error::new(
-        "process_custody_live",
+        ErrorCode::ProcessCustodyLive,
         format!(
             "an owned process or process family is still live; use swarm stop {} --generation {} for custody-proven termination",
             generation.agent, generation.generation

@@ -16,6 +16,7 @@ use super::{
 };
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Command, Error, Event, FrozenScriptRun, Result, ScriptTimerInvocation,
     api::{
@@ -103,12 +104,16 @@ impl Router {
             .retained_rule_catch_up(&rule_principal, &request)
             .await?
         {
-            return RpcReply::encode(parent)
-                .map_err(|_| Error::new("internal", "rule.catch_up result could not be encoded"));
+            return RpcReply::encode(parent).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "rule.catch_up result could not be encoded",
+                )
+            });
         }
         if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "rule.catch_up request contains a known credential",
             ));
         }
@@ -118,10 +123,13 @@ impl Router {
                 .await?
             {
                 return RpcReply::encode(parent).map_err(|_| {
-                    Error::new("internal", "rule.catch_up result could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "rule.catch_up result could not be encoded",
+                    )
                 });
             }
-            return Err(Error::new("unavailable", "automation is draining"));
+            return Err(Error::new(ErrorCode::Unavailable, "automation is draining"));
         }
 
         let project = match request.project.as_deref() {
@@ -132,7 +140,7 @@ impl Router {
                     .await
                     .get_project_registration("owner", id)?
                     .ok_or_else(|| {
-                        Error::new("not_allowed", "project registration is not active")
+                        Error::new(ErrorCode::NotAllowed, "project registration is not active")
                     })?,
             ),
             None => None,
@@ -142,10 +150,10 @@ impl Router {
         }
         let (expected_revision, definition) = self
             .rule_definition(&rule_principal, &request.rule)
-            .ok_or_else(|| Error::new("not_found", "rule was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule was not found"))?;
         if definition.schedule().is_some() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "timer rules have no event history",
             ));
         }
@@ -155,28 +163,31 @@ impl Router {
             .lock()
             .await
             .get_rule_state(&rule_principal, &request.rule)?
-            .ok_or_else(|| Error::new("not_found", "rule was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule was not found"))?;
         if state.project != request.project || state.revision != expected_revision {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rule definition changed before catch-up preparation",
             ));
         }
         if !state.enabled || state.paused_reason.is_some() || state.retiring_revision.is_some() {
-            return Err(Error::new("bad_state", "rule is not eligible for catch-up"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "rule is not eligible for catch-up",
+            ));
         }
 
         let high_water = self.rule_high_water().await?;
         let through = request.through_seq.unwrap_or(high_water);
         if through > high_water || through > state.current_cursor {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "catch-up boundary must be at or behind the live rule cursor",
             ));
         }
         if through < request.after_seq {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catch-up boundary precedes after_seq",
             ));
         }
@@ -207,14 +218,21 @@ impl Router {
                 .await?
             {
                 return RpcReply::encode(parent).map_err(|_| {
-                    Error::new("internal", "rule.catch_up result could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "rule.catch_up result could not be encoded",
+                    )
                 });
             }
-            return Err(Error::new("unavailable", "automation is draining"));
+            return Err(Error::new(ErrorCode::Unavailable, "automation is draining"));
         };
         request.validate_response(&admission.parent)?;
-        RpcReply::encode(admission.parent)
-            .map_err(|_| Error::new("internal", "rule.catch_up result could not be encoded"))
+        RpcReply::encode(admission.parent).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "rule.catch_up result could not be encoded",
+            )
+        })
     }
 
     async fn retained_rule_catch_up(
@@ -245,7 +263,7 @@ impl Router {
             for event in page {
                 if event.seq <= cursor {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "rule history page did not advance",
                     ));
                 }
@@ -253,7 +271,7 @@ impl Router {
                 events.push(event);
                 if events.len() > EVENT_SCAN_MAX {
                     return Err(Error::new(
-                        "frame_too_large",
+                        ErrorCode::FrameTooLarge,
                         "rule.catch_up range exceeds the bounded event scan",
                     ));
                 }
@@ -279,8 +297,9 @@ impl Router {
         // or target-generation gates are evaluated again.
         if let Some(parent) = self.replay_timer_run(&rule_principal, &request).await? {
             request.validate_response(&parent)?;
-            return RpcReply::encode(parent)
-                .map_err(|_| Error::new("internal", "timer.run result could not be encoded"));
+            return RpcReply::encode(parent).map_err(|_| {
+                Error::new(ErrorCode::Internal, "timer.run result could not be encoded")
+            });
         }
         if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return self
@@ -288,7 +307,7 @@ impl Router {
                     &rule_principal,
                     &request,
                     Error::new(
-                        "secret_in_payload",
+                        ErrorCode::SecretInPayload,
                         "timer.run request contains a known credential",
                     ),
                 )
@@ -300,7 +319,7 @@ impl Router {
                 .timer_run_error_after_replay(
                     &rule_principal,
                     &request,
-                    Error::new("unavailable", "automation is draining"),
+                    Error::new(ErrorCode::Unavailable, "automation is draining"),
                 )
                 .await;
         }
@@ -319,7 +338,10 @@ impl Router {
                             .timer_run_error_after_replay(
                                 &rule_principal,
                                 &request,
-                                Error::new("not_allowed", "project registration is not active"),
+                                Error::new(
+                                    ErrorCode::NotAllowed,
+                                    "project registration is not active",
+                                ),
                             )
                             .await;
                     }
@@ -334,7 +356,7 @@ impl Router {
                 .timer_run_error_after_replay(
                     &rule_principal,
                     &request,
-                    Error::new("not_found", "timer rule was not found"),
+                    Error::new(ErrorCode::NotFound, "timer rule was not found"),
                 )
                 .await;
         };
@@ -343,7 +365,7 @@ impl Router {
                 .timer_run_error_after_replay(
                     &rule_principal,
                     &request,
-                    Error::new("unsupported", "rule is not a timer"),
+                    Error::new(ErrorCode::Unsupported, "rule is not a timer"),
                 )
                 .await;
         }
@@ -358,7 +380,7 @@ impl Router {
                 .timer_run_error_after_replay(
                     &rule_principal,
                     &request,
-                    Error::new("not_found", "timer was not found"),
+                    Error::new(ErrorCode::NotFound, "timer was not found"),
                 )
                 .await;
         };
@@ -367,7 +389,7 @@ impl Router {
                 .timer_run_error_after_replay(
                     &rule_principal,
                     &request,
-                    Error::new("bad_state", "timer is disabled or paused"),
+                    Error::new(ErrorCode::BadState, "timer is disabled or paused"),
                 )
                 .await;
         }
@@ -376,7 +398,7 @@ impl Router {
                 .timer_run_error_after_replay(
                     &rule_principal,
                     &request,
-                    Error::new("unavailable", "automation is draining"),
+                    Error::new(ErrorCode::Unavailable, "automation is draining"),
                 )
                 .await;
         }
@@ -392,7 +414,7 @@ impl Router {
         let is_assignment = command.args.get("assignment").is_some();
         let prepared_result = if request.include.is_some() && !is_assignment {
             Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "include requires a folder assignment timer",
             ))
         } else if command.verb == "run" {
@@ -412,7 +434,7 @@ impl Router {
         } else if is_assignment {
             if project_view.is_some() {
                 Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "assignments require an Owner timer",
                 ))
             } else {
@@ -456,22 +478,25 @@ impl Router {
                 .timer_run_error_after_replay(
                     &rule_principal,
                     &request,
-                    Error::new("unavailable", "automation is draining"),
+                    Error::new(ErrorCode::Unavailable, "automation is draining"),
                 )
                 .await;
         };
         if admission.blocked {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "previous timer action is still open or unknown",
             ));
         }
-        let parent = admission
-            .parent
-            .ok_or_else(|| Error::new("internal", "timer.run admission omitted its parent"))?;
+        let parent = admission.parent.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "timer.run admission omitted its parent",
+            )
+        })?;
         request.validate_response(&parent)?;
         RpcReply::encode(parent)
-            .map_err(|_| Error::new("internal", "timer.run result could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "timer.run result could not be encoded"))
     }
 
     async fn replay_timer_run(
@@ -497,7 +522,7 @@ impl Router {
         };
         request.validate_response(&parent)?;
         RpcReply::encode(parent)
-            .map_err(|_| Error::new("internal", "timer.run result could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "timer.run result could not be encoded"))
     }
 
     async fn admit_manual_timer_run(
@@ -517,7 +542,7 @@ impl Router {
         } = prepared;
         if (action.probe || action.verb == "compact") && principal != "owner" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "provider probes and compact timer actions require the Owner principal",
             ));
         }
@@ -538,19 +563,21 @@ impl Router {
         ) || (workspace.is_some() && action.verb != "launch")
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "timer firing requires one supported prepared action",
             ));
         }
         if action.verb == "run" {
             if !action.id.is_empty() || action.has_agent_bindings() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "timer Run must be targetless and unbound",
                 ));
             }
-            let frozen: FrozenScriptRun = serde_json::from_value(action.args.clone())
-                .map_err(|_| Error::new("invalid", "manual timer Run args are not frozen"))?;
+            let frozen: FrozenScriptRun =
+                serde_json::from_value(action.args.clone()).map_err(|_| {
+                    Error::new(ErrorCode::Invalid, "manual timer Run args are not frozen")
+                })?;
             frozen.validate()?;
             let expected_context = crate::automation::timer_script_context(
                 &request.rule,
@@ -562,27 +589,29 @@ impl Router {
             );
             if frozen.context != expected_context {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "manual timer Run context does not match its admission",
                 ));
             }
         }
         if action.verb == "git.fetch" {
-            let frozen: FrozenGitFetch = serde_json::from_value(action.args.clone())
-                .map_err(|_| Error::new("invalid", "manual timer Git fetch is not frozen"))?;
+            let frozen: FrozenGitFetch =
+                serde_json::from_value(action.args.clone()).map_err(|_| {
+                    Error::new(ErrorCode::Invalid, "manual timer Git fetch is not frozen")
+                })?;
             frozen.validate()?;
             match project {
                 Some(registration) if registration.id == frozen.repository => {}
                 Some(_) => {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "manual project timer Git fetch differs from its saved registration",
                     ));
                 }
                 None if principal == "owner" => {}
                 None => {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "global timer Git fetch requires the Owner principal",
                     ));
                 }
@@ -597,10 +626,12 @@ impl Router {
             if !replay && let Some(expected) = project {
                 let current = store
                     .get_project_registration("owner", &expected.id)?
-                    .ok_or_else(|| Error::new("not_allowed", "project registration was removed"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "project registration was removed")
+                    })?;
                 if &current != expected {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project registration changed before timer admission",
                     ));
                 }
@@ -654,32 +685,32 @@ impl Router {
             && principal != "owner"
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "provider probes, compact and switch rule actions require the Owner principal",
             ));
         }
         if request.verb == "run" {
             if !request.id.is_empty() || request.has_agent_bindings() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "event Run must be targetless and unbound",
                 ));
             }
             let frozen: eliot_core::FrozenScriptRun = serde_json::from_value(request.args.clone())
-                .map_err(|_| Error::new("invalid", "project Run args are not frozen"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "project Run args are not frozen"))?;
             frozen.validate()?;
             match project {
                 Some(registration) => {
                     let expected_principal = format!("project:{}", registration.id);
                     if principal != expected_principal {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "project Run principal does not match its registration",
                         ));
                     }
                     if !registration.actions.iter().any(|action| action == "run") {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "project registration does not approve Run",
                         ));
                     }
@@ -689,7 +720,7 @@ impl Router {
                 }
                 None => {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "global Run firing requires the Owner rule principal",
                     ));
                 }
@@ -718,14 +749,15 @@ impl Router {
             )
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule firing requires a supported prepared action",
             ));
         }
         if request.verb == "git.publish" {
             let frozen: eliot_core::api::FrozenGitPublish =
-                serde_json::from_value(request.args.clone())
-                    .map_err(|_| Error::new("invalid", "git.publish args are not frozen"))?;
+                serde_json::from_value(request.args.clone()).map_err(|_| {
+                    Error::new(ErrorCode::Invalid, "git.publish args are not frozen")
+                })?;
             frozen.validate()?;
             match project {
                 Some(registration)
@@ -738,14 +770,14 @@ impl Router {
                             .any(|action| action == "git.publish") => {}
                 _ => {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "git.publish needs its current approved project rule",
                     ));
                 }
             }
             if frozen.source_event_seq != event_seq {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "git.publish must bind its exact project.check.passed event",
                 ));
             }
@@ -782,11 +814,11 @@ impl Router {
                     let current = store
                         .get_project_registration("owner", &expected.id)?
                         .ok_or_else(|| {
-                            Error::new("not_allowed", "project registration was removed")
+                            Error::new(ErrorCode::NotAllowed, "project registration was removed")
                         })?;
                     if &current != expected {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "project registration changed before rule admission",
                         ));
                     }
@@ -846,11 +878,13 @@ impl Router {
                     };
                     match self.verify_global_run(&frozen).await {
                         Ok(_) => checked.push(action.clone()),
-                        Err(error) if is_deterministic_pre_admission_rejection(&error.code) => {
+                        Err(error)
+                            if is_deterministic_pre_admission_rejection(error.code.as_str()) =>
+                        {
                             let error = error.sanitized(&self.secret_policy_snapshot());
                             checked.push(RuleCatchUpAction::rejected_with_message(
                                 action.event_seq,
-                                error.code,
+                                error.code.as_str().to_owned(),
                                 error.message.as_str(),
                             ));
                         }
@@ -874,10 +908,12 @@ impl Router {
             if !retained && let Some(expected) = project {
                 let current = store
                     .get_project_registration("owner", &expected.id)?
-                    .ok_or_else(|| Error::new("not_allowed", "project registration was removed"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "project registration was removed")
+                    })?;
                 if &current != expected {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project registration changed before catch-up admission",
                     ));
                 }

@@ -1,6 +1,7 @@
 //! Unified typed settings over the one bounded `config.toml` source.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::SecretPolicy;
 use eliot_core::api::harness::profile_blocks::{Block, split_blocks};
 use eliot_core::api::{
@@ -74,7 +75,7 @@ fn section_json(source: &str, name: &str) -> core::Result<JsonValue> {
             let (parsed, invalid) = recovered_sections(&split_blocks(source));
             if invalid.contains_key(name) {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!("config.toml: [{name}] is not valid TOML"),
                 ));
             }
@@ -134,7 +135,7 @@ fn issue_from_error(source: &str, error: &core::Error, policy: &SecretPolicy) ->
     let message = policy.redact_bounded(&error.message, 4096);
     SettingsReadIssue {
         section: section_for_error(source, error),
-        code: error.code.clone(),
+        code: error.code.as_str().to_owned(),
         message,
         removable: false,
     }
@@ -194,7 +195,7 @@ fn add_section_error_issue(
             issues,
             SettingsReadIssue {
                 section: Some(section),
-                code: error.code.clone(),
+                code: error.code.as_str().to_owned(),
                 message,
                 removable: false,
             },
@@ -629,12 +630,12 @@ pub(crate) fn save(
 ) -> core::Result<(SettingsSaveResponse, Vec<core::Event>)> {
     let _guard = SETTINGS_SAVE_LOCK
         .lock()
-        .map_err(|_| core::Error::new("internal", "settings save lock poisoned"))?;
+        .map_err(|_| core::Error::new(ErrorCode::Internal, "settings save lock poisoned"))?;
     if request.sections.contains_key(&SettingsSection::Projects)
         && projects.is_none_or(|projects| projects.source_revision != request.expected_revision)
     {
         return Err(core::Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "resolved projects do not match the settings source revision",
         ));
     }
@@ -645,7 +646,7 @@ pub(crate) fn save(
         let revision = source.as_deref().map(profiles_edit::revision_of);
         if revision != request.expected_revision {
             return Err(core::Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "config.toml changed since settings were read; reload and reapply the edit",
             ));
         }
@@ -687,15 +688,15 @@ pub(crate) fn save(
     if reply.saved && reply.changed_sections.contains(&SettingsSection::Projects) {
         let projects = projects.expect("project settings were resolved before publication");
         if reply.revision.as_deref() != Some(projects.candidate_revision.as_str())
-            || current_revision(data_root).map_err(|_| core::Error::new("unknown", "project settings were published but their current revision could not be verified; read settings before retrying"))? != reply.revision
+            || current_revision(data_root).map_err(|_| core::Error::new(ErrorCode::Unknown, "project settings were published but their current revision could not be verified; read settings before retrying"))? != reply.revision
         {
             return Err(core::Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project settings source changed before registration reconciliation; read settings before retrying",
             ));
         }
         let change = store.reconcile_project_registrations("owner", &projects.inputs, crate::common::now_ms())
-            .map_err(|_| core::Error::new("unknown", "project settings were saved but Store registration reconciliation is uncertain; read settings and projects before retrying"))?;
+            .map_err(|_| core::Error::new(ErrorCode::Unknown, "project settings were saved but Store registration reconciliation is uncertain; read settings and projects before retrying"))?;
         events = change.events;
     }
     Ok((reply, events))
@@ -710,7 +711,7 @@ pub(crate) fn require_project_unused(store: &Store, id: &str, path: &str) -> cor
         .map_or(path, |row| row.checkout.as_str());
     if store.project_in_use(id, checkout)? {
         return Err(core::Error::new(
-            "project_in_use",
+            ErrorCode::ProjectInUse,
             "an Agent or unsettled command still uses the registration",
         ));
     }
@@ -736,7 +737,7 @@ pub(crate) fn save_internal(
 ) -> core::Result<SettingsSaveResponse> {
     let _guard = SETTINGS_SAVE_LOCK
         .lock()
-        .map_err(|_| core::Error::new("internal", "settings save lock poisoned"))?;
+        .map_err(|_| core::Error::new(ErrorCode::Internal, "settings save lock poisoned"))?;
     save_internal_locked(
         data_root,
         store,
@@ -760,7 +761,7 @@ pub(crate) fn remove_stale_projects(
 ) -> core::Result<()> {
     let _guard = SETTINGS_SAVE_LOCK
         .lock()
-        .map_err(|_| core::Error::new("internal", "settings save lock poisoned"))?;
+        .map_err(|_| core::Error::new(ErrorCode::Internal, "settings save lock poisoned"))?;
     let reply = save_internal_locked(
         data_root,
         store,
@@ -772,17 +773,20 @@ pub(crate) fn remove_stale_projects(
     )?;
     if !reply.saved
         || current_revision(data_root).map_err(|_| {
-            core::Error::new("unknown", "project cleanup revision could not be verified")
+            core::Error::new(
+                ErrorCode::Unknown,
+                "project cleanup revision could not be verified",
+            )
         })? != reply.revision
     {
         return Err(core::Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "project cleanup publication could not be confirmed",
         ));
     }
     store.remove_project_registrations(removed).map_err(|_| {
         core::Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "project settings were saved but Store reconciliation is uncertain",
         )
     })
@@ -848,13 +852,13 @@ pub(crate) fn prepare_candidate(
     let current_revision = original_file.as_deref().map(profiles_edit::revision_of);
     if expected_revision != current_revision.as_deref() {
         return Err(core::Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "config.toml changed since settings were read; reload and reapply the edit",
         ));
     }
     if sections.is_empty() || sections.len() > 16 {
         return Err(core::Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "settings save section count is invalid",
         ));
     }
@@ -879,7 +883,7 @@ pub(crate) fn prepare_candidate(
                     .map(Option::flatten)
             },
         ) {
-            return Err(core::Error::new("not_allowed", reason));
+            return Err(core::Error::new(ErrorCode::NotAllowed, reason));
         }
     }
     let candidate = splice_sections(
@@ -889,7 +893,7 @@ pub(crate) fn prepare_candidate(
     );
     if candidate.len() > MAX_CONFIG_BYTES {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: file would exceed the 128 KiB bound",
         ));
     }
@@ -1020,7 +1024,7 @@ pub(crate) fn validate_owner_rules_text(text: &str, policy: &SecretPolicy) -> co
         || CREDENTIAL_PATTERN.is_match(text)
     {
         return Err(core::Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "owner_rules.text contains secret-like content. Keep credentials out of owner rules.",
         ));
     }
@@ -1044,7 +1048,7 @@ pub(crate) fn owner_rules_for_delivery(
         return Ok(text);
     }
     Err(core::Error::new(
-        "owner_rules_unavailable",
+        ErrorCode::OwnerRulesUnavailable,
         "the retained owner rules digest no longer matches the settings source",
     ))
 }
@@ -1062,7 +1066,7 @@ pub(super) fn commit_candidate_locked(
     let previous_revision = original.map(profiles_edit::revision_of);
     if read_config_source(data_root)?.as_deref() != original {
         return Err(core::Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "config.toml changed while settings were validated; reload and reapply the edit",
         ));
     }
@@ -1094,7 +1098,7 @@ pub(super) fn commit_candidate_locked(
             || status != SettingsHistoryStatus::NotApplied
         {
             return Err(core::Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "settings replacement outcome is uncertain; read settings and history before retrying",
             ));
         }
@@ -1105,7 +1109,7 @@ pub(super) fn commit_candidate_locked(
         .is_err()
     {
         return Err(core::Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "settings were replaced but history settlement is uncertain; read settings and history before retrying",
         ));
     }
@@ -1151,13 +1155,13 @@ fn replacements(
         }
         if policy.contains_value(value) {
             return Err(core::Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "settings draft contains a value withheld by the current secret policy",
             ));
         }
         if carries_redaction(value) {
             return Err(core::Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "settings draft contains a redaction marker",
             ));
         }
@@ -1197,20 +1201,21 @@ fn validate_unselected_sections(
             };
             if retained(before) != retained(after) {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "settings splice changed an unselected section",
                 ));
             }
             return Ok(());
         }
     };
-    let mut after: toml::Table = toml::from_str(after)
-        .map_err(|_| core::Error::new("profile_error", "settings draft is not valid TOML"))?;
+    let mut after: toml::Table = toml::from_str(after).map_err(|_| {
+        core::Error::new(ErrorCode::ProfileError, "settings draft is not valid TOML")
+    })?;
     before.retain(|key, _| !selected.contains(key));
     after.retain(|key, _| !selected.contains(key));
     if before != after {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "settings splice changed an unselected section",
         ));
     }
@@ -1362,7 +1367,7 @@ fn validate_parsed(config: &FileConfig, source: &str) -> core::Result<()> {
         let proxy = proxy.get_ref();
         if let Some(provider) = core::api::HarnessCapabilities::reserved_proxy_provider(name) {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("proxy name collides with a builtin {provider} provider"),
             ));
         }
@@ -1373,22 +1378,22 @@ fn validate_parsed(config: &FileConfig, source: &str) -> core::Result<()> {
             provider_base_url: proxy.base_url_for.provider_url.clone(),
             client_key_env_name: proxy.api_key_env.clone(),
         };
-        route
-            .validate()
-            .map_err(|_| core::Error::new("profile_error", "invalid adopted proxy route"))?;
+        route.validate().map_err(|_| {
+            core::Error::new(ErrorCode::ProfileError, "invalid adopted proxy route")
+        })?;
         core::CapacityScope {
             scope: format!("proxy:{name}"),
             max_live: proxy.max_live,
         }
         .validate()
-        .map_err(|_| core::Error::new("profile_error", "invalid proxy capacity"))?;
+        .map_err(|_| core::Error::new(ErrorCode::ProfileError, "invalid proxy capacity"))?;
         if proxy
             .api_key_env
             .as_deref()
             .is_some_and(|name| native_store_selector(name).is_some())
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "proxy client key cannot use a native store selector",
             ));
         }
@@ -1405,8 +1410,9 @@ fn validate_parsed(config: &FileConfig, source: &str) -> core::Result<()> {
     config.daemon.clone().validate()?;
     config.mail.clone().validate()?;
     if let Some(cloud) = &config.cloud_mcp {
-        let executable = std::env::current_exe()
-            .map_err(|_| core::Error::new("platform_io", "cannot locate the daemon executable"))?;
+        let executable = std::env::current_exe().map_err(|_| {
+            core::Error::new(ErrorCode::PlatformIo, "cannot locate the daemon executable")
+        })?;
         let settings = crate::cloud_mcp::CloudMcpConfig {
             http_mcp_executable: executable,
             cloudflared_executable: cloud.cloudflared_executable.clone(),

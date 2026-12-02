@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Event, SubmitCommand,
     api::{
@@ -935,17 +936,24 @@ pub fn load(reader: impl Read) -> Result<Vec<RuleDefinition>, Error> {
     reader
         .take((MAX_RULE_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::new("unavailable", "cannot read rule file"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot read rule file"))?;
     if bytes.len() > MAX_RULE_FILE_BYTES {
-        return Err(Error::new("invalid", "rule file exceeds the 128 KiB bound"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "rule file exceeds the 128 KiB bound",
+        ));
     }
     let source = String::from_utf8(bytes)
-        .map_err(|_| Error::new("invalid", "rule file is not valid UTF-8"))?;
-    let file: RuleFile = toml::from_str(&source)
-        .map_err(|_| Error::new("invalid", "rule file is malformed or has unknown keys"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "rule file is not valid UTF-8"))?;
+    let file: RuleFile = toml::from_str(&source).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "rule file is malformed or has unknown keys",
+        )
+    })?;
     if file.rule.is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule file must contain at least one rule",
         ));
     }
@@ -957,7 +965,10 @@ pub fn load(reader: impl Read) -> Result<Vec<RuleDefinition>, Error> {
         let mut rule = decode_rule_definition(raw, &format!("rule[{index}]"))?;
         validate_rule(&mut rule)?;
         if !ids.insert(rule.id.clone()) {
-            return Err(Error::new("invalid", "rule file contains duplicate ids"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule file contains duplicate ids",
+            ));
         }
         rules.push(rule);
     }
@@ -976,7 +987,7 @@ fn decode_rule_definition(mut raw: toml::Value, root: &str) -> Result<RuleDefini
     let actions = std::mem::replace(actions, toml::Value::Array(Vec::new()));
     let mut rule: RuleDefinition = raw
         .try_into()
-        .map_err(|_| Error::new("invalid", "rule definition is malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "rule definition is malformed"))?;
     let actions: Vec<Value> = actions
         .try_into()
         .map_err(|_| Error::invalid_field(&path, "array of action objects"))?;
@@ -992,9 +1003,13 @@ impl RuleDefinition {
     /// Canonical semantic identity; comments and TOML key order do not change it.
     pub fn semantic_digest(&self) -> Result<[u8; 32], Error> {
         let value = serde_json::to_value(self)
-            .map_err(|_| Error::new("invalid", "rule definition cannot be encoded"))?;
-        canonical_json_sha256(&value)
-            .map_err(|_| Error::new("invalid", "rule definition cannot be canonicalized"))
+            .map_err(|_| Error::new(ErrorCode::Invalid, "rule definition cannot be encoded"))?;
+        canonical_json_sha256(&value).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "rule definition cannot be canonicalized",
+            )
+        })
     }
 
     /// Digest the normalized schedule and catch-up policy, excluding action-only edits.
@@ -1003,22 +1018,22 @@ impl RuleDefinition {
             return Ok(None);
         };
         let value = serde_json::to_value((schedule, &self.catch_up))
-            .map_err(|_| Error::new("invalid", "timer schedule cannot be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "timer schedule cannot be encoded"))?;
         canonical_json_sha256(&value)
             .map(Some)
-            .map_err(|_| Error::new("invalid", "timer schedule cannot be canonicalized"))
+            .map_err(|_| Error::new(ErrorCode::Invalid, "timer schedule cannot be canonicalized"))
     }
 
     /// Restore a previously validated canonical definition and rebuild skipped caches.
     pub fn deserialize_saved(source: &str) -> Result<Self, Error> {
         if source.len() > MAX_RULE_FILE_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "saved rule definition exceeds the 128 KiB bound",
             ));
         }
         let mut definition: Self = serde_json::from_str(source)
-            .map_err(|_| Error::new("invalid", "saved rule definition is malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "saved rule definition is malformed"))?;
         validate_rule(&mut definition)?;
         Ok(definition)
     }
@@ -1043,7 +1058,7 @@ impl RuleDefinition {
     /// enforced by the caller before invoking this projection.
     pub fn evaluate_timer(&self) -> Result<SubmitCommand, Error> {
         if self.schedule.is_none() {
-            return Err(Error::new("unsupported", "rule is not a timer"));
+            return Err(Error::new(ErrorCode::Unsupported, "rule is not a timer"));
         }
         timer_action(self)
     }
@@ -1101,13 +1116,13 @@ pub(super) fn evaluate(
     }
 
     let event_value = serde_json::to_value(event)
-        .map_err(|_| Error::new("invalid", "rule event cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "rule event cannot be encoded"))?;
     let subject_value = event
         .subject
         .as_ref()
         .map(serde_json::to_value)
         .transpose()
-        .map_err(|_| Error::new("invalid", "rule subject cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "rule subject cannot be encoded"))?;
     let subject = subject_value.as_ref();
     let matches_group = |group: &MatchGroup| {
         group.iter().all(|(path, matcher)| {
@@ -1140,7 +1155,7 @@ pub(super) fn evaluate(
     let action = rule
         .actions
         .first()
-        .ok_or_else(|| Error::new("invalid", "rule has no action"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "rule has no action"))?;
     let action = match action {
         ActionDefinition::Run { definition } => {
             return submit_run_command(definition).map(|action| keys.command(action));
@@ -1227,29 +1242,45 @@ pub(super) fn evaluate(
     }
     let target_source = action
         .target()
-        .ok_or_else(|| Error::new("invalid", "Agent action target is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Agent action target is missing"))?;
     let target = render_agent_target(target_source, &roots)?;
-    parse_agent_id(&target)
-        .map_err(|_| Error::new("invalid", "action target is not a canonical Agent id"))?;
+    parse_agent_id(&target).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "action target is not a canonical Agent id",
+        )
+    })?;
     let generation_source = action
         .expected_generation()
-        .ok_or_else(|| Error::new("invalid", "Agent action generation is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Agent action generation is missing"))?;
     let generation = render_generation(generation_source, &roots)?;
     let generation = generation
         .as_i64()
         .filter(|generation| *generation >= 0)
-        .ok_or_else(|| Error::new("invalid", "action generation did not render to an integer"))?;
-    let event_target = event
-        .agent
-        .as_deref()
-        .ok_or_else(|| Error::new("invalid", "rule action requires an event-time Agent"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "action generation did not render to an integer",
+            )
+        })?;
+    let event_target = event.agent.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "rule action requires an event-time Agent",
+        )
+    })?;
     let event_generation = event
         .generation
         .filter(|generation| *generation >= 0)
-        .ok_or_else(|| Error::new("invalid", "rule action requires an event-time generation"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "rule action requires an event-time generation",
+            )
+        })?;
     if target != event_target || generation != event_generation {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule action must match the event-time Agent and generation",
         ));
     }
@@ -1343,13 +1374,13 @@ fn render_event_binding(
         .filter(|turn_id| !turn_id.trim().is_empty())
         .ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{verb} requires event.data.{event_field} as a string"),
             )
         })?;
     if rendered_event_field != event_turn_id {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{verb} {action_field} must match event.data.{event_field}"),
         ));
     }
@@ -1361,7 +1392,8 @@ fn targetless_command<T: Serialize>(
     definition: &T,
     encode_error: &str,
 ) -> Result<SubmitCommand, Error> {
-    let args = serde_json::to_value(definition).map_err(|_| Error::new("invalid", encode_error))?;
+    let args = serde_json::to_value(definition)
+        .map_err(|_| Error::new(ErrorCode::Invalid, encode_error))?;
     let mut command = CommandSubmitRequest::new(String::new(), verb);
     command.args = args;
     command.validate()?;
@@ -1378,7 +1410,7 @@ fn validate_git_fetch_definition(definition: &GitFetchDefinitionArgs) -> Result<
     if let Some(timeout) = &definition.timeout {
         super::schedule::parse_positive_duration_ms(timeout).map_err(|_| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.fetch timeout must be a positive whole-millisecond duration",
             )
         })?;
@@ -1391,7 +1423,7 @@ fn validate_git_integrate_definition(definition: &GitIntegrateDefinitionArgs) ->
     if let Some(timeout) = &definition.timeout {
         super::schedule::parse_positive_duration_ms(timeout).map_err(|_| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.integrate timeout must be a positive whole-millisecond duration",
             )
         })?;
@@ -1404,7 +1436,7 @@ fn validate_git_publish_definition(definition: &GitPublishDefinitionArgs) -> Res
     if let Some(timeout) = &definition.timeout {
         super::schedule::parse_positive_duration_ms(timeout).map_err(|_| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.publish timeout must be a positive whole-millisecond duration",
             )
         })?;
@@ -1454,7 +1486,7 @@ fn validate_inject_action(definition: &InjectActionDefinition) -> Result<(), Err
     let target = definition
         .target
         .as_str()
-        .ok_or_else(|| Error::new("invalid", "inject action requires a string target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "inject action requires a string target"))?;
     validate_template(target, true)?;
     if definition.at.trim().is_empty()
         || has_templates(&parse_template(&definition.at)?)
@@ -1464,7 +1496,7 @@ fn validate_inject_action(definition: &InjectActionDefinition) -> Result<(), Err
         )
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "inject at must be soonest, turn_safe_point, active_turn or next_input without templates",
         ));
     }
@@ -1490,12 +1522,15 @@ fn submit_inject_event_command(
         "soonest" | "turn_safe_point" | "active_turn" | "next_input"
     ) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "inject at must be soonest, turn_safe_point, active_turn or next_input",
         ));
     }
     if has_templates(&parse_template(&definition.at)?) {
-        return Err(Error::new("invalid", "inject at cannot use templates"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "inject at cannot use templates",
+        ));
     }
     let roots = TemplateRoots {
         event: event_value,
@@ -1505,23 +1540,32 @@ fn submit_inject_event_command(
     let target_source = definition
         .target
         .as_str()
-        .ok_or_else(|| Error::new("invalid", "inject action requires a string target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "inject action requires a string target"))?;
     let target = render_agent_target(&Value::String(target_source.to_owned()), &roots)?;
-    parse_agent_id(&target)
-        .map_err(|_| Error::new("invalid", "inject target is not a canonical Agent id"))?;
-    let event_target = event
-        .agent
-        .as_deref()
-        .ok_or_else(|| Error::new("invalid", "inject rule requires an event-time Agent"))?;
+    parse_agent_id(&target).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "inject target is not a canonical Agent id",
+        )
+    })?;
+    let event_target = event.agent.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "inject rule requires an event-time Agent",
+        )
+    })?;
     if target != event_target {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "inject target must match the event-time Agent",
         ));
     }
-    let generation = event
-        .generation
-        .ok_or_else(|| Error::new("invalid", "inject rule requires an event-time generation"))?;
+    let generation = event.generation.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "inject rule requires an event-time generation",
+        )
+    })?;
     let text = render_text(
         &definition.text,
         &roots,
@@ -1530,7 +1574,10 @@ fn submit_inject_event_command(
         "512 KiB text bound",
     )?;
     if text.trim().is_empty() {
-        return Err(Error::new("invalid", "inject text cannot be empty"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "inject text cannot be empty",
+        ));
     }
     let expected_turn_id = if definition.at == "soonest" {
         event
@@ -1545,7 +1592,10 @@ fn submit_inject_event_command(
             .and_then(Value::as_str)
             .filter(|turn_id| !turn_id.trim().is_empty())
             .ok_or_else(|| {
-                Error::new("invalid", "turn-bound inject requires event.data.turn_id")
+                Error::new(
+                    ErrorCode::Invalid,
+                    "turn-bound inject requires event.data.turn_id",
+                )
             })?;
         Some(turn_id.to_owned())
     } else {
@@ -1586,12 +1636,12 @@ fn submit_git_publish_command(
     validate_git_publish_definition(definition)?;
     if event.kind != "project.check.passed" {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish requires a successful final project check",
         ));
     }
     let check = serde_json::from_value::<ProjectCheckPassed>(event.data.clone())
-        .map_err(|_| Error::new("invalid", "project.check.passed data is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "project.check.passed data is invalid"))?;
     check.validate()?;
     let (Some(agent), Some(generation), Some(workspace)) = (
         event.agent.as_deref(),
@@ -1602,7 +1652,7 @@ fn submit_git_publish_command(
             .and_then(|subject| subject.workspace.as_deref()),
     ) else {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project.check.passed is missing its Agent workspace binding",
         ));
     };
@@ -1620,7 +1670,7 @@ fn submit_git_publish_command(
     trigger.validate()?;
     let mut command = CommandSubmitRequest::new(String::new(), "git.publish");
     command.args = serde_json::to_value(trigger)
-        .map_err(|_| Error::new("invalid", "git.publish trigger cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "git.publish trigger cannot be encoded"))?;
     command.validate()?;
     Ok(command)
 }
@@ -1652,12 +1702,12 @@ fn submit_launch_command(
         if let Some(goal) = &assignment.goal {
             goal.validate()?;
             command.args["assignment"]["goal"] = serde_json::to_value(goal)
-                .map_err(|_| Error::new("invalid", "assignment goal cannot be encoded"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal cannot be encoded"))?;
         }
     }
     if let Some(goal) = goal {
         command.args["goal"] = serde_json::to_value(goal)
-            .map_err(|_| Error::new("invalid", "launch goal cannot be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "launch goal cannot be encoded"))?;
     }
     if let Some(reason) = no_policy {
         command.args["no_policy"] = Value::String(reason.to_owned());
@@ -1681,7 +1731,7 @@ fn reject_unimplemented_options(raw: &toml::Value) -> Result<(), Error> {
         .is_some_and(|limit| limit.contains_key("window_ms"))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule files express limit windows as durations",
         ));
     }
@@ -1760,13 +1810,13 @@ fn reject_unimplemented_options(raw: &toml::Value) -> Result<(), Error> {
             });
     if has_unsupported_launch_option {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "launch accepts profile or role, workspace, optional text, assignment, optional goal and no_policy; worktree, base, setup, model, effort, permissions and executable are unsupported",
         ));
     }
     if has_unsupported_trigger || has_unsupported_selector || has_unsupported_action {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "rule uses a trigger, action or option not supported in this increment",
         ));
     }
@@ -1775,11 +1825,17 @@ fn reject_unimplemented_options(raw: &toml::Value) -> Result<(), Error> {
 
 fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
     if rule.id.trim().is_empty() || rule.id.contains("${") {
-        return Err(Error::new("invalid", "rule id must be a nonempty literal"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "rule id must be a nonempty literal",
+        ));
     }
     if let Some(once_per) = &rule.once_per {
         if rule.trigger.event.is_none() || rule.trigger.has_timer_fields() {
-            return Err(Error::new("invalid", "once_per requires an event trigger"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "once_per requires an event trigger",
+            ));
         }
         validate_rule_key_template(once_per, "once_per")?;
     }
@@ -1791,13 +1847,13 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
         if limit.per == RuleLimitScope::Key {
             if rule.trigger.event.is_none() || rule.trigger.has_timer_fields() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "limit.per=key requires an event trigger",
                 ));
             }
             if limit.key.is_none() && rule.once_per.is_none() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "limit.per=key requires limit.key or once_per",
                 ));
             }
@@ -1846,13 +1902,13 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
     if let Some(event) = rule.trigger.event.clone() {
         if rule.trigger.has_timer_fields() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule on cannot mix event and timer triggers",
             ));
         }
         if event.trim().is_empty() || event.contains("${") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "event trigger must be a nonempty literal event kind",
             ));
         }
@@ -1870,12 +1926,15 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
         if matches!(action, ActionDefinition::GitPublish { .. }) && event != "project.check.passed"
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.publish requires the project.check.passed event trigger",
             ));
         }
         if !is_default_catch_up(&rule.catch_up) {
-            return Err(Error::new("invalid", "catch_up requires a timer trigger"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "catch_up requires a timer trigger",
+            ));
         }
         if matches!(action, ActionDefinition::LaunchResultInsertion(_)) && event != "turn.completed"
         {
@@ -1888,7 +1947,7 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
             && event != "request.opened"
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "request reply actions require a request.opened trigger",
             ));
         }
@@ -1900,7 +1959,7 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
             }))
         ) {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "folder assignment launches require a timer trigger",
             ));
         }
@@ -1911,7 +1970,10 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
     }
 
     if !rule.trigger.matches.is_empty() {
-        return Err(Error::new("invalid", "match requires an event trigger"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "match requires an event trigger",
+        ));
     }
     let schedule = match (
         rule.trigger.every.as_deref(),
@@ -1929,7 +1991,7 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
         }
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule on must select exactly one interval, cron or once trigger",
             ));
         }
@@ -1943,14 +2005,14 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
 fn validate_rule_key_template(source: &str, field: &str) -> Result<(), Error> {
     if source.trim().is_empty() || source.len() > MAX_RULE_KEY_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{field} template is empty or too large"),
         ));
     }
     let parts = parse_template(source)?;
     if !has_templates(&parts) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{field} must contain an event field template"),
         ));
     }
@@ -2018,12 +2080,16 @@ fn validate_event_matches(trigger: &mut TriggerDefinition) -> Result<(), Error> 
             let branches = expected
                 .as_array()
                 .filter(|branches| (1..=MAX_MATCH_ALTERNATIVES).contains(&branches.len()))
-                .ok_or_else(|| Error::new("invalid", "any_of needs 1 to 32 match tables"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "any_of needs 1 to 32 match tables")
+                })?;
             for branch in branches {
                 let fields = branch
                     .as_object()
                     .filter(|fields| !fields.is_empty())
-                    .ok_or_else(|| Error::new("invalid", "any_of needs nonempty match tables"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "any_of needs nonempty match tables")
+                    })?;
                 alternatives.push(compile_match_group(fields.iter())?);
             }
             continue;
@@ -2059,20 +2125,23 @@ fn compile_match(value: &Value) -> Result<CompiledMatch, Error> {
     match value {
         Value::String(value) if let Some(pattern) = value.strip_prefix("glob:") => {
             let glob = Glob::new(pattern)
-                .map_err(|_| Error::new("invalid", "rule glob pattern is invalid"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "rule glob pattern is invalid"))?;
             Ok(CompiledMatch::Glob(glob.compile_matcher()))
         }
         Value::String(value) if let Some(pattern) = value.strip_prefix("re:") => {
             Regex::new(pattern)
                 .map(CompiledMatch::Regex)
-                .map_err(|_| Error::new("invalid", "rule regex pattern is invalid"))
+                .map_err(|_| Error::new(ErrorCode::Invalid, "rule regex pattern is invalid"))
         }
         Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {
             Ok(CompiledMatch::Exact(value.clone()))
         }
         Value::Object(operators) if operators.len() == 1 => {
             let Some((operator, operand)) = operators.iter().next() else {
-                return Err(Error::new("invalid", "rule match operator is missing"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "rule match operator is missing",
+                ));
             };
             match (operator.as_str(), operand) {
                 ("one_of", Value::Array(choices))
@@ -2081,24 +2150,27 @@ fn compile_match(value: &Value) -> Result<CompiledMatch, Error> {
                     Ok(CompiledMatch::OneOf(choices.clone()))
                 }
                 ("one_of", _) => Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "one_of must contain a nonempty array of scalar values",
                 )),
                 ("exists", Value::Bool(expected)) => Ok(CompiledMatch::Exists(*expected)),
-                ("exists", _) => Err(Error::new("invalid", "exists must be a boolean")),
+                ("exists", _) => Err(Error::new(ErrorCode::Invalid, "exists must be a boolean")),
                 ("at_most", n) => n
                     .as_u64()
                     .map(CompiledMatch::AtMost)
                     .ok_or_else(|| Error::invalid_field("at_most", "nonnegative integer")),
-                _ => Err(Error::new("unsupported", "unknown rule match operator")),
+                _ => Err(Error::new(
+                    ErrorCode::Unsupported,
+                    "unknown rule match operator",
+                )),
             }
         }
         Value::Object(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "match values must contain exactly one operator",
         )),
         Value::Array(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "one-of matches must use an inline one_of table",
         )),
     }
@@ -2192,7 +2264,7 @@ fn validate_event_action(action: &ActionDefinition) -> Result<(), Error> {
         switch.launch.validate()?;
         if switch.commands.len() > eliot_core::api::MAX_HANDOFF_SENDS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "switch commands exceed the handoff limit",
             ));
         }
@@ -2203,7 +2275,7 @@ fn validate_event_action(action: &ActionDefinition) -> Result<(), Error> {
             .any(|id| eliot_core::validate_command_id(id).is_err() || !seen.insert(id))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "switch commands must be distinct valid command IDs",
             ));
         }
@@ -2211,17 +2283,17 @@ fn validate_event_action(action: &ActionDefinition) -> Result<(), Error> {
     let target = action
         .target()
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("invalid", "Agent action requires a string target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Agent action requires a string target"))?;
     validate_template(target, true)?;
     let expected_generation = action
         .expected_generation()
-        .ok_or_else(|| Error::new("invalid", "Agent action generation is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Agent action generation is missing"))?;
     match expected_generation {
         Value::String(value) => {
             let parts = parse_template(value)?;
             if !is_whole_template(&parts) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "action generation must be a nonnegative integer or whole-value template",
                 ));
             }
@@ -2229,7 +2301,7 @@ fn validate_event_action(action: &ActionDefinition) -> Result<(), Error> {
         Value::Number(value) if value.as_i64().is_some_and(|generation| generation >= 0) => {}
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "action generation must be nonnegative or a whole-value template",
             ));
         }
@@ -2256,13 +2328,13 @@ fn validate_event_action(action: &ActionDefinition) -> Result<(), Error> {
         )?;
         let text = feedback.as_str().ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{} feedback must be a string", action.verb()),
             )
         })?;
         if text.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{} feedback cannot be empty", action.verb()),
             ));
         }
@@ -2281,7 +2353,7 @@ fn validate_launch_action(
 ) -> Result<(), Error> {
     if goal.is_some() && assignment.is_some_and(|assignment| assignment.goal.is_some()) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "launch cannot set both a folder assignment goal and a goal override",
         ));
     }
@@ -2295,7 +2367,7 @@ fn validate_launch_action(
     }
     if profile.is_some() && role.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "launch profile and role are mutually exclusive",
         ));
     }
@@ -2309,7 +2381,7 @@ fn validate_launch_action(
             || assignment.max_busy > 1_000
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "launch assignment requires a valid key and max_busy from 1 through 1000",
             ));
         }
@@ -2317,7 +2389,7 @@ fn validate_launch_action(
         validate_launch_literal(&assignment.folder, "assignment folder")?;
         if role.is_none() || profile.is_some() || text.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "assignment launch requires a role and cannot set profile or text",
             ));
         }
@@ -2337,13 +2409,13 @@ fn validate_launch_action(
 fn validate_launch_literal(value: &str, field: &str) -> Result<(), Error> {
     if value.trim().is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("launch {field} must be a nonempty literal string"),
         ));
     }
     if has_templates(&parse_template(value)?) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("launch {field} cannot use templates"),
         ));
     }
@@ -2355,13 +2427,16 @@ fn validate_event_binding_template(
     verb: &str,
     action_field: &str,
 ) -> Result<(), Error> {
-    let source = value
-        .as_str()
-        .ok_or_else(|| Error::new("invalid", format!("{verb} {action_field} must be a string")))?;
+    let source = value.as_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            format!("{verb} {action_field} must be a string"),
+        )
+    })?;
     let parts = parse_template(source)?;
     if source.trim().is_empty() || (has_templates(&parts) && !is_whole_template(&parts)) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{verb} {action_field} must be a literal or whole-value template"),
         ));
     }
@@ -2372,7 +2447,7 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
     let action = rule
         .actions
         .first()
-        .ok_or_else(|| Error::new("invalid", "rule has no action"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "rule has no action"))?;
     let action = match action {
         ActionDefinition::Run { definition } => return submit_run_command(definition),
         ActionDefinition::GitFetch { definition } => return submit_git_fetch_command(definition),
@@ -2381,7 +2456,7 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
         }
         ActionDefinition::GitPublish { .. } => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "git.publish requires a project.check.passed event",
             ));
         }
@@ -2390,7 +2465,7 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
         ActionDefinition::Mail { definition, note } => {
             if *note {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "mail.send note actions require an event trigger",
                 ));
             }
@@ -2405,7 +2480,7 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
         ActionDefinition::Var { definition } => return submit_var_command(definition),
         ActionDefinition::Inject { .. } => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "inject actions require an event trigger",
             ));
         }
@@ -2436,13 +2511,13 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
         }) => (target, expected_generation, json!({})),
         AgentActionDefinition::Switch(_) => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "switch actions require an event trigger",
             ));
         }
         AgentActionDefinition::Interrupt(_) => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "interrupt actions require an event trigger",
             ));
         }
@@ -2457,7 +2532,7 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
                     let text = text.as_str().expect("validated resume text");
                     if text.trim().is_empty() {
                         return Err(Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "rule resume text must be a nonempty string when supplied",
                         ));
                     }
@@ -2469,7 +2544,7 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
         }
         AgentActionDefinition::Steer(_) => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "steer actions require an event trigger",
             ));
         }
@@ -2477,7 +2552,7 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
         | AgentActionDefinition::Deny(_)
         | AgentActionDefinition::Answer(_) => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "request reply actions require an event trigger",
             ));
         }
@@ -2529,16 +2604,20 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
     };
     let target = target_value
         .as_str()
-        .ok_or_else(|| Error::new("invalid", "timer action target must be a string"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "timer action target must be a string"))?;
     if has_templates(&parse_template(target)?) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "timer action target cannot use templates without event data",
         ));
     }
     ensure_agent_id_capacity(target.len())?;
-    parse_agent_id(target)
-        .map_err(|_| Error::new("invalid", "timer action target is not a canonical Agent id"))?;
+    parse_agent_id(target).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "timer action target is not a canonical Agent id",
+        )
+    })?;
     let is_resume = matches!(action, AgentActionDefinition::Resume(_));
     let expected_generation = generation_value
         .as_i64()
@@ -2551,7 +2630,7 @@ fn timer_action(rule: &RuleDefinition) -> Result<SubmitCommand, Error> {
         })
         .ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 if is_resume {
                     "timer resume generation must be a positive integer without templates"
                 } else {
@@ -2600,19 +2679,22 @@ fn validate_text_template(
     verb: &str,
     limit_label: &str,
 ) -> Result<(), Error> {
-    let text = value
-        .as_str()
-        .ok_or_else(|| Error::new("invalid", format!("{verb} action text must be a string")))?;
+    let text = value.as_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            format!("{verb} action text must be a string"),
+        )
+    })?;
     if text.len() > max_bytes {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{verb} action text exceeds the {limit_label}"),
         ));
     }
     let parts = parse_template(text)?;
     if !allow_templates && has_templates(&parts) {
         Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("timer {verb} text cannot use templates without event data"),
         ))
     } else {
@@ -2624,7 +2706,7 @@ fn validate_template(value: &str, embedded: bool) -> Result<(), Error> {
     let parts = parse_template(value)?;
     if !embedded && has_templates(&parts) && !is_whole_template(&parts) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "generation templates must occupy the whole value",
         ));
     }
@@ -2647,11 +2729,11 @@ fn parse_template(value: &str) -> Result<Vec<TemplatePart<'_>>, Error> {
         let after = &rest[start + 2..];
         let end = after
             .find('}')
-            .ok_or_else(|| Error::new("invalid", "rule template is unterminated"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "rule template is unterminated"))?;
         let path = &after[..end];
         if path.contains("${") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule template cannot nest placeholders",
             ));
         }
@@ -2680,13 +2762,16 @@ fn validate_path(path: &str) -> Result<(), Error> {
     let root = parts.next().unwrap_or_default();
     let Some(field) = parts.next() else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule paths must use event, subject or data followed by object keys",
         ));
     };
     let remaining: Vec<_> = parts.collect();
     if field.is_empty() || remaining.iter().any(|part| part.is_empty()) {
-        return Err(Error::new("invalid", "rule path contains an empty key"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "rule path contains an empty key",
+        ));
     }
 
     let supported = match root {
@@ -2706,14 +2791,14 @@ fn validate_path(path: &str) -> Result<(), Error> {
         },
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule paths must use event, subject or data roots",
             ));
         }
     };
     if !supported {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "rule path is not present in Core Event or EventSubject",
         ));
     }
@@ -2755,12 +2840,14 @@ fn lookup<'a>(
 fn render_agent_target(value: &Value, roots: &TemplateRoots<'_>) -> Result<String, Error> {
     let source = value
         .as_str()
-        .ok_or_else(|| Error::new("invalid", "Agent action requires a string target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Agent action requires a string target"))?;
     let parts = parse_template(source)?;
     if let [TemplatePart::Placeholder(path)] = parts.as_slice() {
         let target = lookup(path, roots.event, roots.subject, roots.data)
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::new("invalid", "action target template is unavailable"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "action target template is unavailable")
+            })?;
         ensure_agent_id_capacity(target.len())?;
         return Ok(target.to_owned());
     }
@@ -2774,8 +2861,10 @@ fn render_agent_target(value: &Value, roots: &TemplateRoots<'_>) -> Result<Strin
         match part {
             TemplatePart::Literal(text) => push_agent_id_fragment(&mut rendered, text)?,
             TemplatePart::Placeholder(path) => {
-                let value = lookup(path, roots.event, roots.subject, roots.data)
-                    .ok_or_else(|| Error::new("invalid", "rule template value is unavailable"))?;
+                let value =
+                    lookup(path, roots.event, roots.subject, roots.data).ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "rule template value is unavailable")
+                    })?;
                 let text = scalar_text(value)?;
                 push_agent_id_fragment(&mut rendered, text.as_ref())?;
             }
@@ -2787,7 +2876,7 @@ fn render_agent_target(value: &Value, roots: &TemplateRoots<'_>) -> Result<Strin
 fn ensure_agent_id_capacity(length: usize) -> Result<(), Error> {
     if length > MAX_AGENT_ID_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rendered action target exceeds Agent id bounds",
         ));
     }
@@ -2797,7 +2886,7 @@ fn ensure_agent_id_capacity(length: usize) -> Result<(), Error> {
 fn push_agent_id_fragment(target: &mut String, fragment: &str) -> Result<(), Error> {
     if fragment.len() > MAX_AGENT_ID_BYTES.saturating_sub(target.len()) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rendered action target exceeds Agent id bounds",
         ));
     }
@@ -2812,7 +2901,7 @@ fn scalar_text(value: &Value) -> Result<Cow<'_, str>, Error> {
         Value::Bool(true) => Ok(Cow::Borrowed("true")),
         Value::Bool(false) => Ok(Cow::Borrowed("false")),
         Value::Null | Value::Array(_) | Value::Object(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "embedded rule template values must be scalar",
         )),
     }
@@ -2825,13 +2914,18 @@ fn render_generation(value: &Value, roots: &TemplateRoots<'_>) -> Result<Value, 
     let parts = parse_template(source)?;
     let [TemplatePart::Placeholder(path)] = parts.as_slice() else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "action generation template must occupy the whole value",
         ));
     };
     lookup(path, roots.event, roots.subject, roots.data)
         .cloned()
-        .ok_or_else(|| Error::new("invalid", "action generation template is unavailable"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "action generation template is unavailable",
+            )
+        })
 }
 
 fn render_exact_string(
@@ -2840,30 +2934,33 @@ fn render_exact_string(
     verb: &str,
     field: &str,
 ) -> Result<String, Error> {
-    let source = value
-        .as_str()
-        .ok_or_else(|| Error::new("invalid", format!("{verb} {field} must be a string")))?;
+    let source = value.as_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            format!("{verb} {field} must be a string"),
+        )
+    })?;
     let parts = parse_template(source)?;
     let rendered = match parts.as_slice() {
         [TemplatePart::Placeholder(path)] => lookup(path, roots.event, roots.subject, roots.data)
             .and_then(Value::as_str)
             .ok_or_else(|| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("{verb} {field} template is unavailable or not a string"),
                 )
             })?,
         [TemplatePart::Literal(_)] => source,
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{verb} {field} must occupy the whole value"),
             ));
         }
     };
     if rendered.trim().is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{verb} {field} cannot be empty"),
         ));
     }
@@ -2877,9 +2974,12 @@ fn render_text(
     verb: &str,
     limit_label: &str,
 ) -> Result<String, Error> {
-    let source = value
-        .as_str()
-        .ok_or_else(|| Error::new("invalid", format!("{verb} action text must be a string")))?;
+    let source = value.as_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            format!("{verb} action text must be a string"),
+        )
+    })?;
     let parts = parse_template(source)?;
     let mut rendered = String::new();
     for part in parts {
@@ -2892,7 +2992,7 @@ fn render_text(
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
                         Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             format!("{verb} text template is unavailable or not a string"),
                         )
                     })?;
@@ -2917,7 +3017,7 @@ fn push_bounded_text(
 ) -> Result<(), Error> {
     if fragment.len() > max_bytes.saturating_sub(target.len()) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("rendered {verb} text exceeds the {limit_label}"),
         ));
     }

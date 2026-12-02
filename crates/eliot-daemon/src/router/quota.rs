@@ -2,6 +2,7 @@
 
 use super::{Router, now_ms};
 use crate::router::plugin_host::MetadataRoute;
+use eliot_core::ErrorCode;
 use eliot_core::api::{HARNESS_READ_TTL_MS, HarnessQuotaResponse, harness::QuotaObservation};
 use eliot_core::{Error, FailureOrigin, Result};
 use eliot_plugin::sync::LockExt;
@@ -60,7 +61,9 @@ impl AllowanceReads {
                 })
                 .min_by_key(|(_, next)| *next)
                 .map(|(key, _)| key.clone())
-                .ok_or_else(|| Error::new("busy", "native allowance reader capacity reached"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Busy, "native allowance reader capacity reached")
+                })?;
             self.0.remove(&oldest);
         }
         Ok(self.0.entry(key).or_default().clone())
@@ -101,7 +104,7 @@ impl Router {
                     )),
                 ));
             }
-            Err(error) if error.code == "timeout" => return Ok((false, Some(error))),
+            Err(error) if error.code == ErrorCode::Timeout => return Ok((false, Some(error))),
             Err(error) => return Err(error),
         };
         let entry = self.inner.allowance_reads.lock_recover().account(key)?;
@@ -182,8 +185,9 @@ impl Router {
                     None
                 });
                 if let Ok(result) = tokio::time::timeout_at(deadline, task).await {
-                    transient_error = result
-                        .map_err(|_| Error::new("internal", "native allowance reader stopped"))?;
+                    transient_error = result.map_err(|_| {
+                        Error::new(ErrorCode::Internal, "native allowance reader stopped")
+                    })?;
                 }
             }
         }
@@ -251,7 +255,7 @@ fn allowance_details(
     let mut details = raw["details"].take();
     let invalid = || {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native subscription allowance is invalid",
         )
     };

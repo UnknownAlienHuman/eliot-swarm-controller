@@ -1,4 +1,5 @@
 use super::{Principal, Router, principal_name};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Command, CommandState, Error, Event, FrozenScriptContext, FrozenScriptRun, RemoteCallContext,
     Result,
@@ -355,7 +356,7 @@ impl Router {
             principal: principal.to_owned(),
             method,
             rpc_failure: Some(RpcFailure {
-                code: bounded(&error.code, 64),
+                code: bounded(error.code.as_str(), 64),
                 operation: bounded(error.failure_where.as_deref().unwrap_or(method), 128),
                 field: error
                     .details
@@ -515,7 +516,7 @@ impl Router {
                         "daemon.repeat_failure_overflow",
                         &[("producer", "daemon.repeat_failures")],
                         Some(&Error::new(
-                            "capacity",
+                            ErrorCode::Capacity,
                             eliot_store::REPEAT_ALERT_OVERFLOW_MESSAGE,
                         )),
                     );
@@ -672,7 +673,12 @@ impl Router {
         let text = match owner {
             FailureOwner::Rule { principal, rule } => {
                 crate::logging::record_repeated_rule_failure(
-                    &policy, &principal, &rule, &code, &message, count,
+                    &policy,
+                    &principal,
+                    &rule,
+                    code.as_str(),
+                    &message,
+                    count,
                 );
                 format!(
                     "Rule {rule} ({principal}) failed {count} times in one minute ({code}). {message}"
@@ -692,7 +698,7 @@ impl Router {
                         agent: &agent,
                         generation,
                         failure_class: &failure_class,
-                        code: &code,
+                        code: code.as_str(),
                         message: &message,
                     },
                     count,

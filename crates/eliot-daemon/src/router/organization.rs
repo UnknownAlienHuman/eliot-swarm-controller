@@ -4,6 +4,7 @@
 //! write the organizational overlay beside the Agent id through Owner-only
 //! Store transactions.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     ChatAttachRequest, ChatDetachRequest, ChatGroupRequest, ChatOrganizationMutationResponse,
     ChatOrganizationRequest, ChatOrganizationResponse, ChatTagRequest,
@@ -27,7 +28,7 @@ impl Router {
             store.chat_organization(&principal, &request, &limits, now_ms())?
         };
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "organization could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "organization could not be encoded"))
     }
 
     async fn organization_mutation<T>(
@@ -47,8 +48,12 @@ impl Router {
             self.publish_locked(&change.events);
             change
         };
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "organization mutation could not be encoded"))
+        RpcReply::encode(change.value).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "organization mutation could not be encoded",
+            )
+        })
     }
 
     pub(super) async fn chat_attach(

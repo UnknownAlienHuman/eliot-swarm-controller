@@ -3,6 +3,7 @@
 //! Saves validate a candidate against the complete namespace with the shared
 //! reload parser, then atomically publish the exact validated bytes. The
 //! existing filesystem watcher and periodic reconciliation apply the change.
+use eliot_core::ErrorCode;
 use std::{fs, path::Path};
 
 use eliot_core::{
@@ -65,24 +66,30 @@ fn existing_file(directory: &Directory, path: &str) -> Result<(std::fs::File, Ve
     let full_path = directory.path.join(path);
     let metadata = fs::symlink_metadata(&full_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            Error::new("not_found", "rule file does not exist")
+            Error::new(ErrorCode::NotFound, "rule file does not exist")
         } else {
-            Error::new("unavailable", "rule file cannot be inspected")
+            Error::new(ErrorCode::Unavailable, "rule file cannot be inspected")
         }
     })?;
     if metadata.file_type().is_symlink()
         || crate::platform::is_reparse_point(&metadata)
         || !metadata.is_file()
     {
-        return Err(Error::new("not_allowed", "rule path is not a regular file"));
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "rule path is not a regular file",
+        ));
     }
     let mut file = directory.file(path)?;
     let bytes = script_file::read(&mut file)?;
     if bytes.len() > MAX_RULE_FILE_BYTES {
-        return Err(Error::new("invalid", "rule file exceeds the 128 KiB bound"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "rule file exceeds the 128 KiB bound",
+        ));
     }
     std::str::from_utf8(&bytes)
-        .map_err(|_| Error::new("invalid", "rule file is not valid UTF-8"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "rule file is not valid UTF-8"))?;
     Ok((file, bytes))
 }
 
@@ -93,12 +100,18 @@ fn file_exists(directory: &Directory, path: &str) -> Result<bool> {
                 || crate::platform::is_reparse_point(&metadata)
                 || !metadata.is_file()
             {
-                return Err(Error::new("not_allowed", "rule path is not a regular file"));
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "rule path is not a regular file",
+                ));
             }
             Ok(true)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(_) => Err(Error::new("unavailable", "rule path cannot be inspected")),
+        Err(_) => Err(Error::new(
+            ErrorCode::Unavailable,
+            "rule path cannot be inspected",
+        )),
     }
 }
 
@@ -115,7 +128,7 @@ fn known_secret(policy: &SecretPolicy, text: &str) -> bool {
 fn reject_secret_source(policy: &SecretPolicy, source: &str) -> Result<()> {
     if known_secret(policy, source) {
         Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "rule file contains a known secret value or redaction marker",
         ))
     } else {
@@ -126,10 +139,10 @@ fn reject_secret_source(policy: &SecretPolicy, source: &str) -> Result<()> {
 fn reject_secret_namespace(policy: &SecretPolicy, snapshot: &reload::RuleSnapshot) -> Result<()> {
     for definition in &snapshot.definitions {
         let value = serde_json::to_value(definition)
-            .map_err(|_| Error::new("invalid", "rule definition cannot be checked"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "rule definition cannot be checked"))?;
         if policy.contains_value(&value) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "rule namespace contains a known secret value",
             ));
         }
@@ -158,22 +171,22 @@ pub(crate) async fn read(
             .is_some_and(|project| known_secret(policy, project))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "rule file identity contains a known secret",
         ));
     }
     let root = approved_root(data_root, request.project.as_deref()).await?;
     let _guard = file_guard();
     let directory = open_root(data_root, &root, false).map_err(|error| {
-        if error.code == "not_allowed" {
-            Error::new("not_found", "rule root is not available")
+        if error.code == ErrorCode::NotAllowed {
+            Error::new(ErrorCode::NotFound, "rule root is not available")
         } else {
             error
         }
     })?;
     let (_, bytes) = existing_file(&directory, &request.path)?;
     let content = String::from_utf8(bytes.clone())
-        .map_err(|_| Error::new("invalid", "rule file is not valid UTF-8"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "rule file is not valid UTF-8"))?;
     reject_secret_source(policy, &content)?;
     let response = RuleReadResponse {
         project: request.project.clone(),
@@ -184,7 +197,7 @@ pub(crate) async fn read(
     };
     if !response_is_safe(policy, &response) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "rule response contains a known secret",
         ));
     }
@@ -205,7 +218,7 @@ pub(crate) async fn save(
             .is_some_and(|project| known_secret(policy, project))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "rule file identity contains a known secret",
         ));
     }
@@ -216,9 +229,9 @@ pub(crate) async fn save(
 
     let existing = if let Some(expected) = &request.expected_revision {
         let (file, bytes) = existing_file(&directory, &request.path).map_err(|error| {
-            if error.code == "not_found" {
+            if error.code == ErrorCode::NotFound {
                 Error::new(
-                    "conflict",
+                    ErrorCode::Conflict,
                     "rule file no longer matches its expected revision",
                 )
             } else {
@@ -227,20 +240,20 @@ pub(crate) async fn save(
         })?;
         if revision(&bytes) != *expected {
             return Err(Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "rule file changed since it was read; read it again and reapply the edit",
             ));
         }
         reject_secret_source(
             policy,
             std::str::from_utf8(&bytes)
-                .map_err(|_| Error::new("invalid", "rule file is not valid UTF-8"))?,
+                .map_err(|_| Error::new(ErrorCode::Invalid, "rule file is not valid UTF-8"))?,
         )?;
         Some((file, bytes))
     } else {
         if file_exists(&directory, &request.path)? {
             return Err(Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "rule file already exists; read it before replacing",
             ));
         }
@@ -252,7 +265,9 @@ pub(crate) async fn save(
             .ok()
             .and_then(|file| file.file_name()?.to_str().map(str::to_owned))
             .filter(|name| name.ends_with(".toml"))
-            .ok_or_else(|| Error::new("conflict", "rule file name could not be verified"))?
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Conflict, "rule file name could not be verified")
+            })?
     } else {
         request.path.clone()
     };
@@ -288,13 +303,13 @@ pub(crate) async fn save(
     };
     if !response_is_safe(policy, &response) {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "rule file was saved but its response could not be checked",
         ));
     }
     request
         .validate_response(&response)
-        .map_err(|error| Error::new("unknown", error.message.to_string()))?;
+        .map_err(|error| Error::new(ErrorCode::Unknown, error.message.to_string()))?;
     Ok(response)
 }
 
@@ -311,7 +326,7 @@ pub(crate) async fn delete(
             .is_some_and(|project| known_secret(policy, project))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "rule file identity contains a known secret",
         ));
     }
@@ -319,9 +334,9 @@ pub(crate) async fn delete(
     let _guard = file_guard();
     let directory = open_root(data_root, &root, false)?;
     let (_, bytes) = existing_file(&directory, &request.path).map_err(|error| {
-        if error.code == "not_found" {
+        if error.code == ErrorCode::NotFound {
             Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "rule file no longer matches its expected revision",
             )
         } else {
@@ -330,7 +345,7 @@ pub(crate) async fn delete(
     })?;
     if revision(&bytes) != request.expected_revision {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "rule file changed since it was read; read it again before deleting",
         ));
     }
@@ -343,12 +358,12 @@ pub(crate) async fn delete(
     };
     if !response_is_safe(policy, &response) {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "rule file was deleted but its response could not be checked",
         ));
     }
     request
         .validate_response(&response)
-        .map_err(|error| Error::new("unknown", error.message.to_string()))?;
+        .map_err(|error| Error::new(ErrorCode::Unknown, error.message.to_string()))?;
     Ok(response)
 }

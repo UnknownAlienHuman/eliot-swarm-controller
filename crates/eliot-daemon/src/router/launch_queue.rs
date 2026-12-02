@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     LaunchIntentGetRequest, LaunchQueueListRequest, LaunchQueueRequest, LaunchWaitReason,
     ManagerBudgetRequest,
@@ -41,7 +42,7 @@ impl Router {
     ) -> Result<Admission> {
         if self.inner.launch_arbitration.is_closed() {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "the daemon's launch arbitration worker is unavailable",
             ));
         }
@@ -58,7 +59,7 @@ impl Router {
             queue.prune();
             if queue.projects.values().map(VecDeque::len).sum::<usize>() >= DIRECT_LAUNCH_LIMIT {
                 return Err(Error::new(
-                    "capacity_unavailable",
+                    ErrorCode::CapacityUnavailable,
                     "direct launch arbitration is full",
                 ));
             }
@@ -101,7 +102,7 @@ impl Router {
         };
         result.unwrap_or_else(|_| {
             Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "direct launch arbitration reply was lost; retry with the same id",
             ))
         })
@@ -128,7 +129,7 @@ impl Router {
             .take_head(project, sequence);
         if let Some(job) = job {
             let _ = job.settled.send(Err(Error::new(
-                "capacity_unavailable",
+                ErrorCode::CapacityUnavailable,
                 "earlier queued work has priority in this project's launch arbitration",
             )));
             self.signal_launch_arbitration();
@@ -183,7 +184,7 @@ impl Router {
         drop(store);
         if result
             .as_ref()
-            .is_err_and(|error| error.code == "arbitration_retry")
+            .is_err_and(|error| error.code == ErrorCode::ArbitrationRetry)
         {
             let mut queue = self.inner.direct_launches.lock_recover();
             if Instant::now() < job.deadline {
@@ -207,7 +208,7 @@ impl Router {
         }
         let attempt = match &result {
             Ok(_) => LaunchArbitrationAttempt::Admitted,
-            Err(error) if error.code == "capacity_unavailable" => {
+            Err(error) if error.code == ErrorCode::CapacityUnavailable => {
                 let wait = TimerWait::from_error(error, None, false);
                 LaunchArbitrationAttempt::CapacityWait(
                     wait.map_or_else(|| "reservation".into(), |wait| wait.reason.scope),
@@ -246,7 +247,7 @@ impl Router {
         )?;
         if contains_known_secret_including_keys(&request.args, &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "queued launch contains a known credential",
             ));
         }
@@ -328,7 +329,12 @@ impl Router {
                 .await
                 .get_agent(parent)?
                 .map(|agent| agent.project)
-                .ok_or_else(|| Error::new("stale_generation", "queued launch parent disappeared"));
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::StaleGeneration,
+                        "queued launch parent disappeared",
+                    )
+                });
         }
         if request.args.get("chat") == Some(&Value::Bool(true)) {
             return Ok(String::new());
@@ -336,7 +342,7 @@ impl Router {
         let workspace = std::path::Path::new(required_text(&request.args, "workspace")?);
         let workspace = std::fs::canonicalize(workspace).map_err(|_| {
             Error::new(
-                "workspace_unavailable",
+                ErrorCode::WorkspaceUnavailable,
                 "queued launch workspace is unavailable",
             )
         })?;
@@ -412,7 +418,7 @@ impl Router {
             .is_some_and(|path| !std::path::Path::new(path).is_dir())
         {
             return Err(Error::new(
-                "workspace_unavailable",
+                ErrorCode::WorkspaceUnavailable,
                 "queued launch workspace is unavailable",
             ));
         }
@@ -445,7 +451,10 @@ impl Router {
                 .and_then(|value| value.split_once(':'))
                 .and_then(|(id, generation)| Some((id, generation.parse().ok()?)))
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "queued launch principal is malformed")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "queued launch principal is malformed",
+                    )
                 })?;
             Principal::Agent {
                 id: id.to_owned(),
@@ -465,11 +474,13 @@ impl Router {
                 let candidate = self
                     .capture_queued_source_snapshot(&frozen_request)
                     .await?
-                    .ok_or_else(|| Error::new("source_integrity", "source snapshot is missing"))?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::SourceIntegrity, "source snapshot is missing")
+                    })?
                     .to_value()?;
                 if self.secret_policy_snapshot().contains_value(&candidate) {
                     return Err(Error::new(
-                        "secret_in_payload",
+                        ErrorCode::SecretInPayload,
                         "queued source contains a known credential",
                     ));
                 }
@@ -495,7 +506,7 @@ impl Router {
             };
             if project != intent.view.project {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "queued launch project identity changed",
                 ));
             }
@@ -507,7 +518,10 @@ impl Router {
                 && self.harness_auth_applies(harness, snapshot)
                 && store.harness_auth_held(harness)?
             {
-                return Err(Error::new("auth_required", "vendor sign-in is pending"));
+                return Err(Error::new(
+                    ErrorCode::AuthRequired,
+                    "vendor sign-in is pending",
+                ));
             }
             let admission = store.admit_launch_intent(
                 intent,
@@ -527,12 +541,12 @@ impl Router {
                 self.signal_launch_arbitration();
                 Ok(LaunchArbitrationAttempt::Admitted)
             }
-            Err(error) if error.code == "arbitration_retry" => {
+            Err(error) if error.code == ErrorCode::ArbitrationRetry => {
                 Ok(LaunchArbitrationAttempt::RetryPass)
             }
             Err(error)
-                if error.code == super::DAEMON_UPDATE_IN_PROGRESS
-                    || (error.code == "unavailable" && !self.rule_firings_open()) =>
+                if error.code.as_str() == super::DAEMON_UPDATE_IN_PROGRESS
+                    || (error.code == ErrorCode::Unavailable && !self.rule_firings_open()) =>
             {
                 Ok(LaunchArbitrationAttempt::Other)
             }
@@ -555,11 +569,13 @@ impl Router {
                     None => LaunchArbitrationAttempt::Other,
                 })
             }
-            Err(error) if eliot_core::is_deterministic_pre_admission_rejection(&error.code) => {
+            Err(error)
+                if eliot_core::is_deterministic_pre_admission_rejection(error.code.as_str()) =>
+            {
                 self.inner.store.lock().await.note_launch_wait(
                     intent,
                     LaunchWaitReason {
-                        code: error.code,
+                        code: error.code.as_str().to_owned(),
                         scope: "launch".into(),
                         changed_by: "caller".into(),
                     },
@@ -575,7 +591,7 @@ impl Router {
                     return Err(error);
                 }
                 let reason = LaunchWaitReason {
-                    code: error.code.clone(),
+                    code: error.code.as_str().to_owned(),
                     scope: "launch".into(),
                     changed_by: "owner".into(),
                 };
@@ -623,7 +639,7 @@ impl DirectLaunches {
 
 fn direct_capacity_deadline() -> Error {
     Error::new(
-        "capacity_unavailable",
+        ErrorCode::CapacityUnavailable,
         "direct launch was still waiting for capacity when its arbitration deadline expired",
     )
 }
@@ -673,7 +689,7 @@ pub(crate) fn checked_route(
     let digest = eliot_core::canonical_json_sha256(&json!({
         "profile":request.args["profile"],"snapshot":snapshot,"workspace":workspace,
     }))
-    .map_err(|_| Error::new("internal", "cannot bind queued launch route"))?;
+    .map_err(|_| Error::new(ErrorCode::Internal, "cannot bind queued launch route"))?;
     let digest = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -685,7 +701,7 @@ pub(crate) fn checked_route(
     let route = profile.map_or_else(|| digest.clone(), |profile| format!("{profile}:{digest}"));
     if previous.is_some_and(|previous| previous != route && previous != digest) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "queued launch route changed; submit a new intent",
         ));
     }
@@ -693,6 +709,10 @@ pub(crate) fn checked_route(
 }
 
 fn encode<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
-    RpcReply::encode(value)
-        .map_err(|_| Error::new("internal", "cannot encode launch arbitration readback"))
+    RpcReply::encode(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "cannot encode launch arbitration readback",
+        )
+    })
 }
