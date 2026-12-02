@@ -1,5 +1,6 @@
 //! Native start evidence carried by the bound agent.start response.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, FailureOrigin};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,7 +23,7 @@ pub enum StartPoint {
 
 impl StartPoint {
     pub fn with_transport(self, error: &Error) -> Self {
-        if error.code == "unknown" {
+        if error.code == ErrorCode::Unknown {
             Self::TransportLost
         } else {
             self
@@ -78,7 +79,12 @@ pub fn start_failure(
         }),
         native_pid,
     })
-    .map_err(|_| Error::new("internal", "native start evidence could not be encoded"))?;
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "native start evidence could not be encoded",
+        )
+    })?;
     Ok(value)
 }
 
@@ -87,7 +93,7 @@ pub fn format_start_reason(what: &str, code: &str, suffix: &str) -> String {
 }
 
 pub fn harness_unavailable_model(harness: &str, phase: &str, message: &str) -> Error {
-    Error::new("native_model_unavailable", message)
+    Error::new(ErrorCode::NativeModelUnavailable, message)
         .with_where(format!("plugin.{harness}.start.{phase}"))
         .with_origin(
             FailureOrigin::Harness,

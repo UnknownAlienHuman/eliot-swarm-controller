@@ -1,5 +1,6 @@
 //! Retire a per-generation plugin only after its owned native endpoint exits.
 
+use eliot_core::ErrorCode;
 use std::{
     future::{Future, pending},
     time::Duration,
@@ -28,13 +29,18 @@ pub fn run_plugin_entry<F: Future>(entry: F) -> Result<F::Output> {
         .worker_threads(2)
         .enable_all()
         .build()
-        .map_err(|_| Error::new("plugin_runtime", "plugin runtime could not be started"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::PluginRuntime,
+                "plugin runtime could not be started",
+            )
+        })?;
     let result = runtime.block_on(async {
         let result = entry.await;
         tokio::time::timeout(PLUGIN_SHUTDOWN_TIMEOUT, tokio::io::stdout().flush())
             .await
-            .map_err(|_| Error::new("unknown", "plugin stdout flush timed out"))?
-            .map_err(|_| Error::new("unknown", "plugin stdout flush failed"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "plugin stdout flush timed out"))?
+            .map_err(|_| Error::new(ErrorCode::Unknown, "plugin stdout flush failed"))?;
         Ok(result)
     });
     runtime.shutdown_timeout(PLUGIN_SHUTDOWN_TIMEOUT);
@@ -85,7 +91,7 @@ pub async fn wait_for_native_tail<S>(
                 Ok(())
             } else {
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "native event owner ended before tail settlement",
                 ))
             };
@@ -118,7 +124,10 @@ pub async fn drain_native_exit(
     events: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     if !child.process_exit_observed() {
-        return Err(Error::new("unknown", "native process exit is unconfirmed"));
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "native process exit is unconfirmed",
+        ));
     }
     let deadline = Instant::now() + EVENT_DEADLINE;
     let output = child.await_output_drained(deadline).await;
@@ -126,6 +135,6 @@ pub async fn drain_native_exit(
     // Always attempt event settlement before reporting either failure.
     timeout_at(deadline, events)
         .await
-        .map_err(|_| Error::new("unknown", "native event tail settlement timed out"))??;
-    output.map_err(|error| error.with_code("unknown"))
+        .map_err(|_| Error::new(ErrorCode::Unknown, "native event tail settlement timed out"))??;
+    output.map_err(|error| error.with_code(ErrorCode::Unknown))
 }

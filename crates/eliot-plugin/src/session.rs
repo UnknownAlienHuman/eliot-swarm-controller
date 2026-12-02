@@ -12,6 +12,7 @@
 //! `"claude"`). No trait: the shared state is passed by reference through
 //! [`StreamSource`].
 
+use eliot_core::ErrorCode;
 use std::{ffi::OsString, path::Path, time::Duration};
 
 use eliot_core::limits::{MAX_SOURCE_BATCH_BYTES, MAX_TOOL_EVENTS_PER_BATCH};
@@ -95,7 +96,7 @@ pub fn attach_failure_origin(
     evidence: &str,
     policy: &SecretPolicy,
 ) {
-    let error = Error::new("native_failure", "native turn failed")
+    let error = Error::new(ErrorCode::NativeFailure, "native turn failed")
         .with_where(format!("plugin.{harness}.turn"))
         .with_origin(origin, evidence)
         .sanitized(policy);
@@ -174,7 +175,7 @@ fn target_environment_inner(
             .any(is_reserved_eliot_environment_name)
     }) {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{harness} pass_env cannot include reserved ELIOT_* names"),
         ));
     }
@@ -186,7 +187,7 @@ fn target_environment_inner(
     };
     let object = environment.as_object().ok_or_else(|| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{harness} target_environment must be an object"),
         )
     })?;
@@ -198,13 +199,13 @@ fn target_environment_inner(
         }
         if name.is_empty() || name.contains('=') || name.contains('\0') {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("{harness} environment contains an invalid variable name"),
             ));
         }
         let value = value.as_str().ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("{harness} environment values must be strings"),
             )
         })?;
@@ -258,7 +259,7 @@ pub fn agent_mcp_environment(
             .and_then(Value::as_object)
             .ok_or_else(|| {
                 Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     format!("{harness} Agent MCP requires its explicit identity environment"),
                 )
             })?;
@@ -273,13 +274,13 @@ pub fn agent_mcp_environment(
         Value::Object(filtered)
     } else {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             format!("{harness} shell identity is withheld but its MCP identity is missing"),
         ));
     };
     let object = value.as_object().ok_or_else(|| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{harness} MCP identity environment must be an object"),
         )
     })?;
@@ -291,7 +292,7 @@ pub fn agent_mcp_environment(
         })
     {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{harness} MCP identity environment has an invalid field set"),
         ));
     }
@@ -309,10 +310,15 @@ pub fn agent_mcp_environment(
             .filter(|path| {
                 std::path::Path::new(path).is_absolute() && std::path::Path::new(path).is_dir()
             })
-            .ok_or_else(|| Error::new("not_allowed", "Agent MCP data directory is unavailable"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Agent MCP data directory is unavailable",
+                )
+            })?;
     if data_dir.trim().is_empty() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Agent MCP data directory is empty",
         ));
     }
@@ -329,7 +335,7 @@ pub fn validate_binding(
 ) -> Result<()> {
     if bound_agent_id != agent_id || bound_generation != generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             format!("{harness} request does not match the bound Agent generation"),
         ));
     }
@@ -349,7 +355,7 @@ pub fn validate_identity(
         || command_id.len() > MAX_COMMAND_ID_BYTES
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{harness} request requires a bounded Agent, generation, and command identity"),
         ));
     }
@@ -358,7 +364,7 @@ pub fn validate_identity(
 
 /// Decode typed plugin params, mapping any shape mismatch to `invalid`.
 pub fn decode<T: serde::de::DeserializeOwned>(raw: &Value, message: &str) -> Result<T> {
-    serde_json::from_value(raw.clone()).map_err(|_| Error::new("invalid", message))
+    serde_json::from_value(raw.clone()).map_err(|_| Error::new(ErrorCode::Invalid, message))
 }
 
 /// Local non-dispatch codes: the write provably never reached the native
@@ -372,7 +378,7 @@ pub fn native_no_write(code: &str) -> bool {
 pub fn idle_interrupt_result(command_id: &str, idle: bool) -> Result<Value> {
     if !idle {
         return Err(Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "No turn was captured and the harness could not confirm an idle session",
         ));
     }
@@ -392,7 +398,7 @@ pub fn idle_interrupt_result(command_id: &str, idle: bool) -> Result<Value> {
 pub fn with_claimed_context(text: &str, context: &[ContextItem], harness: &str) -> Result<String> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             format!("{harness} input exceeds 512 KiB"),
         ));
     }
@@ -410,7 +416,7 @@ pub fn with_claimed_context(text: &str, context: &[ContextItem], harness: &str) 
     combined.push_str(text);
     if combined.len() > crate::MAX_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             format!("{harness} input with context exceeds the frame limit"),
         ));
     }
@@ -463,7 +469,7 @@ pub fn with_safe_point_steer(mut effective: Value) -> Value {
 /// `bad_state` for a request that arrived before `initialize`.
 pub fn not_initialized(harness: &str) -> Error {
     Error::new(
-        "bad_state",
+        ErrorCode::BadState,
         format!("{harness} plugin has not been initialized"),
     )
 }
@@ -478,7 +484,7 @@ pub fn validate_source_plan(
 ) -> Result<()> {
     let Some(plan) = source_plan.and_then(Value::as_object) else {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("{harness} start requires an installed stream source plan"),
         ));
     };
@@ -487,7 +493,7 @@ pub fn validate_source_plan(
         .any(|family| plan.get(*family).and_then(Value::as_str) != Some("stream"))
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!(
                 "{harness} start requires stream ownership for {}",
                 join_families(families)
@@ -522,7 +528,7 @@ pub fn optional_profile_text(
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
         Some(_) => Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{harness} profile field {key} must be a non-empty string"),
         )),
     }
@@ -603,7 +609,7 @@ pub fn parse_resume_subject(
 ) -> Result<ResumeSubject> {
     let resume = resume.as_object().ok_or_else(|| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{harness} resume_from must be an object"),
         )
     })?;
@@ -612,7 +618,7 @@ pub fn parse_resume_subject(
         || !resume.contains_key("native_ref")
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{harness} resume_from must contain only native_scope and native_ref"),
         ));
     }
@@ -622,7 +628,7 @@ pub fn parse_resume_subject(
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{harness} resume_from requires native_scope"),
             )
         })?
@@ -633,14 +639,14 @@ pub fn parse_resume_subject(
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{harness} resume_from requires native_ref"),
             )
         })?
         .to_owned();
     let source_state = source_state.and_then(Value::as_object).ok_or_else(|| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{harness} resume requires retained native readback"),
         )
     })?;
@@ -649,13 +655,13 @@ pub fn parse_resume_subject(
         .and_then(Value::as_i64)
         .ok_or_else(|| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{harness} resume readback omitted its retained generation"),
             )
         })?;
     if retained_generation.checked_add(1) != Some(generation) {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             format!("{harness} resume generation does not follow the retained source generation"),
         ));
     }
@@ -664,7 +670,7 @@ pub fn parse_resume_subject(
         .and_then(Value::as_object)
         .ok_or_else(|| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{harness} resume omitted retained source state"),
             )
         })?;
@@ -673,7 +679,7 @@ pub fn parse_resume_subject(
         || retained_source.get("source").and_then(Value::as_str) != Some("stream")
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             format!("{harness} resume source state does not match the retained Agent generation"),
         ));
     }
@@ -682,7 +688,7 @@ pub fn parse_resume_subject(
         .and_then(Value::as_array)
         .ok_or_else(|| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{harness} resume source state omitted its families"),
             )
         })?;
@@ -691,13 +697,13 @@ pub fn parse_resume_subject(
         .any(|family| !families.iter().any(|value| value.as_str() == Some(family)))
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{harness} retained source did not own the required event families"),
         ));
     }
     let current_turn = source_state.get("current_turn").ok_or_else(|| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{harness} resume readback omitted current_turn"),
         )
     })?;
@@ -725,7 +731,7 @@ pub fn parse_resume_subject(
                 )
             {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("{harness} resume current_turn summary is incomplete"),
                 ));
             }
@@ -735,7 +741,7 @@ pub fn parse_resume_subject(
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!("{harness} resume current_turn omitted its exact turn id"),
                     )
                 })?
@@ -745,7 +751,7 @@ pub fn parse_resume_subject(
         }
         _ => {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{harness} resume current_turn readback is malformed"),
             ));
         }
@@ -792,7 +798,7 @@ pub fn contextual_error(
     code: impl Into<String>,
     message: impl Into<String>,
 ) -> Error {
-    if error.code == "unknown" {
+    if error.code == ErrorCode::Unknown {
         return error;
     }
     error.with_code(code).with_message(message)
@@ -834,12 +840,12 @@ pub fn begin_stop(
     if let Some(existing) = latch {
         if existing != command_id {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!("{harness} stop command id changed after dispatch"),
             ));
         }
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{harness} stop outcome is unresolved and will not be repeated"),
         ));
     }
@@ -858,7 +864,7 @@ pub fn request_reply_ids<'a>(
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             Error::new(
-                "stale_turn",
+                ErrorCode::StaleTurn,
                 format!("{harness} request reply needs its captured turn id"),
             )
         })?;
@@ -868,7 +874,7 @@ pub fn request_reply_ids<'a>(
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("{harness} request reply needs its captured request id"),
             )
         })?;
@@ -909,7 +915,7 @@ pub fn attach_reply_diagnostics(
                 let diagnostics =
                     serde_json::to_value(diagnose(context(&value))).map_err(|_| {
                         Error::new(
-                            "internal",
+                            ErrorCode::Internal,
                             format!("{harness} diagnostics could not be encoded"),
                         )
                     })?;
@@ -932,7 +938,7 @@ pub fn required_native_cmd<'a>(snapshot: &'a Value, message: &str) -> Result<&'a
         .get("cmd")
         .and_then(Value::as_str)
         .filter(|cmd| !cmd.trim().is_empty())
-        .ok_or_else(|| Error::new("profile_error", message))
+        .ok_or_else(|| Error::new(ErrorCode::ProfileError, message))
 }
 
 /// Register the owned native process as the `harness` role under this
@@ -960,7 +966,7 @@ pub async fn register_native_process(
 ) -> Result<()> {
     let pid = pid.filter(|pid| *pid > 0).ok_or_else(|| {
         Error::new(
-            "process_registration",
+            ErrorCode::ProcessRegistration,
             format!(
                 "{harness} {process_noun} PID is unavailable; no {scope_noun} or input was sent"
             ),
@@ -986,7 +992,8 @@ pub async fn register_native_process(
             );
             // These start paths retain the uncertain registration after
             // attempting to terminate the owned process.
-            let code = if matches!(harness, "Muse" | "OpenCode") && error.code == "timeout" {
+            let code = if matches!(harness, "Muse" | "OpenCode") && error.code == ErrorCode::Timeout
+            {
                 "unknown"
             } else {
                 "process_registration"
@@ -995,7 +1002,7 @@ pub async fn register_native_process(
         })?;
     let record: ProcessRecord = serde_json::from_value(value).map_err(|_| {
         Error::new(
-            "process_registration",
+            ErrorCode::ProcessRegistration,
             format!("{harness} host returned an invalid process.put acknowledgement"),
         )
     })?;
@@ -1008,7 +1015,7 @@ pub async fn register_native_process(
         || record.exit_code.is_some()
     {
         return Err(Error::new(
-            "process_registration",
+            ErrorCode::ProcessRegistration,
             format!(
                 "{harness} host did not verify the running {process_noun} under this Agent generation"
             ),
@@ -1032,7 +1039,7 @@ pub fn request_event_id(
         "request.closed" => "c",
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{harness} request event kind is unsupported"),
             ));
         }
@@ -1040,7 +1047,7 @@ pub fn request_event_id(
     let native_id = format!("{id_prefix}-{short}:{request_id}");
     if native_id.len() > MAX_COMMAND_ID_BYTES || request_id.trim().is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("{harness} native request event identity exceeded its bound"),
         ));
     }
@@ -1062,7 +1069,7 @@ pub fn event_id(
         || item_id.trim().is_empty()
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("{harness} native event identity exceeded its bound"),
         ));
     }
@@ -1218,7 +1225,7 @@ impl StreamSource<'_> {
         }
         if *self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{} source acknowledgement is unresolved", self.harness),
             ));
         }
@@ -1255,7 +1262,7 @@ impl StreamSource<'_> {
             return error;
         }
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("Buffered {} event outcome is unresolved", self.harness),
         )
     }
@@ -1275,7 +1282,7 @@ impl StreamSource<'_> {
             .any(|event| !matches!(event.kind.as_str(), "tool.started" | "tool.completed"))
         {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "tool batch contains a non-tool event",
             ));
         }
@@ -1290,11 +1297,13 @@ impl StreamSource<'_> {
         while let Some(first) = events.next() {
             let mut batch = self.event_batch(vec![first]);
             let mut size = serde_json::to_vec(&batch)
-                .map_err(|_| Error::new("internal", "tool event batch could not be encoded"))?
+                .map_err(|_| {
+                    Error::new(ErrorCode::Internal, "tool event batch could not be encoded")
+                })?
                 .len();
             if size > MAX_SOURCE_BATCH_BYTES {
                 return Err(Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "tool event exceeds the native batch byte limit",
                 ));
             }
@@ -1303,7 +1312,9 @@ impl StreamSource<'_> {
                     break;
                 };
                 let added = serde_json::to_vec(next)
-                    .map_err(|_| Error::new("internal", "tool event could not be encoded"))?
+                    .map_err(|_| {
+                        Error::new(ErrorCode::Internal, "tool event could not be encoded")
+                    })?
                     .len()
                     + 1;
                 if size + added > MAX_SOURCE_BATCH_BYTES {
@@ -1357,7 +1368,7 @@ impl StreamSource<'_> {
         let ack = self.commit_batch_ack(batch).await?;
         if !ack.refused_native_fields.is_empty() {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "Store refused an unbindable native event field",
             )
             .with_where("plugin.events.put"));
@@ -1409,7 +1420,7 @@ impl StreamSource<'_> {
         let ack = self.commit_batch_ack(batch).await?;
         if !ack.refused_native_fields.is_empty() {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "Store refused an unbindable native event field",
             )
             .with_where("plugin.events.put"));
@@ -1454,7 +1465,7 @@ impl StreamSource<'_> {
     async fn commit_batch_ack(&mut self, batch: SourceBatch) -> Result<eliot_core::BatchAck> {
         if *self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{} event acknowledgement is unresolved", self.harness),
             ));
         }
@@ -1476,7 +1487,7 @@ impl StreamSource<'_> {
             .await
         {
             Ok(ack) => ack,
-            Err(error) if crate::is_definite_batch_rejection(&error.code) => {
+            Err(error) if crate::is_definite_batch_rejection(error.code.as_str()) => {
                 if error.failure_where.as_deref() != Some("plugin.events.put") {
                     self.note_event_failure(&error, "native batch could not reach Store")
                         .await;
@@ -1510,7 +1521,7 @@ impl StreamSource<'_> {
             ));
             *self.batch_unknown = true;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{} event acknowledgement binding is invalid", self.harness),
             ));
         }
@@ -1615,7 +1626,7 @@ impl StreamSource<'_> {
         if *self.writes_blocked {
             *self.source_unknown = true;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "{} event acknowledgement is unresolved; no source gap was issued",
                     self.harness
@@ -1624,7 +1635,7 @@ impl StreamSource<'_> {
         }
         if *self.gap_reported {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{} source already has an unresolved gap", self.harness),
             ));
         }
@@ -1668,7 +1679,7 @@ impl StreamSource<'_> {
                 ));
                 self.host.retire();
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("{} source gap acknowledgement is unknown", self.harness),
                 ))
             }
@@ -1720,23 +1731,29 @@ pub fn approval_reply_args(args: &Value) -> Result<serde_json::Map<String, Value
         .is_some_and(|choice_id| choice_id.trim().is_empty())
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "approval choice_id must be a non-empty string",
         ));
     }
-    let value = serde_json::to_value(&parsed)
-        .map_err(|_| Error::new("internal", "approval reply args could not be encoded"))?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| Error::new("internal", "approval reply args could not be encoded"))
+    let value = serde_json::to_value(&parsed).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "approval reply args could not be encoded",
+        )
+    })?;
+    value.as_object().cloned().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "approval reply args could not be encoded",
+        )
+    })
 }
 
 /// A native request field that must not be blank.
 pub fn require_nonempty(value: &str, harness: &str, what: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("{harness} native request has an empty {what}"),
         ));
     }
@@ -1761,7 +1778,7 @@ pub fn shell_permission_command<'a>(tool: &str, input: Option<&'a Value>) -> Opt
 pub fn ensure_dedicated_reader(occupied: bool, harness: &str, method: &str) -> Result<()> {
     if occupied {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!("{harness} {method} requires a dedicated reader plugin instance"),
         ));
     }
@@ -1781,7 +1798,7 @@ pub fn ensure_reader_harness(
 ) -> Result<()> {
     if snapshot.get("harness").and_then(Value::as_str) != Some(harness_id) {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{harness} {method} received another harness"),
         ));
     }
@@ -1801,7 +1818,7 @@ pub fn model_catalogue_profile<'a>(
         None if !requires_wrapped_profile => raw,
         None => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{harness} model.list params are invalid"),
             ));
         }
@@ -1879,7 +1896,7 @@ pub async fn stop_owned_session<P>(
             );
         if Instant::now() >= native_deadline {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{harness} stop deadline elapsed before native termination"),
             ));
         }
@@ -1902,7 +1919,7 @@ pub async fn stop_owned_session<P>(
         Ok(())
     } else {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{harness} process/output drain or session.ended outcome is unknown"),
         ))
     }
@@ -1923,11 +1940,11 @@ pub fn interrupt_settlement_outcome(
             "turn_id": turn_id,
         })),
         Some(false) => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{harness} interrupt raced natural turn completion"),
         )),
         None => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{harness} interrupt settlement is unknown"),
         )),
     }
@@ -1957,7 +1974,7 @@ pub async fn stop_retained_session(
     let retained = began && step(VerifyRetention).await.is_ok();
     let unknown = |stage| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{harness} stop outcome is unknown at stage {stage}"),
         )
     };

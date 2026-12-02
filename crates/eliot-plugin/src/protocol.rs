@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -31,7 +32,7 @@ impl SessionUsageSampleRequest {
                 .is_some_and(|turn_id| turn_id.trim().is_empty() || turn_id.len() > 256)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "session usage sample binding is invalid",
             ));
         }
@@ -289,7 +290,7 @@ impl ModelCatalogue {
                 || value["generation"].as_i64() != Some(binding.generation)
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "plugin session catalogue did not bind to the requested live Agent generation",
                 ));
             }
@@ -299,7 +300,7 @@ impl ModelCatalogue {
                 Some("preview") => "preview",
                 Some("session") => {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "dedicated model reader returned session provenance",
                     ));
                 }
@@ -322,14 +323,14 @@ impl ModelCatalogue {
         };
         let Some(Value::Array(rows)) = value.get_mut("models").map(Value::take) else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "plugin catalogue is malformed",
             ));
         };
         let max = eliot_core::api::harness::MAX_HARNESS_MODELS;
         if rows.len() > max {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!("plugin catalogue exceeds {max} entries"),
             ));
         }
@@ -564,11 +565,14 @@ pub struct McpHttpReady {
 impl McpHttpReady {
     pub fn validate(&self) -> eliot_core::Result<()> {
         let address: std::net::SocketAddr = self.address.parse().map_err(|_| {
-            eliot_core::Error::new("invalid", "MCP HTTP ready address is not a socket address")
+            eliot_core::Error::new(
+                ErrorCode::Invalid,
+                "MCP HTTP ready address is not a socket address",
+            )
         })?;
         if !address.ip().is_loopback() {
             return Err(eliot_core::Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "MCP HTTP ready address is not loopback",
             ));
         }
@@ -579,12 +583,15 @@ impl McpHttpReady {
     pub fn encode_frame(&self) -> eliot_core::Result<String> {
         self.validate()?;
         let mut line = serde_json::to_string(self).map_err(|_| {
-            eliot_core::Error::new("internal", "MCP HTTP ready frame cannot be encoded")
+            eliot_core::Error::new(
+                ErrorCode::Internal,
+                "MCP HTTP ready frame cannot be encoded",
+            )
         })?;
         line.push('\n');
         if line.len() > MAX_MCP_HTTP_READY_BYTES {
             return Err(eliot_core::Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "MCP HTTP ready frame exceeds its bound",
             ));
         }
@@ -596,12 +603,13 @@ impl McpHttpReady {
         let line = line.strip_suffix('\n').unwrap_or(line);
         if line.len() > MAX_MCP_HTTP_READY_BYTES {
             return Err(eliot_core::Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "MCP HTTP ready frame exceeds its bound",
             ));
         }
-        let ready: Self = serde_json::from_str(line)
-            .map_err(|_| eliot_core::Error::new("invalid", "MCP HTTP ready frame is malformed"))?;
+        let ready: Self = serde_json::from_str(line).map_err(|_| {
+            eliot_core::Error::new(ErrorCode::Invalid, "MCP HTTP ready frame is malformed")
+        })?;
         ready.validate()?;
         Ok(ready)
     }

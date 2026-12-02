@@ -1,5 +1,6 @@
 //! Shared application of adapter-declared profile and instruction defaults.
 
+use eliot_core::ErrorCode;
 use eliot_core::api::harness::{
     AdhocAccess, AdhocLaunchDefaults, AdhocModel, AdhocPermissions, NativeQuotaReadback,
     ProjectInstructionRead, QuotaEvidenceReader, QuotaUsageWindows,
@@ -99,7 +100,7 @@ pub fn apply_adhoc_permissions(
             snapshot.insert(field.to_owned(), Value::Bool(full));
         }
         AdhocPermissions::RefuseFull(refusal) if full => {
-            return Err(Error::new("unsupported", refusal));
+            return Err(Error::new(ErrorCode::Unsupported, refusal));
         }
         AdhocPermissions::RefuseFull(_) => {}
     }

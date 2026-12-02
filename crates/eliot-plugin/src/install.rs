@@ -8,6 +8,7 @@
 //! `crates/eliot-daemon/src/adhoc.rs`).
 
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
@@ -249,20 +250,20 @@ pub fn register_declarations(
     for declaration in declarations {
         if registered.insert(declaration.name, declaration).is_some() {
             return Err(core::Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "duplicate native install declaration",
             ));
         }
     }
     if registered.is_empty() {
         return Err(core::Error::new(
-            "internal",
+            ErrorCode::Internal,
             "native install declaration registry cannot be empty",
         ));
     }
     INSTALL_DECLARATIONS.set(registered).map_err(|_| {
         core::Error::new(
-            "internal",
+            ErrorCode::Internal,
             "native install declarations were already registered",
         )
     })
@@ -272,14 +273,16 @@ pub fn register_declarations(
 pub fn discovery_for(harness: &str) -> core::Result<InstallDiscovery> {
     let declarations = INSTALL_DECLARATIONS.get().ok_or_else(|| {
         core::Error::new(
-            "internal",
+            ErrorCode::Internal,
             "native install declarations were not registered by the binary",
         )
     })?;
-    declarations
-        .get(harness)
-        .copied()
-        .ok_or_else(|| core::Error::new("unsupported", "unsupported native discovery harness"))
+    declarations.get(harness).copied().ok_or_else(|| {
+        core::Error::new(
+            ErrorCode::Unsupported,
+            "unsupported native discovery harness",
+        )
+    })
 }
 
 /// Whether `cmd` names the required CLI stem (without extension), before any

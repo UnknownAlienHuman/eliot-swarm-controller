@@ -6,6 +6,7 @@
 //! layer ([`crate::native_stdio`]) and the stream-json layer (Claude) build
 //! on this module so those pieces exist exactly once.
 
+use eliot_core::ErrorCode;
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -73,7 +74,7 @@ pub fn current_process_birth_identity() -> Result<ProcessBirthIdentity> {
 pub fn process_birth_identity(pid: u32) -> Result<ProcessBirthIdentity> {
     if pid == 0 {
         return Err(Error::new(
-            "process_identity",
+            ErrorCode::ProcessIdentity,
             "process id must be positive",
         ));
     }
@@ -97,6 +98,7 @@ pub fn process_birth_boundary() -> Result<u64> {
     reason = "Platform process-birth evidence requires this isolated FFI adapter."
 )]
 mod process_birth {
+    use eliot_core::ErrorCode;
     use std::{ffi::c_void, mem::size_of, ptr};
 
     use eliot_core::{Error, Result};
@@ -161,7 +163,7 @@ mod process_birth {
     }
 
     fn unsupported(message: impl Into<String>) -> Error {
-        Error::new("unsupported", message)
+        Error::new(ErrorCode::Unsupported, message)
     }
 
     fn load_module(name: &str) -> Result<OwnedModule> {
@@ -273,7 +275,7 @@ mod process_birth {
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
             return Err(Error::new(
-                "process_identity",
+                ErrorCode::ProcessIdentity,
                 "could not open process to verify its birth identity",
             ));
         }
@@ -309,22 +311,32 @@ mod process_birth {
     reason = "Platform process-birth evidence requires this isolated FFI adapter."
 )]
 mod process_birth {
+    use eliot_core::ErrorCode;
     use std::{fs, io};
 
     use eliot_core::{Error, Result};
 
     pub fn birth(pid: u32) -> Result<(u64, Option<u64>)> {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map_err(|_| Error::new("process_identity", "could not read process birth identity"))?;
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| {
+            Error::new(
+                ErrorCode::ProcessIdentity,
+                "could not read process birth identity",
+            )
+        })?;
         let fields = stat
             .rfind(')')
             .and_then(|end| stat.get(end + 1..))
-            .ok_or_else(|| Error::new("process_identity", "process stat is malformed"))?;
+            .ok_or_else(|| Error::new(ErrorCode::ProcessIdentity, "process stat is malformed"))?;
         let start_time = fields
             .split_whitespace()
             .nth(19)
             .and_then(|value| value.parse().ok())
-            .ok_or_else(|| Error::new("process_identity", "process start time is unavailable"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProcessIdentity,
+                    "process start time is unavailable",
+                )
+            })?;
         Ok((start_time, None))
     }
 
@@ -337,7 +349,7 @@ mod process_birth {
         // uses the same boot-relative clock as Linux /proc starttime.
         if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
             return Err(Error::new(
-                "process_identity",
+                ErrorCode::ProcessIdentity,
                 io::Error::last_os_error().to_string(),
             ));
         }
@@ -345,14 +357,14 @@ mod process_birth {
         let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         if ticks_per_second <= 0 {
             return Err(Error::new(
-                "process_identity",
+                ErrorCode::ProcessIdentity,
                 "kernel process clock rate is unavailable",
             ));
         }
         let seconds = u64::try_from(time.tv_sec)
-            .map_err(|_| Error::new("process_identity", "boot clock is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::ProcessIdentity, "boot clock is invalid"))?;
         let nanos = u64::try_from(time.tv_nsec)
-            .map_err(|_| Error::new("process_identity", "boot clock is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::ProcessIdentity, "boot clock is invalid"))?;
         Ok(seconds
             .saturating_mul(ticks_per_second as u64)
             .saturating_add(nanos.saturating_mul(ticks_per_second as u64) / 1_000_000_000))
@@ -361,18 +373,19 @@ mod process_birth {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod process_birth {
+    use eliot_core::ErrorCode;
     use eliot_core::{Error, Result};
 
     pub fn birth(_pid: u32) -> Result<(u64, Option<u64>)> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "kernel process birth identity is unavailable on this platform",
         ))
     }
 
     pub fn boundary() -> Result<u64> {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "kernel process birth boundary is unavailable on this platform",
         ))
     }
@@ -958,7 +971,7 @@ fn read_process_exit(
             return Ok(status);
         }
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{short} process exit could not be confirmed"),
         ));
     }
@@ -1015,19 +1028,19 @@ impl NativeChild {
         })?;
         let stdin = child.stdin.take().ok_or_else(|| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("{} stdin was not piped", labels.server),
             )
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("{} stdout was not piped", labels.server),
             )
         })?;
         let stderr = child.stderr.take().ok_or_else(|| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("{} stderr was not piped", labels.server),
             )
         })?;
@@ -1181,7 +1194,7 @@ impl NativeChild {
         let reader_result = {
             let reader = self.output_reader.as_mut().ok_or_else(|| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("{} stdout reader is unavailable", self.labels.short),
                 )
             })?;
@@ -1192,7 +1205,7 @@ impl NativeChild {
                     Ok(result) => result,
                     Err(_) => {
                         return Err(Error::new(
-                            "unknown",
+                            ErrorCode::Unknown,
                             format!(
                                 "{} stdout reader did not drain before its deadline",
                                 self.labels.short
@@ -1207,7 +1220,7 @@ impl NativeChild {
         let result = match reader_result {
             Ok(result) => result,
             Err(error) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{} stdout reader task failed: {error}", self.labels.short),
             )),
         };
@@ -1232,7 +1245,7 @@ impl NativeChild {
                     return Ok(status);
                 }
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("{} process exit could not be confirmed", self.labels.short),
                 ));
             }
@@ -1254,7 +1267,7 @@ impl NativeChild {
             .await?
             .ok_or_else(|| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "{} graceful process exit could not be confirmed",
                         self.labels.short
@@ -1324,7 +1337,7 @@ impl NativeChild {
 
         if Instant::now() >= deadline {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "{} process termination outcome is unknown",
                     self.labels.short
@@ -1338,7 +1351,7 @@ impl NativeChild {
             .await
             .map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("{} process exit could not be confirmed", self.labels.short),
                 )
             })??;
@@ -1424,7 +1437,7 @@ impl NativeWriter {
             Ok(writer) => writer,
             Err(_) => {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     format!(
                         "{} write deadline elapsed before dispatch",
                         self.labels.short
@@ -1441,7 +1454,7 @@ impl NativeWriter {
         }
         let Some(writer) = writer.as_mut() else {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 format!(
                     "{} stdin is shut down; write was not dispatched",
                     self.labels.short
@@ -1450,7 +1463,7 @@ impl NativeWriter {
         };
         if Instant::now() >= deadline {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 format!(
                     "{} write deadline elapsed before dispatch",
                     self.labels.short
@@ -1460,7 +1473,7 @@ impl NativeWriter {
         match timeout_at(deadline, writer.send(encoded)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{} write outcome is unknown", self.labels.server),
             )),
         }
@@ -1468,14 +1481,14 @@ impl NativeWriter {
 
     fn process_exited_error(&self) -> Error {
         Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             format!("{} process exited before input dispatch", self.labels.short),
         )
     }
 
     fn reader_closed_error(&self) -> Error {
         Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             format!(
                 "{} response reader closed before input dispatch",
                 self.labels.short
@@ -1490,7 +1503,7 @@ impl NativeWriter {
             Ok(writer) => writer,
             Err(_) => {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     format!(
                         "{} input close deadline elapsed before dispatch",
                         self.labels.short
@@ -1503,7 +1516,7 @@ impl NativeWriter {
         };
         if Instant::now() >= deadline {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 format!(
                     "{} input close deadline elapsed before dispatch",
                     self.labels.short
@@ -1513,7 +1526,7 @@ impl NativeWriter {
         match timeout_at(deadline, SinkExt::<String>::close(writer)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{} input close outcome is unknown", self.labels.server),
             )),
         }
@@ -1527,7 +1540,7 @@ impl NativeWriter {
             Ok(guard) => guard,
             Err(_) => {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     format!(
                         "{} input shutdown deadline elapsed before dispatch",
                         self.labels.short
@@ -1561,7 +1574,7 @@ impl PendingCalls {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| {
                 Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     format!("{} request id space exhausted", self.labels.short),
                 )
             })?;
@@ -1710,13 +1723,13 @@ pub struct NativeRpcError {
 pub fn encode_frame(server: &'static str, message: &impl Serialize) -> Result<String> {
     let encoded = serde_json::to_string(message).map_err(|_| {
         Error::new(
-            "native_encode",
+            ErrorCode::NativeEncode,
             format!("{server} frame could not be encoded"),
         )
     })?;
     if encoded.len().saturating_add(1) > MAX_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             format!("{server} frame exceeds 1 MiB"),
         ));
     }
@@ -1797,7 +1810,7 @@ fn finish_exit_drain_deadline(
     if overflowed {
         stream.send_replace(StreamState::Overflow);
         let error = Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{server} event queue overflowed before exit drain ended"),
         );
         pending.fail_all(error.clone());
@@ -1809,7 +1822,7 @@ fn finish_exit_drain_deadline(
         stream.send_replace(StreamState::Malformed(NativeStreamFault::Drain));
     }
     pending.fail_all(Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         format!("{server} stdout remained open after its process exit drain deadline"),
     ));
     // The owner sees `Malformed` and records the uncovered-tail gap.
@@ -2327,7 +2340,7 @@ where
         writer.mark_reader_closed();
         stream.send_replace(StreamState::Overflow);
         let error = Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{server} event queue overflowed before stdout reached EOF"),
         );
         pending.fail_all(error.clone());
@@ -2342,7 +2355,7 @@ where
         stream.send_replace(StreamState::Closed);
     }
     pending.fail_all(Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         format!("{server} stream closed while an outcome may be pending"),
     ));
     Ok(())
@@ -2378,7 +2391,7 @@ fn mark_stream_malformed(
 ) -> Error {
     writer.mark_reader_closed();
     stream.send_replace(StreamState::Malformed(fault));
-    let error = Error::new("unknown", message);
+    let error = Error::new(ErrorCode::Unknown, message);
     pending.fail_all(error.clone());
     error
 }
@@ -2393,5 +2406,5 @@ fn record_stream_fault(
     message: &str,
 ) {
     stream.send_replace(StreamState::Malformed(fault));
-    pending.fail_current(Error::new("unknown", message));
+    pending.fail_current(Error::new(ErrorCode::Unknown, message));
 }

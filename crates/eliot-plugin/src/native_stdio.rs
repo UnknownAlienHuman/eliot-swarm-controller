@@ -9,6 +9,7 @@
 //! drain and termination live in [`crate::native_transport`] and are shared
 //! with the stream-json layer; this module is only the JSON-RPC framing.
 
+use eliot_core::ErrorCode;
 use std::{marker::PhantomData, process::ExitStatus};
 
 use serde::Serialize;
@@ -188,7 +189,7 @@ impl<C: NativeStdioConfig> StdioProcess<C> {
     pub fn take_frames(&mut self) -> Result<mpsc::Receiver<NativeFrame>> {
         self.frames.take().ok_or_else(|| {
             Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 format!("{} native event reader already has an owner", C::SHORT),
             )
         })
@@ -222,7 +223,7 @@ impl<C> Drop for StdioProcess<C> {
         // fresh writes are refused `native_not_dispatched` by the shared
         // closed flag. No await here; fail_all only drains the pending map.
         self.client.pending.fail_all(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "native process dropped with an outcome pending",
         ));
     }
@@ -246,7 +247,7 @@ impl<C: NativeStdioConfig> StdioClient<C> {
     async fn call_inner(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
         if method.trim().is_empty() || !params.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{} call requires a method and object params", C::SERVER),
             ));
         }
@@ -268,7 +269,7 @@ impl<C: NativeStdioConfig> StdioClient<C> {
             .await
             .map_err(|_| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     format!(
                         "{} request capacity deadline elapsed before dispatch",
                         C::SHORT
@@ -277,25 +278,25 @@ impl<C: NativeStdioConfig> StdioClient<C> {
             })?
             .map_err(|_| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     format!("{} response router closed before dispatch", C::SHORT),
                 )
             })?;
 
         if self.pending.is_closed() {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 format!("{} response router closed before dispatch", C::SHORT),
             ));
         }
         let request_bytes = encoded.len();
         let (_guard, response_rx) = self.pending.insert(id, method, request_bytes);
         if let Err(error) = self.write_encoded(encoded, deadline).await {
-            if error.code == "native_not_dispatched" {
+            if error.code == ErrorCode::NativeNotDispatched {
                 return Err(error);
             }
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{} {method} dispatch outcome is unknown", C::SHORT),
             ));
         }
@@ -319,13 +320,13 @@ impl<C: NativeStdioConfig> StdioClient<C> {
             .await
             .map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("{} {method} response is unknown", C::SHORT),
                 )
             })?
             .map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("{} {method} response channel closed", C::SHORT),
                 )
             })?
@@ -339,7 +340,7 @@ impl<C: NativeStdioConfig> StdioClient<C> {
     ) -> Result<()> {
         if method.trim().is_empty() || params.as_ref().is_some_and(|value| !value.is_object()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{} notification has invalid method or params", C::SERVER),
             ));
         }
@@ -474,7 +475,7 @@ fn classify_jsonrpc_frame<C: NativeStdioConfig>(value: Value) -> PumpAction<Nati
                 (Some(result), None) => Ok(result),
                 (None, Some(error)) => C::map_response_error(error),
                 _ => Err(Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     format!(
                         "{} response must contain exactly one result or error",
                         C::SHORT

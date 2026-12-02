@@ -7,6 +7,7 @@
 //! adapters (`native/models.rs`, `native/usage.rs`, `native/auth.rs`),
 //! themselves derived from the installed CLIs' read-only surfaces.
 
+use eliot_core::ErrorCode;
 use std::{
     ffi::{OsStr, OsString},
     path::PathBuf,
@@ -53,7 +54,7 @@ pub fn shared_agent_mcp_url<'a>(
         .and_then(|port| port.parse::<u16>().ok());
     if port.is_none_or(|port| port == 0) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Agent MCP shared endpoint is not an explicit IPv4 loopback MCP URL",
         ));
     }
@@ -123,10 +124,10 @@ pub async fn run_bounded_with_stderr(
 
 fn read_error(error: BoundedReadError, labels: &BoundedReadLabels) -> Error {
     match error {
-        BoundedReadError::Spawn(_) => Error::new("native_spawn", labels.start),
-        BoundedReadError::Deadline => Error::new("native_spawn", labels.deadline),
-        BoundedReadError::Unreadable => Error::new("native_readback", labels.unreadable),
-        BoundedReadError::Status => Error::new("native_readback", labels.status),
+        BoundedReadError::Spawn(_) => Error::new(ErrorCode::NativeSpawn, labels.start),
+        BoundedReadError::Deadline => Error::new(ErrorCode::NativeSpawn, labels.deadline),
+        BoundedReadError::Unreadable => Error::new(ErrorCode::NativeReadback, labels.unreadable),
+        BoundedReadError::Status => Error::new(ErrorCode::NativeReadback, labels.status),
     }
 }
 
@@ -257,7 +258,7 @@ pub async fn run_bounded_utf8(
     labels: &BoundedReadLabels,
 ) -> Result<String> {
     let bytes = run_bounded(command, cap, deadline, labels).await?;
-    String::from_utf8(bytes).map_err(|_| Error::new("native_readback", labels.unreadable))
+    String::from_utf8(bytes).map_err(|_| Error::new(ErrorCode::NativeReadback, labels.unreadable))
 }
 
 /// Validate one model id line from a native catalogue: non-empty, at most
@@ -317,12 +318,12 @@ pub fn require_agent_mcp_root(
         || !matches_generation
         || !has_token
     {
-        return Err(Error::new("not_allowed", identity_message));
+        return Err(Error::new(ErrorCode::NotAllowed, identity_message));
     }
     unique_environment_value(environment, "ELIOT_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir())
-        .ok_or_else(|| Error::new("not_allowed", data_root_message))
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, data_root_message))
 }
 
 /// Name of the Agent-scoped worker Swarm MCP server: the per-session

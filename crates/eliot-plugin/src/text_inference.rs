@@ -1,5 +1,6 @@
 //! Composition binding for the native translator used by one-shot inference.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::{
     ffi::OsString,
@@ -26,14 +27,19 @@ pub struct TextInferenceAdapter {
 static ADAPTER: OnceLock<TextInferenceAdapter> = OnceLock::new();
 
 pub fn register(adapter: TextInferenceAdapter) -> Result<()> {
-    ADAPTER
-        .set(adapter)
-        .map_err(|_| Error::new("internal", "text inference adapter already registered"))
+    ADAPTER.set(adapter).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "text inference adapter already registered",
+        )
+    })
 }
 
 pub fn configured() -> Result<TextInferenceAdapter> {
-    ADAPTER
-        .get()
-        .copied()
-        .ok_or_else(|| Error::new("unsupported", "text inference adapter was not registered"))
+    ADAPTER.get().copied().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unsupported,
+            "text inference adapter was not registered",
+        )
+    })
 }

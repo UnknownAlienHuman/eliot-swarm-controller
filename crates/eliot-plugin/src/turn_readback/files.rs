@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use serde_json::Value;
 use std::{
@@ -13,7 +14,7 @@ const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 
 fn unavailable() -> Error {
     Error::new(
-        "native_readback",
+        ErrorCode::NativeReadback,
         "Native history is missing, ambiguous or exceeds its read bound",
     )
 }

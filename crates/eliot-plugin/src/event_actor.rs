@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use std::{future::Future, time::Duration};
 
 use eliot_core::{Error, Result};
@@ -74,7 +75,7 @@ impl StopDrain {
     pub fn fail_pending(&mut self, harness: &str) {
         if let Some(receipt) = self.pending.take() {
             receipt.finish(Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{harness} native event queue closed before stop settlement"),
             )));
         }
@@ -192,8 +193,8 @@ impl<C: Send + 'static, S: Send + Sync + 'static> EventActor<C, S> {
         enqueue(&self.control, build(reply), deadline, distinguish_dispatch).await?;
         timeout_at(deadline, response)
             .await
-            .map_err(|_| Error::new("unknown", "event-control reply deadline elapsed"))?
-            .map_err(|_| Error::new("unknown", "event-control reply was lost"))
+            .map_err(|_| Error::new(ErrorCode::Unknown, "event-control reply deadline elapsed"))?
+            .map_err(|_| Error::new(ErrorCode::Unknown, "event-control reply was lost"))
     }
 }
 

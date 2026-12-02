@@ -1,4 +1,5 @@
 //! Filesystem containment for native edit observations.
+use eliot_core::ErrorCode;
 use eliot_core::{ContextEditPath, Error, Result, SecretPolicy};
 use std::{
     ffi::OsString,
@@ -18,7 +19,7 @@ fn is_reparse_point(_: &fs::Metadata) -> bool {
 }
 
 fn unavailable(message: &str) -> Error {
-    Error::new("unavailable", message)
+    Error::new(ErrorCode::Unavailable, message)
 }
 
 const USER_PROFILE: &str = "%USERPROFILE%";
