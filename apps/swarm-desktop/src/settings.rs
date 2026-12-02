@@ -4,6 +4,7 @@
 //! `[desktop]` section; the desktop keeps no file of its own. A legacy
 //! per-user `swarm-desktop.json` is imported once when `[desktop]` is absent.
 //! RPC goes through [`crate::config_client`].
+use eliot_core::ErrorCode;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -370,7 +371,7 @@ pub async fn read(data_dir: &Path) -> eliot_core::Result<SettingsReadResponse> {
         }
         if attempt == 1 {
             return Err(eliot_core::Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "settings changed while desktop preferences were read",
             ));
         }
@@ -406,7 +407,9 @@ pub async fn read(data_dir: &Path) -> eliot_core::Result<SettingsReadResponse> {
             let _ = retire_legacy(&legacy_path, saved.saved);
             crate::client::call(data_dir, &request).await
         }
-        Err(error) if error.code == "conflict" => crate::client::call(data_dir, &request).await,
+        Err(error) if error.code == ErrorCode::Conflict => {
+            crate::client::call(data_dir, &request).await
+        }
         // Any other failure (an unwritable config.toml, for one) must not
         // block start-up on every launch: show the unified settings as read
         // (no [desktop] section: System), keep the legacy file for the next
@@ -452,12 +455,12 @@ impl Default for LegacySettings {
 
 fn read_config_source(data_dir: &Path) -> eliot_core::Result<Option<String>> {
     match read_bounded(&data_dir.join("config.toml"), MAX_CONFIG_BYTES) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| eliot_core::Error::new("invalid", "unified settings are not valid UTF-8")),
+        Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| {
+            eliot_core::Error::new(ErrorCode::Invalid, "unified settings are not valid UTF-8")
+        }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(eliot_core::Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             "cannot inspect unified desktop settings",
         )),
     }
@@ -490,7 +493,7 @@ fn needs_legacy_import(
 
 fn config_has_desktop_section(source: &str) -> eliot_core::Result<bool> {
     let value: toml::Value = toml::from_str(source)
-        .map_err(|_| eliot_core::Error::new("invalid", "unified settings are invalid"))?;
+        .map_err(|_| eliot_core::Error::new(ErrorCode::Invalid, "unified settings are invalid"))?;
     Ok(value.get("desktop").is_some())
 }
 
@@ -702,12 +705,12 @@ pub async fn save_window_on_close(
         let request = window_close_request(&read, window);
         match save(data_dir, &request).await {
             Ok(_) => return Ok(true),
-            Err(error) if error.code == "conflict" => continue,
+            Err(error) if error.code == ErrorCode::Conflict => continue,
             Err(error) => return Err(error),
         }
     }
     Err(eliot_core::Error::new(
-        "conflict",
+        ErrorCode::Conflict,
         "settings changed while the window was saved",
     ))
 }

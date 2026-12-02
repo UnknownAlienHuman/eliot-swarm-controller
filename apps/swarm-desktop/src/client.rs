@@ -8,6 +8,7 @@
 //! rules, scripts) live in [`crate::config_client`], the Settings page's one
 //! client module.
 
+use eliot_core::ErrorCode;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -107,7 +108,7 @@ async fn call_raw<R: Checked>(data_dir: &Path, request: &R) -> Result<Value> {
     request.check()?;
     let params = serde_json::to_value(request).map_err(|_| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} request could not be encoded", R::METHOD),
         )
     })?;
@@ -219,11 +220,14 @@ pub fn invalid_reply(method: &str, what: &str) -> Error {
 
 fn check_text(text: &str) -> Result<()> {
     if text.trim().is_empty() {
-        return Err(Error::new("invalid", "input text must not be blank"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "input text must not be blank",
+        ));
     }
     if text.len() > MAX_TEXT_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "input text exceeds the 512 KiB limit",
         ));
     }
@@ -319,7 +323,7 @@ pub async fn cleanup_plan_page(
         };
         if !cursors.insert(next.clone()) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Cleanup review did not advance",
             ));
         }
@@ -354,13 +358,13 @@ pub async fn cleanup_apply_and_wait(
                 .await
                 .map_err(|error| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!("cleanup status unavailable: {}", error.user_message()),
                     )
                 })?;
         if status.id != request.id {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "cleanup status returned a different job ID",
             ));
         }
@@ -373,7 +377,7 @@ pub async fn cleanup_apply_and_wait(
             .filter(|apply| apply.plan_id == request.plan_id)
             .ok_or_else(|| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "terminal cleanup job has no matching plan result",
                 )
             })?;
@@ -414,7 +418,7 @@ pub async fn daemon_status(data_dir: &Path) -> Result<DaemonStatusResponse> {
 }
 
 fn lacks_disk_usage_freshness(error: &Error) -> bool {
-    error.code == "invalid"
+    error.code == ErrorCode::Invalid
         && error
             .details
             .as_deref()
@@ -426,8 +430,12 @@ async fn typed_call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
     method: &str,
     request: &Req,
 ) -> Result<Resp> {
-    let params = serde_json::to_value(request)
-        .map_err(|_| Error::new("internal", format!("{method} request could not be encoded")))?;
+    let params = serde_json::to_value(request).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("{method} request could not be encoded"),
+        )
+    })?;
     let raw = eliot_client::client_call(data_dir, method, params).await?;
     serde_json::from_value(raw)
         .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))
@@ -559,7 +567,10 @@ pub async fn agent_results(
         params.limit = limit - turns.len();
         let page = agent_result_page(data_dir, &params).await?;
         if page.generation != first.generation || (page.turns.is_empty() && page.next.is_some()) {
-            return Err(Error::new("unknown", "result window changed while paging"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "result window changed while paging",
+            ));
         }
         turns.extend(page.turns);
         boundaries.extend(page.generation_boundaries);
@@ -897,7 +908,7 @@ pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSi
     let status: DaemonSidebarResponse =
         match eliot_client::client_call_typed(data_dir, "daemon.sidebar", &request).await {
             Err(error)
-                if error.code == "unsupported"
+                if error.code == ErrorCode::Unsupported
                     && error.message.starts_with("Method unavailable.") =>
             {
                 let status = call(data_dir, &DaemonStatusRequest::default()).await?;
@@ -1004,14 +1015,14 @@ pub(crate) async fn native_auth_helper(
         ) => *protocol_version,
         _ => {
             return Err(Error::new(
-                "invalid_reply",
+                ErrorCode::InvalidReply,
                 "native auth helper returned a different operation",
             ));
         }
     };
     if version != request.protocol_version {
         return Err(Error::new(
-            "unsupported_protocol_version",
+            ErrorCode::UnsupportedProtocolVersion,
             "native auth helper reply version differs from the request",
         ));
     }
@@ -1156,7 +1167,7 @@ pub async fn chat_organization(
         after = reply.next_after;
     }
     Err(Error::new(
-        "unavailable",
+        ErrorCode::Unavailable,
         "more project groups than one sidebar read pages",
     ))
 }
@@ -1175,8 +1186,10 @@ pub async fn organization_changes(data_dir: &Path, after: i64) -> Result<(Vec<Or
     for _ in 0..ORGANIZATION_PAGES {
         let page = events_read(data_dir, cursor, EVENT_SCAN_ROWS, &filter).await?;
         for event in page.events {
-            let change: OrganizationChangedEvent = serde_json::from_value(event.data)
-                .map_err(|_| Error::new("unknown", "organization change event is malformed"))?;
+            let change: OrganizationChangedEvent =
+                serde_json::from_value(event.data).map_err(|_| {
+                    Error::new(ErrorCode::Unknown, "organization change event is malformed")
+                })?;
             change.validate()?;
             rows.extend(change.rows);
         }
@@ -1343,7 +1356,7 @@ fn launch_args(
         }
         LaunchTarget::Profile(_) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "a profile is required for a profile launch",
             ));
         }
@@ -1360,7 +1373,7 @@ fn launch_args(
         }
     }
     serde_json::to_value(args)
-        .map_err(|error| Error::new("internal", format!("launch arguments: {error}")))
+        .map_err(|error| Error::new(ErrorCode::Internal, format!("launch arguments: {error}")))
 }
 
 /// Mid-run model/effort overlay for the next turn of exactly the generation
@@ -1383,7 +1396,7 @@ pub async fn submit_configure(
     }
     if args.is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "configure needs a model or an effort",
         ));
     }
@@ -1678,7 +1691,7 @@ pub async fn submit_answer(
 ) -> Result<CommandSubmitResponse> {
     if !answers.is_object() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "answers must be a JSON object keyed by question id",
         ));
     }
@@ -1726,7 +1739,7 @@ pub async fn submit_inject(
             point: eliot_core::InjectPoint::Soonest,
             expires_at_ms: None,
         })
-        .map_err(|_| Error::new("invalid", "the note could not be encoded"))?,
+        .map_err(|_| Error::new(ErrorCode::Invalid, "the note could not be encoded"))?,
     )?;
     request.expected_generation = Some(generation);
     submit(data_dir, &request).await
@@ -1739,7 +1752,7 @@ pub async fn goal_get(data_dir: &Path, agent: &str) -> Result<Option<eliot_core:
         mode: eliot_core::api::GoalMode::Eliot,
     };
     match call(data_dir, &request).await {
-        Err(error) if error.code == "not_found" => Ok(None),
+        Err(error) if error.code == ErrorCode::NotFound => Ok(None),
         reply => reply,
     }
 }
@@ -1984,8 +1997,12 @@ pub async fn submit_integrate(
     definition: &eliot_core::api::GitIntegrateDefinitionArgs,
 ) -> Result<CommandSubmitResponse> {
     definition.validate()?;
-    let args = serde_json::to_value(definition)
-        .map_err(|_| Error::new("invalid", "the integration request could not be encoded"))?;
+    let args = serde_json::to_value(definition).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "the integration request could not be encoded",
+        )
+    })?;
     submit(
         data_dir,
         &submit_request(mutation_id, None, "git.integrate", args)?,

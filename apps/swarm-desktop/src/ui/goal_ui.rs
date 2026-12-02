@@ -32,6 +32,7 @@
 use super::launch_ui::NEW_TASK_COMPOSER;
 use super::*;
 use crate::settings_model::PolicyFields;
+use eliot_core::ErrorCode;
 use eliot_core::api::{GoalDefinition, GoalSetRequest, GoalStatus, GoalView};
 use serde_json::{Value, json};
 
@@ -667,7 +668,10 @@ impl DesktopApp {
                     &agent,
                     control,
                 )),
-                (Step::Save, None) => Err(eliot_core::Error::new("invalid", "nothing to save")),
+                (Step::Save, None) => Err(eliot_core::Error::new(
+                    ErrorCode::Invalid,
+                    "nothing to save",
+                )),
             };
             Message::Goal(GoalMsg::Done(agent, step, Box::new(result)))
         });

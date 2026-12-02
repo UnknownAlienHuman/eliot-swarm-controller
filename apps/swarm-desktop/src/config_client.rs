@@ -12,6 +12,7 @@
 //! (`agent.list` counts and the `daemon.status` retention view).
 //! Each runs the same request/response validators the CLI runs.
 
+use eliot_core::ErrorCode;
 use std::path::Path;
 
 #[cfg(windows)]
@@ -87,9 +88,9 @@ async fn desktop_recovery(
         operation,
     };
     let uncertain = |error: Error| {
-        if may_write && error.code != "invalid" {
+        if may_write && error.code != ErrorCode::Invalid {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "Desktop recovery outcome is unknown: {}",
                     error.user_message()
@@ -135,14 +136,14 @@ async fn desktop_recovery(
         ) => *protocol_version,
         _ => {
             return Err(uncertain(Error::new(
-                "invalid_reply",
+                ErrorCode::InvalidReply,
                 "desktop recovery helper returned a different operation",
             )));
         }
     };
     if version != request.protocol_version {
         return Err(uncertain(Error::new(
-            "unsupported_protocol_version",
+            ErrorCode::UnsupportedProtocolVersion,
             "desktop recovery helper reply version differs from the request",
         )));
     }
@@ -155,7 +156,7 @@ pub async fn read_settings_for_repair(data_dir: &Path) -> Result<SettingsReadRes
         desktop_recovery(data_dir, DesktopRecoveryOperation::ReadSettings).await?
     else {
         return Err(Error::new(
-            "invalid_reply",
+            ErrorCode::InvalidReply,
             "expected settings repair readback",
         ));
     };
@@ -176,13 +177,13 @@ pub async fn save_settings_for_repair(
     .await?
     else {
         return Err(Error::new(
-            "invalid_reply",
+            ErrorCode::InvalidReply,
             "expected settings repair save readback",
         ));
     };
     request.validate_response(&response).map_err(|_| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "settings save response could not be validated; reread the settings",
         )
     })?;
@@ -198,14 +199,14 @@ pub async fn create_private_data_dir(data_dir: &Path) -> Result<PathBuf> {
     .await?
     else {
         return Err(Error::new(
-            "invalid_reply",
+            ErrorCode::InvalidReply,
             "expected private data directory readback",
         ));
     };
     let data_dir = PathBuf::from(data_dir);
     if !data_dir.is_absolute() {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "desktop recovery returned an invalid data directory",
         ));
     }
@@ -257,8 +258,12 @@ pub async fn list_projects(data_dir: &Path) -> Result<Vec<ProjectRegistrationVie
     let params = ProjectListViewRequest {
         include_git_state: true,
     };
-    let params = serde_json::to_value(&params)
-        .map_err(|_| Error::new("internal", "project.list request could not be encoded"))?;
+    let params = serde_json::to_value(&params).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "project.list request could not be encoded",
+        )
+    })?;
     let value = eliot_client::client_call(data_dir, "project.list", params).await?;
     let registrations: Vec<ProjectRegistrationView> =
         serde_json::from_value(value).map_err(|error| {
@@ -391,7 +396,7 @@ const CATALOG_MAX_PAGES: usize = 100;
 pub async fn models_catalog(data_dir: &Path) -> Result<ModelsCatalogResponse> {
     match read_models_catalog(data_dir).await {
         Err(error)
-            if error.code == "invalid"
+            if error.code == ErrorCode::Invalid
                 && error
                     .message
                     .contains("catalogue cursor is no longer in the listing") =>
@@ -426,7 +431,7 @@ async fn read_models_catalog(data_dir: &Path) -> Result<ModelsCatalogResponse> {
             Some(whole) => {
                 if whole.revision != page.revision {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "catalogue cursor is no longer in the listing; restart from the first page",
                     ));
                 }
@@ -442,7 +447,8 @@ async fn read_models_catalog(data_dir: &Path) -> Result<ModelsCatalogResponse> {
         };
         request.after = Some(after);
     }
-    let mut whole = whole.ok_or_else(|| Error::new("unknown", "no catalogue page was read"))?;
+    let mut whole =
+        whole.ok_or_else(|| Error::new(ErrorCode::Unknown, "no catalogue page was read"))?;
     // `next` is the last page's cursor: `None` for a complete listing, set
     // when the page bound stopped the read (a partial listing).
     whole.next = next;

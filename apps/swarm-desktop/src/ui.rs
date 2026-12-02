@@ -30,6 +30,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use eliot_core::Command;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AgentGetResponse, AgentListOrder, AgentListRequest, CommandSubmitResponse, ProfileListResponse,
     ProfileSummary, ReparentResponse, RuleListEntry, ScriptListResponse, ScriptReadResponse,
@@ -533,7 +534,7 @@ fn load_organization_blocking(
             // its rows' history): the grouping just read is whole, so the
             // cursor restarts at its watermark instead of asking again for
             // a history that is gone; the caller reads the rest whole.
-            (Ok((groups, watermark)), Some(Err(error))) if error.code == "history_gap" => {
+            (Ok((groups, watermark)), Some(Err(error))) if error.code == ErrorCode::HistoryGap => {
                 nav::Organization {
                     groups,
                     changes_after: Some(watermark),
@@ -598,7 +599,7 @@ fn load_queue_blocking(data_dir: &Path, watched: Vec<String>) -> QueueRead {
         for id in watched {
             match client::launch_intent(data_dir, &id).await {
                 Ok(intent) => read.intents.push(intent),
-                Err(error) if error.code == "not_found" => read.missing.push(id),
+                Err(error) if error.code == ErrorCode::NotFound => read.missing.push(id),
                 Err(_) => {}
             }
         }

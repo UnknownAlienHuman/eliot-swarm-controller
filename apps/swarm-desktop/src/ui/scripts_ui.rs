@@ -1,6 +1,7 @@
 //! Script entries: native editing, revision-checked save, editor launch and Run through a timer.
 
 use super::*;
+use eliot_core::ErrorCode;
 
 #[derive(Clone, Debug)]
 pub(super) enum ScriptsMsg {
@@ -169,7 +170,7 @@ impl DesktopApp {
                         );
                         self.load_script(context);
                     }
-                    Err(error) if error.code == "conflict" => {
+                    Err(error) if error.code == ErrorCode::Conflict => {
                         self.scripts.status = format!(
                             "Not saved: the script changed on disk after it was read. Copy what you need from the draft, then Reload. ({error})"
                         );

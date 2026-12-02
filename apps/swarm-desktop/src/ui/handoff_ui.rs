@@ -11,6 +11,7 @@
 use super::*;
 use crate::handoff::{self, Outcome, SendRow, Submitted};
 use eliot_core::CommandState;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     CommandResolution, HandoffRequest, HarnessModelsResponse, SwitchLaunch, SwitchRequest,
 };
@@ -614,7 +615,10 @@ impl DesktopApp {
                     epoch,
                     settles,
                     id,
-                    Box::new(Err(eliot_core::Error::new("unknown", "readback cancelled"))),
+                    Box::new(Err(eliot_core::Error::new(
+                        ErrorCode::Unknown,
+                        "readback cancelled",
+                    ))),
                 ));
             }
             let reply = client::block_on(async {

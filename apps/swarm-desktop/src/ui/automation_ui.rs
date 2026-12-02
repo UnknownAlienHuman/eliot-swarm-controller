@@ -12,6 +12,7 @@ use super::*;
 use crate::config_client::RuleWorker;
 use crate::config_view::{duration_words, local_time, rule_text};
 use eliot_core::CommandState;
+use eliot_core::ErrorCode;
 use eliot_core::api::TimerStateView;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
@@ -1145,7 +1146,7 @@ fn timer_run_action(
             Ok(parent)
         }) {
             Ok(parent) => Some(parent),
-            Err(error) if error.code == "not_found" && !admitted => None,
+            Err(error) if error.code == ErrorCode::NotFound && !admitted => None,
             Err(error) => {
                 return RunOutcome::Readback(format!("Run now: the result was not read: {error}"));
             }
@@ -2323,7 +2324,7 @@ impl DesktopApp {
                     config_client::read_rule_file(&data_dir, rule.key.0.clone(), file.clone())
                         .await?;
                 let content = write_enabled(&read.content, &rule.key.1, on)
-                    .map_err(|error| eliot_core::Error::new("invalid", error))?;
+                    .map_err(|error| eliot_core::Error::new(ErrorCode::Invalid, error))?;
                 config_client::save_rule_file(
                     &data_dir,
                     rule.key.0.clone(),
