@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_DEFINITIONS_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = ROUTE_QUALIFICATION_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -54,6 +54,7 @@ const OWNER_INBOX_GOAL_STATUS_VERSION: i64 = 160;
 const EVENT_PRUNE_COVERAGE_VERSION: i64 = 161;
 const ACCEPTED_DEFINITIONS_VERSION: i64 = 162;
 const TASK_DEFINITIONS_VERSION: i64 = 163;
+const ROUTE_QUALIFICATION_VERSION: i64 = 164;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3008,6 +3009,20 @@ impl Store {
                  CREATE INDEX export_pending_unnotified ON export_pending(task_id, rev)
                      WHERE blocked_reason IS NOT NULL AND notice_applied = 0;",
                 Some(TASK_DEFINITIONS_VERSION),
+            )?;
+        }
+        if current < ROUTE_QUALIFICATION_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE route_qualifications (
+                     request_id TEXT NOT NULL UNIQUE,
+                     route_id TEXT NOT NULL,
+                     task_id TEXT,
+                     target TEXT NOT NULL CHECK (json_valid(target)),
+                     result TEXT CHECK (json_valid(result))
+                 );
+                 CREATE INDEX route_qualifications_latest ON route_qualifications(route_id)
+                     WHERE result IS NOT NULL;",
+                Some(ROUTE_QUALIFICATION_VERSION),
             )?;
         }
         Ok(())

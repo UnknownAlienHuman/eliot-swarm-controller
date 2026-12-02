@@ -14,10 +14,14 @@ use eliot_core::api::harness::{
     QuotaWindowFacts,
 };
 use eliot_core::api::{
-    HARNESS_READ_TTL_MS, HarnessCandidate, HarnessCapabilities, HarnessEntry, HarnessListResponse,
-    HarnessModelsRequest, HarnessModelsResponse, HarnessQuotaRequest, HarnessQuotaResponse,
-    ModelsCatalogEntry, ModelsCatalogFailure, ModelsCatalogRequest, ModelsCatalogResponse,
-    SUPPORTED_HARNESSES,
+    CredentialRouteSelector, HARNESS_READ_TTL_MS, HarnessCandidate, HarnessCapabilities,
+    HarnessEntry, HarnessListResponse, HarnessModelsRequest, HarnessModelsResponse,
+    HarnessQuotaRequest, HarnessQuotaResponse, ModelsCatalogEntry, ModelsCatalogFailure,
+    ModelsCatalogRequest, ModelsCatalogResponse, RouteDefinition, RouteQualification,
+    RouteQualificationBinding, RouteQualificationRefusal, RouteQualificationStatus,
+    RouteQualificationTarget, RouteQualificationView, RouteQualifyRequest,
+    RoutesQualificationRequest, RoutesQualificationResponse, SUPPORTED_HARNESSES,
+    TaskRouteCapability,
 };
 use eliot_core::{Error, Result};
 use eliot_plugin::protocol::ModelCatalogue;
@@ -46,6 +50,203 @@ struct ModelReadOptions {
 }
 
 impl Router {
+    pub(super) async fn routes_qualification(
+        &self,
+        params: RpcParams<'_, RoutesQualificationRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<RoutesQualificationResponse>> {
+        require_owner(principal)?;
+        params.decode()?;
+        let (routes_rev, routes) = {
+            let store = self.inner.store.lock().await;
+            let accepted = store.routes_definition()?;
+            let routes = accepted
+                .definition
+                .into_iter()
+                .flat_map(|definition| definition.route)
+                .map(|route| {
+                    let record = store.route_qualification(&route.id)?;
+                    Ok((route, record))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (accepted.routes_rev, routes)
+        };
+        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let router = self.clone();
+        let routes = crate::adhoc::blocking_discovery(deadline, move || {
+            routes
+                .into_iter()
+                .map(|(route, record)| {
+                    let binding = record
+                        .as_ref()
+                        .map(|record| {
+                            Ok(RouteQualificationBinding {
+                                target: router.route_qualification_target(&route, deadline)?,
+                                version: record.binding.version.clone(),
+                            })
+                        })
+                        .transpose()?;
+                    Ok((route.id, record, binding))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .await??;
+        let store = self.inner.store.lock().await;
+        if store.routes_definition()?.routes_rev != routes_rev {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "accepted routes changed during qualification read; read again",
+            ));
+        }
+        let routes = routes
+            .into_iter()
+            .map(|(id, record, binding)| {
+                if store.route_qualification(&id)? != record {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "qualification settled during the read; read again",
+                    ));
+                }
+                let status = match binding {
+                    Some(binding) => store.check_route_qualification(&binding)?,
+                    None => RouteQualificationStatus::Stale,
+                };
+                Ok((id, RouteQualificationView { status, record }))
+            })
+            .collect::<Result<_>>()?;
+        RpcReply::encode(RoutesQualificationResponse { routes_rev, routes }).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "route qualifications could not be encoded",
+            )
+        })
+    }
+
+    pub(super) async fn routes_qualify(
+        &self,
+        params: RpcParams<'_, RouteQualifyRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<RouteQualification>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        let qualification = self.requalify_route(&request, None).await?;
+        RpcReply::encode(qualification).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "route qualification could not be encoded",
+            )
+        })
+    }
+
+    /// Claim can submit a request for the selected route with its Task id.
+    /// A matching request id reads back the same settled outcome.
+    pub(crate) async fn requalify_route(
+        &self,
+        request: &RouteQualifyRequest,
+        task_id: Option<&str>,
+    ) -> Result<RouteQualification> {
+        let route = {
+            let store = self.inner.store.lock().await;
+            if let Some(record) = store.route_qualification_receipt(request, task_id)? {
+                return Ok(record);
+            }
+            store.selected_route(&request.route_id)?
+        };
+        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let router = self.clone();
+        let (route, target) = crate::adhoc::blocking_discovery(deadline, move || {
+            let target = router.route_qualification_target(&route, deadline)?;
+            Ok((route, target))
+        })
+        .await??;
+        {
+            let mut store = self.inner.store.lock().await;
+            if let Some(record) =
+                store.request_route_qualification(request, task_id, &target, now_ms())?
+            {
+                return Ok(record);
+            }
+        }
+        let mut version = None;
+        let refusal = check_selected_route(&target, deadline, &mut version)
+            .await
+            .err();
+        let router = self.clone();
+        let readback_deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let current = crate::adhoc::blocking_discovery(readback_deadline, move || {
+            router.route_qualification_target(&route, readback_deadline)
+        })
+        .await??;
+        if current != target {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "route qualification inputs changed during inspection; qualify the current route with a new id",
+            ));
+        }
+        let record = RouteQualification {
+            binding: RouteQualificationBinding { target, version },
+            checked_at_ms: now_ms(),
+            refusal,
+        };
+        let mut store = self.inner.store.lock().await;
+        let (record, event) = store.finish_route_qualification(request, task_id, record)?;
+        if let Some(event) = event {
+            self.publish_locked(&[event]);
+        }
+        Ok(record)
+    }
+
+    pub(crate) fn route_qualification_target(
+        &self,
+        route: &RouteDefinition,
+        deadline: Instant,
+    ) -> Result<RouteQualificationTarget> {
+        let profile = route.qualification_profile();
+        let mut target = RouteQualificationTarget {
+            route_id: route.id.clone(),
+            harness: route.harness.clone(),
+            model: route.model.clone(),
+            account_id: route.account.clone(),
+            process_profile_id: profile.to_owned(),
+            process_profile_rev: None,
+            credential_selector: None,
+            executable: None,
+        };
+        let snapshot = if profile == crate::adhoc::adhoc_profile_name(&route.harness) {
+            crate::adhoc::adhoc_snapshot(
+                &route.harness,
+                None,
+                None,
+                None,
+                crate::adhoc::AdhocAuth::Skip,
+                None,
+            )
+        } else {
+            self.resolve_profile_cached(profile)
+        };
+        if let Ok(snapshot) = snapshot
+            && snapshot["harness"].as_str() == Some(&route.harness)
+        {
+            target.process_profile_rev = Some(qualification_metadata_digest(&snapshot)?);
+            if HarnessCapabilities::of(&route.harness)
+                .task_route_minimum
+                .is_some()
+            {
+                target.credential_selector = Some(qualification_credential_selector(
+                    &route.harness,
+                    &snapshot,
+                    self.inner.stand_store_root.as_deref(),
+                )?);
+                target.executable = crate::adhoc::profile_executable_identity(
+                    &route.harness,
+                    snapshot["cmd"].as_str(),
+                    deadline,
+                );
+            }
+        }
+        Ok(target)
+    }
+
     pub(super) async fn models_catalog_watch(
         &self,
         params: RpcParams<'_, eliot_core::api::harness::ModelsCatalogWatchRequest>,
@@ -2027,6 +2228,132 @@ impl NativeLoginRevision {
                 .all(|(path, revision)| &Self::file_revision(path) == revision),
         }
     }
+}
+
+async fn check_selected_route(
+    target: &RouteQualificationTarget,
+    deadline: Instant,
+    observed_version: &mut Option<String>,
+) -> std::result::Result<(), RouteQualificationRefusal> {
+    use RouteQualificationRefusal as Refusal;
+    let capabilities = HarnessCapabilities::of(&target.harness);
+    let [major, minor, patch] = capabilities
+        .task_route_minimum
+        .ok_or(Refusal::NoStageTwoMinimum)?;
+    target
+        .process_profile_rev
+        .as_ref()
+        .ok_or(Refusal::ProcessProfileUnavailable)?;
+    let executable = target
+        .executable
+        .as_ref()
+        .ok_or(Refusal::ExecutableMissing)?;
+    let raw = crate::adhoc::profile_executable_version(executable, &target.harness, deadline)
+        .await
+        .ok()
+        .flatten()
+        .ok_or(Refusal::VersionUnavailable)?;
+    let (version, number, prerelease) =
+        crate::harness_capabilities::qualification_version(&target.harness, &raw)
+            .ok_or(Refusal::VersionUnavailable)?;
+    *observed_version = Some(version);
+    let minimum = (major, minor, patch);
+    if number < minimum || (number == minimum && prerelease) {
+        return Err(Refusal::VersionBelowMinimum {
+            minimum: format!("{major}.{minor}.{patch}"),
+        });
+    }
+    for capability in TaskRouteCapability::REQUIRED {
+        if !capabilities.task_route_capabilities.contains(&capability) {
+            return Err(Refusal::CapabilityMissing { capability });
+        }
+    }
+    if !target
+        .credential_selector
+        .as_ref()
+        .is_some_and(|selector| selector.applicable)
+    {
+        return Err(Refusal::CredentialRouteNotApplicable);
+    }
+    Ok(())
+}
+
+fn qualification_metadata_digest(value: &Value) -> Result<String> {
+    use std::fmt::Write as _;
+    let digest = eliot_core::canonical_json_sha256(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "qualification metadata could not be encoded",
+        )
+    })?;
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn qualification_credential_selector(
+    harness: &str,
+    profile: &Value,
+    stand_home: Option<&std::path::Path>,
+) -> Result<CredentialRouteSelector> {
+    let capabilities = HarnessCapabilities::of(harness);
+    let mut environment = serde_json::Map::new();
+    if let Some(native) = capabilities.frozen_store_environment {
+        for &selector in native.selectors {
+            let value = if let Some(root) = stand_home {
+                Some(root.join(native.private_directory).into_os_string())
+            } else if eliot_plugin::session::is_passed_env(selector, profile.get("pass_env")) {
+                std::env::var_os(selector)
+            } else {
+                None
+            };
+            if let Some(value) = value.and_then(|value| value.into_string().ok()) {
+                environment.insert(selector.to_owned(), Value::String(value));
+            }
+        }
+    }
+    let environment = Value::Object(environment);
+    let (identity, applicable) = if external_route(harness, profile, &environment).is_some() {
+        // An adopted route declares its credential by environment name.
+        // Its policy and applicability can be checked without fetching the value.
+        let applicable =
+            serde_json::from_value::<eliot_core::RouteBinding>(profile["route_binding"].clone())
+                .is_ok_and(|binding| {
+                    binding.validate_for(harness).is_ok()
+                        && !capabilities
+                            .native_route
+                            .reserves_proxy_provider(&binding.name)
+                });
+        (
+            json!(["external", profile["route_binding"], environment]),
+            applicable,
+        )
+    } else {
+        let login = NativeLoginRevision::read(harness, &environment);
+        let (paths, applicable) = match login {
+            NativeLoginRevision::Files(files) => {
+                let applicable = files.first().is_some_and(|(path, revision)| {
+                    revision.is_some()
+                        && path
+                            .metadata()
+                            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+                });
+                let paths = files.into_iter().map(|(path, _)| path).collect::<Vec<_>>();
+                (paths, applicable)
+            }
+            NativeLoginRevision::Untracked => (Vec::new(), false),
+        };
+        // A stand's Codex launch admits an adopted route only.
+        let applicable = applicable
+            && !(stand_home.is_some() && capabilities.frozen_store_environment.is_some());
+        (json!(["native_login", paths, environment]), applicable)
+    };
+    Ok(CredentialRouteSelector {
+        identity: qualification_metadata_digest(&identity)?,
+        applicable,
+    })
 }
 
 fn compare_catalog_models(

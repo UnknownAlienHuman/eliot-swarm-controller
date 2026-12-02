@@ -743,6 +743,12 @@ macro_rules! swarm_methods {
             RoutesEdit: "routes.edit", $crate::api::RoutesEditRequest => $crate::api::RoutesEditResponse,
                 true, [Owner], false, 30, direct routes_edit(request, principal),
                 "Validate and accept a complete routes definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"account":{"primary":{"max_live":2,"reserve":1}},"route":[{"id":"default","harness":$crate::api::discovery::EXAMPLE_HARNESS,"model":"model-a","family":"family-a","account":"primary","priority":1,"price":"unknown","verified_version":"0.172.0"}]}};
+            RoutesQualification: "routes.qualification", $crate::api::RoutesQualificationRequest => $crate::api::RoutesQualificationResponse,
+                false, [Owner], false, 30, direct routes_qualification(request, principal),
+                "Read qualification and refusal reasons for accepted routes.", {};
+            RouteQualify: "routes.qualify", $crate::api::RouteQualifyRequest => $crate::api::RouteQualification,
+                true, [Owner], false, 30, direct routes_qualify(request, principal),
+                "Qualify one selected local route for Task launch.", {"id":$crate::api::discovery::EXAMPLE_ID,"route_id":"default"};
             WorkflowGet: "workflow.get", $crate::api::WorkflowGetRequest => $crate::api::WorkflowGetResponse,
                 false, [Owner], false, 30, direct workflow_get(request, principal),
                 "Read the accepted workflow definition and revision.", {};

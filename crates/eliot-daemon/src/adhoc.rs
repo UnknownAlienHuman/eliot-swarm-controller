@@ -689,11 +689,13 @@ async fn discover_profile_command_candidate(
     harness: &str,
     deadline: Instant,
 ) -> core::Result<core::api::HarnessCandidate> {
-    let selected = discover_cmd_until(harness, deadline)
-        .await?
-        .unwrap_or_else(|| harness.to_owned());
-    let (cmd, version) = reader_executable(&selected, harness, deadline).await?;
-    Ok(core::api::HarnessCandidate { cmd, version })
+    let harness = harness.to_owned();
+    blocking_discovery(deadline, move || {
+        let cmd = resolved_profile_reader(&harness, None, deadline)?;
+        let version = resolved_reader_version(&cmd, &harness, deadline)?;
+        Ok(core::api::HarnessCandidate { cmd, version })
+    })
+    .await?
 }
 
 async fn resolve_ranked_profile_command_until(
@@ -865,18 +867,72 @@ fn verify_reader(
     harness: &str,
     deadline: Instant,
 ) -> core::Result<(String, Option<String>)> {
+    let cmd = resolved_profile_reader(harness, Some(cmd), deadline)?;
+    let version = resolved_reader_version(&cmd, harness, deadline)?;
+    Ok((cmd, version))
+}
+
+fn resolved_profile_reader(
+    harness: &str,
+    pin: Option<&str>,
+    deadline: Instant,
+) -> core::Result<String> {
+    let discovered;
+    let cmd = if let Some(pin) = pin {
+        pin
+    } else {
+        discovered = discover_cmd_for_harness(harness, deadline)?;
+        discovered.as_deref().unwrap_or(harness)
+    };
+    resolve_native_executable(cmd, harness)
+}
+
+pub(crate) fn profile_executable_identity(
+    harness: &str,
+    pin: Option<&str>,
+    deadline: Instant,
+) -> Option<core::api::RouteExecutableIdentity> {
+    let cmd = resolved_profile_reader(harness, pin, deadline).ok()?;
+    VersionKey::read(&cmd, None)?.identity()
+}
+
+pub(crate) async fn profile_executable_version(
+    executable: &core::api::RouteExecutableIdentity,
+    harness: &str,
+    deadline: Instant,
+) -> core::Result<Option<String>> {
+    let executable = executable.clone();
+    let harness = harness.to_owned();
+    blocking_discovery(deadline, move || {
+        let identity = || VersionKey::read(&executable.path, None).and_then(|key| key.identity());
+        if identity().as_ref() != Some(&executable) {
+            return Err(native_cmd_unavailable());
+        }
+        let version = resolved_reader_version(&executable.path, &harness, deadline)?;
+        if identity().as_ref() != Some(&executable) {
+            return Err(native_cmd_unavailable());
+        }
+        Ok(version)
+    })
+    .await?
+}
+
+fn resolved_reader_version(
+    cmd: &str,
+    harness: &str,
+    deadline: Instant,
+) -> core::Result<Option<String>> {
     let decl = discovery_for(harness)?;
-    let cmd = resolve_native_executable(cmd, harness)?;
     let version = match decl.strategy {
-        InstallStrategy::MetadataVersion(read) => read(Path::new(&cmd)),
-        _ => probe_optional_native_version(&cmd, Some(&decl), deadline)?,
+        InstallStrategy::MetadataVersion(read) => read(Path::new(cmd)),
+        _ => probe_optional_native_version(cmd, Some(&decl), deadline)?,
     };
     if let Some(identity) = decl.version_identity
         && version.is_none()
     {
         return Err(core::Error::new(ErrorCode::Unsupported, identity.refusal));
     }
-    Ok((cmd, version))
+    Ok(version)
 }
 
 /// Resolve the newest verified reader and reuse its observed version.
@@ -990,6 +1046,15 @@ pub(crate) struct VersionKey {
 }
 
 impl VersionKey {
+    fn identity(self) -> Option<core::api::RouteExecutableIdentity> {
+        let modified = self.modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(core::api::RouteExecutableIdentity {
+            path: self.program,
+            size: self.size,
+            modified: (modified.as_secs(), modified.subsec_nanos()),
+        })
+    }
+
     pub(crate) fn modified_at_ms(&self) -> Option<i64> {
         let since_epoch = self.modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
         i64::try_from(since_epoch.as_millis()).ok()
