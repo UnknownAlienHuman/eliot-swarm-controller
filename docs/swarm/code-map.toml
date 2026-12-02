@@ -816,10 +816,10 @@ path = "crates/eliot-core/src/secrets.rs"
 fate = "keep"
 stage = 0
 target = "security.md"
-take = "полная и потоковая маскировка литеральных секретов; contains_native_secret (secrets.rs:61) на этапе 0 проверяет полезную нагрузку Memory API: известные значения демона и узнаваемые формы учётных данных, без значений токенов харнесса"
+take = "полная и потоковая redaction сохраняется; Memory API отказывает только по буквальным known secrets и четырём семействам provider prefixes; широкие native эвристики не блокируют payload"
 why = "секреты не удаляются, модуль без внутренних импортов"
-src = "reuse-map"
-edits = [{ stage = 0, what = "сохранить поиск известных значений и покрыть формы credentials в ключах/значениях payload до admission", refs = ["crates/eliot-core/src/secrets.rs:61-92"] }]
+src = "checked"
+edits = [{ stage = 0, what = "разделить отказ payload по known literal values/provider prefixes и широкую redaction; проверять JSON keys и values до admission", refs = ["crates/eliot-core/src/secrets.rs:101-140"], symbols = ["SecretPolicy::contains_value", "SecretPolicy::contains_native_value"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/secrets/"
@@ -835,10 +835,10 @@ path = "crates/eliot-core/src/secrets/credentials.rs"
 fate = "keep"
 stage = 0
 target = "security.md"
-take = "сохранить локальный matcher/redactor форм provider tokens; шаблон sk-ant-* покрывает sk-ant-oat-* и sk-ant-ort-* без чтения credential-файлов"
-why = "SecretPolicy::contains_native_value проверяет JSON keys и values; inference должен продолжать вызывать эту shape-based проверку до admission"
+take = "сохранить широкий redactor; для payload выделить только sk-ant-, sk-or-v1-, gh[pousr]_, github_pat_ с телом ключа без чтения credential-файлов"
+why = "contains_native_value включает Bearer/field/entropy heuristics и блокирует обычный OAuth-текст; PLAN15.2 требует отдельное условие отказа"
 src = "checked"
-edits = [{ stage = 0, what = "не ослаблять распознавание sk-ant-oat/ort при удалении credential_values из Memory API", refs = ["crates/eliot-core/src/secrets/credentials.rs:33-49", "crates/eliot-core/src/secrets/credentials.rs:184-196", "crates/eliot-core/src/secrets.rs:113-140"], symbols = ["PROVIDER", "SecretPolicy::contains_native_value"] }]
+edits = [{ stage = 0, what = "отдельный matcher только Anthropic/OpenRouter/GitHub с прежними длинами тела; generic sk-/JWT/TEXT остаются redaction", refs = ["crates/eliot-core/src/secrets/credentials.rs:42-61", "crates/eliot-core/src/secrets/credentials.rs:184-196"], symbols = ["PROVIDER", "TEXT"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/build.rs"
@@ -1010,6 +1010,7 @@ target = "config.md"
 take = "убрать секцию mail (MailConfig:1134, mail_days:1056) вместе с почтовыми уведомлениями; секцию automation (605, 1032) и её разбор — на этапе 12; профили, маршруты, регистрации, cloud MCP, desktop и проверку handoff_fallback оставить"
 why = "config.rs:4–6 описывает конфиг с mail и automation; почта убрана (decisions.md 'Почта, сводки, wait — убрано'), этап 7 — почтовые уведомления (backlog этап 7)"
 src = "checked"
+edits = [{ stage = 0, what = "до default freeze отклонять явно заданный reserve (включая 0) и hold для no-readback; absent Option остаётся default и не материализуется при save", refs = ["crates/eliot-daemon/src/config.rs:1728-1742", "crates/eliot-daemon/src/config.rs:2000", "crates/eliot-daemon/src/config.rs:2035-2082"], symbols = ["freeze_profile_quota_policy", "ProfileEntry"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/config/automation.rs"
@@ -1074,7 +1075,7 @@ target = "daemon.md"
 take = "дедлайн на обработчик RPC по deadline_s реестра (сейчас ограничено только чтение строки, daemon.rs:2297); global_rules и project_rule_namespaces (daemon.rs:423–425) уйдут со старым движком правил на этапе 12"
 why = "daemon.md 41: дедлайн на каждый обработчик — этап 1; старый движок правил в том же файле не возвращается (migration.md 12)"
 src = "checked"
-edits = [{ stage = 1, what = "перенести семейство client_call*, wait_command/wait_terminal и клиентское ожидание выхода в eliot-client; серверный dispatch/listener остаётся демону" }, { stage = 3, what = "вызов router::run_tool_failure_attention (daemon.rs:825) убирается: сигнал ошибок инструмента входит в детектор no_progress (этап 3)" }, { stage = 7, what = "use eliot_core::api::{...} (daemon.rs:15) уходит с waits.rs; вызовы run_attention (daemon.rs:807) и run_completion_digest (daemon.rs:901) убираются на этапе 7" }, { stage = 9, what = "Mutex вокруг Store (store.lock(), daemon.rs:551 и 601) заменяется писателем Store на этапе 9" }]
+edits = [{ stage = 1, what = "перенести семейство client_call*, wait_command/wait_terminal и клиентское ожидание выхода в eliot-client; серверный dispatch/listener остаётся демону" }, { stage = 3, what = "вызов router::run_tool_failure_attention (daemon.rs:825) убирается: сигнал ошибок инструмента входит в детектор no_progress (этап 3)" }, { stage = 7, what = "use eliot_core::api::{...} (daemon.rs:15) уходит с waits.rs; вызовы run_attention (daemon.rs:807) и run_completion_digest (daemon.rs:901) убираются на этапе 7" }, { stage = 9, what = "Mutex вокруг Store (store.lock(), daemon.rs:551 и 601) заменяется писателем Store на этапе 9" }, { stage = 0, what = "после Store open/legacy attribution до workers вызвать Store cleanup прежних Antigravity quota holds без retry_after", refs = ["crates/eliot-daemon/src/daemon.rs:480-492"], symbols = ["initialize_runtime"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/daemon/workers.rs"
@@ -1823,10 +1824,10 @@ path = "crates/eliot-daemon/src/router/inference.rs"
 fate = "rewrite"
 stage = 0
 target = "security.md"
-take = "Memory API остаётся Windows-only; удалить чтение и изменение ACL файла входа (inference.rs:350-362), credential_values и вторую проверку с собранными токенами; отсутствие файла и реальный CLI определяют auth, приватный CLAUDE_CONFIG_DIR сохраняется; payload, включая ключи и sk-ant-oat/ort формы, проверяется SecretPolicy без чтения токенов"
+take = "Windows-only/private profile сохраняются; отсутствующий файл даёт PowerShell login command, пустой/необычный файл и metadata IO дают адресный отказ; ошибка CLI остаётся Unknown без ложной auth-классификации; credential content и ACL не читаются/не меняются"
 why = "файл читает учётные данные Claude, это нарушает критерий этапа 0 (security.md, «Секреты»)"
 src = "checked"
-edits = [{ stage = 0, what = "убрать ACL/read_private_bytes/разбор файла входа и сбор его секретов; сохранить Windows-only/private profile и усилить payload scan до admission", refs = ["crates/eliot-daemon/src/router/inference.rs:8", "crates/eliot-daemon/src/router/inference.rs:315-321", "crates/eliot-daemon/src/router/inference.rs:350-366"], symbols = ["credential_values", "credentials_file", "credentials_unavailable"] }]
+edits = [{ stage = 0, what = "сохранить replay до metadata, credentials_file только для непустого regular file; удалить ACL/read содержимого/credential_values/credentials_unavailable и вторую проверку с токенами; весь params проходит узкий payload matcher до admission", refs = ["crates/eliot-daemon/src/router/inference.rs:315-373"], symbols = ["credential_values", "credentials_file", "credentials_unavailable"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/insertion_facts.rs"
@@ -1977,9 +1978,10 @@ path = "crates/eliot-daemon/src/router/provider_resilience.rs"
 fate = "keep"
 stage = 0
 target = "routing.md"
-take = "без изменений: поддержание холдов провайдера"
+take = "поддержание структурных provider holds сохраняется; cleanup завершённых legacy Antigravity quota holds использует один Store API со startup"
 why = "правок не видно"
 src = "checked"
+edits = [{ stage = 0, what = "после разрешения legacy probe повторить ту же Store cleanup неподдерживаемого Antigravity quota hold; hint не читать", refs = ["crates/eliot-daemon/src/router/provider_resilience.rs:160-230"], symbols = ["maintain_provider_holds"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/quota.rs"
@@ -2017,7 +2019,7 @@ target = "core.md"
 take = "choose_route (routing.rs:677-765) — кандидатная политика выбора, при явном quota policy может ранжировать по weekly usage; launch/admission, route_provider_switch, route_handoff и routing.preview остаются до замены Task routes"
 why = "прочитанные caller/API функции подтверждают, что это не изолированный ranker: module связывает разрешение профиля, authority, provider holds, quota policy, launch и successor handoff; сохранить эти переходы до нового владельца. Старые line refs на ranker (55-135) устарели"
 src = "checked"
-edits = [{ stage = 3, what = "перенести только candidate selection semantics с явным quota ranking; перенести launch/handoff/provider-switch/preview callers вместе с Task route definitions и admission", refs = ["crates/eliot-daemon/src/router/routing.rs:237-342", "crates/eliot-daemon/src/router/routing.rs:445-575", "crates/eliot-daemon/src/router/routing.rs:576-765", "crates/eliot-daemon/src/router/routing.rs:1095-1138"], symbols = ["routing_preview", "route_launch_profile", "route_provider_switch", "route_handoff", "choose_route", "route_quota"] }]
+edits = [{ stage = 3, what = "перенести только candidate selection semantics с явным quota ranking; перенести launch/handoff/provider-switch/preview callers вместе с Task route definitions и admission", refs = ["crates/eliot-daemon/src/router/routing.rs:237-342", "crates/eliot-daemon/src/router/routing.rs:445-575", "crates/eliot-daemon/src/router/routing.rs:576-765", "crates/eliot-daemon/src/router/routing.rs:1095-1138"], symbols = ["routing_preview", "route_launch_profile", "route_provider_switch", "route_handoff", "choose_route", "route_quota"] }, { stage = 0, what = "no-readback harness не применяет quota policy из fresh/inherited snapshot и не читает unsupported квоту; новый явный config по-прежнему отклоняется", refs = ["crates/eliot-daemon/src/router/routing.rs:39-66", "crates/eliot-daemon/src/router/routing.rs:362-384", "crates/eliot-daemon/src/router/routing.rs:987-1005"], symbols = ["QuotaPolicy::from_snapshot", "launch_quota_policy"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/rules.rs"
@@ -2374,10 +2376,10 @@ path = "crates/eliot-plugin/src/quota.rs"
 fate = "keep"
 stage = 0
 target = "plugins/README.md"
-take = "общий разбор и проекция квот плагинов остаются; windows_credential_json и windows_credential_last_written удаляются: CredReadW загружает всю запись вместе с CredentialBlob"
+take = "общий разбор, проекция квоты и has_nonempty_env_marker остаются; HTTP/file token readers read/read_json и CredReadW helpers удаляются вместе с единственными callers Claude/Antigravity/OpenCode Go"
 why = "Swarm не читает содержимое keyring ни для квоты, ни ради metadata входа (security.md, критерий этапа 0)"
 src = "checked"
-edits = [{ stage = 0, what = "удалить оба Windows helper: CredReadW возвращает запись целиком, а CredEnumerateW также не даёт безопасного metadata-only пути", refs = ["crates/eliot-plugin/src/quota.rs:192-237"], symbols = ["windows_credential_last_written", "windows_credential_json"] }]
+edits = [{ stage = 0, what = "удалить read/read_json и оба Windows credential helper; удалить прямой reqwest и Win32_Security_Credentials из Cargo.toml; остальные quota helpers оставить", refs = ["crates/eliot-plugin/src/quota.rs:69-237"], symbols = ["eliot_plugin::quota::read", "eliot_plugin::quota::read_json", "windows_credential_json", "windows_credential_last_written"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/edit_path.rs"
@@ -2474,10 +2476,10 @@ path = "crates/eliot-plugin/src/text_inference.rs"
 fate = "rewrite"
 stage = 0
 target = "security.md"
-take = "поле credentials_file и подстановка значений из файла учётных данных убрать; адаптер остаётся общим для вызова через CLI"
-why = "text_inference.rs:20-22 объявляет credentials_file и credential_values; security.md:17 прямо называет его передачей пути к файлу учётных данных"
+take = "общий CLI adapter сохраняет только имя файла входа для metadata; callback извлечения токенов и credential parse error удаляются"
+why = "metadata preflight требует имя файла; запрет относится к чтению содержимого и ACL, а не к имени"
 src = "checked"
-edits = [{ stage = 0, what = "убрать поля, требующие чтения credentials адаптером; CLI использует свой приватный профиль", refs = ["crates/eliot-plugin/src/text_inference.rs:20-22"], symbols = ["credentials_file", "credentials_unavailable", "credential_values"] }]
+edits = [{ stage = 0, what = "оставить credentials_file как имя для metadata; удалить credentials_unavailable и credential_values", refs = ["crates/eliot-plugin/src/text_inference.rs:16-26"], symbols = ["credentials_file", "credentials_unavailable", "credential_values"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/turn_containment.rs"
@@ -3053,8 +3055,8 @@ stage = 6
 target = "routing.md"
 take = "Hold по точному сигналу; сохранить исходный retry_after вендора и причину игнора (provider_holds.rs:1568-1577); legacy-миграцию migrate_legacy_holds удалить вместе со схемой; migrate_legacy_holds удаляется на этапе 7 (backlog.md)"
 why = "Hold и SEND-пробы остаются; правка ошибок повторной попытки"
-src = "reuse-map"
-edits = [{ stage = 6, what = "events.push(super::attention_steps::insert_attention_step(...)) (provider_holds.rs:1331) заменяется записью Hold (этап 6)" }]
+src = "checked"
+edits = [{ stage = 6, what = "events.push(super::attention_steps::insert_attention_step(...)) (provider_holds.rs:1331) заменяется записью Hold (этап 6)" }, { stage = 0, what = "атомарно очистить только доказанные Antigravity quota held rows без retry_after/probe_command с durable hold_cleared; сохранить unknown probe claim и неоднозначную атрибуцию", refs = ["crates/eliot-store/src/provider_holds.rs:28-130", "crates/eliot-store/src/provider_holds.rs:1276-1388", "crates/eliot-store/src/provider_holds/admin.rs:148-165"], symbols = ["attribute_legacy_provider_holds"] }]
 
 [[entry]]
 path = "crates/eliot-store/src/provider_holds/"
@@ -3510,7 +3512,7 @@ fate = "delete"
 stage = 12
 why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "checked"
-edits = [{ stage = 0, what = "перенести точный разбор turn_restriction/reset_delay_ms из quota.rs в provider_hint; сохранить нативный outcome и не прикреплять ProviderRestriction::Quota, Failure или Hold", refs = ["plugins/antigravity/src/events.rs:977", "plugins/antigravity/src/events.rs:968-1018", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }]
+edits = [{ stage = 0, what = "оба completion paths: текстовая квота даёт Failure и data.provider_hint {kind,retry_after_ms?,source}; не создавать ProviderRestriction/Hold; hint не запускает provider switch или retry", refs = ["plugins/antigravity/src/events.rs:968-1044", "plugins/antigravity/src/events.rs:2650-2784", "plugins/antigravity/src/quota.rs:16-41"], symbols = ["turn_restriction", "settle_native_stop"] }]
 
 [[entry]]
 path = "plugins/antigravity/src/host.rs"
@@ -3687,10 +3689,10 @@ path = "plugins/claude/src/inference.rs"
 fate = "rewrite"
 stage = 0
 target = "security.md"
-take = "вызов текстового инференса через вход самого CLI без чтения accessToken; credential_values, credentials_file и credentials_unavailable убрать"
+take = "текстовый inference через private CLI login; одно имя credential-файла остаётся metadata selector, токены не извлекаются"
 why = "inference.rs:16 и 39 берут accessToken/refreshToken из .credentials.json; security.md:17 относит это к нарушениям, backlog этап 0 требует вызов через вход CLI"
 src = "checked"
-edits = [{ stage = 0, what = "убрать credential fields и извлечение токенов; CLI-вызов сохранить", refs = ["plugins/claude/src/inference.rs:16-18", "plugins/claude/src/inference.rs:35-39"], symbols = ["credential_values"] }]
+edits = [{ stage = 0, what = "оставить credentials_file; убрать credentials_unavailable/credential_values и функцию извлечения accessToken/refreshToken; CLI вызов сохранить", refs = ["plugins/claude/src/inference.rs:12-39"], symbols = ["credential_values"] }]
 
 [[entry]]
 path = "plugins/claude/src/native/auth.rs"
@@ -4201,10 +4203,10 @@ path = "plugins/opencode/src/capabilities.rs"
 fate = "keep"
 stage = 0
 target = "plugins/opencode.md"
-take = "capability declaration сохраняется; убрать adhoc_integration для снятой ветки opencode-go; auth/integration Console продолжает работать"
+take = "capability declaration сохраняется с Console selector opencode; устаревший opencode-go получает unsupported"
 why = "opencode-go quota/export удаляется на этапе 0, но Console route и адаптер остаются"
 src = "checked"
-edits = [{ stage = 0, what = "adhoc_integration: Some(\"opencode-go\") становится None вместе с удалением этой ветки", refs = ["plugins/opencode/src/capabilities.rs:84"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs" }]
+edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs" }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/mod.rs"
@@ -4646,3 +4648,23 @@ target = "plugins/claude-code.md"
 take = "closed effort/permission validation and unsupported-field rejection"
 why = "source-reviewed per-file native behavior is part of the qualified provider adapter and must not be hidden behind a blanket directory fate"
 src = "checked"
+
+[[entry]]
+path = "apps/swarm-desktop/src/picker.rs"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "сохранить native picker и клиентскую границу; этап0 снимает только обещание OpenCode Go"
+why = "Console selector остаётся opencode после снятия Go quota reader; общий typed client переносится на этапе1"
+src = "checked"
+edits = [{ stage = 0, what = "убрать OpenCode Go из подписи выбора, сохранить OpenCode/Console", refs = ["apps/swarm-desktop/src/picker.rs:180-190"] }]
+
+[[entry]]
+path = "crates/eliot-plugin/src/capabilities.rs"
+fate = "keep"
+stage = 0
+target = "plugins/README.md"
+take = "общие capability helpers остаются; external route не принадлежит quota readback"
+why = "quota_readback конструирует NativeQuotaReadback с route_refusal None; caller переносится вместе с общим типом"
+src = "checked"
+edits = [{ stage = 0, what = "убрать route_refusal None из quota constructor; отсутствие external classifier задаётся HarnessCapabilities.external_route", refs = ["crates/eliot-plugin/src/capabilities.rs:15-30"], symbols = ["eliot_plugin::capabilities::quota_readback"] }]
