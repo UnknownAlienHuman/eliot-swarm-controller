@@ -24,6 +24,7 @@ mod autonomy;
 mod canonical;
 mod capacity;
 mod control_failures;
+mod definitions;
 mod failed_custody;
 mod launch_queue;
 mod launch_refusal;
@@ -47,7 +48,9 @@ mod settings;
 mod status_views;
 
 pub use attribution::WhoWorkerRow;
-pub use capacity::{OwnedExitProof, RecordedProcess, RestartResumeCandidate, RetainedGeneration};
+pub use capacity::{
+    CapacityIdentity, OwnedExitProof, RecordedProcess, RestartResumeCandidate, RetainedGeneration,
+};
 pub use command_children::{CommandChildrenPage, history_expired};
 pub use config_overlay::AgentConfig;
 pub use context::{

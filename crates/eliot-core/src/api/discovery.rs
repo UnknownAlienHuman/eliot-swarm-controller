@@ -725,6 +725,18 @@ macro_rules! swarm_methods {
             SettingsSave: "settings.save", $crate::api::SettingsSaveRequest => $crate::api::SettingsSaveResponse,
                 true, [Owner], false, 30, direct settings_save(request, principal),
                 "Validate (dry_run) or save complete typed settings sections.", {"expected_revision":null,"sections":{"routing":{"default":[$crate::api::discovery::EXAMPLE_HARNESS]}},"dry_run":true,"client":"cli"};
+            RoutesGet: "routes.get", $crate::api::RoutesGetRequest => $crate::api::RoutesGetResponse,
+                false, [Owner], false, 30, direct routes_get(request, principal),
+                "Read the accepted routes definition and revision.", {};
+            RoutesEdit: "routes.edit", $crate::api::RoutesEditRequest => $crate::api::RoutesEditResponse,
+                true, [Owner], false, 30, direct routes_edit(request, principal),
+                "Validate and accept a complete routes definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{"account":{"primary":{"max_live":2,"reserve":1}},"route":[{"id":"default","harness":$crate::api::discovery::EXAMPLE_HARNESS,"model":"model-a","family":"family-a","account":"primary","priority":1,"price":"unknown","verified_version":"0.172.0"}]}};
+            WorkflowGet: "workflow.get", $crate::api::WorkflowGetRequest => $crate::api::WorkflowGetResponse,
+                false, [Owner], false, 30, direct workflow_get(request, principal),
+                "Read the accepted workflow definition and revision.", {};
+            WorkflowEdit: "workflow.edit", $crate::api::WorkflowEditRequest => $crate::api::WorkflowEditResponse,
+                true, [Owner], false, 30, direct workflow_edit(request, principal),
+                "Validate and accept a complete workflow definition guarded by revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":0,"definition":{}};
             RoutingPreview: "routing.preview", $crate::api::RoutingPreviewRequest => $crate::api::RoutingPreviewResponse,
                 false, [Owner], false, 30, direct routing_preview(request, principal),
                 "Preview the routing decision for a role; advisory only.", {"role":"worker"};

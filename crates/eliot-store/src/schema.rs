@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = EVENT_PRUNE_COVERAGE_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = ACCEPTED_DEFINITIONS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -52,6 +52,7 @@ const DIAGNOSE_READ_INDEX_VERSION: i64 = 158;
 const FIRST_OWNER_MESSAGE_VERSION: i64 = 159;
 const OWNER_INBOX_GOAL_STATUS_VERSION: i64 = 160;
 const EVENT_PRUNE_COVERAGE_VERSION: i64 = 161;
+const ACCEPTED_DEFINITIONS_VERSION: i64 = 162;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -2922,6 +2923,23 @@ impl Store {
                     legacy_agents = event_coverage::LEGACY_AGENT_EVENT_FLOORS,
                 ),
                 Some(EVENT_PRUNE_COVERAGE_VERSION),
+            )?;
+        }
+        if current < ACCEPTED_DEFINITIONS_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE accepted_definitions (
+                     kind TEXT NOT NULL CHECK (kind IN ('routes', 'workflow')),
+                     revision INTEGER NOT NULL CHECK (revision > 0),
+                     definition TEXT NOT NULL CHECK (json_valid(definition)),
+                     PRIMARY KEY (kind, revision)
+                 ) WITHOUT ROWID;
+                 ALTER TABLE provider_holds ADD COLUMN mapped_scope TEXT;
+                 CREATE INDEX provider_holds_mapped_scope ON provider_holds(mapped_scope)
+                     WHERE mapped_scope IS NOT NULL;
+                 ALTER TABLE agents ADD COLUMN routing_account TEXT;
+                 CREATE INDEX agents_routing_account ON agents(routing_account)
+                     WHERE routing_account IS NOT NULL;",
+                Some(ACCEPTED_DEFINITIONS_VERSION),
             )?;
         }
         Ok(())

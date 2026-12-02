@@ -207,6 +207,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | task.unblock | owner либо зарегистрированная проверка инфраструктуры; expected_rev, reason, evidence | `infra_fixed`, `hold_lifted` или снятие соответствующего blocked; произвольное «разрешить всё» запрещено |
 | task.verdict | назначенный reviewer или analyst; kind=review/analysis, exact subject, verdict, note/evidence | Сохранённый Verdict и переход либо Gate analysis_verdict/accept_review; executor не подтверждает свою работу |
 | config.edit / routes.edit / workflow.edit | owner; expected_rev, проверенное целое определение | Новая ревизия и export_pending; старое определение остаётся при отказе |
+| routes.get | Owner, no arguments | Accepted routes definition and `routes_rev`. Revision is 0 before first acceptance. |
+| workflow.get | Owner, no arguments | Accepted workflow definition and `workflow_rev`. Revision is 0 before first acceptance. |
 
 `ProjectAssignment` остаётся отдельной project-manager lease/claim; он не является folder assignment и не превращается в Task manager Attempt. Обычный чат без Task сохраняет свои Agent команды, handoff/switch, project transfer и configure API; Task/Gate привилегии и бюджет применяются только к Task scope.
 

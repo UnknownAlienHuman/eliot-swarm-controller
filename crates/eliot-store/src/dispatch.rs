@@ -158,6 +158,7 @@ fn dispatch_launch_tx(
         ));
     }
     workspace::gate_workspace_start(tx, agent, &command.command, 1)?;
+    definitions::require_current_route(tx, agent)?;
     capacity::require_reservation_tx(tx, agent_num, 1)?;
     events.extend(super::restart_queue::retire_sealed(
         tx,
@@ -342,6 +343,7 @@ fn dispatch_resume_tx(
         false
     };
     workspace::gate_workspace_start(tx, agent, &command.command, next_generation)?;
+    definitions::require_current_route(tx, agent)?;
     capacity::require_reservation_tx(tx, agent_num, next_generation)?;
     for old_id in pending_command_ids(tx, agent_num, agent.generation)? {
         if old_id == id || super::restart_queue::is_parked(tx, &old_id)? {

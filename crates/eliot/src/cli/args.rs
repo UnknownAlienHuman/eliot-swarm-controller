@@ -83,6 +83,10 @@ pub(crate) enum CliCommand {
     Artifact(ArtifactArgs),
     /// Read or save unified daemon settings with revision checking.
     Settings(SettingsArgs),
+    /// Read or edit the accepted routing definition.
+    Routes(DefinitionsArgs),
+    /// Read or edit the accepted workflow definition.
+    Workflow(DefinitionsArgs),
     /// Start, stop or update the local daemon, or manage logon startup.
     Daemon(DaemonArgs),
     /// Request an Owner-mediated native harness login.
@@ -370,6 +374,25 @@ pub(crate) struct ClaudeCmdArgs {
 pub(crate) struct SettingsArgs {
     #[command(subcommand)]
     pub(crate) command: SettingsCommand,
+}
+
+#[derive(Args)]
+pub(crate) struct DefinitionsArgs {
+    #[command(subcommand)]
+    pub(crate) command: DefinitionsCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DefinitionsCommand {
+    /// Read the accepted definition and revision.
+    Get,
+    /// Replace the definition from a bounded TOML file.
+    Edit {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[arg(long, value_name = "REVISION")]
+        expected_rev: i64,
+    },
 }
 
 #[derive(Subcommand)]

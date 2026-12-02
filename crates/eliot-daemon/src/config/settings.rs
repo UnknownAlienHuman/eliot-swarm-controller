@@ -1148,6 +1148,21 @@ fn replacements(
             None
         };
         let value = merged_rules.as_ref().unwrap_or(value);
+        if matches!(
+            section,
+            SettingsSection::Profiles | SettingsSection::Accounts
+        ) && value.as_object().is_some_and(|entries| {
+            entries.values().any(|entry| {
+                entry.get("max_live").is_some()
+                    || entry.get("quota_reserve_percent").is_some()
+                    || entry.get("quota_unknown").is_some()
+            })
+        }) {
+            return Err(core::Error::new(
+                ErrorCode::Invalid,
+                "account capacity is configured by routes.edit; remove the retired profile or account limits",
+            ));
+        }
         if *section == SettingsSection::OwnerRules
             && let Some(text) = value.get("text").and_then(JsonValue::as_str)
         {

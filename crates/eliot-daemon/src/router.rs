@@ -4704,14 +4704,8 @@ impl Router {
             let store = self.inner.store.lock().await;
             hierarchy::check_agent_launch_authority(&store, principal, request)?;
         }
-        self.check_explicit_launch_quota(
-            principal,
-            routing,
-            &name,
-            &harness,
-            &request.args["profile_snapshot"],
-        )
-        .await?;
+        self.check_automatic_harness_admission(principal, routing, &harness)
+            .await?;
         Ok(false)
     }
 

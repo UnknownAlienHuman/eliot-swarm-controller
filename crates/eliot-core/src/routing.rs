@@ -7,6 +7,46 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 
+/// Accepted route identity pinned to a specific effective process profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedRouteBinding {
+    pub route_id: String,
+    pub routes_rev: i64,
+    pub harness: String,
+    pub verified_version: String,
+    pub model: String,
+    pub account_id: String,
+    pub process_profile_id: String,
+    pub process_profile_rev: String,
+}
+
+impl AcceptedRouteBinding {
+    pub const SNAPSHOT_FIELD: &str = "accepted_route_binding";
+
+    pub fn scope(&self) -> Result<String> {
+        let identity = (
+            &self.route_id,
+            &self.harness,
+            &self.verified_version,
+            &self.model,
+            &self.account_id,
+            &self.process_profile_id,
+            &self.process_profile_rev,
+        );
+        let bytes = serde_json::to_vec(&identity)
+            .map_err(|_| Error::new(ErrorCode::Internal, "route identity could not be encoded"))?;
+        Ok(format!(
+            "route:{}",
+            crate::api::inference::sha256_hex(&bytes)
+        ))
+    }
+
+    pub fn account_scope(account: &str) -> String {
+        format!("account-id:{account}")
+    }
+}
+
 /// The routing choice frozen at launch admission. `profile` is absent when
 /// policy had no available candidate; `quota_status` keeps unsupported or
 /// unavailable readback visible even when the selected candidate is usable.
@@ -762,6 +802,16 @@ pub fn frozen_provider_scope_for(
 }
 
 pub(crate) fn validate_provider_scope(scope: &str) -> Result<()> {
+    if let Some(route) = scope.strip_prefix("route:") {
+        return crate::is_lowercase_hex(route, 64)
+            .then_some(())
+            .ok_or_else(invalid_provider_scope);
+    }
+    if let Some(account) = scope.strip_prefix("account-id:") {
+        return valid_name(account)
+            .then_some(())
+            .ok_or_else(invalid_provider_scope);
+    }
     if let Some(profile) = scope.strip_prefix("model:") {
         return if valid_name(profile) {
             Ok(())

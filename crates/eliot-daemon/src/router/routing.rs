@@ -1,8 +1,5 @@
 //! Admission-only policy selection. Retained commands bypass this module.
 use super::*;
-use crate::config::{
-    QuotaUnknownPolicy, profile_quota_reserve_percent, profile_quota_unknown_policy,
-};
 use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
 use eliot_core::{RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision};
@@ -30,47 +27,6 @@ impl LaunchRouting<'_> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct QuotaPolicy {
-    reserve: u8,
-    hold_unknown: bool,
-    ranks_routes: bool,
-}
-
-impl QuotaPolicy {
-    fn from_snapshot(snapshot: &Value) -> Self {
-        if known_no_quota_readback(snapshot) {
-            return Self::default();
-        }
-        let reserve = profile_quota_reserve_percent(snapshot);
-        let hold_unknown = profile_quota_unknown_policy(snapshot) == QuotaUnknownPolicy::Hold;
-        Self {
-            reserve,
-            hold_unknown,
-            ranks_routes: hold_unknown
-                || (reserve > 0 && snapshot[crate::config::DEFAULTED_QUOTA_RESERVE_FIELD] != true),
-        }
-    }
-
-    fn enabled(self) -> bool {
-        self.reserve > 0 || self.hold_unknown
-    }
-
-    fn refusal(self, quota: &CandidateQuota) -> Option<RouteSkipReason> {
-        match quota
-            .headroom
-            .as_ref()
-            .and_then(|headroom| headroom.max_used)
-        {
-            Some(used) if self.reserve > 0 && used > f64::from(100 - self.reserve) => {
-                Some(RouteSkipReason::QuotaReserve)
-            }
-            None if self.hold_unknown => Some(RouteSkipReason::QuotaUnknown),
-            _ => None,
-        }
-    }
-}
-
 /// A stale frozen profile must not apply quota policy after its registered
 /// harness has lost readback support. Unknown harnesses are not classified
 /// here; profile resolution rejects them separately.
@@ -85,7 +41,6 @@ fn known_no_quota_readback(snapshot: &Value) -> bool {
 pub(super) struct CandidateQuota {
     pub(super) status: RouteQuotaStatus,
     pub(super) unmapped: bool,
-    exhausted: bool,
     headroom: Option<catalog::QuotaHeadroom>,
 }
 
@@ -175,7 +130,6 @@ struct RoutePreflight {
     arbitrated: bool,
     automatic: bool,
     provider_switch: bool,
-    prefer_candidate_order: bool,
     offer_due_probe: bool,
     provider_authority: Option<[u8; 32]>,
     provider_source: Option<Value>,
@@ -186,34 +140,29 @@ struct RoutePreflight {
     handoff_allowed: Option<Vec<String>>,
     /// Source profile when a sandboxed successor could not commit here.
     handoff_no_commit: Option<String>,
-    held_accounts: HashMap<String, Value>,
     capacity_refusal: Option<Error>,
     provider_refusal: Option<Error>,
     profile_command_refusal: Option<Error>,
-    quota_policies: HashMap<String, QuotaPolicy>,
     discovery_deadline: Option<std::time::Instant>,
 }
 
 impl RoutePreflight {
-    fn record(&mut self, refusal: Error, harness: String, account: Value) -> RouteSkipReason {
-        if refusal.code == ErrorCode::CapacityUnavailable {
-            self.capacity_refusal.get_or_insert(refusal);
-            RouteSkipReason::CapacityFull
-        } else {
-            self.held_accounts.insert(harness, account);
-            self.provider_refusal.get_or_insert(refusal);
-            RouteSkipReason::ProviderHold
+    fn record(&mut self, refusal: Error) -> RouteSkipReason {
+        match refusal.code {
+            ErrorCode::CapacityUnavailable => {
+                self.capacity_refusal.get_or_insert(refusal);
+                RouteSkipReason::CapacityFull
+            }
+            ErrorCode::ProfileError | ErrorCode::Conflict => RouteSkipReason::InvalidProfile,
+            _ => {
+                self.provider_refusal.get_or_insert(refusal);
+                RouteSkipReason::ProviderHold
+            }
         }
     }
 
     fn check_candidate_holds(&self) -> bool {
         !self.arbitrated || self.automatic
-    }
-
-    fn has_explicit_quota_policy(&self) -> bool {
-        self.quota_policies
-            .values()
-            .any(|policy| policy.ranks_routes)
     }
 }
 
@@ -349,7 +298,7 @@ impl Router {
         };
         // A held account is never replaced with another account of the same
         // harness. Policy may still select a different native harness.
-        let mut preflight = RoutePreflight {
+        let preflight = RoutePreflight {
             audit_source: mode.audit_source.cloned(),
             preview: mode.preview,
             arbitrated: mode.arbitrated,
@@ -360,9 +309,6 @@ impl Router {
                     .is_some_and(|text| !text.trim().is_empty()),
             ..RoutePreflight::default()
         };
-        if preflight.automatic {
-            self.prepare_quota_policies(&mut preflight, &candidates, parent.as_ref());
-        }
         self.choose_route(
             principal,
             request,
@@ -374,39 +320,11 @@ impl Router {
         .await
     }
 
-    fn launch_quota_policy(&self, profile: &str, inherited: Option<&Value>) -> QuotaPolicy {
-        match self.resolve_profile_cached(profile) {
-            Ok(snapshot) => QuotaPolicy::from_snapshot(&snapshot),
-            Err(_) => inherited
-                .map(QuotaPolicy::from_snapshot)
-                .unwrap_or_default(),
-        }
-    }
-
-    fn prepare_quota_policies(
-        &self,
-        preflight: &mut RoutePreflight,
-        candidates: &[String],
-        parent: Option<&Agent>,
-    ) {
-        preflight.quota_policies = candidates
-            .iter()
-            .filter_map(|name| {
-                let inherited = parent.filter(|parent| parent.profile == *name);
-                let policy = self
-                    .launch_quota_policy(name, inherited.map(|parent| &parent.profile_snapshot));
-                policy.enabled().then(|| (name.clone(), policy))
-            })
-            .collect();
-    }
-
-    pub(super) async fn check_explicit_launch_quota(
+    pub(super) async fn check_automatic_harness_admission(
         &self,
         principal: &Principal,
         mode: LaunchRouting<'_>,
-        profile: &str,
         harness: &str,
-        snapshot: &Value,
     ) -> Result<()> {
         if !mode.automatic(principal) {
             return Ok(());
@@ -422,37 +340,6 @@ impl Router {
                 ErrorCode::HarnessCheckFailed,
                 RouteSkipReason::HarnessCheckFailed.user_message(),
             ));
-        }
-        let policy = self.launch_quota_policy(profile, Some(snapshot));
-        if !policy.enabled() {
-            return Ok(());
-        }
-        let deadline = std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
-        let quota = self
-            .read_candidate_quota(profile, harness, snapshot, deadline)
-            .await;
-        let refusal = policy.refusal(&quota);
-        if quota.exhausted && refusal != Some(RouteSkipReason::QuotaReserve) {
-            return Err(Error::new(
-                ErrorCode::ProviderHeld,
-                format!("{profile}: quota used up"),
-            ));
-        }
-        if let Some(reason) = refusal {
-            let message = match (
-                reason,
-                quota
-                    .headroom
-                    .as_ref()
-                    .and_then(|headroom| headroom.max_used),
-            ) {
-                (RouteSkipReason::QuotaReserve, Some(used)) => format!(
-                    "{profile}: provider window usage {used:.2}% exceeds the automatic launch threshold of {}%",
-                    100 - policy.reserve,
-                ),
-                _ => format!("{profile}: {}", reason.user_message()),
-            };
-            return Err(Error::new(quota_wait_code(reason), message));
         }
         Ok(())
     }
@@ -499,9 +386,9 @@ impl Router {
             .collect();
         decision.provider_failover = Some(candidates.clone());
         decision.owner_automation |= owner_automation;
-        let mut preflight = RoutePreflight {
+        let preflight = RoutePreflight {
             provider_switch: true,
-            prefer_candidate_order: true,
+            automatic: true,
             provider_authority: Some(authority),
             provider_source: Some(source.profile_snapshot.clone()),
             withheld_provider_routes: self
@@ -512,13 +399,6 @@ impl Router {
                 .withheld_provider_routes(source, now_ms())?,
             ..RoutePreflight::default()
         };
-        preflight.held_accounts.insert(
-            source.harness.clone(),
-            switch_account_identity(&source.profile_snapshot),
-        );
-        if decision.owner_automation {
-            self.prepare_quota_policies(&mut preflight, &candidates, None);
-        }
         let (name, _, snapshot) = self
             .choose_route(
                 &Principal::Owner,
@@ -668,9 +548,9 @@ impl Router {
             .lock()
             .await
             .withheld_provider_routes(source, now_ms())?;
-        let mut preflight = RoutePreflight {
+        let preflight = RoutePreflight {
             provider_switch: true,
-            prefer_candidate_order: route.role.is_none(),
+            automatic: true,
             handoff_source: Some(source.profile_snapshot.clone()),
             withheld_provider_routes,
             withheld_fresh_session: route.withheld_fresh_session,
@@ -678,15 +558,6 @@ impl Router {
             handoff_no_commit: (!can_commit).then(|| source.profile.clone()),
             ..RoutePreflight::default()
         };
-        // Never sidestep a held account through another account of the same
-        // harness. Another harness is a separate, policy-named provider.
-        if route.reason == HandoffReason::ProviderHold {
-            preflight.held_accounts.insert(
-                source.harness.clone(),
-                switch_account_identity(&source.profile_snapshot),
-            );
-        }
-        self.prepare_quota_policies(&mut preflight, &candidates, None);
         let (name, _, snapshot) = self
             .choose_route(
                 &Principal::Owner,
@@ -709,8 +580,6 @@ impl Router {
         mut decision: RoutingDecision,
         mut preflight: RoutePreflight,
     ) -> Result<(String, String, Value)> {
-        let rank_by_quota =
-            !preflight.prefer_candidate_order && preflight.has_explicit_quota_policy();
         preflight.discovery_deadline =
             Some(std::time::Instant::now() + crate::adhoc::DISCOVERY_BUDGET);
         let mut selected: Option<AvailableRoute> = None;
@@ -736,9 +605,7 @@ impl Router {
                     }) {
                         selected = Some(candidate);
                     }
-                    if !rank_by_quota {
-                        break;
-                    }
+                    break;
                 }
                 Err(reason) => {
                     decision.skipped.push(RouteSkip {
@@ -759,8 +626,6 @@ impl Router {
             decision.profile = Some(name.clone());
             decision.reason = if preflight.provider_switch {
                 format!("{}. Continuing on {name}", decision.reason)
-            } else if rank_by_quota && quota.weekly_used().is_some() {
-                "lowest observed weekly quota usage among available candidates".into()
             } else if preflight.arbitrated {
                 "first policy candidate for the selected project".into()
             } else {
@@ -774,18 +639,8 @@ impl Router {
                 .map_err(|_| Error::new(ErrorCode::Internal, "routing decision encoding failed"))?;
             return Ok((name, harness, snapshot));
         }
-        let quota_wait = decision
-            .skipped
-            .iter()
-            .map(|skip| skip.reason)
-            .find(|reason| {
-                matches!(
-                    reason,
-                    RouteSkipReason::QuotaReserve | RouteSkipReason::QuotaUnknown
-                )
-            });
         let wait = preflight.capacity_refusal.or_else(|| {
-            ((preflight.arbitrated && quota_wait.is_none())
+            (preflight.arbitrated
                 || preflight.provider_refusal.as_ref().is_some_and(|error| {
                     error.failure_where.as_deref() == Some("provider.model_mismatch")
                 }))
@@ -793,7 +648,7 @@ impl Router {
             .flatten()
         });
         let routing_error = Error::new(
-            quota_wait.map_or(ErrorCode::RoutingUnavailable, quota_wait_code),
+            ErrorCode::RoutingUnavailable,
             serde_json::to_string(&decision)
                 .map_err(|_| Error::new(ErrorCode::Internal, "routing refusal encoding failed"))?,
         );
@@ -942,28 +797,6 @@ impl Router {
         {
             return Ok(Err(RouteSkipReason::Unauthorized));
         }
-        let account = if preflight.provider_switch {
-            switch_account_identity(&snapshot)
-        } else {
-            account_identity(&snapshot)
-        };
-        if preflight
-            .held_accounts
-            .get(&harness)
-            .is_some_and(|held| held != &account)
-        {
-            return Ok(Err(RouteSkipReason::Unauthorized));
-        }
-        if preflight.check_candidate_holds() {
-            if !preflight.preview {
-                self.refresh_model_hold(name, &snapshot).await;
-            }
-            let store = self.inner.store.lock().await;
-            let probe_at = preflight.offer_due_probe.then(now_ms);
-            if let Some(error) = store.routing_refusal(name, &harness, &snapshot, probe_at)? {
-                return Ok(Err(preflight.record(error, harness, account)));
-            }
-        }
         if command_bound
             && configured_pin
             && let Some(cmd) = crate::adhoc::explicit_profile_command(&snapshot, &harness)
@@ -1001,44 +834,29 @@ impl Router {
                 }
             }
         }
-        let quota = if preflight.arbitrated
-            && !preflight.quota_policies.contains_key(name)
-            && !preflight.has_explicit_quota_policy()
-        {
-            CandidateQuota {
-                status: RouteQuotaStatus::Unknown,
-                unmapped: false,
-                exhausted: false,
-                headroom: None,
-            }
-        } else {
-            self.read_candidate_quota(name, &harness, &snapshot, deadline)
-                .await
-        };
+        if !command_bound {
+            self.resolve_launch_default(&harness, name, &mut snapshot, deadline)
+                .await?;
+        }
+        let quota = self
+            .read_candidate_quota(name, &harness, &snapshot, deadline)
+            .await;
         *quota_status = quota.status;
-        if let Some(reason) = preflight
-            .quota_policies
-            .get(name)
-            .and_then(|policy| policy.refusal(&quota))
-        {
-            return Ok(Err(reason));
-        }
-        if preflight.check_candidate_holds() && quota.exhausted {
-            preflight.held_accounts.insert(harness, account);
-            preflight.provider_refusal.get_or_insert_with(|| {
-                Error::new(
-                    ErrorCode::ProviderHeld,
-                    "routing candidate is quota exhausted",
-                )
-            });
-            return Ok(Err(RouteSkipReason::QuotaExhausted));
-        }
         // Passive reads can take time. Recheck live state before freezing.
         if preflight.check_candidate_holds() {
+            if !preflight.preview {
+                self.refresh_model_hold(name, &snapshot).await;
+            }
             let store = self.inner.store.lock().await;
             let probe_at = preflight.offer_due_probe.then(now_ms);
-            if let Some(error) = store.routing_refusal(name, &harness, &snapshot, probe_at)? {
-                return Ok(Err(preflight.record(error, harness, account)));
+            if let Some(error) = store.routing_refusal_with_reserve(
+                name,
+                &harness,
+                &snapshot,
+                probe_at,
+                !preflight.automatic,
+            )? {
+                return Ok(Err(preflight.record(error)));
             }
         }
         Ok(Ok(AvailableRoute {
@@ -1060,7 +878,6 @@ impl Router {
             return CandidateQuota {
                 status: RouteQuotaStatus::Unsupported,
                 unmapped: false,
-                exhausted: false,
                 headroom: None,
             };
         }
@@ -1134,7 +951,6 @@ pub(super) fn route_quota(
             return CandidateQuota {
                 status: RouteQuotaStatus::Unknown,
                 unmapped: true,
-                exhausted: false,
                 headroom: None,
             };
         }
@@ -1144,7 +960,6 @@ pub(super) fn route_quota(
             } else {
                 RouteQuotaStatus::Unknown
             },
-            exhausted: projection.exhausted,
             unmapped: false,
             headroom: Some(projection.headroom),
         };
@@ -1157,15 +972,6 @@ pub(super) fn route_quota(
     CandidateQuota {
         status,
         unmapped: false,
-        exhausted: false,
         headroom: None,
-    }
-}
-
-fn quota_wait_code(reason: RouteSkipReason) -> ErrorCode {
-    match reason {
-        RouteSkipReason::QuotaReserve => ErrorCode::QuotaReserve,
-        RouteSkipReason::QuotaUnknown => ErrorCode::QuotaUnknown,
-        _ => ErrorCode::RoutingUnavailable,
     }
 }

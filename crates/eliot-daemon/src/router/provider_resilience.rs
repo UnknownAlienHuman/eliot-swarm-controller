@@ -25,10 +25,16 @@ impl Router {
     }
 
     async fn try_refresh_model_hold(&self, profile: &str, snapshot: &Value) -> Result<()> {
-        let Some(hold) = self.inner.store.lock().await.model_mismatch_hold(profile)? else {
+        let harness = required_text(snapshot, "harness")?;
+        let Some(hold) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .model_mismatch_hold(profile, harness, snapshot)?
+        else {
             return Ok(());
         };
-        let harness = required_text(snapshot, "harness")?;
         let revision = eliot_plugin::install::discovery_for(harness)?
             .model_hold_revision
             .ok_or_else(|| {

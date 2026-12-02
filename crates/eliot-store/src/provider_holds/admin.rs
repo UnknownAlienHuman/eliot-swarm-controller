@@ -39,6 +39,21 @@ pub(super) fn get_many(
     connection: &Connection,
     scopes: &[String],
 ) -> Result<BTreeMap<String, ProviderHold>> {
+    query_scopes(connection, scopes, false)
+}
+
+pub(super) fn projected_scopes(
+    connection: &Connection,
+    scopes: &[String],
+) -> Result<BTreeMap<String, ProviderHold>> {
+    query_scopes(connection, scopes, true)
+}
+
+fn query_scopes(
+    connection: &Connection,
+    scopes: &[String],
+    project: bool,
+) -> Result<BTreeMap<String, ProviderHold>> {
     if scopes.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -47,19 +62,28 @@ pub(super) fn get_many(
         .prepare(
             "SELECT h.scope, h.kind, h.retry_after, h.next_probe_at, h.probe_command,
                     h.state, h.updated_at, h.held_since, h.automatic_probes, h.probe_outcome_unknown,
-                    h.source
+                    h.source, requested.value
              FROM json_each(?1) AS requested
              CROSS JOIN provider_holds AS h
-             WHERE h.scope = requested.value",
+             WHERE h.scope = requested.value OR h.mapped_scope = requested.value
+             ORDER BY h.updated_at DESC, h.scope",
         )
         .map_err(sql_error)?;
     let rows = statement
-        .query_map(params![encoded], raw_hold_from_row)
+        .query_map(params![encoded], |row| {
+            Ok((raw_hold_from_row(row)?, row.get::<_, String>(11)?))
+        })
         .map_err(sql_error)?;
     let mut holds = BTreeMap::new();
     for row in rows {
-        let hold = hold_from_raw(row.map_err(sql_error)?)?;
-        holds.insert(hold.scope.clone(), hold);
+        let (raw, requested) = row.map_err(sql_error)?;
+        let hold = hold_from_raw(raw)?;
+        let key = if project {
+            requested
+        } else {
+            hold.scope.clone()
+        };
+        holds.entry(key).or_insert(hold);
     }
     Ok(holds)
 }

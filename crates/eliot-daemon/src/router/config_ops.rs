@@ -9,18 +9,89 @@
 //! their canonical definitions and timer states; it changes nothing.
 use super::{PAGE_MAX, Principal, Router, require_owner, rule_principal};
 use super::{RpcParams, RpcReply};
+use crate::common::now_ms;
 use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{
-        ProfileListRequest, ProjectRegistrationView, RuleDeleteRequest, RuleListEntry,
-        RuleListRequest, RuleListResponse, RuleReadRequest, RuleSaveRequest, ScriptListRequest,
-        ScriptReadRequest, ScriptSaveRequest, SettingsReadRequest, SettingsSaveRequest,
+        ProfileListRequest, ProjectRegistrationView, RoutesEditRequest, RoutesGetRequest,
+        RoutesGetResponse, RuleDeleteRequest, RuleListEntry, RuleListRequest, RuleListResponse,
+        RuleReadRequest, RuleSaveRequest, ScriptListRequest, ScriptReadRequest, ScriptSaveRequest,
+        SettingsReadRequest, SettingsSaveRequest, WorkflowEditRequest, WorkflowGetRequest,
+        WorkflowGetResponse,
     },
 };
 use serde_json::Value;
 
 impl Router {
+    pub(super) async fn routes_get(
+        &self,
+        params: RpcParams<'_, RoutesGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<RoutesGetResponse>> {
+        require_owner(principal)?;
+        params.decode()?;
+        encode(
+            self.inner.store.lock().await.routes_definition()?,
+            "accepted routes",
+        )
+    }
+
+    pub(super) async fn routes_edit(
+        &self,
+        params: RpcParams<'_, RoutesEditRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<RoutesGetResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        crate::config::require_definition_safe(
+            &request.definition,
+            &self.secret_policy_snapshot(),
+        )?;
+        let response = self
+            .inner
+            .store
+            .lock()
+            .await
+            .edit_routes(&request, now_ms())?;
+        self.signal_launch_arbitration();
+        encode(response, "accepted routes")
+    }
+
+    pub(super) async fn workflow_get(
+        &self,
+        params: RpcParams<'_, WorkflowGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<WorkflowGetResponse>> {
+        require_owner(principal)?;
+        params.decode()?;
+        encode(
+            self.inner.store.lock().await.workflow_definition()?,
+            "accepted workflow",
+        )
+    }
+
+    pub(super) async fn workflow_edit(
+        &self,
+        params: RpcParams<'_, WorkflowEditRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<WorkflowGetResponse>> {
+        require_owner(principal)?;
+        let request = params.decode()?;
+        crate::config::require_definition_safe(
+            &request.definition,
+            &self.secret_policy_snapshot(),
+        )?;
+        let response = self
+            .inner
+            .store
+            .lock()
+            .await
+            .edit_workflow(&request, now_ms())?;
+        self.signal_launch_arbitration();
+        encode(response, "accepted workflow")
+    }
+
     fn apply_assignment_pauses_locked(
         store: &mut eliot_store::Store,
         config: crate::config::AutomationConfig,
