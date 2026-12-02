@@ -44,7 +44,7 @@ target = "cli-mcp.md"
 take = "client_call, client_call_typed, wait_command, wait_terminal, data_dir, Checked/METHODS идут через eliot-client/core; кешировать HarnessEntry UI projection по canonical data_dir + полной DaemonInfo identity (boot_id, pid, process_birth) + protocol version; дать typed bounded local-helper и generic prepared-console API без plugin callbacks"
 why = "макрос на 55 методов заменяется генерацией из реестра; desktop capability vocabulary и local native auth должны работать без регистрации/линковки plugin root"
 src = "reuse-map"
-edits = [{ stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation. Keep the sibling native-auth transport for the native-auth slice.", symbols = ["harness_ui"] }]
+edits = [{ stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation. Exchange one bounded native-auth request and reply with the exact sibling swarm executable.", symbols = ["harness_ui", "native_auth_helper"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/live.rs"
@@ -72,7 +72,7 @@ target = "cli-mcp.md"
 take = "UI получает только native-auth availability из HarnessEntry projection; resolve_login/probe вызываются typed sibling swarm helper под Owner desktop env/session; generic prepared-console process API уходит в eliot-client; сохранить poll→claim, Prepared receipt readback до запуска, exact attempt/revision binding и unknown-start handling"
 why = "HarnessCapabilities::of достаёт function-pointer resolve/classify и паникует без root registration; vendor_sign_in уже владеет auth.desktop.poll/claim/report, которые не нужно дублировать. Console должен оставаться в текущей интерактивной Owner session"
 src = "checked"
-edits = [{ stage = 1, what = "desktop calls sibling `swarm native-auth-helper --stdio` with one bounded {protocol_version,harness,operation:ResolveLogin|Probe} request; exact matching protocol_version response is ResolveLogin{invocation:Option<{executable,args}>}|Probe{state}, then helper exits without daemon auto-start. Root swarm resolves/classifies callbacks; client bounds probe/spawn. Generic prepared console accepts resolved command in this Desktop Owner session; keep existing poll→claim→Prepared report→start flow. No projection or protocol mismatch disables only the related control", refs = ["apps/swarm-desktop/src/vendor_sign_in.rs:121-185", "apps/swarm-desktop/src/vendor_sign_in.rs:219-248", "apps/swarm-desktop/src/vendor_sign_in.rs:272-313", "crates/eliot-daemon/src/platform/windows.rs:253-291", "crates/eliot-daemon/src/platform/windows.rs:378-473", "crates/eliot-core/src/api/harness.rs:470-487"], symbols = ["NativeAuthCommand::resolve", "NativeAuthCheck::classify", "report_prepared", "prepare_vendor_login_console", "PreparedVendorLogin::start"] }]
+edits = [{ stage = 1, what = "Use the cached daemon UI availability and call the exact sibling swarm helper after poll for Probe and after claim for ResolveLogin. Preserve the exact attempt and revision, Prepared receipt readback, and unknown-start handling in the current desktop session.", symbols = ["cached_harness_ui", "native_auth_helper", "report_prepared", "prepare_console", "PreparedConsole::start"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/chat.rs"
@@ -390,7 +390,16 @@ target = "cli-mcp.md"
 take = "Local RPC, private data directory reads, caller identity, daemon startup and process liveness"
 why = "Shared client for the CLI, MCP, desktop and daemon callers"
 src = "checked"
-edits = [{ stage = 1, what = "Cache harness UI capabilities by canonical data directory, daemon boot ID, PID, process birth and UI protocol version.", symbols = ["harness_ui"] }]
+edits = [{ stage = 1, what = "Cache harness UI capabilities by canonical data directory, daemon boot ID, PID, process birth and UI protocol version. Read existing availability without a daemon round trip for native auth. Share bounded local child stdin, output capture and deadline handling.", symbols = ["harness_ui", "cached_harness_ui", "bounded_output"] }]
+
+[[entry]]
+path = "crates/eliot-client/src/platform/windows/prepared_console.rs"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "Prepare a suspended console from resolved executable and argv in the interactive owner session, retaining the revision fence and exact process identity until receipt and start"
+why = "Desktop owns the console and the native login remains in the owner session"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/"
@@ -457,6 +466,7 @@ target = "cli-mcp.md"
 take = "retain Owner native-login poll/claim/report DTO and exact console identity receipt; move the desktop transport through eliot-client without exposing credential values"
 why = "native sign-in is an Owner-session capability independent of Task execution; desktop row keeps Prepared receipt-before-start semantics"
 src = "checked"
+edits = [{ stage = 1, what = "Define the independent versioned native-auth helper request and reply with platform-native executable and argv encoding." }]
 
 [[entry]]
 path = "crates/eliot-core/src/api/checkpoint.rs"
@@ -1221,7 +1231,7 @@ target = "daemon.md"
 take = "обновлять список модулей на каждом срезе; на этапе 1 реэкспорт start_background_daemon (lib.rs:72) и mod startup уходят вместе с переездом запуска в eliot-client"
 why = "список модулей меняется на каждом этапе"
 src = "checked"
-edits = [{ stage = 1, what = "remove migrated client/startup/platform/discovery re-exports after callers use core/client; daemon may delegate to client helpers without duplicating their implementation", refs = ["crates/eliot-daemon/src/lib.rs:64-90"] }]
+edits = [{ stage = 1, what = "Remove migrated client, startup, platform and discovery re-exports, including the prepared console re-export. Delegate the shared Windows session check to eliot-client.", refs = ["crates/eliot-daemon/src/lib.rs:64-90"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/logging.rs"
@@ -1353,7 +1363,7 @@ target = "runtime.md"
 take = "KILL_ON_JOB_CLOSE сохранить; Agent Job принадлежит runtime этапа 6, не демону; start_background_daemon_executable и start_background_daemon выносятся в eliot-client на этапе 1"
 why = "рестарт убивает агентов на Windows (сверено)"
 src = "reuse-map"
-edits = [{ stage = 1, what = "перенести Windows daemon process starters в eliot-client; generic prepared-console API принимает resolved executable/argv и сохраняет suspended process, exact console identity и receipt-before-resume для owner-session auth", refs = ["crates/eliot-daemon/src/platform/windows.rs:119-122", "crates/eliot-daemon/src/platform/windows.rs:202", "crates/eliot-daemon/src/platform/windows.rs:253-291", "crates/eliot-daemon/src/platform/windows.rs:378-473"], symbols = ["start_background_daemon", "start_background_daemon_executable", "prepare_vendor_login_console", "PreparedVendorLogin::start"] }]
+edits = [{ stage = 1, what = "Move Windows daemon process starters, the prepared console, and active desktop session checks to eliot-client. Retain the daemon peer admission call to the shared session check.", symbols = ["start_background_daemon", "start_background_daemon_executable", "interactive_session", "prepare_console", "PreparedConsole::start"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/platform/windows/data_acl.rs"
@@ -3425,7 +3435,7 @@ target = "cli-mcp.md"
 take = "ручные Request-литералы заменяются вызовом реестра METHODS; CLI-грамматика, обработчики и рендеры остаются ручными (backlog, этап 1; S1-03)"
 why = "операция описана 4-5 раз вручную (reuse-map)"
 src = "reuse-map"
-edits = [{ stage = 1, what = "add hidden native-auth-helper --stdio grammar; one typed request/reply then exit, and explicit no-auto-start policy", refs = ["crates/eliot/src/cli/args.rs:44"] }]
+edits = [{ stage = 1, what = "Add the hidden native-auth-helper subcommand with required --stdio.", symbols = ["CliCommand::NativeAuthHelper"] }]
 
 [[entry]]
 path = "crates/eliot/src/cli/render.rs"
@@ -3556,7 +3566,7 @@ target = "cli-mcp.md"
 take = "исключения автостарта захардкожены в main.rs:165-172, на этапе 1 вынести в конфигурацию; общий auto-start использует eliot-client"
 why = "починка из reuse-map: захардкоженный список"
 src = "reuse-map"
-edits = [{ stage = 12, what = "eliot_plugin_antigravity::install::discovery() (main.rs:22), run() (main.rs:255) и run_hook_helper() (main.rs:261) убираются на этапе 12" }, { stage = 1, what = "dispatch hidden native-auth-helper --stdio with versioned bounded request/reply before auto-start; callbacks run in this Owner session; no daemon or plugin dependencies in eliot-client", refs = ["crates/eliot/src/main.rs:165-180"] }]
+edits = [{ stage = 12, what = "eliot_plugin_antigravity::install::discovery() (main.rs:22), run() (main.rs:255) и run_hook_helper() (main.rs:261) убираются на этапе 12" }, { stage = 1, what = "Dispatch native-auth-helper --stdio in the local CLI path before daemon configuration or startup. Preserve its separate stdio protocol.", symbols = ["CliCommand::NativeAuthHelper", "native_auth_helper_stdio"] }]
 
 [[entry]]
 path = "crates/eliot/src/mcp.rs"
@@ -3592,7 +3602,7 @@ fate = "delete"
 stage = 12
 why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "checked"
-edits = [{ stage = 0, what = "удалить quota_readback и ModelLoginSource::Keyring; объявить retired_text_quota_holds только этому адаптеру; передать внешние GEMINI_API_KEY/GOOGLE_API_KEY/GOOGLE_APPLICATION_CREDENTIALS в отдельную HarnessCapabilities.external_route", refs = ["plugins/antigravity/src/capabilities.rs:30-33", "plugins/antigravity/src/capabilities.rs:57-69"], symbols = ["ModelLoginSource::Keyring", "NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }, { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" }]
+edits = [{ stage = 0, what = "удалить quota_readback и ModelLoginSource::Keyring; объявить retired_text_quota_holds только этому адаптеру; передать внешние GEMINI_API_KEY/GOOGLE_API_KEY/GOOGLE_APPLICATION_CREDENTIALS в отдельную HarnessCapabilities.external_route", refs = ["plugins/antigravity/src/capabilities.rs:30-33", "plugins/antigravity/src/capabilities.rs:57-69"], symbols = ["ModelLoginSource::Keyring", "NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }, { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" }]
 
 [[entry]]
 path = "plugins/antigravity/src/catalog_presentation.rs"
@@ -3739,7 +3749,7 @@ target = "plugins/claude-code.md"
 take = "quota_readback становится None; перенести external-route markers и uses_external_route из удаляемого quota.rs в capability внешнего маршрута; quota.read отвечает unsupported, ModelLoginSource::Files metadata сохраняется"
 why = "capabilities.rs:109-115 подключает quota.rs, который удаляется на этапе 0; backlog этап 0 (квота Claude до этапа 8 неизвестна)"
 src = "checked"
-edits = [{ stage = 0, what = "убрать quota_readback, сохранить EXTERNAL_ROUTE_MARKERS и непустой env-check в HarnessCapabilities.external_route", refs = ["plugins/claude/src/capabilities.rs:109-115", "plugins/claude/src/capabilities.rs:183-185", "plugins/claude/src/capabilities.rs:223-233", "plugins/claude/src/quota.rs:24-38"], symbols = ["external_quota_route", "EXTERNAL_ROUTE_MARKERS", "uses_external_route"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }]
+edits = [{ stage = 0, what = "убрать quota_readback, сохранить EXTERNAL_ROUTE_MARKERS и непустой env-check в HarnessCapabilities.external_route", refs = ["plugins/claude/src/capabilities.rs:109-115", "plugins/claude/src/capabilities.rs:183-185", "plugins/claude/src/capabilities.rs:223-233", "plugins/claude/src/quota.rs:24-38"], symbols = ["external_quota_route", "EXTERNAL_ROUTE_MARKERS", "uses_external_route"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/claude/src/events.rs"
@@ -3840,7 +3850,7 @@ target = "plugins/codex.md"
 take = "сохранить quota_readback; route_binding classifier вынести в HarnessCapabilities.external_route, независимую от quota"
 why = "adopted proxy route не должен использовать прямой Codex account quota; тот же classifier нужен auth/launch preflight независимо от quota_readback"
 src = "checked"
-edits = [{ stage = 0, what = "перенести route_refusal closure из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/codex/src/capabilities.rs:145-156"], symbols = ["NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }]
+edits = [{ stage = 0, what = "перенести route_refusal closure из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/codex/src/capabilities.rs:145-156"], symbols = ["NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/codex/src/discovery.rs"
@@ -3947,7 +3957,7 @@ target = "plugins/muse-code.md"
 take = "сохранить native quota capability; перенести route_refusal в отдельную HarnessCapabilities.external_route"
 why = "альтернативный Muse route classifier нужен auth/launch preflight независимо от quota; код адаптера переписывается на этапе 12"
 src = "checked"
-edits = [{ stage = 0, what = "перенести route_refusal из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/muse/src/capabilities.rs:57-70", "plugins/muse/src/quota.rs:18-32"], symbols = ["NativeQuotaReadback::route_refusal", "route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }]
+edits = [{ stage = 0, what = "перенести route_refusal из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/muse/src/capabilities.rs:57-70", "plugins/muse/src/quota.rs:18-32"], symbols = ["NativeQuotaReadback::route_refusal", "route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/muse/src/quota.rs"
@@ -4301,7 +4311,7 @@ target = "plugins/opencode.md"
 take = "capability declaration сохраняется с Console selector opencode; устаревший opencode-go получает unsupported"
 why = "opencode-go quota/export удаляется на этапе 0, но Console route и адаптер остаются"
 src = "checked"
-edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs" }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }]
+edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs" }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/mod.rs"
@@ -4371,7 +4381,7 @@ target = "cli-mcp.md"
 take = "retain executable composition and adapter registration; stage1 removes desktop-facing profile_vocabulary exports after UI metadata is projected from the same adapter declarations; vendor callbacks remain in sibling swarm helper"
 why = "реестр генерирует диспетчер, роли и MCP, но не разбор CLI и UX (cli-mcp.md)"
 src = "reuse-map"
-edits = [{ stage = 12, what = "replace legacy Antigravity declaration with the qualified ACP-backed declaration while preserving its supported harness identity; desktop vocabulary export is already removed at stage1" }, { stage = 1, what = "Register adapters at the executable composition root. Expose profile vocabulary through the daemon projection. Native-auth callbacks remain in the adapter declarations.", symbols = ["register_harness_capabilities"] }]
+edits = [{ stage = 12, what = "replace legacy Antigravity declaration with the qualified ACP-backed declaration while preserving its supported harness identity; desktop vocabulary export is already removed at stage1" }, { stage = 1, what = "Register adapters at the executable composition root. Expose profile vocabulary through the daemon projection. Check the bounded helper request version before running native-auth callbacks in the sibling swarm executable.", symbols = ["register_harness_capabilities", "native_auth_helper_stdio", "native_auth_reply"] }]
 
 [[entry]]
 path = "plugins/codex/src/native/mod.rs"

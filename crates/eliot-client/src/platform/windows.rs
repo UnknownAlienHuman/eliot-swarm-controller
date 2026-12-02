@@ -4,6 +4,9 @@
 )]
 
 mod data_acl;
+mod prepared_console;
+
+pub use prepared_console::{LoginConsole, PreparedConsole, prepare_console};
 
 pub use data_acl::{
     acl_repair_failed, check_acl_write_access, data_dir_acl_report, inspect_current_user_acl,
@@ -49,6 +52,39 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTUPINFOW,
     WaitForSingleObject,
 };
+
+/// Check that a process belongs to an active Windows desktop session.
+pub fn interactive_session(pid: u32) -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        ProcessIdToSessionId, WTS_CONNECTSTATE_CLASS, WTSActive, WTSConnectState, WTSFreeMemory,
+        WTSQuerySessionInformationW,
+    };
+
+    let mut session = 0;
+    let mut buffer = null_mut();
+    let mut bytes = 0;
+    // SAFETY: each output pointer refers to its initialized writable local.
+    unsafe {
+        if ProcessIdToSessionId(pid, &mut session) == 0
+            || session == 0
+            || WTSQuerySessionInformationW(
+                null_mut(),
+                session,
+                WTSConnectState,
+                &mut buffer,
+                &mut bytes,
+            ) == 0
+            || buffer.is_null()
+        {
+            return false;
+        }
+        // WTSConnectState returns one WTS_CONNECTSTATE_CLASS enum.
+        let active = bytes as usize >= size_of::<WTS_CONNECTSTATE_CLASS>()
+            && buffer.cast::<WTS_CONNECTSTATE_CLASS>().read_unaligned() == WTSActive;
+        WTSFreeMemory(buffer.cast());
+        active
+    }
+}
 
 /// Availability is only a connect hint: another client may win the instance.
 /// This writes no request bytes and keeps the caller's original deadline.
@@ -206,7 +242,7 @@ pub fn windows_command_line(arguments: &[&OsStr]) -> Result<Vec<u16>> {
         let mut backslashes = 0;
         for unit in argument.encode_wide() {
             if unit == 0 {
-                return Err(Error::new("invalid", "daemon argument contains NUL"));
+                return Err(Error::new("invalid", "process argument contains NUL"));
             }
             if unit == u16::from(b'\\') {
                 backslashes += 1;
@@ -230,7 +266,7 @@ pub fn windows_command_line(arguments: &[&OsStr]) -> Result<Vec<u16>> {
     if command_line.len() >= 32_767 {
         return Err(Error::new(
             "invalid",
-            "daemon command line exceeds the Windows limit",
+            "process command line exceeds the Windows limit",
         ));
     }
     command_line.push(0);

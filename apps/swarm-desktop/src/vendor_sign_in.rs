@@ -1,26 +1,21 @@
 //! Dispatch a daemon-claimed sign-in in the Owner's desktop session.
 
+use eliot_client::platform::windows::{LoginConsole, prepare_console};
 use eliot_core::api::{
-    HarnessCapabilities,
     auth_login::{
         AuthConsoleIdentity, AuthDesktopClaimResponse, AuthDesktopReportRequest,
-        AuthDesktopReportResponse, AuthDesktopState,
+        AuthDesktopReportResponse, AuthDesktopState, NativeAuthHelperReply, NativeAuthOperation,
     },
-    harness::{NativeAuthCheck, NativeAuthState},
+    harness::NativeAuthState,
 };
-use eliot_daemon::{VendorLoginConsole, prepare_vendor_login_console};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::io::AsyncReadExt;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_STATUS_BYTES: u64 = 64 * 1024;
 
 /// No daemon answers (the window's daemon link is starting it, or shows
 /// the daemon screen): the poll asks nothing meanwhile.
@@ -46,7 +41,7 @@ struct Attempt {
     harness: String,
     revision: String,
     attempt: String,
-    console: Option<VendorLoginConsole>,
+    console: Option<LoginConsole>,
     open_reported: bool,
 }
 
@@ -140,23 +135,33 @@ async fn run() {
                 .iter()
                 .any(|work| &work.harness == harness && &work.revision == revision)
         });
+        if pending.pending.is_empty() {
+            continue;
+        }
+        let Ok(Some(inventory)) = eliot_client::cached_harness_ui(&data_dir).await else {
+            continue;
+        };
         for work in pending.pending {
-            let Some(capability) = HarnessCapabilities::of(&work.harness).native_auth else {
+            let Some(capability) = inventory.ui_for(&work.harness) else {
                 continue;
             };
-            if work.probe
-                && let Some(check) = capability.signed_in_check
-            {
+            if work.probe && capability.signed_in_probe {
                 let key = (work.harness.clone(), work.revision.clone());
                 if next_probe.get(&key).is_some_and(|at| Instant::now() < *at) {
                     continue;
                 }
-                let state = match probe(check).await {
+                let reply =
+                    crate::client::native_auth_helper(&work.harness, NativeAuthOperation::Probe)
+                        .await;
+                next_probe.insert(key, Instant::now() + PROBE_INTERVAL);
+                let Ok(NativeAuthHelperReply::Probe { state, .. }) = reply else {
+                    continue;
+                };
+                let state = match state {
                     NativeAuthState::SignedIn => Some(AuthDesktopState::SignedIn),
                     NativeAuthState::SignedOut => Some(AuthDesktopState::SignedOut),
                     NativeAuthState::Unknown => None,
                 };
-                next_probe.insert(key, Instant::now() + PROBE_INTERVAL);
                 if let Some(state) = state {
                     let reported =
                         report(&data_dir, &work.harness, &work.revision, None, state, None).await;
@@ -165,9 +170,9 @@ async fn run() {
                     }
                 }
             }
-            let Some(command) = capability.login.filter(|_| work.can_claim) else {
+            if !capability.native_login || !work.can_claim {
                 continue;
-            };
+            }
             let claimed =
                 crate::client::auth_desktop_claim(&data_dir, &work.harness, &work.revision).await;
             if let Ok(AuthDesktopClaimResponse {
@@ -175,31 +180,51 @@ async fn run() {
                 start_by_ms: Some(start_by_ms),
             }) = claimed
             {
-                let console =
-                    match prepare_vendor_login_console(command, &work.revision, start_by_ms) {
-                        Ok(prepared) => {
-                            let accepted = report_prepared(
-                                &data_dir,
-                                &work.harness,
-                                &work.revision,
-                                &attempt,
-                                prepared.identity(),
-                            )
-                            .await;
-                            if !accepted {
-                                continue;
-                            }
-                            match prepared.start() {
-                                Ok(console) => Some(console),
-                                Err(error) if error.code == "unknown" => continue,
-                                Err(_) => None,
-                            }
-                        }
-                        Err(error) if matches!(error.code.as_str(), "busy" | "stale_item") => {
+                let prepared = match crate::client::native_auth_helper(
+                    &work.harness,
+                    NativeAuthOperation::ResolveLogin,
+                )
+                .await
+                {
+                    Ok(NativeAuthHelperReply::ResolveLogin {
+                        invocation: Some(invocation),
+                        ..
+                    }) => prepare_console(
+                        &invocation.executable,
+                        &invocation.args,
+                        &work.revision,
+                        start_by_ms,
+                    ),
+                    Ok(_) => Err(eliot_core::Error::new(
+                        "unavailable",
+                        "installed login command unavailable",
+                    )),
+                    Err(error) => Err(error),
+                };
+                let console = match prepared {
+                    Ok(prepared) => {
+                        let accepted = report_prepared(
+                            &data_dir,
+                            &work.harness,
+                            &work.revision,
+                            &attempt,
+                            prepared.identity(),
+                        )
+                        .await;
+                        if !accepted {
                             continue;
                         }
-                        Err(_) => None,
-                    };
+                        match prepared.start() {
+                            Ok(console) => Some(console),
+                            Err(error) if error.code == "unknown" => continue,
+                            Err(_) => None,
+                        }
+                    }
+                    Err(error) if matches!(error.code.as_str(), "busy" | "stale_item") => {
+                        continue;
+                    }
+                    Err(_) => None,
+                };
                 let mut attempt = Attempt {
                     data_dir: data_dir.clone(),
                     harness: work.harness,
@@ -267,47 +292,4 @@ async fn report(
         },
     )
     .await
-}
-
-async fn probe(check: NativeAuthCheck) -> NativeAuthState {
-    tokio::time::timeout(PROBE_TIMEOUT, probe_command(check))
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(NativeAuthState::Unknown)
-}
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "This function owns the bounded native auth status process."
-)]
-async fn probe_command(check: NativeAuthCheck) -> Option<NativeAuthState> {
-    let (exe, args) = (check.command.resolve)().filter(|(exe, _)| exe.is_absolute())?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Construct the adapter's read-only status command."
-    )]
-    let mut command = tokio::process::Command::new(exe);
-    let mut child = command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?.take(MAX_STATUS_BYTES + 1);
-    let mut stderr = child.stderr.take()?.take(MAX_STATUS_BYTES + 1);
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let (status, _, _) = tokio::try_join!(
-        child.wait(),
-        stdout.read_to_end(&mut out),
-        stderr.read_to_end(&mut err)
-    )
-    .ok()?;
-    if out.len() as u64 > MAX_STATUS_BYTES || err.len() as u64 > MAX_STATUS_BYTES {
-        return None;
-    }
-    Some((check.classify)(status.code(), &out, &err))
 }

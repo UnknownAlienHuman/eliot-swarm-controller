@@ -203,6 +203,17 @@ async fn open_client_daemon_info(path: &Path) -> Result<(DataDir, DaemonInfo)> {
 /// daemon identity is part of its key, and an in-flight read is discarded if
 /// that identity changes before publication.
 pub async fn harness_ui(path: &Path) -> Result<Arc<HarnessListResponse>> {
+    harness_ui_snapshot(path, true)
+        .await?
+        .ok_or_else(|| Error::new("unavailable", "harness UI projection is unavailable"))
+}
+
+/// Use only the projection loaded by the desktop, for this exact daemon.
+pub async fn cached_harness_ui(path: &Path) -> Result<Option<Arc<HarnessListResponse>>> {
+    harness_ui_snapshot(path, false).await
+}
+
+async fn harness_ui_snapshot(path: &Path, fetch: bool) -> Result<Option<Arc<HarnessListResponse>>> {
     let identity = caller_identity_for_target(path)?;
     if !matches!(identity, ClientIdentity::Owner) {
         return Err(Error::new(
@@ -228,10 +239,13 @@ pub async fn harness_ui(path: &Path) -> Result<Arc<HarnessListResponse>> {
     if let Some(cached) = cache.as_ref()
         && cached.key == key
     {
-        return Ok(Arc::clone(&cached.response));
+        return Ok(Some(Arc::clone(&cached.response)));
     }
     // A changed key invalidates the old snapshot before any new read begins.
     *cache = None;
+    if !fetch {
+        return Ok(None);
+    }
 
     let value = load_harness_ui(path, &data_dir, &info, ClientIdentity::Owner).await?;
     let current_info = data_dir.read_daemon_info()?.ok_or_else(|| {
@@ -251,7 +265,7 @@ pub async fn harness_ui(path: &Path) -> Result<Arc<HarnessListResponse>> {
         key,
         response: Arc::clone(&value),
     });
-    Ok(value)
+    Ok(Some(value))
 }
 
 fn harness_ui_cache_key(
