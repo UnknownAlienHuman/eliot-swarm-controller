@@ -9,6 +9,12 @@ import pathlib
 import sys
 import tomllib
 
+# Вывод в UTF-8 независимо от локали: `-I` отключает PYTHONUTF8, а cp1251/cp1252 в Windows
+# не кодирует этот текст (в канале падает UnicodeEncodeError).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
 CORE = {"eliot", "eliot-core", "eliot-store", "eliot-plugin", "eliot-daemon", "eliot-client", "swarm-desktop"}
 ROOTS = {"eliot"}
 ALLOWED = {

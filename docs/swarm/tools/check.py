@@ -13,6 +13,12 @@ from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 
+# Вывод в UTF-8 независимо от локали: `-I` отключает PYTHONUTF8, а cp1251/cp1252 в Windows
+# не кодирует этот текст (в канале падает UnicodeEncodeError).
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
 
 GROUPS = {
     "АГЕНТ": {"claimed", "running", "checking", "review", "queued"},
