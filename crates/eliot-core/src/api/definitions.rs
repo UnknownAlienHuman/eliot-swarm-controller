@@ -60,6 +60,166 @@ pub struct RoutesEditRequest {
 
 pub type RoutesEditResponse = RoutesGetResponse;
 
+#[derive(schemars::JsonSchema, Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutesQualificationRequest {}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutesQualificationResponse {
+    pub routes_rev: i64,
+    pub routes: BTreeMap<String, RouteQualificationView>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteQualifyRequest {
+    pub id: String,
+    pub route_id: String,
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteQualificationStatus {
+    Qualified,
+    Stale,
+    Refused,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteQualificationView {
+    pub status: RouteQualificationStatus,
+    pub record: Option<RouteQualification>,
+}
+
+/// Qualification inputs that can be inspected without starting the harness.
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteQualificationTarget {
+    pub route_id: String,
+    pub harness: String,
+    pub model: String,
+    pub account_id: String,
+    pub process_profile_id: String,
+    pub process_profile_rev: Option<String>,
+    pub credential_selector: Option<CredentialRouteSelector>,
+    pub executable: Option<RouteExecutableIdentity>,
+}
+
+impl RouteQualificationTarget {
+    pub fn matches_route(&self, route: &RouteDefinition) -> bool {
+        self.route_id == route.id
+            && self.harness == route.harness
+            && self.model == route.model
+            && self.account_id == route.account
+            && self.process_profile_id == route.qualification_profile()
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteExecutableIdentity {
+    pub path: String,
+    pub size: u64,
+    pub modified: (u64, u32),
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialRouteSelector {
+    /// Digest of route metadata, such as the native home or external provider
+    /// and admitted environment-variable name. It contains no credential value.
+    pub identity: String,
+    pub applicable: bool,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteQualificationBinding {
+    pub target: RouteQualificationTarget,
+    pub version: Option<String>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteQualification {
+    pub binding: RouteQualificationBinding,
+    pub checked_at_ms: i64,
+    pub refusal: Option<RouteQualificationRefusal>,
+}
+
+impl RouteQualification {
+    pub fn status_for(&self, binding: &RouteQualificationBinding) -> RouteQualificationStatus {
+        if &self.binding != binding {
+            RouteQualificationStatus::Stale
+        } else if self.refusal.is_some() {
+            RouteQualificationStatus::Refused
+        } else {
+            RouteQualificationStatus::Qualified
+        }
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RouteQualificationRefusal {
+    NoStageTwoMinimum,
+    ProcessProfileUnavailable,
+    ExecutableMissing,
+    VersionUnavailable,
+    VersionBelowMinimum { minimum: String },
+    CapabilityMissing { capability: TaskRouteCapability },
+    CredentialRouteNotApplicable,
+}
+
+impl RouteQualificationRefusal {
+    pub fn description(&self) -> String {
+        match self {
+            Self::NoStageTwoMinimum => "the harness has no stage 2 minimum version".into(),
+            Self::ProcessProfileUnavailable => "the selected process profile is unavailable".into(),
+            Self::ExecutableMissing => "the selected executable is missing or unusable".into(),
+            Self::VersionUnavailable => "the executable version could not be verified".into(),
+            Self::VersionBelowMinimum { minimum } => {
+                format!("the executable requires version {minimum} or later")
+            }
+            Self::CapabilityMissing { capability } => {
+                format!("the adapter lacks {}", capability.description())
+            }
+            Self::CredentialRouteNotApplicable => {
+                "the selected credential route is not applicable".into()
+            }
+        }
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRouteCapability {
+    StartWithExplicitEnvironment,
+    StructuredTurnCompletion,
+    Stop,
+    ReadSessionById,
+}
+
+impl TaskRouteCapability {
+    pub const REQUIRED: [Self; 4] = [
+        Self::StartWithExplicitEnvironment,
+        Self::StructuredTurnCompletion,
+        Self::Stop,
+        Self::ReadSessionById,
+    ];
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::StartWithExplicitEnvironment => "start with an explicit environment",
+            Self::StructuredTurnCompletion => "structured turn completion",
+            Self::Stop => "stop",
+            Self::ReadSessionById => "session readback by id",
+        }
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowGetRequest {}
@@ -243,6 +403,8 @@ pub struct RouteDefinition {
     #[serde(default)]
     pub fallback: Vec<String>,
     pub price: serde_json::Value,
+    /// Retained Agent route metadata. Task qualification reads the measured
+    /// version from the Store qualification binding.
     pub verified_version: String,
     #[serde(default)]
     pub turn_max_min: Option<u64>,
@@ -253,6 +415,10 @@ pub struct RouteDefinition {
 }
 
 impl RouteDefinition {
+    pub fn qualification_profile(&self) -> &str {
+        self.legacy_profile.as_deref().unwrap_or(&self.id)
+    }
+
     fn validate(
         &self,
         accounts: &BTreeMap<String, AccountDefinition>,
@@ -968,6 +1134,51 @@ impl super::discovery::Checked for RoutesEditRequest {
     }
     fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
         self.validate_response(reply)
+    }
+}
+
+impl super::discovery::Checked for RoutesQualificationRequest {
+    type Reply = RoutesQualificationResponse;
+    const METHOD: &'static str = super::discovery::METHODS
+        [super::discovery::MethodHandler::RoutesQualification as usize]
+        .name;
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        for (id, view) in &reply.routes {
+            require_id(id, "route id")?;
+            if view
+                .record
+                .as_ref()
+                .is_some_and(|record| record.binding.target.route_id != *id)
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "qualification refers to another route",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl super::discovery::Checked for RouteQualifyRequest {
+    type Reply = RouteQualification;
+    const METHOD: &'static str =
+        super::discovery::METHODS[super::discovery::MethodHandler::RouteQualify as usize].name;
+    fn check(&self) -> Result<()> {
+        super::agent_lifecycle::validate_ulid(&self.id)?;
+        require_id(&self.route_id, "route id")
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        if reply.binding.target.route_id != self.route_id {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "qualification refers to another route",
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -2,25 +2,26 @@
 use std::{fs::File, io::Read, path::Path};
 
 use eliot_core::api::{
-    RoutesDefinition, RoutesEditRequest, RoutesGetRequest, RoutesGetResponse, WorkflowDefinition,
+    RouteQualification, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest, RoutesGetRequest,
+    RoutesGetResponse, RoutesQualificationRequest, RoutesQualificationResponse, WorkflowDefinition,
     WorkflowEditRequest, WorkflowGetRequest, WorkflowGetResponse,
 };
 
 use super::{
-    args::{DefinitionsArgs, DefinitionsCommand},
+    args::{DefinitionsArgs, DefinitionsCommand, RoutesArgs, RoutesCommand},
     support::{Failure, mutation_id, print_value},
 };
 
 const MAX_DEFINITION_BYTES: usize = 128 * 1024;
 
 pub(crate) async fn run_routes(
-    args: DefinitionsArgs,
+    args: RoutesArgs,
     data_dir: impl AsRef<Path>,
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
     match args.command {
-        DefinitionsCommand::Get => {
+        RoutesCommand::Definition(DefinitionsCommand::Get) => {
             let request = RoutesGetRequest::default();
             let response: RoutesGetResponse =
                 crate::cli::support::call_typed(data_dir.as_ref(), "routes.get", &request)
@@ -32,7 +33,7 @@ pub(crate) async fn run_routes(
                 json_output,
             );
         }
-        DefinitionsCommand::Edit { file, expected_rev } => {
+        RoutesCommand::Definition(DefinitionsCommand::Edit { file, expected_rev }) => {
             let definition = RoutesDefinition::from_toml(&read_toml(&file)?)
                 .map_err(|error| Failure::new(2, error.to_string()))?;
             let request = RoutesEditRequest {
@@ -47,6 +48,36 @@ pub(crate) async fn run_routes(
             print_value(
                 &serde_json::to_value(response)
                     .map_err(|_| Failure::new(4, "invalid routes response"))?,
+                json_output,
+            );
+        }
+        RoutesCommand::Qualification => {
+            let request = RoutesQualificationRequest::default();
+            let response: RoutesQualificationResponse = crate::cli::support::call_typed(
+                data_dir.as_ref(),
+                "routes.qualification",
+                &request,
+            )
+            .await
+            .map_err(Failure::for_read)?;
+            print_value(
+                &serde_json::to_value(response)
+                    .map_err(|_| Failure::new(4, "invalid qualification response"))?,
+                json_output,
+            );
+        }
+        RoutesCommand::Qualify { route_id } => {
+            let request = RouteQualifyRequest {
+                id: mutation_id(id)?,
+                route_id,
+            };
+            let response: RouteQualification =
+                crate::cli::support::call_typed(data_dir.as_ref(), "routes.qualify", &request)
+                    .await
+                    .map_err(Failure::for_mutation)?;
+            print_value(
+                &serde_json::to_value(response)
+                    .map_err(|_| Failure::new(4, "invalid qualification response"))?,
                 json_output,
             );
         }

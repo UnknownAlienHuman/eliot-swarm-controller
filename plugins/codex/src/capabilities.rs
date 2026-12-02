@@ -7,7 +7,7 @@ use eliot_core::api::harness::{
     ProfileFieldDeclaration, QuotaResetUnit, QuotaWindowProjection, QuotaWindowSlot,
 };
 use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
-use eliot_core::api::{HarnessCapabilities, InputTokenAccounting};
+use eliot_core::api::{HarnessCapabilities, InputTokenAccounting, TaskRouteCapability};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
@@ -88,6 +88,13 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        task_route_minimum: Some([0, 172, 0]),
+        task_route_capabilities: &[
+            TaskRouteCapability::StartWithExplicitEnvironment,
+            TaskRouteCapability::StructuredTurnCompletion,
+            TaskRouteCapability::Stop,
+            TaskRouteCapability::ReadSessionById,
+        ],
         stream_failure_closes_input: true,
         legacy_pre_write_refusals: &[LegacyPreWriteRefusal::SendSourceGate {
             location: SEND_SOURCE_GATE_LOCATION,

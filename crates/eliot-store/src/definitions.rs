@@ -3,14 +3,17 @@
 use super::*;
 use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{
-    BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RoutesDefinition,
-    RoutesEditRequest, RoutesGetResponse, WorkflowDefinition, WorkflowEditRequest,
-    WorkflowGetResponse, default_legacy_account_id, default_legacy_profile_account_id,
+    BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RouteDefinition,
+    RouteQualification, RouteQualificationBinding, RouteQualificationStatus,
+    RouteQualificationTarget, RouteQualifyRequest, RoutesDefinition, RoutesEditRequest,
+    RoutesGetResponse, WorkflowDefinition, WorkflowEditRequest, WorkflowGetResponse,
+    default_legacy_account_id, default_legacy_profile_account_id,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
 const ROUTES: &str = "routes";
 const WORKFLOW: &str = "workflow";
+const QUALIFY_ROUTE: &str = "routes.qualify";
 
 /// The immutable inputs task.create copies under the Store writer guard.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +24,160 @@ pub struct AcceptedWorkflowPolicy {
 }
 
 impl Store {
+    pub fn selected_route(&self, route_id: &str) -> Result<RouteDefinition> {
+        self.ensure_committed_reads()?;
+        selected_route(&self.connection, route_id)
+    }
+
+    pub fn route_qualification(&self, route_id: &str) -> Result<Option<RouteQualification>> {
+        self.ensure_committed_reads()?;
+        latest_qualification(&self.connection, route_id)
+    }
+
+    pub fn check_route_qualification(
+        &self,
+        binding: &RouteQualificationBinding,
+    ) -> Result<RouteQualificationStatus> {
+        self.ensure_committed_reads()?;
+        check_route_qualification(&self.connection, binding)
+    }
+
+    pub fn route_qualification_receipt(
+        &self,
+        request: &RouteQualifyRequest,
+        task_id: Option<&str>,
+    ) -> Result<Option<RouteQualification>> {
+        self.ensure_committed_reads()?;
+        Ok(qualification_request(&self.connection, request, task_id)?
+            .and_then(|(_, record)| record))
+    }
+
+    pub fn request_route_qualification(
+        &mut self,
+        request: &RouteQualifyRequest,
+        task_id: Option<&str>,
+        target: &RouteQualificationTarget,
+        now: i64,
+    ) -> Result<Option<RouteQualification>> {
+        self.ensure_writer_healthy()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let existing = qualification_request(&tx, request, task_id)?;
+        if let Some((_, Some(record))) = existing {
+            return Ok(Some(record));
+        }
+        if request.route_id != target.route_id
+            || !target.matches_route(&selected_route(&tx, &request.route_id)?)
+        {
+            return Err(qualification_changed());
+        }
+        if let Some((admitted, _)) = existing {
+            if parse_definition::<RouteQualificationTarget>(&admitted)? != *target {
+                return Err(qualification_changed());
+            }
+            return Ok(None);
+        }
+        validate_id_age(&request.id, now)?;
+        let digest = qualification_request_digest(request, task_id)?;
+        insert_write_tx(
+            &tx,
+            &request.id,
+            "owner",
+            QUALIFY_ROUTE,
+            &digest,
+            "null",
+            now,
+        )
+        .map_err(sql_error)?;
+        tx.execute(
+            "INSERT INTO route_qualifications(request_id, route_id, task_id, target) VALUES (?1, ?2, ?3, ?4)",
+            params![request.id, request.route_id, task_id, qualification_json(target)?],
+        ).map_err(sql_error)?;
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok(None)
+    }
+
+    pub fn finish_route_qualification(
+        &mut self,
+        request: &RouteQualifyRequest,
+        task_id: Option<&str>,
+        record: RouteQualification,
+    ) -> Result<(RouteQualification, Option<Event>)> {
+        self.ensure_writer_healthy()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let Some((admitted, prior)) = qualification_request(&tx, request, task_id)? else {
+            return Err(qualification_changed());
+        };
+        if let Some(prior) = prior {
+            return Ok((prior, None));
+        }
+        let target = &record.binding.target;
+        if target.route_id != request.route_id
+            || !target.matches_route(&selected_route(&tx, &request.route_id)?)
+        {
+            return Err(qualification_changed());
+        }
+        if admitted != qualification_json(target)? {
+            return Err(qualification_changed());
+        }
+        if record.refusal.is_none()
+            && (record.binding.version.is_none()
+                || target.executable.is_none()
+                || target.process_profile_rev.is_none()
+                || !target
+                    .credential_selector
+                    .as_ref()
+                    .is_some_and(|selector| selector.applicable))
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "qualified route evidence is incomplete",
+            ));
+        }
+        let prior_refusal = if let (Some(task_id), Some(_)) = (task_id, &record.refusal) {
+            last_task_qualification(&tx, &request.route_id, task_id)?
+        } else {
+            None
+        };
+        let settled = tx.execute(
+            "UPDATE route_qualifications SET result = ?1 WHERE request_id = ?2 AND result IS NULL",
+            params![qualification_json(&record)?, request.id],
+        ).map_err(sql_error)?;
+        if settled != 1 {
+            return Err(qualification_changed());
+        }
+        let event = if let (Some(task_id), Some(refusal)) = (task_id, &record.refusal)
+            && !prior_refusal.is_some_and(|prior| {
+                prior.binding == record.binding && prior.refusal == record.refusal
+            }) {
+            Some(insert_daemon_event(
+                &tx,
+                record.checked_at_ms,
+                "x.user.notify",
+                "daemon",
+                None,
+                None,
+                json!({
+                    "title": "Task route qualification refused",
+                    "message": format!("Task {task_id} needs route {}, but {}. Correct the selected route and use routes qualify. Claim can retry when qualification succeeds.", request.route_id, refusal.description()),
+                    "task_id": task_id,
+                    "route_id": request.route_id,
+                    "refusal": refusal,
+                    "version": record.binding.version,
+                }),
+            )?)
+        } else {
+            None
+        };
+        commit_transaction(tx, &self.write_faulted)?;
+        Ok((record, event))
+    }
+
     pub fn routes_definition(&self) -> Result<RoutesGetResponse> {
         self.ensure_committed_reads()?;
         routes(&self.connection)
@@ -188,6 +345,125 @@ impl Store {
         }
         commit_transaction(tx, &self.write_faulted)
     }
+}
+
+fn selected_route(conn: &Connection, route_id: &str) -> Result<RouteDefinition> {
+    routes(conn)?
+        .definition
+        .and_then(|definition| {
+            definition
+                .route
+                .into_iter()
+                .find(|route| route.id == route_id)
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "route is not in the accepted definition",
+            )
+        })
+}
+
+pub(super) fn check_route_qualification(
+    conn: &Connection,
+    binding: &RouteQualificationBinding,
+) -> Result<RouteQualificationStatus> {
+    let target = &binding.target;
+    match selected_route(conn, &target.route_id) {
+        Ok(route) if target.matches_route(&route) => {}
+        Ok(_) => return Ok(RouteQualificationStatus::Stale),
+        Err(error) if error.code == ErrorCode::NotFound => {
+            return Ok(RouteQualificationStatus::Stale);
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(latest_qualification(conn, &target.route_id)?
+        .map_or(RouteQualificationStatus::Stale, |record| {
+            record.status_for(binding)
+        }))
+}
+
+fn qualification_changed() -> Error {
+    Error::new(
+        ErrorCode::Conflict,
+        "route qualification inputs changed; qualify the current route with a new id",
+    )
+}
+
+fn qualification_json(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "route qualification could not be encoded",
+        )
+    })
+}
+
+fn qualification_request_digest(
+    request: &RouteQualifyRequest,
+    task_id: Option<&str>,
+) -> Result<Vec<u8>> {
+    canonical::digest(&json!([request.route_id, task_id]))
+}
+
+fn qualification_request(
+    conn: &Connection,
+    request: &RouteQualifyRequest,
+    task_id: Option<&str>,
+) -> Result<Option<(String, Option<RouteQualification>)>> {
+    let conflict = || {
+        Error::new(
+            ErrorCode::IdConflict,
+            "qualification id is bound to another mutation",
+        )
+    };
+    let prior = conn.query_row(
+        "SELECT route_id, task_id, target, result FROM route_qualifications WHERE request_id = ?1",
+        [&request.id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)),
+    ).optional().map_err(sql_error)?;
+    if let Some((route_id, task, target, result)) = prior {
+        if route_id != request.route_id || task.as_deref() != task_id {
+            return Err(conflict());
+        }
+        return Ok(Some((
+            target,
+            result.as_deref().map(parse_definition).transpose()?,
+        )));
+    }
+    if command_binding(conn, &request.id)?.is_some()
+        || digest_id_bound(conn, &request.id)?
+        || write_binding(conn, &request.id)?.is_some()
+    {
+        return Err(conflict());
+    }
+    Ok(None)
+}
+
+fn latest_qualification(conn: &Connection, route_id: &str) -> Result<Option<RouteQualification>> {
+    conn.query_row(
+        "SELECT result FROM route_qualifications WHERE route_id = ?1 AND result IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        [route_id],
+        |row| row.get::<_, String>(0),
+    ).optional().map_err(sql_error)?.as_deref().map(parse_definition).transpose()
+}
+
+fn last_task_qualification(
+    conn: &Connection,
+    route_id: &str,
+    task_id: &str,
+) -> Result<Option<RouteQualification>> {
+    conn.query_row(
+        "SELECT result FROM route_qualifications
+         WHERE route_id = ?1 AND task_id = ?2 AND result IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+        params![route_id, task_id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .as_deref()
+    .map(parse_definition)
+    .transpose()
 }
 
 fn seed_retained_profiles(tx: &Transaction<'_>, routes: &mut RoutesDefinition) -> Result<()> {

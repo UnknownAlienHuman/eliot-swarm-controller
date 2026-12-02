@@ -83,8 +83,8 @@ pub(crate) enum CliCommand {
     Artifact(ArtifactArgs),
     /// Read or save unified daemon settings with revision checking.
     Settings(SettingsArgs),
-    /// Read or edit the accepted routing definition.
-    Routes(DefinitionsArgs),
+    /// Read, edit or qualify an accepted route.
+    Routes(RoutesArgs),
     /// Read or edit the accepted workflow definition.
     Workflow(DefinitionsArgs),
     /// Start, stop or update the local daemon, or manage logon startup.
@@ -382,6 +382,22 @@ pub(crate) struct SettingsArgs {
 pub(crate) struct DefinitionsArgs {
     #[command(subcommand)]
     pub(crate) command: DefinitionsCommand,
+}
+
+#[derive(Args)]
+pub(crate) struct RoutesArgs {
+    #[command(subcommand)]
+    pub(crate) command: RoutesCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RoutesCommand {
+    #[command(flatten)]
+    Definition(DefinitionsCommand),
+    /// Read qualification and refusal reasons for accepted routes.
+    Qualification,
+    /// Qualify one accepted route for Task launch.
+    Qualify { route_id: String },
 }
 
 #[derive(Subcommand)]
