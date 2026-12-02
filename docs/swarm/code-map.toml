@@ -4630,6 +4630,7 @@ target = "plugins/claude-code.md"
 take = "module/re-export structure only; preserve native client/auth/config/model module boundary"
 why = "source-reviewed per-file native behavior is part of the qualified provider adapter and must not be hidden behind a blanket directory fate"
 src = "checked"
+edits = [{ stage = 0, what = "удалить re-export auth_status после удаления единственного внешнего caller quota.rs; функцию сохранить внутри native/auth.rs для require_auth", refs = ["plugins/claude/src/native/mod.rs:7", "plugins/claude/src/native/auth.rs:24-29"], symbols = ["auth_status", "require_auth"] }]
 
 [[entry]]
 path = "plugins/claude/src/native/types.rs"
