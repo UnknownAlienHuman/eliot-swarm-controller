@@ -6,12 +6,14 @@
 
 **Владеет.** Версионированные определения Project/ProjectPolicy и локального запуска в config.toml; workflow.toml (checks, review, merge, gate, budget, limits); routes.toml (харнессы, модели, аккаунты, fallback, проверенные версии); triggers.toml (cron, on_event); instructions/<роль>.md. Правка определения проходит owner API с ожидаемой ревизией и id.
 
-**Вход.** swarm workflow edit владельца (демон пишет новую ревизию).
+**Вход.** swarm config/routes/workflow edit владельца (демон пишет принятую ревизию).
 
-**Выход.** Task записывает workflow_rev при claim; после swarm workflow edit открытая Task берёт новый на своём следующем переходе; открытые Gate пересчитываются по новому режиму.
+**Выход.** Task записывает workflow_rev при claim. Выбранный Route разрешается из принятой ревизии routes.toml и закрепляется как route_binding на Attempt и route-bound Gate. После routes edit или изменения effective ProcessProfile незапущенный Attempt и route-bound Gate повторно проверяются по текущей конфигурации; запущенный Attempt продолжает со своим закреплённым route_binding. Workflow edit применяется открытой Task на следующем переходе; только затронутые Gate пересчитываются по новому режиму.
 
 **Инварианты.**
 - Прямая правка файла в work-truth.git не читается (видна сверке и отклоняется).
+- `routes_rev` — монотонная ревизия принятого routes.toml в Store; она фиксирует происхождение route_binding, но сама по себе не инвалидирует решение при правке другого Route.
+- Изменение Route или ProcessProfile не отменяет уже running Attempt и не перепривязывает его к новому Account, harness, model или ProcessProfile под тем же route id.
 - Если workflow.toml или routes.toml берут на себя часть настроек, старые настройки удаляются в том же шаге.
 - workflow.toml настраивает поддерживаемый конвейер; произвольного движка нет.
 - Скрипт подготовки (setup) с изменённым sha256 без новой ревизии не запускается.
@@ -46,7 +48,7 @@ routes.toml             харнессы, модели, аккаунты, при
 | ProjectPolicy | security_mode = local (по умолчанию) или hardened; write_scope; разрешённые check/setup команды; ограничения сети только если явно включены. Настройки публикуемой ветки принадлежат владельцу |
 | Account | id, max_live, reserve; ссылки маршрутов на явный способ входа. Это лимит пользователя, а не извлечённая квота подписки |
 | Route | id, harness, model, account, priority, fallback, версия/возможности. Native login и external API-key route различаются без обращения к quota.read |
-| ProcessProfile | executable, args, cwd policy, явные имена разрешённого env, требуемые возможности custody; ревизия закреплена при запуске. Разрешённые значения native login остаются у харнесса |
+| ProcessProfile | id, executable, args, cwd policy, явные имена разрешённого env, требуемые возможности custody; id и принятая ревизия закрепляются при запуске. Разрешённые значения native login остаются у харнесса |
 | SecretRef | id и ссылка на источник, доступный нужному процессу; значение не экспортируется в work-truth.git. Provider key разрешён выбранному harness, forge credential — только forge-процессу Swarm. В local это разделение наследования, не ОС-изоляция same-user |
 | Grant | rev, principal=(iss, sub), projects, methods, expires_utc. Только owner изменяет; default deny для remote, local owner не требует Grant |
 
@@ -54,7 +56,7 @@ routes.toml             харнессы, модели, аккаунты, при
 
 В первой версии публикация change использует один Git remote/ref. Remote может указывать на локальный bare-репозиторий: сеть, GitHub и App для этого не нужны. Без publish target доступны регистрация, report и обычный чат; admission change до claim возвращает `invalid` с причиной `missing_publish_target` и способом настройки. Такой результат нельзя выдавать за завершённое изменение main. Обновление checked-out main напрямую без remote отложено: оно требует отдельного восстановления ref/index/рабочего дерева и не подменяется небезопасным update-ref. `origin/main` в контрактах — сокращение выбранного remote/main ref, а не жёстко заданное имя.
 
-Config API сохраняет целую проверенную ревизию в Store до применения/экспорта; прямое редактирование экспортного файла не меняет работающий демон. Bootstrap нового data-dir может импортировать первоначальный config.toml один раз. Дальше `config edit` изменяет регистрацию/локальную политику, `routes edit` — accounts/routes, `workflow edit` — конвейер; все используют тот же admission, expected_rev и id. Правка Project, Grant или SecretRef не становится доступной через агентский principal. Локальный файл/ACL одного пользователя не защищает от вредоносного процесса того же владельца.
+Config API сохраняет целую проверенную ревизию в Store до применения/экспорта; прямое редактирование экспортного файла не меняет работающий демон. Bootstrap нового data-dir может импортировать первоначальный config.toml один раз. Дальше `config edit` изменяет регистрацию/локальную политику, `routes edit` — accounts/routes, `workflow edit` — конвейер; все используют тот же admission, expected_rev и id. Каждая принятая правка routes.toml получает `routes_rev`. Перед новым запуском, resume и применением Gate вида claim/replace_executor демон сверяет закреплённые `route_binding` с текущими определением выбранного Route, effective ProcessProfile и явным fallback. Binding остаётся действительным после несвязанной правки; смена или удаление выбранного Route, изменение его harness/verified_version/model/account/ProcessProfile либо отзыв fallback требует пересчёта до эффекта. Идентификатор Route сам по себе не даёт права незаметно привязаться к новой конфигурации. Эти проверки используют актуальные Hold, account capacity и reserve. Изменение routes.toml не создаёт новый owner prompt, если выбранная привязка и явное разрешение fallback остаются действительными; оно не инвалидирует Gate для artifact/review/merge. Правка Project, Grant или SecretRef не становится доступной через агентский principal. Локальный файл/ACL одного пользователя не защищает от вредоносного процесса того же владельца.
 
 ```toml
 [project.eliot]
@@ -110,7 +112,7 @@ analysis_verdict = "auto"      # вердикт разбора
 budget_extend = "auto"         # продление бюджета задачи на одну порцию; ход с неизвестной ценой решает владелец
 dependency = "auto"            # отказ зависимости: auto — задача ждёт dep_resolved без запроса владельца; owner — Gate владельцу
 
-[budget]                       # на задачу, все роли и попытки вместе
+[budget]                       # общий предел Task для новых Attempt всех ролей; reservation/debit/release/resume: task-controller.md
 attempts = 6
 wall_hours = 8
 usd = "unknown"                # число или "unknown" (подписка): тогда предел задают попытки и время
@@ -131,6 +133,8 @@ held_ttl_min = 240
 disk_reserve_mb = 256     # минимальный резерв тома; 5% — только предупреждение
 ```
 
+`attempts` задаёт число новых Attempt, доступных Task, а не число resume того же Attempt. Их per-Attempt reservation, момент списания/освобождения при launch failure и допуск resume уже оплаченной сессии определяет [task-controller.md](task-controller.md#цель-не-бросается-но-платные-попытки-конечны). Нулевой остаток блокирует новое назначение роли; расход wall/USD и продолжение уже назначенного Attempt проверяются по этому же контракту.
+
 Пороги детектора (тишина, нет прогресса, отказы ревью, дедлайны ходов, false_done) в этот файл не входят: их место — [task-controller.md](task-controller.md), до замера они стартовые (гипотеза).
 
 [checks.*]: обязательная проверка без gate или artifact — ошибка схемы. Поддержанный artifact — `subject.commit`: неизменный commit проверяемого дерева; для no_change это база, без фиктивного Candidate. Команда задаётся полностью; неописанные подстановки вроде `{crate}` отклоняются до запуска. Набор проверок выбирается для задачи и закрепляется в ревизии workflow; пример не требует запускать весь workspace. exclusive — имя ресурса, который проверка занимает одна.
@@ -139,7 +143,7 @@ disk_reserve_mb = 256     # минимальный резерв тома; 5% —
 
 ## routes.toml (схема маршрутов)
 
-Маршрут — (харнесс, модель, аккаунт). Ёмкость принадлежит account и общая для всех его routes. Ключи ниже использует [routing.md](routing.md) и [cloud-agents.md](plugins/cloud-agents.md). Все числа — стартовые гипотезы (решение аудита 01.12.2026).
+Маршрут — (харнесс, модель, аккаунт). Ёмкость принадлежит account и общая для всех его routes. `routes_rev` выдаёт Store на каждую принятую ревизию routes.toml; это provenance для route_binding, а не глобальный invalidation token. Ключи ниже использует [routing.md](routing.md) и [cloud-agents.md](plugins/cloud-agents.md). Все числа — стартовые гипотезы (решение аудита 01.12.2026).
 
 ```toml
 [account.acct-1]
@@ -169,7 +173,7 @@ unreachable_polls = 3          # N неудачных опросов подря�
 
 Неизвестный account/route, циклический fallback, отрицательные или неограниченные обязательные пределы, reserve > max_live, неверный gate, незаданная обязательная проверка и неподтверждённый формат команды отклоняются целиком. Единицы явные: конфигурация — минуты/часы, runtime — секунды. Цена неизвестна отдельно от нуля; usd-лимит с неизвестной ценой требует правил [routing.md](routing.md).
 
-Правка workflow проходит admission и проверку схемы, сохраняет полную ревизию в Store и export_pending, затем экспортируется. Gate и gate_wait закрепляют task rev/gen, subject, workflow_rev и policy_rev. Task принимает новую политику при следующем переходе; устаревшее одобрение становится superseded, новый Gate создаётся по текущему режиму. Изменение auto → owner не наследует auto-approval. Финальный допуск эффекта и запись IntegrationStep.sending выполняются одной транзакцией Store: config/workflow edit, записанный раньше неё, требует новых допусков; записанный позже не отменяет уже разрешённый эффект и действует на следующие шаги. Перед sending также повторно проверяются scope, бюджет, capacity, Hold и base. Невалидная правка оставляет прежнюю ревизию целиком; правка сама не снимает запрет владельца.
+Правка workflow проходит admission и проверку схемы, сохраняет полную ревизию в Store и export_pending, затем экспортируется. Gate и gate_wait закрепляют task rev/gen, subject, workflow_rev и policy_rev; Gate claim/replace_executor дополнительно закрепляет route_binding. Task принимает новую политику при следующем переходе; устаревшее одобрение становится superseded, новый Gate создаётся по текущему режиму. Изменение auto → owner не наследует auto-approval. При route edit маршрутный Gate пересчитывается только если текущая route binding перестала совпадать с закреплённой или явный fallback больше не разрешён; несвязанная правка не сбрасывает решение. Финальный допуск эффекта и запись IntegrationStep.sending выполняются одной транзакцией Store: config/workflow edit, записанный раньше неё, требует новых допусков; записанный позже не отменяет уже разрешённый эффект и действует на следующие шаги. Перед sending повторно проверяются условия конкретного IntegrationStep из automata.md: его scope, входное основание и необходимые ресурсы. LLM-бюджет не является условием публикации уже принятого результата. Невалидная правка оставляет прежнюю ревизию целиком; правка сама не снимает запрет владельца.
 
 ## Триггеры (раздел 11а)
 
