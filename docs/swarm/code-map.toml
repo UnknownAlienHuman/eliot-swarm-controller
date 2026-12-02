@@ -16,7 +16,7 @@ path = "crates/eliot-core/src/task_execution.rs"
 fate = "keep"
 stage = 2
 target = "automata.md"
-take = "Reduce Task claim, launch, expiry and stop from Store-supplied facts and preserve exact Attempt and command scopes."
+take = "Reduce Task claim, edit, launch, expiry and stop from Store facts while preserving immutable Attempt identity and frozen command revisions."
 why = "Task lifecycle decisions are deterministic and run inside Store admission without IO."
 src = "checked"
 
@@ -25,7 +25,7 @@ path = "crates/eliot-core/src/agent_start.rs"
 fate = "keep"
 stage = 2
 target = "runtime.md"
-take = "Share typed plugin startup parameters for Task Attempts alongside the legacy Agent startup contract."
+take = "Share typed Task startup parameters and revision acknowledgments alongside the Agent startup contract."
 why = "A scoped startup can record native session custody before sending the first Task business input."
 src = "checked"
 
@@ -61,7 +61,7 @@ path = "crates/eliot-store/src/task_attempts.rs"
 fate = "keep"
 stage = 2
 target = "store.md"
-take = "Own Task Attempt admission and custody and enforce the frozen scope of each runtime intent."
+take = "Own Task Attempt admission, edit authorization and custody. Fence each runtime intent and record revision acknowledgments before new business turns."
 why = "The same writer transaction owns claim, accounting, capacity and durable effect intents."
 src = "checked"
 

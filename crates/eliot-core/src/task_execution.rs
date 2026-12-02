@@ -77,11 +77,21 @@ impl CommandScope {
     }
 
     pub fn validate_for(&self, attempt: &TaskAttempt) -> Result<()> {
+        self.validate_owner(attempt)?;
+        if self.rev != attempt.authorized_rev {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Task command scope does not match its Attempt",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate the immutable Attempt owner identity without requiring the
+    /// scope's frozen revision to still be current.
+    pub fn validate_owner(&self, attempt: &TaskAttempt) -> Result<()> {
         self.validate()?;
-        if self.task != attempt.task
-            || self.rev != attempt.authorized_rev
-            || self.r#gen != attempt.r#gen
-            || self.attempt_id != attempt.id
+        if self.task != attempt.task || self.r#gen != attempt.r#gen || self.attempt_id != attempt.id
         {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -205,6 +215,12 @@ pub struct TaskExecutionState {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionEvent {
     Claim(ClaimFacts),
+    Edit {
+        expected_rev: i64,
+        unmet_dependency: Option<String>,
+        scope_conflict: Option<String>,
+        runtime: Option<TaskEditRuntime>,
+    },
     LaunchApplied {
         scope: CommandScope,
         native_work: NativeWorkEvidence,
@@ -255,8 +271,17 @@ pub enum RecoveryEvidence {
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskEditRuntime {
+    ReplacePlanned { op_id: String },
+    AwaitStart,
+    Existing { op_id: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionIntent {
     Start { scope: CommandScope },
+    RevisionChanged { scope: CommandScope },
     Stop { scope: CommandScope, reason: String },
     Readback { scope: CommandScope },
 }
@@ -376,6 +401,82 @@ pub fn reduce_task_execution(
                     scope: scope.clone(),
                 });
                 intents.push(TaskExecutionIntent::Start { scope });
+            }
+        }
+        TaskExecutionEvent::Edit {
+            expected_rev,
+            unmet_dependency,
+            scope_conflict,
+            runtime,
+        } => {
+            if *expected_rev != state.rev {
+                return Err(Error::new(
+                    ErrorCode::StaleRevision,
+                    format!(
+                        "Task revision is {}; read the current definition before editing",
+                        state.rev
+                    ),
+                ));
+            }
+            if let Some(dependency) = unmet_dependency {
+                return Err(Error::new(
+                    ErrorCode::TransitionNotAllowed,
+                    format!(
+                        "Task edit is blocked by unmet dependency {dependency}. Wait for it to finish or stop this Attempt before editing."
+                    ),
+                ));
+            }
+            if let Some(task_id) = scope_conflict {
+                return Err(Error::new(
+                    ErrorCode::ScopeConflict,
+                    format!("Task edit conflicts with active writer Task {task_id}"),
+                ));
+            }
+            let next_rev = state
+                .rev
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorCode::Unavailable, "Task revision limit reached"))?;
+            match state.status {
+                TaskStatus::Ready => {
+                    if runtime.is_some() {
+                        return Err(Error::new(
+                            ErrorCode::TransitionNotAllowed,
+                            "ready Task edit cannot carry runtime state",
+                        ));
+                    }
+                    state.rev = next_rev;
+                }
+                TaskStatus::Claimed | TaskStatus::Running => {
+                    let attempt = state.current_attempt.as_mut().ok_or_else(|| {
+                        invalid_transition("claimed or running Task has no current executor")
+                    })?;
+                    if attempt.role != AttemptRole::Executor {
+                        return Err(invalid_transition(
+                            "claimed or running Task has no current executor",
+                        ));
+                    }
+                    state.rev = next_rev;
+                    attempt.authorized_rev = next_rev;
+                    if let Some(runtime) = runtime {
+                        match runtime {
+                            TaskEditRuntime::ReplacePlanned { op_id } => {
+                                let scope = edit_scope(&state, next_rev, op_id.clone())?;
+                                intents.push(TaskExecutionIntent::Start { scope });
+                            }
+                            TaskEditRuntime::AwaitStart => {}
+                            TaskEditRuntime::Existing { op_id } => {
+                                let scope = edit_scope(&state, next_rev, op_id.clone())?;
+                                intents.push(TaskExecutionIntent::RevisionChanged { scope });
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::TransitionNotAllowed,
+                        format!("Task status {:?} cannot be edited", state.status),
+                    ));
+                }
             }
         }
         TaskExecutionEvent::LaunchApplied {
@@ -538,9 +639,9 @@ pub fn reduce_task_execution(
             });
         }
         TaskExecutionEvent::ClaimTtl { scope, stop_op_id } => {
-            validate_current_attempt(&state, scope)?;
+            validate_current_attempt_owner(&state, scope)?;
             apply_claim_ttl(&mut state);
-            let attempt = current_attempt_mut(&mut state, scope)?;
+            let attempt = current_attempt_mut_owner(&mut state, scope)?;
             if attempt.status != AttemptStatus::Starting {
                 return Err(invalid_transition("claim TTL requires starting Attempt"));
             }
@@ -676,9 +777,9 @@ pub fn reduce_task_execution(
             stop_op_id,
         } => {
             let cancelled = state.status == TaskStatus::Cancelled;
-            let deadline_ms = validate_current_attempt(&state, scope)?.deadline_ms;
+            let deadline_ms = validate_current_attempt_owner(&state, scope)?.deadline_ms;
             let expired = state.status == TaskStatus::Claimed && *now_ms >= deadline_ms;
-            let attempt_status = validate_current_attempt(&state, scope)?.status;
+            let attempt_status = validate_current_attempt_owner(&state, scope)?.status;
             if attempt_status != AttemptStatus::Starting
                 && !(state.status == TaskStatus::Running
                     && attempt_status == AttemptStatus::Running)
@@ -692,7 +793,7 @@ pub fn reduce_task_execution(
                     apply_claim_ttl(&mut state);
                 }
                 let stop_scope = {
-                    let attempt = current_attempt_mut(&mut state, scope)?;
+                    let attempt = current_attempt_mut_owner(&mut state, scope)?;
                     attempt.native_work = match evidence {
                         RecoveryEvidence::Found => attempt.native_work,
                         RecoveryEvidence::ConfirmedAbsent => NativeWorkEvidence::ConfirmedAbsent,
@@ -721,7 +822,7 @@ pub fn reduce_task_execution(
             } else {
                 match evidence {
                     RecoveryEvidence::Found => {
-                        let attempt = current_attempt_mut(&mut state, scope)?;
+                        let attempt = current_attempt_mut_owner(&mut state, scope)?;
                         attempt.status = AttemptStatus::Stopping;
                         let stop_scope = stop_scope(attempt, stop_op_id.clone())?;
                         intents.push(TaskExecutionIntent::Stop {
@@ -734,7 +835,7 @@ pub fn reduce_task_execution(
                     }
                     RecoveryEvidence::ConfirmedAbsent => {
                         let task_running = state.status == TaskStatus::Running;
-                        let attempt = current_attempt_mut(&mut state, scope)?;
+                        let attempt = current_attempt_mut_owner(&mut state, scope)?;
                         attempt.native_work = NativeWorkEvidence::ConfirmedAbsent;
                         if task_running {
                             attempt.status = AttemptStatus::Lost;
@@ -745,7 +846,7 @@ pub fn reduce_task_execution(
                         }
                     }
                     RecoveryEvidence::Unknown => {
-                        let attempt = current_attempt_mut(&mut state, scope)?;
+                        let attempt = current_attempt_mut_owner(&mut state, scope)?;
                         attempt.native_work = NativeWorkEvidence::Unknown;
                     }
                 }
@@ -772,6 +873,19 @@ fn current_attempt_mut<'a>(
     Ok(attempt)
 }
 
+fn current_attempt_mut_owner<'a>(
+    state: &'a mut TaskExecutionState,
+    scope: &CommandScope,
+) -> Result<&'a mut TaskAttempt> {
+    scope.validate()?;
+    let attempt = state
+        .current_attempt
+        .as_mut()
+        .ok_or_else(|| invalid_transition("Task has no current Attempt"))?;
+    scope.validate_owner(attempt)?;
+    Ok(attempt)
+}
+
 fn validate_current_attempt<'a>(
     state: &'a TaskExecutionState,
     scope: &CommandScope,
@@ -783,6 +897,35 @@ fn validate_current_attempt<'a>(
         .ok_or_else(|| invalid_transition("Task has no current Attempt"))?;
     scope.validate_for(attempt)?;
     Ok(attempt)
+}
+
+fn validate_current_attempt_owner<'a>(
+    state: &'a TaskExecutionState,
+    scope: &CommandScope,
+) -> Result<&'a TaskAttempt> {
+    scope.validate()?;
+    let attempt = state
+        .current_attempt
+        .as_ref()
+        .ok_or_else(|| invalid_transition("Task has no current Attempt"))?;
+    scope.validate_owner(attempt)?;
+    Ok(attempt)
+}
+
+fn edit_scope(state: &TaskExecutionState, rev: i64, op_id: String) -> Result<CommandScope> {
+    let attempt = state
+        .current_attempt
+        .as_ref()
+        .ok_or_else(|| invalid_transition("Task has no current Attempt"))?;
+    let scope = CommandScope {
+        op_id,
+        task: state.task_id.clone(),
+        rev,
+        r#gen: attempt.r#gen,
+        attempt_id: attempt.id.clone(),
+    };
+    scope.validate()?;
+    Ok(scope)
 }
 
 fn apply_claim_ttl(state: &mut TaskExecutionState) {

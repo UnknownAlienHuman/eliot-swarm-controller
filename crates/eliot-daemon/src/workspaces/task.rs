@@ -1,7 +1,6 @@
 use super::*;
 use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
 use eliot_store::TaskWorkspaceCustody;
-use std::io::Read as _;
 
 impl WorkspaceManager {
     pub(crate) async fn reconcile_revoked_task_workspace(
@@ -92,12 +91,13 @@ impl WorkspaceManager {
                 frozen_setup: Vec::new(),
                 generated: None,
             };
-            self.inner
-                .store
-                .lock()
-                .await
-                .reserve_task_workspace(scope, &input, now_ms())?;
-            (input, scope.clone(), false, None)
+            let saved =
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .reserve_task_workspace(scope, &input, now_ms())?;
+            (input, saved.scope, false, None)
         };
         if input.project != registration.id
             || eliot_core::workspace_path_key(&input.repo_common_dir)
@@ -139,6 +139,49 @@ impl WorkspaceManager {
             .await
             .map_err(|_| problem(ErrorCode::Internal, "Task definition copy did not complete"))??;
         Ok(path)
+    }
+
+    /// Refresh the task card in an already prepared Workspace without
+    /// touching its Git or process custody. The Store/dispatcher owns the
+    /// revision and scope admission; this method only re-verifies the
+    /// retained Workspace identity before the no-follow atomic file update.
+    pub(crate) async fn refresh_task_workspace_card(
+        &self,
+        intent: &eliot_store::TaskRuntimeIntent,
+        task_md: &str,
+    ) -> Result<()> {
+        intent.scope.validate()?;
+        let workspace = intent.workspace.as_ref().ok_or_else(|| {
+            problem(
+                ErrorCode::SourceIntegrity,
+                "Task Workspace custody is missing",
+            )
+        })?;
+        if workspace.scope != intent.scope || !workspace.ready || workspace.state != "ready" {
+            return Err(problem(
+                ErrorCode::StaleGeneration,
+                "Task Workspace is not retained for this start intent",
+            ));
+        }
+        let input = workspace.preparation.clone().ok_or_else(|| {
+            problem(
+                ErrorCode::SourceIntegrity,
+                "Task Workspace preparation is missing",
+            )
+        })?;
+        let preparation = task_git_preparation(&intent.scope, input);
+        require_task_git_verified(WorkspaceGit::new()?.inspect_retained(&preparation).await)?;
+        let path = PathBuf::from(&preparation.worktree_path);
+        let contents = task_md.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || copy_task_definition(&path, &contents))
+            .await
+            .map_err(|_| {
+                problem(
+                    ErrorCode::Internal,
+                    "Task definition refresh did not complete",
+                )
+            })??;
+        Ok(())
     }
 
     /// The caller has already committed cancellation and confirmed process
@@ -291,9 +334,10 @@ impl WorkspaceManager {
             let mut store = self.inner.store.lock().await;
             store.require_task_workspace_creation(scope, now_ms())?;
             #[cfg(windows)]
-            let child = OwnedChild::spawn_integration(command, &scope.op_id, |identity| {
-                store.record_task_workspace_process(scope, identity, now_ms())
-            });
+            let child =
+                OwnedChild::spawn_integration(command, &preparation.start_command_id, |identity| {
+                    store.record_task_workspace_process(scope, identity, now_ms())
+                });
             #[cfg(not(windows))]
             let child = OwnedChild::spawn_report(command);
             let child = child.map_err(crate::platform::custody::AgentSpawnError::into_error)?;
@@ -441,18 +485,12 @@ fn copy_task_definition(path: &Path, bytes: &[u8]) -> Result<()> {
         Ok(directory) => directory,
         Err(_) => crate::platform::script_file::Directory::open(&path.join(".swarm"))?,
     };
-    if let Ok(file) = directory.file("task.md") {
-        let mut observed = Vec::new();
-        file.take(bytes.len() as u64 + 1)
-            .read_to_end(&mut observed)
-            .map_err(|_| problem(ErrorCode::Unavailable, "Workspace Task copy is unreadable"))?;
+    if let Ok(mut file) = directory.file("task.md") {
+        let observed = crate::platform::script_file::read(&mut file)?;
         if observed == bytes {
             return Ok(());
         }
-        return Err(problem(
-            ErrorCode::IdentityChanged,
-            "Workspace Task copy has different contents",
-        ));
+        return directory.replace("task.md", &file, &observed, bytes);
     }
     directory.publish_new("task.md", bytes)
 }

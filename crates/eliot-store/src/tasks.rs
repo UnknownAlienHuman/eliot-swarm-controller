@@ -101,89 +101,11 @@ impl Store {
         )
     }
 
-    pub fn edit_task(
-        &mut self,
-        principal: &str,
-        request: &TaskEditRequest,
-        secrets: &core::SecretPolicy,
-        now: i64,
-    ) -> Result<Change<TaskMutationResponse>> {
-        self.admit_task(
-            principal,
-            &request.id,
-            "task.edit",
-            request,
-            secrets,
-            now,
-            |tx| {
-                request.validate()?;
-                let task = task_summary(tx, &request.task_id)?;
-                if request.expected_rev != task.rev {
-                    return Err(Error::new(
-                        ErrorCode::StaleRevision,
-                        format!(
-                            "Task revision is {}; read the current definition before editing",
-                            task.rev
-                        ),
-                    ));
-                }
-                if task.status != TaskStatus::Ready {
-                    return Err(Error::new(
-                        ErrorCode::TransitionNotAllowed,
-                        "Only ready Tasks can be edited",
-                    ));
-                }
-                if request.definition.mode != task.mode {
-                    return Err(Error::invalid_field(
-                        "definition.mode",
-                        "existing Task mode",
-                    ));
-                }
-                if request.definition.project_id != task.project_id {
-                    return Err(Error::invalid_field(
-                        "definition.project_id",
-                        "immutable registered Project ID",
-                    ));
-                }
-                check_dependencies(tx, &task.task_id, &request.definition.depends)?;
-                let rev = task.rev.checked_add(1).ok_or_else(|| {
-                    Error::new(ErrorCode::Unavailable, "Task revision limit reached")
-                })?;
-                let mut definition = request.definition.clone();
-                let review = *definition.review.get_or_insert(task.review);
-                db!(tx.execute(
-                    "UPDATE tasks SET rev=?2,request=?3,scope=?4,kind=?5,review=?6,depends=?7,
-                    gate_wait=NULL,updated_at=?8 WHERE id=?1",
-                    params![
-                        task.task_id,
-                        rev,
-                        definition.source_request,
-                        encode_json(&definition.scope)?,
-                        enum_text(definition.kind)?,
-                        review,
-                        encode_json(&definition.depends)?,
-                        now
-                    ],
-                ));
-                insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
-                Ok(TaskMutationResponse {
-                    id: request.id.clone(),
-                    task_id: task.task_id,
-                    rev,
-                    status: task.status,
-                    budget_root_id: task.budget_root_id,
-                    held_reason: task.held_reason,
-                    plan_ready: task.plan_ready,
-                })
-            },
-        )
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "Task admission has one explicit identity, policy and transaction boundary"
     )]
-    fn admit_task(
+    pub(super) fn admit_task(
         &mut self,
         principal: &str,
         id: &str,
@@ -465,6 +387,105 @@ pub(super) fn insert_task_admission_tx<T: serde::Serialize>(
         ],
     ));
     Ok(())
+}
+
+pub(super) fn edit_task_definition_tx(
+    tx: &Transaction<'_>,
+    request: &TaskEditRequest,
+    now: i64,
+    apply_execution: impl FnOnce(&TaskDefinition, Option<String>) -> Result<i64>,
+) -> Result<TaskMutationResponse> {
+    request.validate()?;
+    let task = task_summary(tx, &request.task_id)?;
+    if request.expected_rev != task.rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            format!(
+                "Task revision is {}; read the current definition before editing",
+                task.rev
+            ),
+        ));
+    }
+    if !matches!(
+        task.status,
+        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running
+    ) {
+        return Err(Error::new(
+            ErrorCode::TransitionNotAllowed,
+            "Only ready, claimed, or running Tasks can be edited",
+        ));
+    }
+    if request.definition.mode != task.mode {
+        return Err(Error::invalid_field(
+            "definition.mode",
+            "existing Task mode",
+        ));
+    }
+    if request.definition.project_id != task.project_id {
+        return Err(Error::invalid_field(
+            "definition.project_id",
+            "immutable registered Project ID",
+        ));
+    }
+    check_dependencies(tx, &task.task_id, &request.definition.depends)?;
+    let mut definition = request.definition.clone();
+    let review = *definition.review.get_or_insert(task.review);
+    let unmet_dependency = if matches!(task.status, TaskStatus::Claimed | TaskStatus::Running) {
+        let old_depends: Vec<String> = tx
+            .query_row(
+                "SELECT depends FROM tasks WHERE id=?1",
+                [&task.task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(sql_error)
+            .and_then(|raw| decode(&raw))?;
+        let mut unmet = None;
+        for dependency in &definition.depends {
+            if old_depends.iter().any(|old| old == dependency) {
+                continue;
+            }
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM tasks WHERE id=?1",
+                    [dependency],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            if status.as_deref() != Some("done") {
+                unmet = Some(dependency.clone());
+                break;
+            }
+        }
+        unmet
+    } else {
+        None
+    };
+    let rev = apply_execution(&definition, unmet_dependency)?;
+    db!(tx.execute(
+        "UPDATE tasks SET rev=?2,request=?3,scope=?4,kind=?5,review=?6,depends=?7,
+        gate_wait=NULL,updated_at=?8 WHERE id=?1",
+        params![
+            task.task_id,
+            rev,
+            definition.source_request,
+            encode_json(&definition.scope)?,
+            enum_text(definition.kind)?,
+            review,
+            encode_json(&definition.depends)?,
+            now
+        ],
+    ));
+    insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
+    Ok(TaskMutationResponse {
+        id: request.id.clone(),
+        task_id: task.task_id,
+        rev,
+        status: task.status,
+        budget_root_id: task.budget_root_id,
+        held_reason: task.held_reason,
+        plan_ready: task.plan_ready,
+    })
 }
 
 pub(super) fn apply_task_execution_state_tx(

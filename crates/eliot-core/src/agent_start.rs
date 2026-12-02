@@ -85,6 +85,39 @@ impl TaskAttemptInitialSendParams {
     }
 }
 
+/// Private request to apply an authorized revision at a native turn boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRevisionChangedParams {
+    pub scope: CommandScope,
+    pub task_md_digest: String,
+}
+
+impl TaskRevisionChangedParams {
+    pub fn validate(&self) -> crate::Result<()> {
+        self.scope.validate()?;
+        if !crate::is_lowercase_hex(&self.task_md_digest, 64) {
+            return Err(crate::Error::invalid_field(
+                "task_md_digest",
+                "lowercase SHA-256 hex digest",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Receipt for the frozen revision operation and the task card the Runtime read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRevisionAck {
+    pub scope: CommandScope,
+    pub task_md_digest: String,
+}
+
+pub fn task_revision_digest(bytes: &[u8]) -> String {
+    crate::api::inference::sha256_hex(bytes)
+}
+
 /// Parameters for the private `agent.start` request.
 ///
 /// Optional fields retain their nullable wire representation. A Store preflight

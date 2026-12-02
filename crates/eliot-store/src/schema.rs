@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_EXECUTION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_RUNTIME_INTENT_KIND_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -56,6 +56,7 @@ const ACCEPTED_DEFINITIONS_VERSION: i64 = 162;
 const TASK_DEFINITIONS_VERSION: i64 = 163;
 const ROUTE_QUALIFICATION_VERSION: i64 = 164;
 const TASK_EXECUTION_VERSION: i64 = 165;
+const TASK_RUNTIME_INTENT_KIND_VERSION: i64 = 166;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3098,6 +3099,34 @@ impl Store {
                  CREATE INDEX task_admissions_claim_latest ON task_admissions(task_id,created_at DESC,id DESC)
                    WHERE method='task.claim';",
                 Some(TASK_EXECUTION_VERSION),
+            )?;
+        }
+        if current < TASK_RUNTIME_INTENT_KIND_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE task_runtime_intents_new (
+                     op_id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL,
+                     rev INTEGER NOT NULL CHECK (rev > 0),
+                     gen INTEGER NOT NULL CHECK (gen > 0),
+                     attempt_id TEXT NOT NULL,
+                     kind TEXT NOT NULL CHECK (kind IN ('start','stop','readback','revision_changed')),
+                     reason TEXT,
+                     state TEXT NOT NULL CHECK (state IN
+                         ('planned','sending','unknown','applied','refused','confirmed_absent','superseded')),
+                     scope_json TEXT NOT NULL CHECK (json_valid(scope_json)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     FOREIGN KEY(task_id, gen, attempt_id) REFERENCES task_attempts(task_id, gen, attempt_id)
+                 ) WITHOUT ROWID;
+                 INSERT INTO task_runtime_intents_new
+                   (op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,updated_at)
+                 SELECT op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,updated_at
+                 FROM task_runtime_intents;
+                 DROP TABLE task_runtime_intents;
+                 ALTER TABLE task_runtime_intents_new RENAME TO task_runtime_intents;
+                 CREATE INDEX task_runtime_intents_pending ON task_runtime_intents(state, task_id, gen)
+                   WHERE state IN ('planned','sending','unknown');",
+                Some(TASK_RUNTIME_INTENT_KIND_VERSION),
             )?;
         }
         Ok(())

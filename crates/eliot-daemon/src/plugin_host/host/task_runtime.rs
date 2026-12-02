@@ -6,7 +6,7 @@ use crate::common::now_ms;
 use crate::platform;
 use eliot_core::{
     CommandScope, Error, ErrorCode, ProcessIdentity, Result, TaskAttemptInitialSendParams,
-    TaskAttemptStartParams, TaskNativeSession,
+    TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
     api::{RouteExecutableIdentity, RouteQualificationBinding},
 };
 use eliot_plugin::sync::LockExt;
@@ -68,6 +68,214 @@ pub(crate) struct TaskRuntimeError {
 }
 
 impl PluginHost {
+    fn retained_task_client(&self, scope: &CommandScope) -> Result<super::PluginClient> {
+        scope.validate()?;
+        self.state
+            .task_plugins
+            .lock_recover()
+            .get(&scope.execution_scope())
+            .map(|runtime| runtime._client.clone())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "Task runtime plugin is not retained for this ExecutionScope",
+                )
+            })
+    }
+
+    fn decode_task_revision_ack(
+        request: &TaskRevisionChangedParams,
+        value: Value,
+    ) -> Result<TaskRevisionAck> {
+        let ack: TaskRevisionAck = serde_json::from_value(value).map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Task revision operation omitted a valid ACK",
+            )
+        })?;
+        if ack.scope != request.scope {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task revision ACK scope does not match its request",
+            ));
+        }
+        if ack.task_md_digest != request.task_md_digest {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Task revision ACK digest does not match its request",
+            ));
+        }
+        Ok(ack)
+    }
+
+    async fn record_native_session(
+        &self,
+        scope: &CommandScope,
+        native_session: &TaskNativeSession,
+    ) -> Result<bool> {
+        let change = self.state.store.lock().await.record_task_native_session(
+            scope,
+            &native_session.native_scope,
+            &native_session.native_ref,
+            now_ms(),
+        )?;
+        self.state.bus.publish(&change.events);
+        Ok(change.value)
+    }
+
+    /// Read whether the retained native runtime has drained the old turn.
+    /// This is a read-only Task-scoped call and never changes Store state.
+    pub(crate) async fn task_revision_ready(&self, scope: &CommandScope) -> Result<bool> {
+        let client = self.retained_task_client(scope)?;
+        let value = client
+            .call(
+                "task.revision_ready",
+                serde_json::to_value(scope).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task revision-ready scope could not be encoded",
+                    )
+                })?,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await?;
+        value.as_bool().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Task revision readiness omitted its drained result",
+            )
+        })
+    }
+
+    /// Apply one Store-authorized revision at the native safe boundary.
+    pub(crate) async fn apply_task_revision(
+        &self,
+        request: &TaskRevisionChangedParams,
+    ) -> Result<TaskRevisionAck> {
+        request.validate()?;
+        let client = self.retained_task_client(&request.scope)?;
+        let value = client
+            .call(
+                "task.revision_changed",
+                serde_json::to_value(request).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task revision params could not be encoded",
+                    )
+                })?,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await?;
+        Self::decode_task_revision_ack(request, value)
+    }
+
+    /// Read back the native revision after an uncertain revision update.
+    pub(crate) async fn read_task_revision(
+        &self,
+        request: &TaskRevisionChangedParams,
+    ) -> Result<Option<TaskRevisionAck>> {
+        request.validate()?;
+        let client = self.retained_task_client(&request.scope)?;
+        let value = client
+            .call(
+                "task.revision_readback",
+                serde_json::to_value(request).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task revision readback params could not be encoded",
+                    )
+                })?,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        Self::decode_task_revision_ack(request, value).map(Some)
+    }
+
+    /// Send a business turn using the retained runtime and the exact revision
+    /// scope. The native response must contain the exact turn identity.
+    pub(crate) async fn send_task_revision_turn(
+        &self,
+        scope: &CommandScope,
+        text: &str,
+    ) -> Result<String> {
+        let request = TaskAttemptInitialSendParams {
+            scope: scope.clone(),
+            text: text.to_owned(),
+        };
+        request.validate()?;
+        let client = self.retained_task_client(scope)?;
+        let value = client
+            .call(
+                "task.initial_send",
+                serde_json::to_value(request).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task revision turn params could not be encoded",
+                    )
+                })?,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await?;
+        value
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .filter(|turn_id| !turn_id.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Task revision turn omitted its exact turn ID",
+                )
+            })
+    }
+
+    /// Read the live native session for the original start scope. Lack of a
+    /// retained client or native-session evidence is intentionally inconclusive;
+    /// callers must not turn it into an absence proof.
+    pub(crate) async fn read_live_task_start(
+        &self,
+        scope: &CommandScope,
+    ) -> Result<Option<TaskNativeSession>> {
+        scope.validate()?;
+        let client = match self
+            .state
+            .task_plugins
+            .lock_recover()
+            .get(&scope.execution_scope())
+            .map(|runtime| runtime._client.clone())
+        {
+            Some(client) => client,
+            None => return Ok(None),
+        };
+        let value = client
+            .call(
+                "task.start_readback",
+                serde_json::to_value(scope).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task start-readback scope could not be encoded",
+                    )
+                })?,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let native_scope = value
+            .get("native_scope")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let native_ref = value
+            .get("native_ref")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        task_native_session(&native_scope, &native_ref)
+    }
+
     /// Immediately recheck the Store's current Attempt, start intent,
     /// qualification and executable binding before any process is created.
     /// The router performs `begin_task_start`; this method never repeats that
@@ -319,13 +527,16 @@ impl PluginHost {
                 .to_owned(),
         };
         native_session.validate()?;
-        self.state.store.lock().await.record_task_native_session(
-            &request.scope,
-            &native_session.native_scope,
-            &native_session.native_ref,
-            now_ms(),
-        )?;
-        receipt.native_session = Some(native_session);
+        let revised = self
+            .record_native_session(&request.scope, &native_session)
+            .await?;
+        receipt.native_session = Some(native_session.clone());
+        if revised {
+            // The native session was started under the old frozen scope, but
+            // Store has already accepted the edited revision and scheduled its
+            // safe-boundary intent. Do not send the stale first turn.
+            return Ok(());
+        }
 
         match (intent.initial_turn_state, intent.turn_id.as_deref()) {
             (Some(eliot_store::TaskDispatchState::Applied), Some(turn_id))
@@ -348,6 +559,16 @@ impl PluginHost {
                 )?;
                 self.state.bus.publish(&resumed.events);
                 if !resumed.value {
+                    // An edit may have won the race after the native session
+                    // was recorded. Re-run the exact session receipt so the
+                    // Store can reconcile the stale start and retain the new
+                    // revision intent without replaying its old turn.
+                    if self
+                        .record_native_session(&request.scope, native_session)
+                        .await?
+                    {
+                        return Ok(());
+                    }
                     return Err(Error::new(
                         ErrorCode::Unknown,
                         "Task resume was not accepted for the current Attempt",
@@ -377,11 +598,22 @@ impl PluginHost {
             _ => {}
         }
 
-        if !self.state.store.lock().await.begin_task_initial_turn(
+        let begin = self.state.store.lock().await.begin_task_initial_turn(
             &request.scope,
             &request.initial_turn_op_id,
             now_ms(),
-        )? {
+        )?;
+        if !begin {
+            // A concurrent edit can supersede the old start after the native
+            // session is opened but before its first turn fence is claimed.
+            // Re-recording the exact native identity lets Store schedule the
+            // replacement revision and proves that no stale turn is needed.
+            if self
+                .record_native_session(&request.scope, &native_session)
+                .await?
+            {
+                return Ok(());
+            }
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
                 "Task initial turn was already dispatched or superseded",
@@ -406,6 +638,16 @@ impl PluginHost {
         let turn = match turn {
             Ok(turn) => turn,
             Err(error) => {
+                if let Some(native_session) = receipt.native_session.as_ref()
+                    && self
+                        .record_native_session(&request.scope, native_session)
+                        .await?
+                {
+                    // The old scope was superseded while the transport call
+                    // was in flight. Its outcome remains a stale native turn;
+                    // the Store already owns the replacement revision.
+                    return Ok(());
+                }
                 let _ = self
                     .state
                     .store
@@ -436,6 +678,16 @@ impl PluginHost {
         self.state.bus.publish(&change.events);
         receipt.first_turn_id = Some(turn_id);
         if !change.value {
+            if let Some(native_session) = receipt.native_session.as_ref()
+                && self
+                    .record_native_session(&request.scope, native_session)
+                    .await?
+            {
+                // record_task_turn deliberately returns false for a stale
+                // receipt after edit. Reconcile the original native session
+                // so the old start is not reclassified as unknown.
+                return Ok(());
+            }
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Task first turn was accepted by Codex after its Attempt launch fence closed",
