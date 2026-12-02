@@ -3,6 +3,88 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::CommandScope;
+
+/// Private plugin wire input for a TaskAttempt start. It deliberately carries
+/// a Task command scope and no Agent identity or token. Initial business input
+/// is sent by a separate RPC after the native session id has been persisted.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAttemptStartParams {
+    pub scope: CommandScope,
+    pub profile: Value,
+    pub workspace: String,
+    pub target_environment: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session: Option<TaskNativeSession>,
+}
+
+impl TaskAttemptStartParams {
+    pub fn validate(&self) -> crate::Result<()> {
+        self.scope.validate()?;
+        if self.workspace.trim().is_empty()
+            || !self.profile.is_object()
+            || !self.target_environment.is_object()
+            || self
+                .native_session
+                .as_ref()
+                .is_some_and(|session| session.validate().is_err())
+        {
+            return Err(crate::Error::new(
+                crate::ErrorCode::Invalid,
+                "Task runtime start binding is invalid",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Exact native session binding retained before Task's first business turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskNativeSession {
+    pub native_scope: String,
+    pub native_ref: String,
+}
+
+impl TaskNativeSession {
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.native_scope.trim().is_empty()
+            || self.native_ref.trim().is_empty()
+            || self.native_scope.chars().any(char::is_control)
+            || self.native_ref.chars().any(char::is_control)
+        {
+            return Err(crate::Error::new(
+                crate::ErrorCode::Invalid,
+                "Task native session binding is invalid",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One-shot first-business-turn request. Its scope is checked against the
+/// running TaskAttempt and persisted native session before native dispatch.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAttemptInitialSendParams {
+    pub scope: CommandScope,
+    pub text: String,
+}
+
+impl TaskAttemptInitialSendParams {
+    pub fn validate(&self) -> crate::Result<()> {
+        self.scope.validate()?;
+        if self.text.trim().is_empty() || self.text.contains('\0') {
+            return Err(crate::Error::new(
+                crate::ErrorCode::Invalid,
+                "Task initial business input is invalid",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Parameters for the private `agent.start` request.
 ///
 /// Optional fields retain their nullable wire representation. A Store preflight

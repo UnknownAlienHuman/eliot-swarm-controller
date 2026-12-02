@@ -35,9 +35,12 @@ mod restart;
 mod routing;
 mod secrets;
 mod source_handoff;
+mod task_execution;
 mod verbatim;
 
-pub use agent_start::AgentStartParams;
+pub use agent_start::{
+    AgentStartParams, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
+};
 pub use background_wake::{
     BACKGROUND_SERVER_TOPIC, BACKGROUND_WAKE_AMBIGUOUS_TAIL, BACKGROUND_WAKE_NOTE_KIND,
     BACKGROUND_WAKE_PRINCIPAL, ConfiguredMcpServer, DEFAULT_BACKGROUND_WAKE_MAX_WAIT_SECS,
@@ -126,6 +129,12 @@ pub use routing::{
 };
 pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
+pub use task_execution::{
+    AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
+    CommandScope, ExecutionScope, NativeWorkEvidence, RecoveryEvidence, TaskAttempt,
+    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
+    TaskExecutionTransition, reduce_task_execution,
+};
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 
 use crate::api::AgentConfigView;

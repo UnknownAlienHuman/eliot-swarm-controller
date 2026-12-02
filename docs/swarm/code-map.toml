@@ -12,6 +12,15 @@
 # Когда все пункты этапа в backlog.md отмечены, файлов delete и donor этого этапа в дереве быть не должно.
 
 [[entry]]
+path = "crates/eliot-core/src/task_execution.rs"
+fate = "keep"
+stage = 2
+target = "automata.md"
+take = "Reduce Task claim, launch, expiry and stop from Store-supplied facts and preserve exact Attempt and command scopes."
+why = "Task lifecycle decisions are deterministic and run inside Store admission without IO."
+src = "checked"
+
+[[entry]]
 path = "apps/swarm-desktop/build.rs"
 fate = "keep"
 stage = 1
