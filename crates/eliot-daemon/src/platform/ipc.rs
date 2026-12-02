@@ -1,6 +1,8 @@
 use super::custody::LocalPeer;
 use super::io_error;
 use crate::platform::data_dir::{DaemonLock, DataDir};
+#[cfg(unix)]
+use eliot_client::platform::unix::effective_uid;
 use eliot_core::{Error, Result};
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -87,7 +89,7 @@ impl IpcListener {
                 .map_err(|error| io_error("restrict Unix daemon socket", error))?;
             let metadata = std::fs::symlink_metadata(&socket_path)
                 .map_err(|error| io_error("inspect Unix daemon socket", error))?;
-            if !metadata.file_type().is_socket() || metadata.uid() != super::unix::effective_uid() {
+            if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
                 return Err(Error::new(
                     "unsafe_ipc_endpoint",
                     "bound Unix endpoint is not an owned socket",
@@ -189,7 +191,7 @@ impl Drop for IpcListener {
             let path = PathBuf::from(&self.endpoint);
             if let Ok(metadata) = std::fs::symlink_metadata(&path)
                 && (metadata.dev(), metadata.ino()) == self.socket_identity
-                && metadata.uid() == super::unix::effective_uid()
+                && metadata.uid() == effective_uid()
             {
                 let _ = std::fs::remove_file(path);
             }
@@ -212,7 +214,7 @@ async fn prepare_socket_path(path: &std::path::Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(io_error("inspect Unix daemon socket path", error)),
     };
-    if !metadata.file_type().is_socket() || metadata.uid() != super::unix::effective_uid() {
+    if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
         return Err(Error::new(
             "unsafe_ipc_endpoint",
             "refusing to replace a non-socket or another user's endpoint",

@@ -9,15 +9,17 @@ use super::process_observation::unknown_sample;
 use super::process_observation::{
     CommandClass, MAX_PROCESS_SAMPLES, SweepEntry, exited_sample, select_sweep_members,
 };
+#[cfg(target_os = "linux")]
+use eliot_client::platform::unix::effective_uid;
 use eliot_client::platform::unix::{
-    check_path_components, effective_uid, require_current_owner, validate_private_root,
+    check_path_components, require_current_owner, validate_private_root,
 };
 use eliot_core::{Error, ProcessSample, ProcessSnapshot, Result};
 #[cfg(target_os = "linux")]
 use eliot_core::{ProcessIdentity, ProcessRecord, ProcessState};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use eliot_client::platform::linux_process::{

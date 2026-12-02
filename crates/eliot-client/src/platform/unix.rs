@@ -48,7 +48,7 @@ pub fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-pub(crate) fn validate_private_root(path: &Path) -> Result<()> {
+pub fn validate_private_root(path: &Path) -> Result<()> {
     check_path_components(path)?;
     let metadata = fs::symlink_metadata(path)
         .map_err(|error| io_error("inspect existing data directory", error))?;

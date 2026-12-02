@@ -1,11 +1,12 @@
 use super::io_error;
+#[cfg(windows)]
+use eliot_client::data_dir::check_acl_repair_target;
 use eliot_client::data_dir::{
     AGENT_ROOT_LOCATOR, DAEMON_INFO_FILE, DATA_DIR_ACL_UNREPAIRABLE_LOCATION,
-    DATA_DIR_OWNER_LOCATION, OWNER_STOP_FILE, OWNER_TOKEN_FILE, absolute_path,
-    check_acl_repair_target, default_data_dir, read_existing_owner_token, read_only_stand_exists,
-    refuse_package_redirected, refuse_unverified_write, repairable_data_dir_acl,
-    selected_root_pointer_dir, unavailable, unsafe_data_dir_error, validate_private_root,
-    validate_text,
+    DATA_DIR_OWNER_LOCATION, OWNER_STOP_FILE, OWNER_TOKEN_FILE, absolute_path, default_data_dir,
+    read_existing_owner_token, read_only_stand_exists, refuse_package_redirected,
+    refuse_unverified_write, repairable_data_dir_acl, selected_root_pointer_dir, unavailable,
+    unsafe_data_dir_error, validate_private_root, validate_text,
 };
 pub(crate) use eliot_client::data_dir::{read_private_bytes, validate_private_file};
 use eliot_client::{DaemonInfo, ForeignDataDirAce, resolve_data_dir};

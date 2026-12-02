@@ -29,7 +29,7 @@ pub use crate::update_backup::{
     lock_update_publication, restore_update_backup, update_backup_path,
 };
 use eliot_client::data_dir::{READ_ONLY_STAND_STORE, read_only_stand_exists};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(windows)]
 use eliot_client::process::birth_time;
 use eliot_client::{DaemonInfo, daemon_alive, daemon_info};
 pub const STORE_SCHEMA_VERSION: i64 = Store::SCHEMA_VERSION;
