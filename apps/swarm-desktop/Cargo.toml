@@ -19,8 +19,7 @@ eliot-client.workspace = true
 # chrono already resolves with `clock` (no new crate in the lockfile).
 chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
-# Profile vocabulary (profile_vocabulary) is used by profiles.rs on every
-# platform; the edge goes away when the vocabulary moves into METHODS (stage 1).
+# Native sign-in still uses the installed adapters until the sibling helper lands.
 eliot = { path = "../../crates/eliot" }
 eliot-core.workspace = true
 eliot-daemon.workspace = true

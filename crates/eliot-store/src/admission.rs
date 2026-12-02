@@ -318,7 +318,8 @@ pub(super) fn resolve_configure(
     }
     // One table shared with the `harness.models` readback, so a client can
     // disable exactly what admission refuses, with the same reason.
-    let support = eliot_core::api::ConfigureSupport::for_harness(harness);
+    let capabilities = eliot_core::api::HarnessCapabilities::for_harness(harness);
+    let support = eliot_core::api::ConfigureSupport::from_capabilities(harness, capabilities);
     let refusal = match (&model, &effort) {
         (Some(_), _) if support.model_refusal.is_some() => support.model_refusal,
         (_, Some(_)) if support.effort_refusal.is_some() => support.effort_refusal,

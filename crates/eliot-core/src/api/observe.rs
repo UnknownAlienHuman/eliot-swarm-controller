@@ -829,17 +829,19 @@ impl WorkSummaryView {
 
 /// Whether an Agent runs under a read-only or audit profile where no code
 /// writes are expected (suppresses `no_code_progress` attention).
-pub fn is_read_only_or_audit_profile(agent: &crate::Agent) -> bool {
+pub fn is_read_only_or_audit_profile<'a>(
+    agent: &crate::Agent,
+    read_only_markers: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+) -> bool {
     let snapshot_read_only = [&agent.profile_snapshot]
         .into_iter()
         .chain(agent.effective.as_ref())
         .any(|obj| {
             let text = |key: &str| obj.get(key).and_then(Value::as_str);
             text("permissions") == Some(SandboxPermissions::ReadOnly.as_str())
-                || crate::api::HarnessCapabilities::declarations()
-                    .iter()
-                    .flat_map(|(_, caps)| caps.profile.read_only_markers)
-                    .any(|(field, value)| text(field) == Some(*value))
+                || read_only_markers
+                    .clone()
+                    .any(|(field, value)| text(field) == Some(value))
         });
     if snapshot_read_only {
         return true;

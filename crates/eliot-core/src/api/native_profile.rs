@@ -68,7 +68,7 @@ pub struct NativeProfileMapping {
 }
 
 /// Native subagent policy for one built-in harness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeSubagentsPolicy {
     /// Whether omitted `native_subagents` resolves to `allow`.
     pub default_allowed: bool,

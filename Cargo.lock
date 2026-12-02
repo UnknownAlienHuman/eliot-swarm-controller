@@ -546,6 +546,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2",
+ "toml_parser",
  "url",
 ]
 
@@ -575,7 +576,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
- "toml_parser",
  "ulid",
  "windows-sys 0.61.2",
 ]

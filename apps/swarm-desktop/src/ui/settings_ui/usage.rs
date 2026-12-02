@@ -30,6 +30,7 @@ impl DesktopApp {
             .catalog
             .as_ref()
             .and_then(|reply| reply.as_ref().ok());
+        let harness_ui = self.harness_ui();
         let refresh = controls::text_button()
             .is_enabled(
                 self.settings.quotas_loading == 0
@@ -51,8 +52,11 @@ impl DesktopApp {
                     .find(|entry| entry.harness == harness)
             });
             let label = crate::picker::harness_label(harness);
-            let provider =
-                crate::picker::provider_label(&eliot_core::api::catalog_provider(harness, ""));
+            let provider = harness_ui
+                .as_deref()
+                .and_then(|ui| ui.ui_for(harness))
+                .map(|ui| crate::picker::provider_label(ui.catalogue_provider.label(harness, "")))
+                .unwrap_or_default();
             let title = if provider.eq_ignore_ascii_case(label) || provider.is_empty() {
                 label.to_owned()
             } else {

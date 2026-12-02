@@ -8,13 +8,8 @@
 //! comments. Validation and saving stay with the daemon (`settings.save`, dry
 //! run first), which runs its own parser and launch resolution.
 
-use eliot::profile_vocabulary::{
-    ANTIGRAVITY_MODES, CLAUDE_EFFORTS, CLAUDE_PERMISSION_MODES, MUSE_APPROVALS, MUSE_PERMISSIONS,
-};
-use eliot_core::api::native_profile::{
-    COMMON_EFFORTS, NativeSubagentsPolicy, SandboxApprovalPolicy, SandboxPermissions,
-};
-use eliot_daemon::operator::{native_subagents_policy, profile_draft_blocks};
+use eliot_core::api::harness::{HarnessUiCapabilities, profile_blocks::profile_draft_blocks};
+use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use std::ops::Range;
 use toml_edit::visit_mut::{self, VisitMut};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
@@ -27,79 +22,21 @@ pub const DEFAULT_CHOICE: &str = "Default";
 /// the profile's harness accepts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormField {
-    pub key: &'static str,
-    pub label: &'static str,
+    pub key: String,
+    pub label: String,
     pub values: Vec<String>,
 }
 
-/// The enumerated fields a profile of `harness` takes besides its model,
-/// with that harness's real values (the daemon's profile validation in
-/// `eliot-daemon` `config.rs` and `docs/spec/configuration.md`):
-///
-/// * Codex: effort, `permissions` (sandbox) and `approval_policy`;
-/// * Claude Code: effort and `approval` (its permission mode);
-/// * Muse: effort, `approval` and `permissions` (no read-only);
-/// * Antigravity: `mode` (no effort, permissions or approval presets);
-/// * OpenCode: none (its slice maps no preset).
-///
-/// `efforts` are the catalogue's efforts of the profile's model, when it
-/// reports them (Codex and Muse pass a profile's effort to it); Claude
-/// keeps its closed vocabulary.
-pub fn form_fields(harness: &str, efforts: Option<&[String]>) -> Vec<FormField> {
-    let list = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
-    let effort = |fallback: &[&str]| FormField {
-        key: "effort",
-        label: "Effort",
-        values: efforts
-            .filter(|efforts| !efforts.is_empty())
-            .map_or_else(|| list(fallback), <[String]>::to_vec),
-    };
-    match harness {
-        "codex" => vec![
-            effort(&COMMON_EFFORTS),
-            FormField {
-                key: "permissions",
-                label: "Permissions",
-                values: list(&SandboxPermissions::ALL.map(SandboxPermissions::as_str)),
-            },
-            FormField {
-                key: "approval_policy",
-                label: "Approval policy",
-                values: list(&SandboxApprovalPolicy::ALL.map(SandboxApprovalPolicy::as_str)),
-            },
-        ],
-        "claude" => vec![
-            FormField {
-                key: "effort",
-                label: "Effort",
-                values: list(&CLAUDE_EFFORTS),
-            },
-            FormField {
-                key: "approval",
-                label: "Permission mode",
-                values: list(&CLAUDE_PERMISSION_MODES),
-            },
-        ],
-        "muse" => vec![
-            effort(&COMMON_EFFORTS),
-            FormField {
-                key: "approval",
-                label: "Approval",
-                values: list(&MUSE_APPROVALS),
-            },
-            FormField {
-                key: "permissions",
-                label: "Permissions",
-                values: list(&MUSE_PERMISSIONS.map(SandboxPermissions::as_str)),
-            },
-        ],
-        "antigravity" => vec![FormField {
-            key: "mode",
-            label: "Mode",
-            values: list(&ANTIGRAVITY_MODES),
-        }],
-        _ => Vec::new(),
-    }
+/// The projected fields and model-specific choices for a profile editor.
+pub fn profile_fields(ui: &HarnessUiCapabilities, efforts: Option<&[String]>) -> Vec<FormField> {
+    ui.profile_fields
+        .iter()
+        .map(|field| FormField {
+            key: field.key.clone(),
+            label: field.label.clone(),
+            values: field.values_for(efforts).to_vec(),
+        })
+        .collect()
 }
 
 /// The dropdown choices of an enumerated field: [`DEFAULT_CHOICE`], its
@@ -454,27 +391,17 @@ pub fn create(draft: &str, name: &str, harness: &str) -> Result<String, String> 
     insert_new(draft, name, Item::Table(profile))
 }
 
-fn native_subagents_policy_for_profile(draft: &str, name: &str) -> Option<NativeSubagentsPolicy> {
-    match field(draft, name, "harness") {
-        Field::Simple(harness) => native_subagents_policy(&harness),
-        Field::Absent | Field::Complex => None,
-    }
-}
-
-/// The effective `native_subagents` value shown for a profile: its explicit
-/// value, else the capability default shared with the daemon.
-pub fn native_subagents_allowed(draft: &str, name: &str) -> bool {
+/// The effective native subagent value when the daemon provides a policy.
+pub fn native_subagents_allowed(
+    draft: &str,
+    name: &str,
+    policy: Option<NativeSubagentsPolicy>,
+) -> bool {
     match field(draft, name, "native_subagents") {
         Field::Simple(value) if !value.trim().is_empty() => value.trim() == "allow",
-        Field::Absent | Field::Simple(_) => native_subagents_policy_for_profile(draft, name)
-            .is_some_and(|policy| policy.default_allowed),
+        Field::Absent | Field::Simple(_) => policy.is_some_and(|policy| policy.default_allowed),
         Field::Complex => false,
     }
-}
-
-/// Whether the profile's harness can enforce an explicit native-subagent deny.
-pub fn native_subagents_can_deny(draft: &str, name: &str) -> Option<bool> {
-    native_subagents_policy_for_profile(draft, name).map(|policy| policy.can_deny)
 }
 
 /// A daemon refusal of one profile field

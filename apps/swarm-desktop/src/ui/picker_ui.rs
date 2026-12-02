@@ -817,10 +817,14 @@ impl DesktopApp {
     /// search field, then each provider group (collapsible, with its group
     /// toggle) and one toggle per model: which models the picker lists.
     pub(super) fn manage_models(&self, context: &mut ViewContext<Self>) -> View {
+        let harness_ui = self.harness_ui();
         let groups = match self.launch.catalog.as_ref() {
-            Some(Ok(reply)) => {
-                crate::picker::manage_groups(reply, &self.prefs, &self.launch.manage_query)
-            }
+            Some(Ok(reply)) => crate::picker::manage_groups(
+                reply,
+                harness_ui.as_deref(),
+                &self.prefs,
+                &self.launch.manage_query,
+            ),
             _ => Vec::new(),
         };
         let mut rows: Vec<KeyedView> = Vec::new();

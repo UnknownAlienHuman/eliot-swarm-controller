@@ -6,6 +6,7 @@ use eliot_core::api::harness::{
     AdhocEffort, AdhocLaunchDefaults, DocumentedModelCatalog, LegacyPreWriteRefusal,
     ModelReaderOptions, NativeAccessBounds, NativeAuthCapability, NativeAuthCheck,
     NativeAuthCommand, NativeAuthInvocation, NativeAuthState, NativeRoute, ProfileCapabilities,
+    ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting};
@@ -40,6 +41,20 @@ pub fn declaration() -> HarnessCapabilities {
         }),
         native_route: NativeRoute::FixedCredential("claude-cli-oauth"),
         profile: ProfileCapabilities {
+            fields: &[
+                ProfileFieldDeclaration {
+                    key: "effort",
+                    label: "Effort",
+                    values: &crate::CLAUDE_EFFORTS,
+                    use_catalogue_efforts: false,
+                },
+                ProfileFieldDeclaration {
+                    key: "approval",
+                    label: "Permission mode",
+                    values: &crate::CLAUDE_PERMISSION_MODES,
+                    use_catalogue_efforts: false,
+                },
+            ],
             owner_subscription_reserve: true,
             read_only_markers: &[("permission_mode", "plan")],
             named_profile: Some(crate::profile_config::MAPPING),

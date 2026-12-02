@@ -13,7 +13,7 @@
 use eliot_core::Command;
 use eliot_core::api::{
     AgentConfigView, AgentGetResponse, HarnessEntry, HarnessModelsResponse, ModelsCatalogEntry,
-    ModelsCatalogResponse,
+    ModelsCatalogResponse, harness::HarnessUiCapabilities,
 };
 use serde_json::Value;
 
@@ -278,7 +278,10 @@ pub fn change(
 /// The Agent's route catalogue in the model picker's shape (one installed
 /// harness), so the picker lists exactly what `configure` admission checks
 /// for this Agent, not the unified catalogue of new tasks.
-pub fn as_catalog(reply: &HarnessModelsResponse) -> ModelsCatalogResponse {
+pub fn as_catalog(
+    reply: &HarnessModelsResponse,
+    ui: Option<&HarnessUiCapabilities>,
+) -> ModelsCatalogResponse {
     ModelsCatalogResponse {
         revision: None,
         harnesses: vec![HarnessEntry {
@@ -289,6 +292,7 @@ pub fn as_catalog(reply: &HarnessModelsResponse) -> ModelsCatalogResponse {
             code: None,
             error: None,
             candidates: None,
+            ui: ui.cloned(),
         }],
         models: reply
             .models
@@ -297,7 +301,13 @@ pub fn as_catalog(reply: &HarnessModelsResponse) -> ModelsCatalogResponse {
                 harness: reply.harness.clone(),
                 id: entry.id.clone(),
                 display_name: entry.display_name().to_owned(),
-                provider: eliot_core::api::catalog_provider(&reply.harness, &entry.id),
+                provider: ui
+                    .map(|ui| {
+                        ui.catalogue_provider
+                            .label(&reply.harness, &entry.id)
+                            .to_owned()
+                    })
+                    .unwrap_or_default(),
                 efforts: entry
                     .efforts
                     .clone()

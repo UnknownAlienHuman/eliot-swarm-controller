@@ -29,9 +29,10 @@ use super::*;
 use crate::picker::{self, Choice, Item, Pick, Row};
 use crate::settings::Access;
 use crate::shortcuts::{Popover as HookPopover, PopoverKey};
-use eliot_core::api::ModelsCatalogResponse;
 use eliot_core::api::harness::ModelsCatalogWatchResponse;
+use eliot_core::api::{HarnessListResponse, ModelsCatalogResponse};
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 /// A popover of the composer's chips (a preset's Model field opens the
 /// model picker too).
@@ -80,6 +81,7 @@ pub(super) enum LaunchMsg {
     /// `models.catalog`, every page.
     CatalogLoaded(PathBuf, Box<Fallible<ModelsCatalogResponse>>),
     CatalogWatchLoaded(PathBuf, Box<Fallible<ModelsCatalogWatchResponse>>),
+    HarnessUiLoaded(PathBuf, Option<Weak<HarnessListResponse>>),
     /// A failed harness's Retry: read the catalogue again.
     CatalogRetry,
     /// Open a popover, or close it when it is the one open.
@@ -260,6 +262,8 @@ pub(super) struct LaunchState {
     pub(super) catalog: Option<Fallible<ModelsCatalogResponse>>,
     pub(super) catalog_loading: bool,
     pub(super) catalog_data_dir: Option<PathBuf>,
+    pub(super) harness_ui: Option<Weak<HarnessListResponse>>,
+    pub(super) harness_ui_loading: bool,
     pub(super) catalog_watch_pending: bool,
     pub(super) catalog_watch_revision: Option<String>,
     /// Failed catalogue reads in a row: the watch's next try waits longer.
@@ -397,8 +401,16 @@ impl LaunchState {
 }
 
 impl DesktopApp {
+    pub(super) fn harness_ui(&self) -> Option<Arc<HarnessListResponse>> {
+        if self.launch.catalog_data_dir.as_ref() != self.data_dir.as_ref().ok() {
+            return None;
+        }
+        self.launch.harness_ui.as_ref()?.upgrade()
+    }
+
     /// The picker's rows for the current state.
     pub(super) fn picker_rows(&self) -> Vec<Row> {
+        let harness_ui = self.harness_ui();
         if let Some(detail) = self.popover_agent() {
             // Preview this harness's launch catalogue until the Agent's
             // exact route is known. Only the route's choices can apply.
@@ -406,7 +418,14 @@ impl DesktopApp {
             let preview = self.agent_launch_catalog(&detail.harness);
             let catalog = route.map(|read| {
                 read.as_ref()
-                    .map(crate::configure::as_catalog)
+                    .map(|reply| {
+                        crate::configure::as_catalog(
+                            reply,
+                            harness_ui
+                                .as_deref()
+                                .and_then(|ui| ui.ui_for(&reply.harness)),
+                        )
+                    })
                     .map_err(Clone::clone)
             });
             let current = Choice::Model(Pick {
@@ -427,11 +446,8 @@ impl DesktopApp {
                 current: &current,
                 auto_detail: "",
                 efforts: &self.launch.efforts,
-                claude_efforts: if effort_locked {
-                    &[]
-                } else {
-                    eliot::profile_vocabulary::CLAUDE_EFFORT_LEVELS
-                },
+                harness_ui: harness_ui.as_deref(),
+                effort_locked,
             });
             // The Agent's account or profile under a hold: every row says
             // so (its next turn waits for the provider).
@@ -468,7 +484,8 @@ impl DesktopApp {
             current: preset_current.as_ref().unwrap_or(&self.launch.choice),
             auto_detail: &auto_detail,
             efforts: &self.launch.efforts,
-            claude_efforts: eliot::profile_vocabulary::CLAUDE_EFFORT_LEVELS,
+            harness_ui: harness_ui.as_deref(),
+            effort_locked: false,
         });
         if let Some(error) = self.launch.catalog_refresh_error.as_deref() {
             // The cached catalogue remains usable, but make a failed refresh
@@ -585,6 +602,14 @@ impl DesktopApp {
 
     pub(super) fn launch_update(&mut self, msg: LaunchMsg, context: &ComponentContext<Self>) {
         match msg {
+            LaunchMsg::HarnessUiLoaded(data_dir, ui) => {
+                self.launch.harness_ui_loading = false;
+                if self.data_dir.as_ref().ok() == Some(&data_dir) {
+                    self.launch.harness_ui = ui;
+                } else {
+                    self.load_harness_ui(context);
+                }
+            }
             LaunchMsg::CatalogLoaded(data_dir, reply) => {
                 self.launch.catalog_loading = false;
                 let _ = self
@@ -613,6 +638,9 @@ impl DesktopApp {
             }
             LaunchMsg::CatalogWatchLoaded(data_dir, reply) => {
                 self.launch.catalog_watch_pending = false;
+                if self.unified_catalog_picker_visible() {
+                    self.load_harness_ui(context);
+                }
                 let _ = self
                     .launch
                     .catalog_pace
@@ -1371,9 +1399,11 @@ impl DesktopApp {
         if self.launch.catalog_data_dir.as_ref() != Some(&data_dir) {
             self.launch.catalog_data_dir = Some(data_dir.clone());
             self.launch.catalog = None;
+            self.launch.harness_ui = None;
             self.launch.catalog_refresh_error = None;
             self.launch.catalog_watch_revision = None;
         }
+        self.load_harness_ui(context);
         self.launch.catalog_loading = true;
         let failed_wait = self.catalog_failed_wait();
         let _task = context.spawn_background(move |cancel| {
@@ -1385,6 +1415,20 @@ impl DesktopApp {
                 let _ = feed::backoff(failed_wait, &|| cancel.is_cancelled());
             }
             Message::Launch(LaunchMsg::CatalogLoaded(data_dir, Box::new(result)))
+        });
+    }
+
+    fn load_harness_ui(&mut self, context: &ComponentContext<Self>) {
+        if self.launch.harness_ui_loading {
+            return;
+        }
+        let Ok(data_dir) = self.data_dir.clone() else {
+            return;
+        };
+        self.launch.harness_ui_loading = true;
+        let _task = context.spawn_background(move |_| {
+            let ui = client::block_on(client::harness_ui(&data_dir)).ok();
+            Message::Launch(LaunchMsg::HarnessUiLoaded(data_dir, ui))
         });
     }
 

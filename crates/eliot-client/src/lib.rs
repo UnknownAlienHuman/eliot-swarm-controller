@@ -30,7 +30,7 @@ pub use rpc::{
     CallTimings, MAX_RPC_FRAME_BYTES, client_call, client_call_measured, client_call_typed,
     client_call_with_agent_mcp_tool, client_call_with_explicit_agent_mcp_tool,
     client_call_with_owner_credential, client_call_with_remote_context,
-    client_call_with_remote_mcp_tool, is_read_only, require_agent_identity,
+    client_call_with_remote_mcp_tool, harness_ui, is_read_only, require_agent_identity,
     verify_explicit_agent_identity, wait_command, wait_terminal,
 };
 

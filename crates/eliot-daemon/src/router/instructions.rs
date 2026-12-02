@@ -21,6 +21,31 @@ pub(super) struct Capture {
     source_path: Option<String>,
 }
 
+pub(super) fn validate_inventory(facts: &InstructionDeliveryView) -> eliot_core::Result<()> {
+    let inventory = HarnessCapabilities::project_instruction_inventory();
+    if facts.files.len() != inventory.len()
+        || !inventory
+            .iter()
+            .any(|entry| entry.path == facts.primary_path)
+    {
+        return Err(eliot_core::Error::new(
+            "invalid",
+            "instruction delivery view is malformed",
+        ));
+    }
+    if facts
+        .files
+        .iter()
+        .any(|file| !inventory.iter().any(|entry| entry.path == file.path))
+    {
+        return Err(eliot_core::Error::new(
+            "invalid",
+            "instruction file fact is malformed",
+        ));
+    }
+    Ok(())
+}
+
 /// Append trusted owner guidance after any quoted project-source blocks. This
 /// is an instruction block, not untrusted project data, and counts UTF-8 bytes.
 pub(super) fn append_owner_rules(
