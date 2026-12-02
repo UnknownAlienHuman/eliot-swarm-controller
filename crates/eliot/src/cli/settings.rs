@@ -20,7 +20,7 @@ pub(crate) async fn run(
             let request = SettingsReadRequest::default();
             request.validate().map_err(Failure::for_read)?;
             let reply: SettingsReadResponse =
-                eliot_client::client_call_typed(&data_dir, "settings.read", &request)
+                crate::cli::support::call_typed(&data_dir, "settings.read", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -42,7 +42,7 @@ pub(crate) async fn run(
             request.dry_run |= dry_run;
             request.validate().map_err(Failure::for_mutation)?;
             let reply: SettingsSaveResponse =
-                eliot_client::client_call_typed(&data_dir, "settings.save", &request)
+                crate::cli::support::call_typed(&data_dir, "settings.save", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -62,7 +62,7 @@ async fn update_claude_cmd(data_dir: &Path, args: ClaudeCmdArgs) -> Result<Value
     };
     read_request.validate().map_err(Failure::for_read)?;
     let read: SettingsReadResponse =
-        eliot_client::client_call_typed(data_dir, "settings.read", &read_request)
+        crate::cli::support::call_typed(data_dir, "settings.read", &read_request)
             .await
             .map_err(Failure::for_read)?;
     read_request
@@ -119,7 +119,7 @@ async fn update_claude_cmd(data_dir: &Path, args: ClaudeCmdArgs) -> Result<Value
     };
     save_request.validate().map_err(Failure::for_mutation)?;
     let saved: SettingsSaveResponse =
-        eliot_client::client_call_typed(data_dir, "settings.save", &save_request)
+        crate::cli::support::call_typed(data_dir, "settings.save", &save_request)
             .await
             .map_err(Failure::for_mutation)?;
     save_request

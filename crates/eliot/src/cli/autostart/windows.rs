@@ -561,25 +561,25 @@ fn report_result(result: &Value, json_output: bool) {
                 .get("would")
                 .and_then(Value::as_str)
                 .unwrap_or("review the verified task");
-            println!(
+            outln!(
                 "dry run: would {operation} Task Scheduler task {task} ({would}); no OS mutations performed"
             );
             if let Some(xml) = result.get("task_xml").and_then(Value::as_str) {
-                println!("{xml}");
+                outln!("{xml}");
             }
         }
-        "installed" => println!(
+        "installed" => outln!(
             "installed current-user logon task {task}; retries up to {RESTART_COUNT} failures at one-minute intervals"
         ),
         "already_installed" => {
-            println!("daemon autostart already installed for the current user: {task}")
+            outln!("daemon autostart already installed for the current user: {task}")
         }
-        "updated" => println!("updated verified daemon autostart task {task}"),
-        "removed" => println!("removed verified daemon autostart task {task}"),
+        "updated" => outln!("updated verified daemon autostart task {task}"),
+        "removed" => outln!("removed verified daemon autostart task {task}"),
         "not_installed" => {
-            println!("no daemon autostart task is installed for this data directory")
+            outln!("no daemon autostart task is installed for this data directory")
         }
-        _ => println!("Windows Task Scheduler returned state {state} for {task}"),
+        _ => outln!("Windows Task Scheduler returned state {state} for {task}"),
     }
 }
 

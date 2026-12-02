@@ -1,13 +1,26 @@
 //! Shared submission, wait, exit-code and output plumbing for the
 //! CLI command families.
-use super::waits::{WaitClient, wait_read};
-use eliot_core::api::{CommandGetRequest, CommandSubmitResponse, TurnGetRequest};
+use super::{
+    render,
+    waits::{WaitClient, wait_read},
+};
+use eliot_core::api::{
+    CleanupJobStatus, CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest,
+    CommandSubmitResponse, TurnGetRequest,
+    discovery::{is_mutation_id_method, method},
+};
 use eliot_core::{
     Command as CoreCommand, CommandState, Error as CoreError, SubmitCommand, Turn as CoreTurn,
     TurnOutcome, TurnState,
 };
-use serde_json::Value;
-use std::{path::Path, time::Duration};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    io::{self, Read},
+    path::Path,
+    time::Duration,
+};
 use tokio::time::{Instant, sleep, timeout_at};
 use ulid::Ulid;
 
@@ -16,6 +29,50 @@ pub(crate) const PAGE_SIZE: usize = 100;
 pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_ANSWERS_FILE_BYTES: usize = 512 * 1024;
 pub(crate) const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+pub(super) fn load_text(
+    text: Option<String>,
+    file: Option<&Path>,
+) -> Result<Option<String>, Failure> {
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let text = if let Some(path) = file {
+        let mut bytes = Vec::new();
+        let max_read = (MAX_TEXT_BYTES + BOM.len() + 1) as u64;
+        if path.as_os_str() == "-" {
+            io::stdin().lock().take(max_read).read_to_end(&mut bytes)
+        } else {
+            File::open(path).and_then(|file| file.take(max_read).read_to_end(&mut bytes))
+        }
+        .map_err(|error| Failure::new(2, format!("cannot read --text-file input: {error}")))?;
+        let body = bytes.strip_prefix(BOM).unwrap_or(&bytes);
+        check_text_size(body.len())?;
+        Some(
+            std::str::from_utf8(body)
+                .map_err(|_| Failure::new(2, "--text-file input must be UTF-8"))?
+                .to_owned(),
+        )
+    } else {
+        text
+    };
+    if let Some(text) = &text {
+        check_text_size(text.len())?;
+    }
+    Ok(text)
+}
+
+fn check_text_size(len: usize) -> Result<(), Failure> {
+    if len > MAX_TEXT_BYTES {
+        return Err(Failure::new(
+            2,
+            format!("input exceeds the {MAX_TEXT_BYTES} byte limit"),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn required_text(text: Option<String>) -> Result<String, Failure> {
+    text.ok_or_else(|| Failure::new(2, "provide message text or --text-file"))
+}
 
 pub(crate) fn parse_goal_json(
     input: Option<String>,
@@ -53,6 +110,7 @@ pub(crate) struct Failure {
     pub(crate) message: String,
     pub(crate) code: Option<String>,
     pub(crate) diagnostics: Vec<eliot_core::StderrDiagnostic>,
+    pub(super) wire: Option<Box<CoreError>>,
 }
 
 impl Failure {
@@ -62,26 +120,51 @@ impl Failure {
             message: message.into(),
             code: None,
             diagnostics: Vec::new(),
+            wire: None,
         }
     }
 
     pub(crate) fn from_core(error: CoreError, mutation: bool) -> Self {
-        let exit_code = if mutation {
+        let exit_code = if mutation
+            && matches!(
+                error.failure_where.as_deref(),
+                Some("cli.output.mutation_id" | "client.rpc.before_send")
+            )
+            && error.code != "invalid"
+        {
+            3
+        } else if mutation {
             Self::mutation_exit_code(&error.code)
         } else if error.code == "invalid" {
             2
         } else {
             1
         };
-        let code = error.code.clone();
+        Self::with_wire(exit_code, error)
+    }
+
+    fn with_wire(exit_code: u8, mut error: CoreError) -> Self {
         let mut failure = Self::new(exit_code, error.to_string());
-        failure.code = Some(code);
-        failure.diagnostics = *error.diagnostics;
+        failure.code = Some(error.code.clone());
+        failure.diagnostics = std::mem::take(error.diagnostics.as_mut());
         eliot_core::bound_stderr_diagnostics(
             &mut failure.diagnostics,
             eliot_core::MAX_STDERR_DIAGNOSTIC_BYTES,
         );
+        failure.wire = Some(Box::new(error));
         failure
+    }
+
+    pub(super) fn default_code(exit_code: u8) -> &'static str {
+        match exit_code {
+            2 => "invalid",
+            3 => "unavailable",
+            4 => "unknown",
+            5 => "timeout",
+            6 => "pending",
+            7 => "interrupted",
+            _ => "failed",
+        }
     }
 
     /// Exit code for an RPC error on a path where a write may have occurred.
@@ -122,14 +205,7 @@ impl Failure {
     /// when the validator reports `invalid`, which alone only rejects a
     /// pre-effect request. The validator code and diagnostics are preserved.
     pub(crate) fn invalid_response(error: CoreError) -> Self {
-        let mut failure = Self::new(4, error.to_string());
-        failure.code = Some(error.code.clone());
-        failure.diagnostics = *error.diagnostics;
-        eliot_core::bound_stderr_diagnostics(
-            &mut failure.diagnostics,
-            eliot_core::MAX_STDERR_DIAGNOSTIC_BYTES,
-        );
-        failure
+        Self::with_wire(4, error)
     }
 
     pub(crate) fn timeout() -> Self {
@@ -215,7 +291,7 @@ macro_rules! mutate_and_print {
     ($data_dir:expr, $json_output:expr, $method:literal, $params:expr, $response:ty) => {{
         let params = $params;
         params.validate().map_err(Failure::for_mutation)?;
-        let response: $response = eliot_client::client_call_typed($data_dir, $method, &params)
+        let response: $response = $crate::cli::support::call_typed($data_dir, $method, &params)
             .await
             .map_err(Failure::for_mutation)?;
         params
@@ -264,8 +340,228 @@ pub(crate) fn mutation_id(supplied_id: Option<String>) -> Result<String, Failure
         }
         None => Ulid::new().to_string(),
     };
-    eprintln!("id={id}");
     Ok(id)
+}
+
+pub(super) async fn call_typed<P: Serialize + ?Sized, R: DeserializeOwned>(
+    data_dir: &Path,
+    name: &str,
+    request: &P,
+) -> eliot_core::Result<R> {
+    call_typed_at(data_dir, name, request, None).await
+}
+
+pub(super) async fn call_typed_at<P: Serialize + ?Sized, R: DeserializeOwned>(
+    data_dir: &Path,
+    name: &str,
+    request: &P,
+    deadline: Option<Instant>,
+) -> eliot_core::Result<R> {
+    if !is_mutation_id_method(name) {
+        return eliot_client::client_call_typed(data_dir, name, request).await;
+    }
+    let params = serde_json::to_value(request)
+        .map_err(|_| CoreError::new("invalid", "daemon RPC parameters could not be serialized"))?;
+    let seconds = if name == "daemon.shutdown" && params["backup"] == true {
+        150
+    } else {
+        method(name).map_or(DEFAULT_WAIT_SECONDS, |entry| entry.deadline_s)
+    };
+    let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(seconds));
+    let value = call_mutation(data_dir, name, params, deadline).await?;
+    serde_json::from_value(value)
+        .map_err(|_| CoreError::new("unknown", "daemon returned a malformed typed result"))
+}
+
+pub(super) async fn call_mutation(
+    data_dir: &Path,
+    name: &str,
+    params: Value,
+    deadline: Instant,
+) -> eliot_core::Result<Value> {
+    let id = params
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CoreError::new("invalid", "mutation requires an id"))?;
+    let budget = deadline.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
+        return Err(
+            CoreError::new("unavailable", "deadline elapsed before mutation send")
+                .with_where("client.rpc.before_send"),
+        );
+    }
+    let has_readback = matches!(
+        name,
+        "command.submit"
+            | "launch.enqueue"
+            | "cleanup.apply"
+            | "cleanup.apply_all"
+            | "swarm.handoff"
+            | "swarm.switch"
+            | "rule.catch_up"
+            | "timer.run"
+    );
+    let attempt_deadline = if has_readback {
+        deadline - (budget / 3).min(Duration::from_secs(5))
+    } else {
+        deadline
+    };
+    render::mutation_id(id)?;
+    let failure = match timeout_at(
+        attempt_deadline,
+        eliot_client::client_call(data_dir, name, params.clone()),
+    )
+    .await
+    {
+        Ok(Ok(value)) => return Ok(value),
+        Ok(Err(error))
+            if error.failure_where.as_deref() == Some("client.rpc.before_send")
+                || Failure::mutation_exit_code(&error.code) != 4 =>
+        {
+            return Err(error);
+        }
+        Ok(Err(error)) => error,
+        Err(_) => CoreError::new("unknown", "no mutation reply within the call deadline"),
+    };
+    if !has_readback {
+        return Err(failure);
+    }
+    match read_mutation(data_dir, name, id, &params, deadline).await {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) | Err(_) => Err(failure),
+    }
+}
+
+async fn read_mutation(
+    data_dir: &Path,
+    name: &str,
+    id: &str,
+    params: &Value,
+    deadline: Instant,
+) -> eliot_core::Result<Option<Value>> {
+    match name {
+        "launch.enqueue" => {
+            let value =
+                read_receipt(data_dir, "launch.intent.get", json!({"id": id}), deadline).await?;
+            Ok((value["id"] == id).then_some(value))
+        }
+        "cleanup.apply" | "cleanup.apply_all" => {
+            let value =
+                read_receipt(data_dir, "cleanup.status", json!({"id": id}), deadline).await?;
+            let response: CleanupJobStatus = serde_json::from_value(value.clone())
+                .map_err(|_| CoreError::new("unknown", "invalid cleanup readback"))?;
+            if response.id != id {
+                return Ok(None);
+            }
+            render::observe(&value);
+            if name == "cleanup.apply_all" {
+                Ok(Some(value))
+            } else {
+                Ok(response
+                    .apply
+                    .and_then(|apply| (params["plan_id"] == apply.plan_id).then(|| json!(apply))))
+            }
+        }
+        _ => {
+            let request = CommandGetRequest::new(id);
+            let value = read_receipt(data_dir, "command.get", json!(request), deadline).await?;
+            let command: CoreCommand = serde_json::from_value(value)
+                .map_err(|_| CoreError::new("unknown", "invalid command readback"))?;
+            request.validate_response(&command)?;
+            if matches!(name, "rule.catch_up" | "timer.run") {
+                return Ok((command.verb == name).then(|| json!(command)));
+            }
+            if command.method != name {
+                return Ok(None);
+            }
+            if name != "command.submit" {
+                render::observe(&json!({"state": command.state}));
+                return Ok(command.outcome);
+            }
+            if params["verb"] != command.verb
+                || params["target"]
+                    .as_str()
+                    .is_some_and(|target| Some(target) != command.target.as_deref())
+                || params["selector"].as_str() != command.selector.as_deref()
+                || params["expected_generation"].as_i64() != command.expected_generation
+                || params["request_id"].as_str() != command.request_id.as_deref()
+                || params["probe"].as_bool().unwrap_or(false) != command.probe
+                || params["expected_turn_id"]
+                    .as_str()
+                    .is_some_and(|turn| Some(turn) != command.turn_id.as_deref())
+                || params["args"].as_object().is_none_or(|args| {
+                    args.iter()
+                        .any(|(key, value)| command.args.get(key) != Some(value))
+                })
+            {
+                return Ok(None);
+            }
+            render::observe(&json!({"state": command.state}));
+            let linked_command = if (eliot_core::is_start_verb(&command.verb)
+                || command.verb == "send")
+                && params
+                    .pointer("/args/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.trim().is_empty())
+            {
+                let query = CommandChildrenRequest::new(id);
+                let children =
+                    read_receipt(data_dir, "command.children", json!(query), deadline).await?;
+                let children: CommandChildrenResponse = serde_json::from_value(children)
+                    .map_err(|_| CoreError::new("unknown", "invalid linked command readback"))?;
+                query.validate_response(&children)?;
+                children
+                    .children
+                    .into_iter()
+                    .find(|child| child.verb == "send" && child.id == format!("{id}/send"))
+                    .map(|child| child.id)
+            } else {
+                None
+            };
+            Ok(Some(json!(CommandSubmitResponse {
+                command_id: command.id,
+                agent: command.target,
+                generation: command.generation,
+                state: command.state,
+                outcome: command.outcome,
+                linked_command,
+            })))
+        }
+    }
+}
+
+async fn read_receipt(
+    data_dir: &Path,
+    name: &str,
+    params: Value,
+    deadline: Instant,
+) -> eliot_core::Result<Value> {
+    loop {
+        match timeout_at(
+            deadline,
+            eliot_client::client_call(data_dir, name, params.clone()),
+        )
+        .await
+        {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error))
+                if error.code == "not_found" || super::waits::retryable_wait_read(&error) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(CoreError::new(
+                    "unknown",
+                    "mutation readback deadline elapsed",
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(CoreError::new(
+                "unknown",
+                "mutation readback deadline elapsed",
+            ));
+        }
+        super::waits::pause(deadline).await;
+    }
 }
 
 pub(crate) fn submit_request(
@@ -284,14 +580,28 @@ pub(crate) async fn submit_command(
     data_dir: &Path,
     params: &SubmitCommand,
 ) -> Result<CommandSubmitResponse, Failure> {
+    submit_command_at(data_dir, params, None).await
+}
+
+pub(super) async fn submit_command_at(
+    data_dir: &Path,
+    params: &SubmitCommand,
+    deadline: Option<Instant>,
+) -> Result<CommandSubmitResponse, Failure> {
     params.validate().map_err(Failure::for_mutation)?;
-    let response: CommandSubmitResponse =
-        eliot_client::client_call_typed(data_dir, "command.submit", params)
-            .await
-            .map_err(Failure::for_mutation)?;
+    let payload = serde_json::to_value(params)
+        .map_err(|_| Failure::new(2, "command request could not be serialized"))?;
+    let deadline =
+        deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(DEFAULT_WAIT_SECONDS));
+    let value = call_mutation(data_dir, "command.submit", payload, deadline)
+        .await
+        .map_err(Failure::for_mutation)?;
+    let response = CommandSubmitResponse::deserialize(&value)
+        .map_err(|_| Failure::new(4, "command.submit returned a malformed result"))?;
     params
         .validate_response(&response)
         .map_err(Failure::invalid_response)?;
+    render::observe(&value);
     Ok(response)
 }
 
@@ -504,18 +814,12 @@ pub(crate) fn turn_value(turn: CoreTurn) -> Result<Value, Failure> {
 }
 
 pub(crate) fn print_value(value: &Value, json_output: bool) {
-    if json_output {
-        println!("{value}");
-    } else if let Ok(rendered) = serde_json::to_string_pretty(value) {
-        println!("{rendered}");
-    } else {
-        println!("{value}");
-    }
+    render::value(value, json_output);
 }
 
 pub(crate) fn print_value_or_human(value: &Value, json_output: bool, human: impl FnOnce()) {
     if json_output {
-        println!("{value}");
+        render::value(value, true);
     } else {
         human();
     }

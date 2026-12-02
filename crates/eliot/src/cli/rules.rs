@@ -31,9 +31,9 @@ use std::{
 
 fn print_rule_list(response: &RuleListResponse) {
     if response.rules.is_empty() {
-        println!("No rules in this page.");
+        outln!("No rules in this page.");
     } else {
-        println!("Rules ({}):", response.rules.len());
+        outln!("Rules ({}):", response.rules.len());
         for entry in &response.rules {
             let state = &entry.state;
             let status = if !state.enabled {
@@ -44,38 +44,42 @@ fn print_rule_list(response: &RuleListResponse) {
                 "enabled"
             };
             let project = state.project.as_deref().unwrap_or("global");
-            println!(
+            outln!(
                 "  {} · {} · project {} · revision {} · cursor {}",
-                state.id, status, project, state.revision, state.current_cursor
+                state.id,
+                status,
+                project,
+                state.revision,
+                state.current_cursor
             );
             if let Some(reason) = state.paused_reason.as_deref() {
-                println!("    paused: {reason}");
+                outln!("    paused: {reason}");
             }
             if !entry.source_present {
-                println!("    source: missing from the current configuration");
+                outln!("    source: missing from the current configuration");
             } else if let Some(path) = entry.source_file.as_deref() {
-                println!("    source: {path}");
+                outln!("    source: {path}");
             }
         }
     }
     if let Some(next) = response.next.as_deref() {
-        println!("Continue with --after {next}");
+        outln!("Continue with --after {next}");
     }
 }
 
 fn print_timer_list(entries: &[RuleListEntry]) {
     if entries.is_empty() {
-        println!("No timers in this page.");
+        outln!("No timers in this page.");
         return;
     }
-    println!("Timers ({}):", entries.len());
+    outln!("Timers ({}):", entries.len());
     for entry in entries {
         if let Some(timer) = entry.timer.as_ref() {
             print_timer_summary(timer);
         }
     }
     if let Some(next) = entries.last().map(|entry| entry.state.id.as_str()) {
-        println!("Page cursor (use with --after): {next}");
+        outln!("Page cursor (use with --after): {next}");
     }
 }
 
@@ -86,7 +90,7 @@ fn print_timer_summary(timer: &TimerStateView) {
         .next_due_at
         .map(|at| format!("{at} ms since Unix epoch"))
         .unwrap_or_else(|| "not scheduled".to_owned());
-    println!(
+    outln!(
         "  {} · {} · scope {} · {} · next due {}",
         timer.id,
         status,
@@ -102,7 +106,7 @@ fn print_timer_summary(timer: &TimerStateView) {
             "capacity_unavailable" => "Waiting for capacity",
             other => other,
         };
-        println!("    Last scheduled outcome: {description}");
+        outln!("    Last scheduled outcome: {description}");
     }
 }
 
@@ -115,15 +119,15 @@ fn timer_schedule_text(schedule: &TimerSchedule) -> String {
 }
 
 fn print_goal_summary(goal: &GoalView) {
-    println!(
+    outln!(
         "Goal for {} · {} · generation {} · {}",
         goal.agent,
         goal.mode.as_str(),
         goal.generation,
         goal.status.as_str()
     );
-    println!("{}", goal.definition.text);
-    println!("Check: {}", goal.definition.check.join(" "));
+    outln!("{}", goal.definition.text);
+    outln!("Check: {}", goal.definition.check.join(" "));
     let turns = goal
         .definition
         .max_turns
@@ -134,16 +138,16 @@ fn print_goal_summary(goal: &GoalView) {
         .max_rounds
         .map(|max| format!("{}/{}", goal.counters.rounds, max))
         .unwrap_or_else(|| goal.counters.rounds.to_string());
-    println!("Progress: {turns} turns · {rounds} rounds");
+    outln!("Progress: {turns} turns · {rounds} rounds");
     if let Some(reason) = goal.blocked_reason.as_deref() {
-        println!("Blocked: {reason}");
+        outln!("Blocked: {reason}");
     }
     if let Some(reason) = goal.paused_reason.as_deref() {
-        println!("Paused: {reason}");
+        outln!("Paused: {reason}");
     }
-    println!("Cost: {}", goal.cost_status);
+    outln!("Cost: {}", goal.cost_status);
     if let Some(at) = goal.cost_baseline_observed_at {
-        println!("Cost baseline snapshot observed at {at} ms since Unix epoch");
+        outln!("Cost baseline snapshot observed at {at} ms since Unix epoch");
     }
 }
 
@@ -202,7 +206,8 @@ pub(crate) async fn run_project(
         ProjectCommand::Assignment(args) => {
             super::project_assignment::run(args.command, &data_dir, json_output, id).await
         }
-        ProjectCommand::Broadcast { project, text } => {
+        ProjectCommand::Broadcast { project, text, .. } => {
+            let text = super::support::required_text(text)?;
             super::project_broadcast::run(project, text, &data_dir, json_output, id).await
         }
         ProjectCommand::Budget {
@@ -223,7 +228,7 @@ pub(crate) async fn run_project(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let reply: eliot_core::api::ManagerBudgetView =
-                eliot_client::client_call_typed(&data_dir, "project.budget.set", &request)
+                crate::cli::support::call_typed(&data_dir, "project.budget.set", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if reply.project != request.project {
@@ -259,7 +264,7 @@ pub(crate) async fn run_project(
                 .validate()
                 .map_err(|error| Failure::from_core(error, true))?;
             let response: ProjectOverviewResponse =
-                eliot_client::client_call_typed(&data_dir, "project.overview", &request)
+                crate::cli::support::call_typed(&data_dir, "project.overview", &request)
                     .await
                     .map_err(|error| Failure::from_core(error, false))?;
             request
@@ -272,7 +277,7 @@ pub(crate) async fn run_project(
         }
         ProjectCommand::Show(ProjectShowArgs { id }) => {
             let response: ProjectRegistrationView =
-                eliot_client::client_call_typed(&data_dir, "project.get", &json!({"id":id}))
+                crate::cli::support::call_typed(&data_dir, "project.get", &json!({"id":id}))
                     .await
                     .map_err(Failure::for_read)?;
             if response.id != id || response.validate().is_err() {
@@ -282,9 +287,9 @@ pub(crate) async fn run_project(
                 .map_err(|_| Failure::new(4, "project.get response is invalid"))?;
             print_value_or_human(&value, json_output, || {
                 let repository = response.origin.as_deref().unwrap_or("unknown repository");
-                println!("Project {} ({repository})", response.id);
-                println!("Checkout: {}", response.checkout);
-                println!(
+                outln!("Project {} ({repository})", response.id);
+                outln!("Checkout: {}", response.checkout);
+                outln!(
                     "Profiles: {}",
                     if response.profiles.is_empty() {
                         "none".to_owned()
@@ -292,7 +297,7 @@ pub(crate) async fn run_project(
                         response.profiles.join(", ")
                     }
                 );
-                println!(
+                outln!(
                     "Actions: {}",
                     if response.actions.is_empty() {
                         "none".to_owned()
@@ -300,26 +305,27 @@ pub(crate) async fn run_project(
                         response.actions.join(", ")
                     }
                 );
-                println!("Revision: {}", response.revision);
-                println!(
+                outln!("Revision: {}", response.revision);
+                outln!(
                     "policy applied to {} of {} Agents in the last 24 h",
-                    response.policy_usage.applied, response.policy_usage.total
+                    response.policy_usage.applied,
+                    response.policy_usage.total
                 );
                 if !response.policy_usage.opt_outs.is_empty() {
-                    println!(
+                    outln!(
                         "Policy opt-outs (showing {} of {})",
                         response.policy_usage.opt_outs.len(),
                         response.policy_usage.opted_out
                     );
                     for opt_out in &response.policy_usage.opt_outs {
-                        println!("  {}: {}", opt_out.agent, opt_out.reason);
+                        outln!("  {}: {}", opt_out.agent, opt_out.reason);
                     }
                 }
                 if !response.checkouts.is_empty() {
-                    println!("Registered checkouts: {}", response.checkouts.len());
+                    outln!("Registered checkouts: {}", response.checkouts.len());
                     for checkout in &response.checkouts {
                         let branch = checkout.branch.as_deref().unwrap_or("detached");
-                        println!(
+                        outln!(
                             "  {}{} ({branch})",
                             checkout.path,
                             if checkout.main { " (main)" } else { "" }
@@ -351,7 +357,7 @@ pub(crate) async fn run_rule(
             };
             request.validate().map_err(Failure::for_read)?;
             let response: RuleListResponse =
-                eliot_client::client_call_typed(&data_dir, "rule.list", &request)
+                crate::cli::support::call_typed(&data_dir, "rule.list", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -369,7 +375,7 @@ pub(crate) async fn run_rule(
             };
             request.validate().map_err(Failure::for_read)?;
             let response: RuleShowView =
-                eliot_client::client_call_typed(&data_dir, "rule.get", &request)
+                crate::cli::support::call_typed(&data_dir, "rule.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -485,7 +491,7 @@ pub(crate) async fn run_rule(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: RuleDeleteResponse =
-                eliot_client::client_call_typed(&data_dir, "rule.delete", &request)
+                crate::cli::support::call_typed(&data_dir, "rule.delete", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -507,7 +513,7 @@ pub(crate) async fn run_rule(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: CoreCommand =
-                eliot_client::client_call_typed(&data_dir, "rule.catch_up", &request)
+                crate::cli::support::call_typed(&data_dir, "rule.catch_up", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -528,7 +534,7 @@ async fn save_rule(
 ) -> Result<u8, Failure> {
     request.validate().map_err(Failure::for_mutation)?;
     let response: RuleSaveResponse =
-        eliot_client::client_call_typed(data_dir, "rule.save", &request)
+        crate::cli::support::call_typed(data_dir, "rule.save", &request)
             .await
             .map_err(Failure::for_mutation)?;
     request
@@ -562,7 +568,7 @@ pub(crate) async fn run_timer(
             let mut timers = Vec::new();
             while timers.len() < limit {
                 let response: RuleListResponse =
-                    eliot_client::client_call_typed(&data_dir, "rule.list", &request)
+                    crate::cli::support::call_typed(&data_dir, "rule.list", &request)
                         .await
                         .map_err(Failure::for_read)?;
                 request
@@ -590,7 +596,7 @@ pub(crate) async fn run_timer(
             };
             request.validate().map_err(Failure::for_read)?;
             let timer: TimerStateView =
-                eliot_client::client_call_typed(&data_dir, "timer.get", &request)
+                crate::cli::support::call_typed(&data_dir, "timer.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -614,7 +620,7 @@ pub(crate) async fn run_timer(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: CoreCommand =
-                eliot_client::client_call_typed(&data_dir, "timer.run", &request)
+                crate::cli::support::call_typed(&data_dir, "timer.run", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -670,6 +676,8 @@ pub(crate) async fn run_goal(
                 agent,
                 mode,
                 text,
+                positional_text: _,
+                text_file: _,
                 check,
                 check_cwd,
                 check_timeout_ms,
@@ -703,7 +711,7 @@ pub(crate) async fn run_goal(
                 agent,
                 mode: goal_mode(&mode)?,
                 definition: GoalDefinition {
-                    text,
+                    text: super::support::required_text(text)?,
                     check,
                     check_cwd,
                     check_timeout_ms,
@@ -721,7 +729,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalView =
-                eliot_client::client_call_typed(&data_dir, "goal.set", &request)
+                crate::cli::support::call_typed(&data_dir, "goal.set", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -739,7 +747,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_read)?;
             let response: Option<GoalView> =
-                eliot_client::client_call_typed(&data_dir, "goal.get", &request)
+                crate::cli::support::call_typed(&data_dir, "goal.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -752,7 +760,7 @@ pub(crate) async fn run_goal(
                     print_value_or_human(&value, json_output, || print_goal_summary(view))
                 }
                 None => print_value_or_human(&value, json_output, || {
-                    println!("No goal for {}", request.agent)
+                    outln!("No goal for {}", request.agent)
                 }),
             }
             Ok(0)
@@ -770,7 +778,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalView =
-                eliot_client::client_call_typed(&data_dir, "goal.pause", &request)
+                crate::cli::support::call_typed(&data_dir, "goal.pause", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -789,7 +797,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalView =
-                eliot_client::client_call_typed(&data_dir, "goal.clear", &request)
+                crate::cli::support::call_typed(&data_dir, "goal.clear", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -808,7 +816,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalView =
-                eliot_client::client_call_typed(&data_dir, "goal.resume", &request)
+                crate::cli::support::call_typed(&data_dir, "goal.resume", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -836,7 +844,7 @@ pub(crate) async fn run_goal(
                 };
                 request.validate().map_err(Failure::for_mutation)?;
                 let response: eliot_core::api::GoalRoundCloseResponse =
-                    eliot_client::client_call_typed(&data_dir, "goal.round.close", &request)
+                    crate::cli::support::call_typed(&data_dir, "goal.round.close", &request)
                         .await
                         .map_err(Failure::for_mutation)?;
                 request
@@ -863,7 +871,7 @@ pub(crate) async fn run_goal(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: GoalRoundResponse =
-                eliot_client::client_call_typed(&data_dir, "goal.round", &request)
+                crate::cli::support::call_typed(&data_dir, "goal.round", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request

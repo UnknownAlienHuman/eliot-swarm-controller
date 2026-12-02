@@ -36,7 +36,7 @@ const RESUME_WAIT: Duration = Duration::from_secs(120);
 
 fn print_update_value(value: &Value, json_output: bool) {
     print_value_or_human(value, json_output, || {
-        println!(
+        outln!(
             "Daemon update: {}",
             value["state"].as_str().unwrap_or("outcome unavailable")
         );
@@ -62,14 +62,14 @@ fn print_update_value(value: &Value, json_output: bool) {
         ] {
             if let Some(field) = value.get(key) {
                 if let Some(text) = field.as_str() {
-                    println!("{label}: {text}");
+                    outln!("{label}: {text}");
                 } else if let Some(number) = field.as_u64() {
-                    println!("{label}: {number}");
+                    outln!("{label}: {number}");
                 }
             }
         }
         if let Some(backup) = value.get("backup") {
-            println!("Store backup retained: {}", backup.as_str().unwrap_or("no"));
+            outln!("Store backup retained: {}", backup.as_str().unwrap_or("no"));
         }
         for key in [
             "commit_reply_uncertain",
@@ -77,23 +77,23 @@ fn print_update_value(value: &Value, json_output: bool) {
             "backup_retained",
         ] {
             if let Some(flag) = value.get(key).and_then(Value::as_bool) {
-                println!("{}: {flag}", key.replace('_', " "));
+                outln!("{}: {flag}", key.replace('_', " "));
             }
         }
         if let Some(agents) = value.get("agents_before").and_then(Value::as_array) {
-            println!("Agents before restart: {}", agents.len());
+            outln!("Agents before restart: {}", agents.len());
             print_update_agents(agents);
         }
         if let Some(state) = value["startup_health"]["state"].as_str() {
-            println!("Startup health: {state}");
+            outln!("Startup health: {state}");
             if let Some(omitted) = value["startup_health"]["omitted"].as_u64()
                 && omitted > 0
             {
-                println!("  {omitted} startup outcomes omitted from details");
+                outln!("  {omitted} startup outcomes omitted from details");
             }
             if let Some(evidence) = value["startup_health"]["evidence"].as_array() {
                 for row in evidence {
-                    println!(
+                    outln!(
                         "  {} · {} · {}{}",
                         row["subject"]["agent"].as_str().unwrap_or("?"),
                         row["subject"]["harness"].as_str().unwrap_or("?"),
@@ -107,7 +107,7 @@ fn print_update_value(value: &Value, json_output: bool) {
         }
         if let Some(interruptions) = value.get("interrupted_agents").and_then(Value::as_array) {
             for interruption in interruptions {
-                println!(
+                outln!(
                     "  {} · stopped turn {} · {}",
                     interruption["agent"].as_str().unwrap_or("?"),
                     interruption["turn"].as_str().unwrap_or("?"),
@@ -116,24 +116,24 @@ fn print_update_value(value: &Value, json_output: bool) {
             }
         }
         if let Some(agents) = value.get("agents_after").and_then(Value::as_array) {
-            println!("Agents observed after restart: {}", agents.len());
+            outln!("Agents observed after restart: {}", agents.len());
             print_update_agents(agents);
         } else if let Some(error) = value
             .get("agents_after")
             .and_then(|after| after.get("read_error"))
             .and_then(Value::as_str)
         {
-            println!("Agent readback unavailable: {error}");
+            outln!("Agent readback unavailable: {error}");
         }
         if let Some(desktop) = value.get("desktop") {
             if let Some(pid) = desktop.get("pid").and_then(Value::as_u64) {
-                println!("Desktop companion PID: {pid}");
+                outln!("Desktop companion PID: {pid}");
             }
             if let Some(hash) = desktop.get("sha256").and_then(Value::as_str) {
-                println!("Desktop companion SHA-256: {hash}");
+                outln!("Desktop companion SHA-256: {hash}");
             }
             if let Some(reason) = desktop.get("reason").and_then(Value::as_str) {
-                println!("Desktop companion: {reason}");
+                outln!("Desktop companion: {reason}");
             }
         }
     });
@@ -150,7 +150,7 @@ fn print_update_agents(agents: &[Value]) {
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        println!("  {id} · generation {generation} · state {state}");
+        outln!("  {id} · generation {generation} · state {state}");
     }
 }
 
@@ -211,7 +211,7 @@ async fn run_update(
 ) -> Result<u8, Failure> {
     let (old, _) = require_running(&data_dir).await?;
     let identity: IdentityResponse =
-        eliot_client::client_call_typed(&data_dir, "api.identity", &IdentityRequest::default())
+        crate::cli::support::call_typed(&data_dir, "api.identity", &IdentityRequest::default())
             .await
             .map_err(Failure::for_read)?;
     if identity.principal != "owner" {
@@ -811,9 +811,10 @@ async fn quiesce(
             return Err(update_cancel_failure(interrupted));
         }
     }
-    eprintln!(
+    diag!(
         "Update drain {}. Cancel with Ctrl-C or daemon update --cancel {}",
-        prepare.id, prepare.id
+        prepare.id,
+        prepare.id
     );
     tokio::select! {
         result = Box::pin(drain_prepared(path, old, commit, wait, interrupt_on_deadline, stopped)) => result,
@@ -863,7 +864,7 @@ async fn drain_prepared(
         let blocker = if supports_progress {
             let progress = timeout(
                 Duration::from_secs(5),
-                eliot_client::client_call_typed::<_, DaemonRestartStatusResponse>(
+                crate::cli::support::call_typed::<_, DaemonRestartStatusResponse>(
                     path,
                     "daemon.restart_status",
                     &progress_request,
@@ -929,7 +930,7 @@ async fn require_lossless_restart_drain(path: &Path) -> Result<(), Failure> {
         method: String,
         request_schema: Option<Value>,
     }
-    let help: ShutdownHelp = eliot_client::client_call_typed(path, "api.help", &request)
+    let help: ShutdownHelp = crate::cli::support::call_typed(path, "api.help", &request)
         .await
         .map_err(Failure::for_read)?;
     let supports_drain = help.method == "daemon.shutdown"
@@ -951,13 +952,13 @@ async fn require_lossless_restart_drain(path: &Path) -> Result<(), Failure> {
 async fn report_restart_progress(path: &Path) {
     let report = timeout(Duration::from_secs(2), status(path)).await;
     let Ok(Ok(snapshot)) = report else {
-        eprintln!("Update drain status unavailable");
+        diag!("Update drain status unavailable");
         return;
     };
     let Some(drain) = snapshot.drain else {
         return;
     };
-    eprintln!(
+    diag!(
         "Update drain: {} running turn(s){}",
         drain.running_turns_count,
         if drain.running_turns_truncated {
@@ -972,7 +973,7 @@ async fn report_restart_progress(path: &Path) {
             let request =
                 TurnGetRequest::new(turn.agent.clone(), turn.generation, turn.turn_id.clone());
             let started =
-                eliot_client::client_call_typed::<_, eliot_core::Turn>(path, "turn.get", &request)
+                crate::cli::support::call_typed::<_, eliot_core::Turn>(path, "turn.get", &request)
                     .await
                     .ok()
                     .and_then(|turn| turn.started_at);
@@ -986,9 +987,12 @@ async fn report_restart_progress(path: &Path) {
             || "age unavailable".to_owned(),
             |started| format!("active for {}s", now.saturating_sub(started).max(0) / 1_000),
         );
-        eprintln!(
+        diag!(
             "  turn {} · agent {} generation {} · {}",
-            turn.turn_id, turn.agent, turn.generation, age
+            turn.turn_id,
+            turn.agent,
+            turn.generation,
+            age
         );
     }
 }
@@ -1022,7 +1026,7 @@ async fn stop_active_turns(
         let target = async {
             let request = AgentGetRequest::new(&summary.id);
             let details: AgentGetResponse =
-                eliot_client::client_call_typed(path, "agent.get", &request)
+                crate::cli::support::call_typed(path, "agent.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -1095,7 +1099,7 @@ async fn stop_active_turns(
                         );
                         match timeout_at(
                             deadline,
-                            eliot_client::client_call_typed(path, "turn.get", &request),
+                            crate::cli::support::call_typed(path, "turn.get", &request),
                         )
                         .await
                         {
@@ -1232,7 +1236,7 @@ async fn resume_stopped(
     // The daemon validates the applied Stop and renders the continuation
     // from the retained task and exact stopped turn.
     let request = AgentGetRequest::new(&agent.id);
-    let details: AgentGetResponse = eliot_client::client_call_typed(path, "agent.get", &request)
+    let details: AgentGetResponse = crate::cli::support::call_typed(path, "agent.get", &request)
         .await
         .map_err(Failure::for_read)?;
     request

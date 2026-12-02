@@ -83,7 +83,7 @@ fn nanos(duration: Duration) -> u64 {
 /// private root; reads never initialize credentials, a database, or a daemon.
 pub async fn client_call(path: &Path, method: &str, params: Value) -> Result<Value> {
     validate_client_call(method, &params)?;
-    let identity = caller_identity_for_target(path)?;
+    let identity = caller_identity_for_target(path).map_err(before_send)?;
     client_call_with_identity(path, method, params, identity).await
 }
 
@@ -335,8 +335,8 @@ async fn client_call_with_identity_measured(
     timings: Option<&mut CallTimings>,
     swarm_mcp_call_id: Option<&str>,
 ) -> Result<Value> {
-    let (data_dir, info) = open_client_daemon_info(path).await?;
-    let (mut auth, policy) = authenticated_parts(&data_dir, identity)?;
+    let (data_dir, info) = open_client_daemon_info(path).await.map_err(before_send)?;
+    let (mut auth, policy) = authenticated_parts(&data_dir, identity).map_err(before_send)?;
     if let Some(call_id) = swarm_mcp_call_id {
         auth["swarm_mcp_call_id"] = json!(call_id);
     }
@@ -501,8 +501,10 @@ async fn raw_client_call_measured(
     };
     let stream = tokio::select! {
         biased;
-        result = connect => result?,
-        () = &mut peer_exit => return Err(ipc_closed(true, "daemon process exited before the request was sent")),
+        result = connect => result.map_err(before_send)?,
+        () = &mut peer_exit => return Err(before_send(Error::new(
+            "unavailable", "daemon process exited before the request was sent",
+        ))),
     };
     if let Some(timing) = timings.as_deref_mut() {
         timing.connect_ns = nanos(connect_started.elapsed());
@@ -518,11 +520,11 @@ async fn raw_client_call_measured(
     let exchange = async {
         timeout_at(deadline, framed.send(frame))
             .await
-            .map_err(|_| Error::new("unknown", "daemon RPC exceeded its absolute deadline"))?
+            .map_err(|_| exchange_deadline(read_only))?
             .map_err(|_| ipc_closed(read_only, "daemon IPC write failed"))?;
         timeout_at(deadline, framed.next())
             .await
-            .map_err(|_| Error::new("unknown", "daemon RPC exceeded its absolute deadline"))?
+            .map_err(|_| exchange_deadline(read_only))?
             .ok_or_else(|| ipc_closed(read_only, "daemon IPC closed before replying"))?
             .map_err(|error| match error {
                 tokio_util::codec::LinesCodecError::Io(_) => {
@@ -611,6 +613,22 @@ fn ipc_closed(read_only_or_unsent: bool, message: &str) -> Error {
         Error::new("unknown", format!("{message}; mutation outcome is unknown"))
     }
     .with_where("client.ipc")
+}
+
+fn before_send(error: Error) -> Error {
+    if error.failure_where.is_some() {
+        error
+    } else {
+        error.with_where("client.rpc.before_send")
+    }
+}
+
+fn exchange_deadline(read_only: bool) -> Error {
+    Error::new("unknown", "daemon RPC exceeded its absolute deadline").with_where(if read_only {
+        "client.rpc.read_deadline"
+    } else {
+        "client.rpc.reply_deadline"
+    })
 }
 
 /// Typed caller boundary over the existing authenticated client. Params are

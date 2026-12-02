@@ -262,7 +262,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
     #[cfg(windows)]
     let acl_repair_was_pending = eliot_client::DataDir::open_existing(&data_dir)
         .is_err_and(|error| eliot_client::startup::repairable_data_dir_acl(&error));
-    let status = eliot_client::client_call_typed(&data_dir, "daemon.status", &params).await;
+    let status = crate::cli::support::call_typed(&data_dir, "daemon.status", &params).await;
     let response: DaemonStatusResponse = match status {
         Err(error)
             if error.code == "invalid"
@@ -271,7 +271,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
                     .as_ref()
                     .is_some_and(|details| details.field == "params.<unknown-field>") =>
         {
-            eliot_client::client_call_typed(
+            crate::cli::support::call_typed(
                 &data_dir,
                 "daemon.status",
                 &DaemonStatusRequest::default(),
@@ -286,7 +286,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
         .map_err(Failure::invalid_response)?;
     let hold_request = ProviderHoldsRequest::default();
     let hold_page: ProviderHoldsResponse =
-        eliot_client::client_call_typed(&data_dir, "provider.holds", &hold_request)
+        crate::cli::support::call_typed(&data_dir, "provider.holds", &hold_request)
             .await
             .map_err(Failure::for_read)?;
     hold_request
@@ -299,7 +299,7 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
     let status_time_ms = status_now_ms();
     #[cfg(windows)]
     if acl_repair_was_pending {
-        eprintln!("data directory ACL repaired");
+        diag!("data directory ACL repaired");
     }
     let build_line = response.build_identity.as_ref().map(|identity| {
         format!(
@@ -354,15 +354,15 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
         print_status_summary(&response, &data_dir);
         print_provider_holds(&hold_page.holds, status_time_ms);
         if let Some(after) = more_holds {
-            println!(
+            outln!(
                 "More provider holds may be available with swarm provider holds --after {after}"
             );
         }
         if let Some(line) = build_line {
-            println!("{line}");
+            outln!("{line}");
         }
         if let Some(line) = cleanup_line {
-            println!("{line}");
+            outln!("{line}");
         }
         if let Some(sweep) = response
             .automatic_cleanup
@@ -370,14 +370,18 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
             .and_then(|view| view.last_sweep.as_ref())
         {
             for (class, bytes) in &sweep.bytes_by_class {
-                println!(
+                outln!(
                     "  {class} | planned {} bytes, would remove {} bytes, removed {} bytes, kept {} bytes, {} unmeasured",
-                    bytes.planned, bytes.would_remove, bytes.removed, bytes.kept, bytes.unmeasured,
+                    bytes.planned,
+                    bytes.would_remove,
+                    bytes.removed,
+                    bytes.kept,
+                    bytes.unmeasured,
                 );
             }
         }
         if let Some(line) = disk_usage_line {
-            println!("{line}");
+            outln!("{line}");
         }
     }
     Ok(0)
@@ -404,10 +408,10 @@ fn provider_hold_values(holds: &[ProviderHold], now_ms: i64) -> Result<Value, Fa
 
 fn print_provider_holds(holds: &[ProviderHold], now_ms: i64) {
     if holds.is_empty() {
-        println!("Provider holds: none");
+        outln!("Provider holds: none");
         return;
     }
-    println!("Provider holds ({}):", holds.len());
+    outln!("Provider holds ({}):", holds.len());
     for hold in holds {
         let age = if hold.held_since > 0 {
             let age_ms = now_ms.saturating_sub(hold.held_since).max(0);
@@ -429,7 +433,7 @@ fn print_provider_holds(holds: &[ProviderHold], now_ms: i64) {
                 label
             },
         );
-        println!(
+        outln!(
             "  {} · {} {} · held {} · {} · {}",
             hold.scope,
             hold.kind.as_str(),
@@ -489,18 +493,19 @@ fn status_now_ms() -> i64 {
 }
 
 fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
-    println!(
+    outln!(
         "Daemon: {} · admission {}",
-        response.state, response.admission
+        response.state,
+        response.admission
     );
-    println!(
+    outln!(
         "Agents: {} · owned plugins: {} · observers: {} · discovery readers: {}",
         response.agents,
         response.owned_plugins,
         response.observer_readers,
         response.discovery_readers
     );
-    println!(
+    outln!(
         "Store writes: {}",
         if response.store_write_faulted {
             "faulted"
@@ -509,13 +514,16 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
         }
     );
     if let Some(capacity) = &response.artifact_capacity {
-        println!(
+        outln!(
             "Artifacts: {} of {} active registration slots · {} ownership roots · {} tombstones",
-            capacity.active, capacity.limit, capacity.ownership_roots, capacity.tombstones,
+            capacity.active,
+            capacity.limit,
+            capacity.ownership_roots,
+            capacity.tombstones,
         );
     }
     for check in &response.harness_checks {
-        println!(
+        outln!(
             "{} {} self-check: {}",
             check.harness,
             check.version,
@@ -540,14 +548,14 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
                 line.push_str(" | last failure: ");
                 line.push_str(cause);
             }
-            println!("{line}");
+            outln!("{line}");
         }
     }
     if let Some(retention) = &response.retention {
         if let Some(error) = &retention.config_error {
-            println!("Store retention unavailable ({error})");
+            outln!("Store retention unavailable ({error})");
         } else if retention.unbounded {
-            println!("Store retention off");
+            outln!("Store retention off");
         } else {
             let window = |value: Option<i64>, unit: &str| {
                 value.map_or_else(|| "off".to_owned(), |value| format!("{value}{unit}"))
@@ -556,7 +564,7 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
                 || window(retention.events_seconds, "s"),
                 |days| window(Some(days), "d"),
             );
-            println!(
+            outln!(
                 "Store retention | events {events} | child processes {} | commands {} | mail {}",
                 window(retention.processes_seconds, "s"),
                 window(retention.commands_days, "d"),
@@ -564,17 +572,22 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
             );
         }
     }
-    println!(
+    outln!(
         "Commands: {} unknown · {} unsettled",
-        response.unknown_commands_count, response.unsettled_commands_count
+        response.unknown_commands_count,
+        response.unsettled_commands_count
     );
     let liveness = &response.liveness;
-    println!(
+    outln!(
         "Liveness: {} moving · {} asked · {} parked · {} stuck · {} long",
-        liveness.moving, liveness.asked, liveness.parked, liveness.stuck, liveness.long
+        liveness.moving,
+        liveness.asked,
+        liveness.parked,
+        liveness.stuck,
+        liveness.long
     );
     if let Some(health) = &response.health {
-        println!(
+        outln!(
             "Health: {} Goals without progress · {} active repeat windows · {} repeated-failure inbox items",
             health.goals_without_progress,
             health.active_repeat_windows,
@@ -593,27 +606,27 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
                     format!("oldest {id} ({})", super::reads::age_cell(Some(age_ms)))
                 })
                 .unwrap_or_else(|| "oldest none".to_owned());
-            println!("Commands without dispatcher: {} · {oldest}", status.count);
+            outln!("Commands without dispatcher: {} · {oldest}", status.count);
         }
-        None => println!("Commands without dispatcher: unavailable"),
+        None => outln!("Commands without dispatcher: unavailable"),
     }
     if response.blockers.is_empty() {
-        println!("Blocking work: none");
+        outln!("Blocking work: none");
     } else {
-        println!("Blocking work:");
+        outln!("Blocking work:");
         for blocker in &response.blockers {
             match blocker {
-                StatusBlocker::WorkspaceProcesses => println!("  owned workspace processes"),
+                StatusBlocker::WorkspaceProcesses => outln!("  owned workspace processes"),
                 StatusBlocker::DiscoveryReaders { count } => {
-                    println!("  {count} discovery reader(s)")
+                    outln!("  {count} discovery reader(s)")
                 }
-                StatusBlocker::CleanupActive { id } => println!("  active cleanup {id}"),
+                StatusBlocker::CleanupActive { id } => outln!("  active cleanup {id}"),
                 StatusBlocker::AgentLive {
                     agent,
                     generation,
                     state,
                     active_turn,
-                } => println!(
+                } => outln!(
                     "  Agent {agent} generation {generation}: {state:?}{}",
                     active_turn
                         .as_deref()
@@ -621,35 +634,35 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
                         .unwrap_or_default()
                 ),
                 StatusBlocker::CommandUnsettled { command_id, state } => {
-                    println!("  command {command_id}: {state:?}")
+                    outln!("  command {command_id}: {state:?}")
                 }
                 StatusBlocker::CommandUnsettledMore { count } => {
-                    println!("  {count} more unsettled command(s)")
+                    outln!("  {count} more unsettled command(s)")
                 }
                 StatusBlocker::ScriptRunActive { run_id } => {
-                    println!("  script run {run_id} is still active")
+                    outln!("  script run {run_id} is still active")
                 }
-                StatusBlocker::StoreWriteFaulted => println!("  Store writes are faulted"),
+                StatusBlocker::StoreWriteFaulted => outln!("  Store writes are faulted"),
                 StatusBlocker::CommandUnknown { command_id } => {
-                    println!("  command {command_id} has an unknown outcome")
+                    outln!("  command {command_id} has an unknown outcome")
                 }
                 StatusBlocker::CommandUnknownMore { count } => {
-                    println!("  {count} more command outcome(s) are unknown")
+                    outln!("  {count} more command outcome(s) are unknown")
                 }
             }
         }
     }
     if let Some(error) = response.workspace_recovery_error.as_deref() {
-        println!("Workspace recovery: {error}");
+        outln!("Workspace recovery: {error}");
     }
     for issue in &response.profile_command_issues {
         super::reads::print_profile_command_issue(issue);
     }
     if !response.profile_command_issues.is_empty() {
-        println!("Run swarm doctor for installed executables and profile repairs.");
+        outln!("Run swarm doctor for installed executables and profile repairs.");
     }
     if let Some(crash) = response.previous_crash.as_ref() {
-        println!("Previous crash: {}", crash.summary());
+        outln!("Previous crash: {}", crash.summary());
     }
     if !response.plugin_crashes.is_empty() {
         let suffix = if response.plugin_crashes_truncated {
@@ -657,12 +670,12 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
         } else {
             ""
         };
-        println!("Plugin crashes: {}{suffix}", response.plugin_crashes.len());
+        outln!("Plugin crashes: {}{suffix}", response.plugin_crashes.len());
         for crash in &response.plugin_crashes {
-            println!("  {}", crash.summary());
+            outln!("  {}", crash.summary());
         }
     }
-    println!("Data directory: {}", data_dir.display());
+    outln!("Data directory: {}", data_dir.display());
 }
 
 fn disk_usage_line(usage: &eliot_core::api::DiskUsageView) -> String {
@@ -712,18 +725,10 @@ pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u
     eliot_client::startup::start_daemon_process(&executable, data_dir)
         .map_err(|error| Failure::new(1, format!("cannot start daemon: {error}")))?;
     let log_path = data_dir.join("logs").join("daemon.log");
-    let data_dir_value = Value::String(data_dir.to_string_lossy().into_owned());
     if json_output {
-        print_value(
-            &json!({
-                "state": "starting",
-                "data_dir": data_dir_value,
-                "log": log_path.to_string_lossy(),
-            }),
-            true,
-        );
+        diag!("daemon starting");
     } else {
-        println!(
+        outln!(
             "daemon starting; data_dir: {}; diagnostics: {}",
             data_dir.display(),
             log_path.display()
@@ -732,7 +737,7 @@ pub(crate) async fn start_daemon(data_dir: &Path, json_output: bool) -> Result<u
     let outcome = wait_for_daemon_ready(data_dir, &log_path, start_ms, json_output).await?;
     #[cfg(windows)]
     if acl_problem.is_some() && outcome == 0 {
-        eprintln!("data directory ACL repaired");
+        diag!("data directory ACL repaired");
     }
     Ok(outcome)
 }
@@ -782,13 +787,13 @@ pub(crate) async fn wait_for_daemon_ready(
                         true,
                     );
                 } else if let Some(boot_id) = boot_id {
-                    println!(
+                    outln!(
                         "daemon ready; data_dir: {}; boot_id: {}",
                         data_dir.display(),
                         boot_id
                     );
                 } else {
-                    println!("daemon ready; data_dir: {}", data_dir.display());
+                    outln!("daemon ready; data_dir: {}", data_dir.display());
                 }
                 // The structured `previous_crash` field already carries the
                 // fact in machine-readable stdout; the human note must not
@@ -797,9 +802,9 @@ pub(crate) async fn wait_for_daemon_ready(
                     crash_note_stream(json_output, crash_note.as_deref())
                 {
                     if to_stderr {
-                        eprintln!("{note}");
+                        diag!("{note}");
                     } else {
-                        println!("{note}");
+                        outln!("{note}");
                     }
                 }
                 return Ok(0);
@@ -978,7 +983,7 @@ pub(crate) async fn shutdown_daemon(
 ) -> Result<DaemonShutdownResponse, Failure> {
     params.validate().map_err(Failure::for_mutation)?;
     let response: DaemonShutdownResponse =
-        eliot_client::client_call_typed(data_dir, "daemon.shutdown", params)
+        crate::cli::support::call_typed(data_dir, "daemon.shutdown", params)
             .await
             .map_err(Failure::for_mutation)?;
     params

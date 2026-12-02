@@ -22,6 +22,7 @@ libc.workspace = true
 [dependencies]
 eliot-client.workspace = true
 clap.workspace = true
+clap_complete = "=4.6.12"
 eliot-core.workspace = true
 eliot-daemon.workspace = true
 eliot-plugin.workspace = true

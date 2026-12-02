@@ -3428,6 +3428,15 @@ src = "reuse-map"
 edits = [{ stage = 1, what = "add hidden native-auth-helper --stdio grammar; one typed request/reply then exit, and explicit no-auto-start policy", refs = ["crates/eliot/src/cli/args.rs:44"] }]
 
 [[entry]]
+path = "crates/eliot/src/cli/render.rs"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "fallible console output, machine diagnostics, and mutation receipts"
+why = "the CLI owns stdout and stderr rendering and output failure classification"
+src = "checked"
+
+[[entry]]
 path = "crates/eliot/src/cli/daemon.rs"
 fate = "keep"
 stage = 1
@@ -3435,7 +3444,6 @@ target = "cli-mcp.md"
 take = "сохранить ручной CLI UX; explicit daemon start и startup diagnostics используют eliot-client process-start, failure-reader и typed RPC helpers"
 why = "этот entrypoint запускает daemon напрямую и читает startup failures отдельно от общей ensure-running path; его нельзя потерять при переносе auto-start"
 src = "checked"
-edits = [{ stage = 1, what = "перевести explicit start и readiness diagnostics на client helpers", refs = ["crates/eliot/src/cli/daemon.rs:698-718", "crates/eliot/src/cli/daemon.rs:768-779", "crates/eliot/src/cli/daemon.rs:854-869"], symbols = ["start_daemon", "wait_for_daemon_ready", "daemon_failure_since"] }]
 
 [[entry]]
 path = "crates/eliot/src/cli/autonomy.rs"
@@ -3504,7 +3512,6 @@ target = "operations.md"
 take = "swarm stand up/down/list/prune: приватный стенд"
 why = "Владельческое требование «приватный стенд» сохраняется; AGENTS.md (раздел «Приватный стенд и desktop») прямо требует swarm stand up/down, файл — их реализация; причина «стенд не возвращён» противоречит спецификации."
 src = "checked"
-edits = [{ stage = 1, what = "перевести daemon liveness callers на eliot-client", refs = ["crates/eliot/src/cli/stand.rs:513-581", "crates/eliot/src/cli/stand.rs:904-909"], symbols = ["daemon_alive"] }]
 
 [[entry]]
 path = "crates/eliot/src/cli/task.rs"
@@ -3524,7 +3531,6 @@ target = "operations.md"
 take = "swarm upgrade с дренажом и откатом"
 why = "обновление с откатом возвращено (INVENTORY, этап 12)"
 src = "inventory"
-edits = [{ stage = 1, what = "перевести daemon liveness checks на eliot-client, сохранив update custody и process identity policy", refs = ["crates/eliot/src/cli/update.rs:605-709", "crates/eliot/src/cli/update.rs:754", "crates/eliot/src/cli/update.rs:1285-1298"], symbols = ["daemon_alive"] }]
 
 [[entry]]
 path = "crates/eliot/src/cli/update/"
@@ -3550,7 +3556,7 @@ target = "cli-mcp.md"
 take = "исключения автостарта захардкожены в main.rs:165-172, на этапе 1 вынести в конфигурацию; общий auto-start использует eliot-client"
 why = "починка из reuse-map: захардкоженный список"
 src = "reuse-map"
-edits = [{ stage = 1, what = "перевести общий CLI auto-start caller на клиентское readiness/start API", refs = ["crates/eliot/src/main.rs:175-180"], symbols = ["ensure_running"] }, { stage = 12, what = "eliot_plugin_antigravity::install::discovery() (main.rs:22), run() (main.rs:255) и run_hook_helper() (main.rs:261) убираются на этапе 12" }, { stage = 1, what = "dispatch hidden native-auth-helper --stdio with versioned bounded request/reply before auto-start; callbacks run in this Owner session; no daemon or plugin dependencies in eliot-client", refs = ["crates/eliot/src/main.rs:165-180"] }]
+edits = [{ stage = 12, what = "eliot_plugin_antigravity::install::discovery() (main.rs:22), run() (main.rs:255) и run_hook_helper() (main.rs:261) убираются на этапе 12" }, { stage = 1, what = "dispatch hidden native-auth-helper --stdio with versioned bounded request/reply before auto-start; callbacks run in this Owner session; no daemon or plugin dependencies in eliot-client", refs = ["crates/eliot/src/main.rs:165-180"] }]
 
 [[entry]]
 path = "crates/eliot/src/mcp.rs"
@@ -4265,7 +4271,7 @@ target = "cli-mcp.md"
 take = "CLI-грамматика, обработчики и рендеры остаются; из реестра не генерируются"
 why = "реестр генерирует диспетчер, роли и MCP, но не разбор CLI и UX (cli-mcp.md)"
 src = "reuse-map"
-edits = [{ stage = 1, what = "перевести daemon liveness и startup-failure callers на eliot-client", refs = ["crates/eliot/src/cli/operator.rs:128-171", "crates/eliot/src/cli/operator.rs:223-283", "crates/eliot/src/cli/operator.rs:628-637"], symbols = ["daemon_alive", "daemon_failure_since"] }, { stage = 7, what = "use super::waits::WaitClient (operator.rs:5) уходит на этапе 7" }]
+edits = [{ stage = 7, what = "use super::waits::WaitClient (operator.rs:5) уходит на этапе 7" }]
 
 [[entry]]
 path = "crates/eliot/src/cli/reads.rs"

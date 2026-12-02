@@ -10,15 +10,13 @@ pub(super) async fn run(args: AutonomyArgs, data_dir: &Path, json: bool) -> Resu
         since_ms: args.since.as_deref().map(parse_since).transpose()?,
     };
     let report: AutonomyResponse =
-        eliot_client::client_call_typed(data_dir, "autonomy.get", &request)
+        crate::cli::support::call_typed(data_dir, "autonomy.get", &request)
             .await
             .map_err(Failure::for_read)?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&report)
-                .map_err(|_| Failure::new(4, "autonomy report could not be encoded"))?
-        );
+        let value = serde_json::to_value(&report)
+            .map_err(|_| Failure::new(4, "autonomy report could not be encoded"))?;
+        super::support::print_value(&value, true);
     } else {
         print_report(&report);
     }
@@ -56,50 +54,57 @@ fn timestamp(millis: i64) -> String {
 }
 
 fn row<T>(title: &str, row: &AutonomyRow<T>, print_counts: impl FnOnce(&T)) {
-    println!("{title} [{} | {}]", row.coverage.as_str(), row.source);
+    outln!("{title} [{} | {}]", row.coverage.as_str(), row.source);
     if let Some(counts) = &row.counts {
         print_counts(counts);
     }
     if let Some(reason) = &row.reason {
-        println!("  {reason}");
+        outln!("  {reason}");
     }
 }
 
 fn print_report(report: &AutonomyResponse) {
-    println!(
+    outln!(
         "Swarm autonomy from {} to {}",
         timestamp(report.since_ms),
         timestamp(report.until_ms)
     );
     row("Project policy", &report.project_policy, |counts| {
-        println!(
+        outln!(
             "  Policy applied to {} of {} created Agents, {} opted out",
-            counts.applied, counts.created, counts.opted_out
+            counts.applied,
+            counts.created,
+            counts.opted_out
         );
         for project in &counts.projects {
-            println!(
+            outln!(
                 "  {}  {} of {} applied, {} opted out",
-                project.project, project.applied, project.created, project.opted_out
+                project.project,
+                project.applied,
+                project.created,
+                project.opted_out
             );
         }
         if counts.projects_truncated {
-            println!("  More projects omitted");
+            outln!("  More projects omitted");
         }
         for opt_out in &counts.opt_outs {
-            println!(
+            outln!(
                 "  {} ({}) opted out — {}",
-                opt_out.agent, opt_out.project, opt_out.reason
+                opt_out.agent,
+                opt_out.project,
+                opt_out.reason
             );
         }
         if counts.opt_outs_truncated {
-            println!("  More opt-outs omitted");
+            outln!("  More opt-outs omitted");
         }
     });
     row("Steers", &report.steer, |counts| {
-        println!("  {} manual, {} Swarm", counts.manual, counts.swarm);
+        outln!("  {} manual, {} Swarm", counts.manual, counts.swarm);
     });
     row("Checks", &report.checks, |counts| {
-        println!("  {} manual, {} Swarm", counts.manual, counts.swarm);
+        outln!("  {} manual, {} Swarm", counts.manual, counts.swarm);
     });
     if let Some(rounds) = report
         .checks
@@ -108,14 +113,16 @@ fn print_report(report: &AutonomyResponse) {
         .and_then(|checks| checks.goal_rounds.as_ref())
     {
         row("Goal rounds", rounds, |counts| {
-            println!(
+            outln!(
                 "  {} completed, {} blocked, {} unknown",
-                counts.completed, counts.blocked, counts.unknown
+                counts.completed,
+                counts.blocked,
+                counts.unknown
             );
         });
     }
     row("Shell waits", &report.waits, |counts| {
-        println!("  {} calls", counts.calls)
+        outln!("  {} calls", counts.calls)
     });
     if let Some(queue) = report
         .waits
@@ -124,21 +131,32 @@ fn print_report(report: &AutonomyResponse) {
         .and_then(|waits| waits.idle_queue.as_ref())
     {
         row("Interactive launch queue", queue, |counts| {
-            println!(
+            outln!(
                 "  {} admitted, {} ms total waiting. {} pending, {} ms total waiting",
-                counts.admitted, counts.admitted_wait_ms, counts.pending, counts.pending_wait_ms
+                counts.admitted,
+                counts.admitted_wait_ms,
+                counts.pending,
+                counts.pending_wait_ms
             );
         });
     }
     row("Swarm fact notes", &report.notes, |counts| {
-        println!(
+        outln!(
             "  {} delivered, {} moved, {} cancelled, {} expired",
-            counts.delivered, counts.moved, counts.cancelled, counts.expired
+            counts.delivered,
+            counts.moved,
+            counts.cancelled,
+            counts.expired
         );
         for kind in &counts.by_kind {
-            println!(
+            outln!(
                 "  {}  {} delivered, {} moved, {} cancelled, {} expired, {} cleared",
-                kind.kind, kind.delivered, kind.moved, kind.cancelled, kind.expired, kind.resolved
+                kind.kind,
+                kind.delivered,
+                kind.moved,
+                kind.cancelled,
+                kind.expired,
+                kind.resolved
             );
         }
     });
@@ -146,14 +164,14 @@ fn print_report(report: &AutonomyResponse) {
         "Waiting for the owner over 24h",
         &report.owner_waiting,
         |counts| {
-            println!("  {} items", counts.total);
+            outln!("  {} items", counts.total);
             for (kind, count) in &counts.by_kind {
                 if *count > 0 {
-                    println!("  {} {}", count, kind.as_str().replace('_', " "));
+                    outln!("  {} {}", count, kind.as_str().replace('_', " "));
                 }
             }
             for item in &counts.oldest {
-                println!(
+                outln!(
                     "  {} {} since {}",
                     item.kind,
                     item.id,
@@ -161,7 +179,7 @@ fn print_report(report: &AutonomyResponse) {
                 );
             }
             if counts.oldest_truncated {
-                println!("  More items omitted");
+                outln!("  More items omitted");
             }
         },
     );
@@ -174,29 +192,34 @@ fn print_report(report: &AutonomyResponse) {
             || "unavailable".into(),
             |value| format!("{value:.1} tokens"),
         );
-        println!(
+        outln!(
             "  Managers {share} of input ({} tokens), executors {} input tokens",
-            counts.manager_input_tokens, counts.executor_input_tokens
+            counts.manager_input_tokens,
+            counts.executor_input_tokens
         );
-        println!(
+        outln!(
             "  Average context per call {context}, {} observed calls",
             counts.observed_calls
         );
     });
     row("Work in Git", &report.work_in_git, |counts| {
-        println!(
+        outln!(
             "  {} of {} finished turns left all work in Git ({} with a checkpoint, {} not recorded)",
-            counts.turns_in_git, counts.turns, counts.snapshots, counts.not_in_git
+            counts.turns_in_git,
+            counts.turns,
+            counts.snapshots,
+            counts.not_in_git
         );
-        println!(
+        outln!(
             "  {} handoffs to a successor, {} of them automatic",
-            counts.handoffs, counts.automatic_handoffs
+            counts.handoffs,
+            counts.automatic_handoffs
         );
     });
     if let Some(work) = &report.work_in_git.counts {
         if let Some(unknown) = &work.unknown_turns {
             row("Unknown turns", unknown, |counts| {
-                println!("  {} unknown settlements", counts.unknown);
+                outln!("  {} unknown settlements", counts.unknown);
             });
         }
         if let Some(cost) = &work.accepted_change_cost {
@@ -207,7 +230,7 @@ fn print_report(report: &AutonomyResponse) {
                 let rate = counts
                     .observed_tokens_per_accepted_change
                     .map_or_else(|| "unavailable".into(), |rate| format!("{rate:.1}"));
-                println!(
+                outln!(
                     "  {} accepted changes, {total} observed tokens, {rate} tokens per accepted change",
                     counts.accepted_changes
                 );
@@ -219,16 +242,18 @@ fn print_report(report: &AutonomyResponse) {
         &report.executor_swarm,
         |counts| {
             if counts.profiles.is_empty() {
-                println!("  No executor activity observed");
+                outln!("  No executor activity observed");
             }
             for profile in &counts.profiles {
-                println!(
+                outln!(
                     "  {}  {} of {} called Swarm",
-                    profile.profile, profile.called_swarm, profile.executors
+                    profile.profile,
+                    profile.called_swarm,
+                    profile.executors
                 );
             }
             if counts.profiles_truncated {
-                println!("  More profiles omitted");
+                outln!("  More profiles omitted");
             }
         },
     );

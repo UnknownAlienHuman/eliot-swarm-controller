@@ -6,6 +6,7 @@ use eliot_core::api::{
 };
 use eliot_core::{Command, CommandState, ContextWaitRequest};
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
 use std::{path::Path, time::Duration};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
@@ -73,6 +74,11 @@ impl WaitClient<'_> {
                         return Err(binding_mismatch());
                     }
                 }
+                if let [entry] = reply.results.as_slice()
+                    && !matches!(entry.status.as_str(), "not_found" | "not_visible")
+                {
+                    super::render::observe(&json!({"state": entry.status}));
+                }
                 Ok(reply.completed || reply.mail_wake || request.mailbox)
             },
         )
@@ -138,6 +144,7 @@ impl WaitClient<'_> {
             query
                 .validate_response(&command)
                 .map_err(Failure::readback)?;
+            super::render::observe(&json!({"state": command.state}));
             if let Some(result) = settled(command)? {
                 return Ok(result);
             }
@@ -217,12 +224,9 @@ async fn wait_slices<T, F: Future<Output = eliot_core::Result<T>>>(
     Ok(last)
 }
 
-fn retryable_wait_read(error: &eliot_core::Error) -> bool {
+pub(super) fn retryable_wait_read(error: &eliot_core::Error) -> bool {
     matches!(error.code.as_str(), "unavailable" | "busy")
-        || (error.code == "unknown"
-            && error
-                .message
-                .starts_with("daemon RPC exceeded its absolute deadline"))
+        || error.failure_where.as_deref() == Some("client.rpc.read_deadline")
 }
 
 fn slice_ms(remaining: Duration) -> u64 {
@@ -269,6 +273,10 @@ fn binding_mismatch() -> Failure {
     )
 }
 
-async fn pause(deadline: Instant) {
-    sleep_until((Instant::now() + WAIT_POLL_INTERVAL).min(deadline)).await;
+pub(super) async fn pause(deadline: Instant) {
+    sleep_until((Instant::now() + WAIT_POLL_INTERVAL + retry_jitter()).min(deadline)).await;
+}
+
+pub(super) fn retry_jitter() -> Duration {
+    Duration::from_millis(ulid::Ulid::new().random() as u64 % 50)
 }

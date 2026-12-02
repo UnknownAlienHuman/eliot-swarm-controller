@@ -16,7 +16,7 @@ pub(super) async fn run(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: ProjectBroadcastResponse =
-        eliot_client::client_call_typed(data_dir, "project.broadcast", &request)
+        crate::cli::support::call_typed(data_dir, "project.broadcast", &request)
             .await
             .map_err(Failure::for_mutation)?;
     request
@@ -26,15 +26,15 @@ pub(super) async fn run(
         .map_err(|_| Failure::new(4, "project.broadcast response is unavailable"))?;
     print_value_or_human(&value, json_output, || {
         if response.recipients.is_empty() {
-            println!("No visible working Agents in project {}.", response.project);
+            outln!("No visible working Agents in project {}.", response.project);
         } else {
-            println!(
+            outln!(
                 "Queued soonest context for {} Agents in project {}",
                 response.recipients.len(),
                 response.project
             );
             for recipient in &response.recipients {
-                println!(
+                outln!(
                     "{}  {} (turn {}, command {})",
                     recipient.agent,
                     command_state_name(recipient.state),

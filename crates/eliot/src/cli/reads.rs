@@ -102,10 +102,10 @@ pub(crate) async fn run_top(
             page.byte_limited,
         );
         for diagnostic in &page.rejected_rows {
-            eprintln!("rejected row: {diagnostic}");
+            diag!("rejected row: {diagnostic}");
         }
         if let Some(error) = &page.continuation_error {
-            eprintln!("continuation withheld: {error}");
+            diag!("continuation withheld: {error}");
         }
         Ok(0)
     }
@@ -114,11 +114,11 @@ pub(crate) async fn run_top(
 fn print_work_truth(work: &eliot_core::api::AgentWorkTruthView) {
     use eliot_core::api::GitCheckpointState as State;
     if let Some(task) = &work.task_ref {
-        println!("Task record: {task}");
+        outln!("Task record: {task}");
     }
     if let Some(checkpoint) = &work.checkpoint {
         match checkpoint.state {
-            State::Snapshot => println!(
+            State::Snapshot => outln!(
                 "Uncommitted work: {} paths captured in {}",
                 checkpoint.paths.len(),
                 checkpoint
@@ -126,8 +126,8 @@ fn print_work_truth(work: &eliot_core::api::AgentWorkTruthView) {
                     .as_deref()
                     .unwrap_or("unknown ref")
             ),
-            State::Clean | State::Unchanged => println!("Work in Git: all committed"),
-            State::Failed => println!(
+            State::Clean | State::Unchanged => outln!("Work in Git: all committed"),
+            State::Failed => outln!(
                 "Work NOT in Git: checkpoint failed ({})",
                 checkpoint.error.as_deref().unwrap_or("unavailable")
             ),
@@ -135,17 +135,19 @@ fn print_work_truth(work: &eliot_core::api::AgentWorkTruthView) {
     }
     if let Some(checkpoint) = &work.checkpoint {
         for file in &checkpoint.withheld {
-            println!(
+            outln!(
                 "Not captured in Git: {} ({} bytes, {})",
-                file.path, file.bytes, file.reason
+                file.path,
+                file.bytes,
+                file.reason
             );
         }
         if checkpoint.withheld_truncated {
-            println!("Not captured in Git: more files omitted");
+            outln!("Not captured in Git: more files omitted");
         }
     }
     if work.awaiting_exit {
-        println!("Final checkpoint: waiting for proof that the process tree exited");
+        outln!("Final checkpoint: waiting for proof that the process tree exited");
     }
     if let Some(handoff) = &work.handoff {
         let why = handoff.reason.map_or("handoff", |reason| reason.as_str());
@@ -159,14 +161,14 @@ fn print_work_truth(work: &eliot_core::api::AgentWorkTruthView) {
                 if handoff.reason
                     == Some(eliot_core::api::HandoffReason::ProviderResponseWithheld) =>
             {
-                println!("{message} ({agent}){uncertainty}");
+                outln!("{message} ({agent}){uncertainty}");
             }
-            (Some(agent), _) => println!(
+            (Some(agent), _) => outln!(
                 "Handoff ({why}): continued on {agent} ({}){uncertainty}",
                 handoff.profile.as_deref().unwrap_or("unknown profile")
             ),
-            (None, Some(message)) => println!("Handoff ({why}): {}. {message}", handoff.state),
-            (None, None) => println!("Handoff ({why}): {}", handoff.state),
+            (None, Some(message)) => outln!("Handoff ({why}): {}. {message}", handoff.state),
+            (None, None) => outln!("Handoff ({why}): {}", handoff.state),
         }
     }
 }
@@ -198,25 +200,25 @@ pub(crate) async fn run_show(
             .map_err(|_| Failure::new(4, "agent.get response is invalid"))?;
         print_value_or_human(&value, false, || {
             let agent = &response.agent;
-            println!(
+            outln!(
                 "Agent {}: {} (generation {})",
                 agent.id,
                 format!("{:?}", agent.state).to_ascii_lowercase(),
                 agent.generation
             );
-            println!("Project: {}", eliot_core::display_path(&agent.project));
+            outln!("Project: {}", eliot_core::display_path(&agent.project));
             if let Some(reason) = &agent.policy_opt_out_reason {
-                println!("Policy opt-out: {reason}");
+                outln!("Policy opt-out: {reason}");
             }
-            println!("Harness/profile: {}/{}", agent.harness, agent.profile);
+            outln!("Harness/profile: {}/{}", agent.harness, agent.profile);
             if let Some(model) = agent.profile_snapshot["model"].as_str() {
                 let source = agent.profile_snapshot["model_source"]
                     .as_str()
                     .or_else(|| (!agent.profile.is_empty()).then_some("profile"));
                 if let Some(source) = source {
-                    println!("Launch model: {model} (source: {source})");
+                    outln!("Launch model: {model} (source: {source})");
                 } else {
-                    println!("Launch model: {model}");
+                    outln!("Launch model: {model}");
                 }
             }
             if let Some(effective) = &agent.effective
@@ -224,19 +226,19 @@ pub(crate) async fn run_show(
             {
                 if effective["model_verified"].as_bool() == Some(false) {
                     if let Some(reason) = effective["model_unverified_reason"].as_str() {
-                        println!("Model: {model} (unverified, {reason})");
+                        outln!("Model: {model} (unverified, {reason})");
                     } else {
-                        println!("Model: {model} (unverified)");
+                        outln!("Model: {model} (unverified)");
                     }
                 } else {
-                    println!("Model: {model}");
+                    outln!("Model: {model}");
                 }
             }
             if let Some(workspace) = &agent.workspace {
-                println!("Workspace: {workspace}");
+                outln!("Workspace: {workspace}");
             }
             if let Some(failure) = &response.last_resume_failure {
-                println!(
+                outln!(
                     "Resume failed (generation {}, command {}): {}{}",
                     failure.generation,
                     failure.command_id,
@@ -249,16 +251,16 @@ pub(crate) async fn run_show(
                 );
             }
             if let Some(turn) = &agent.active_turn {
-                println!("Active turn: {turn}");
+                outln!("Active turn: {turn}");
             }
             if let Some(work) = &response.work_truth {
                 print_work_truth(work);
             }
             if let Some(message) = &response.first_owner_message {
-                println!("First Owner message:\n{message}");
+                outln!("First Owner message:\n{message}");
             }
             if let Some(objective) = &response.default_goal_objective {
-                println!("Default Goal objective:\n{objective}");
+                outln!("Default Goal objective:\n{objective}");
             }
             if let Some(choice) = &agent.profile_choice
                 && choice
@@ -266,10 +268,10 @@ pub(crate) async fn run_show(
                     .iter()
                     .any(|skip| skip.reason == eliot_core::RouteSkipReason::ProviderFailure)
             {
-                println!("Continued here: {}", choice.reason);
+                outln!("Continued here: {}", choice.reason);
             }
             if let Some(activity) = response.agent.activity.as_ref() {
-                println!(
+                outln!(
                     "Native activity: {} (lifecycle state: {})",
                     activity_state_name(activity.state),
                     if response.agent.state == AgentState::Stopped {
@@ -280,7 +282,7 @@ pub(crate) async fn run_show(
                 );
             }
             if !agent.pending.is_empty() {
-                println!("Pending native requests: {}", agent.pending.len());
+                outln!("Pending native requests: {}", agent.pending.len());
             }
             if let Some(instructions) = &response.instruction_delivery {
                 print_project_instructions(instructions);
@@ -294,7 +296,7 @@ pub(crate) async fn run_show(
                 } else {
                     ""
                 };
-                println!(
+                outln!(
                     "Pending background wake: {} (pid {}, state {}, expires_at {}) — {}{}",
                     wake.id,
                     wake.process.pid,
@@ -324,7 +326,7 @@ fn print_owner_rules_delivery(delivery: &eliot_core::api::OwnerRulesDeliveryView
         Status::Unknown => "unknown",
         Status::NotDelivered => "not delivered",
     };
-    println!(
+    outln!(
         "Owner rules: revision {}, SHA-256 {}, method {}, status {}, delivered {}",
         delivery.revision,
         delivery.digest,
@@ -339,7 +341,7 @@ fn print_project_instructions(instructions: &eliot_core::api::InstructionDeliver
         InstructionFileStatus, InstructionReadStatus, InstructionSourceStatus,
         PROJECT_RULES_WARNING_BYTES,
     };
-    println!("Project instructions");
+    outln!("Project instructions");
     let project_bytes = instructions
         .files
         .iter()
@@ -347,7 +349,7 @@ fn print_project_instructions(instructions: &eliot_core::api::InstructionDeliver
         .filter_map(|file| file.size_bytes)
         .fold(0_u64, u64::saturating_add);
     if project_bytes > PROJECT_RULES_WARNING_BYTES {
-        println!(
+        outln!(
             "  Warning: project instruction files use {project_bytes} UTF-8 bytes; the recommended budget is {PROJECT_RULES_WARNING_BYTES} bytes"
         );
     }
@@ -357,18 +359,18 @@ fn print_project_instructions(instructions: &eliot_core::api::InstructionDeliver
         .filter(|file| file.status != InstructionFileStatus::Missing)
         .peekable();
     if files.peek().is_none() {
-        println!("  No project instruction files found at launch");
+        outln!("  No project instruction files found at launch");
     }
     for file in files {
-        print!("  {}", file.path);
+        out!("  {}", file.path);
         if file.path == instructions.primary_path {
-            print!(" (primary)");
+            out!(" (primary)");
         }
         if let Some(bytes) = file.size_bytes {
-            print!(" · {bytes} bytes");
+            out!(" · {bytes} bytes");
         }
         if let Some(digest) = &file.sha256 {
-            print!(" · file SHA-256 {digest}");
+            out!(" · file SHA-256 {digest}");
         }
         let native = match file.native_read_status {
             InstructionReadStatus::Documented => "native reading documented",
@@ -377,23 +379,23 @@ fn print_project_instructions(instructions: &eliot_core::api::InstructionDeliver
             InstructionReadStatus::NotNative => "outside native instruction lookup",
             InstructionReadStatus::Unknown => "native reading unverified",
         };
-        print!(" · {native}");
+        out!(" · {native}");
         match file.delivery_status {
             InstructionSourceStatus::Complete if file.delivery_redacted => {
-                print!(" · Swarm attached the complete redacted text");
+                out!(" · Swarm attached the complete redacted text");
             }
             InstructionSourceStatus::Truncated if file.delivery_redacted => {
-                print!(" · Swarm attached part of the redacted text");
+                out!(" · Swarm attached part of the redacted text");
             }
-            InstructionSourceStatus::Complete => print!(" · Swarm attached the complete file"),
-            InstructionSourceStatus::Truncated => print!(" · Swarm attached part of the file"),
-            InstructionSourceStatus::Unavailable => print!(" · source attachment unavailable"),
+            InstructionSourceStatus::Complete => out!(" · Swarm attached the complete file"),
+            InstructionSourceStatus::Truncated => out!(" · Swarm attached part of the file"),
+            InstructionSourceStatus::Unavailable => out!(" · source attachment unavailable"),
             InstructionSourceStatus::NotNeeded => {}
         }
         if file.status != InstructionFileStatus::Present {
-            print!(" · file status {:?}", file.status);
+            out!(" · file status {:?}", file.status);
         }
-        println!();
+        outln!();
     }
 }
 
@@ -451,7 +453,7 @@ pub(crate) async fn run_stats(
 /// session-growth state. `--json` keeps the raw response; this table never
 /// replaces it.
 pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
-    println!(
+    outln!(
         "stats {}#{} heavy {} growth {}",
         response.agent,
         response.generation,
@@ -459,7 +461,7 @@ pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
         growth_cell(response.session_growth.as_ref()),
     );
     if let Some(heavy) = &response.heavy {
-        println!(
+        outln!(
             "  heavy episodes {} latest {} cpu_ms {}",
             heavy.episodes,
             heavy.latest_category.as_deref().unwrap_or("-"),
@@ -467,7 +469,7 @@ pub(crate) fn print_stats_table(response: &AgentStatsResponse) {
         );
     }
     if let Some(growth) = &response.session_growth {
-        println!(
+        outln!(
             "  growth basis {} message {}",
             growth.basis.as_deref().unwrap_or("-"),
             growth.message.as_deref().unwrap_or("-"),
@@ -590,7 +592,7 @@ pub(crate) async fn run_doctor(
     let acl_entries = match acl_report {
         Ok(entries) => entries,
         Err(error) => {
-            eprintln!("data directory ACL report unavailable: {}", error.message);
+            diag!("data directory ACL report unavailable: {}", error.message);
             Vec::new()
         }
     };
@@ -616,14 +618,14 @@ pub(crate) async fn run_doctor(
                     configured,
                     unconfigured_projects,
                 } => {
-                    println!(
+                    outln!(
                         "\nProject checks configured for {configured} of {registered} registered projects"
                     );
                     for project in unconfigured_projects {
-                        println!("  {project} needs policy.check.argv");
+                        outln!("  {project} needs policy.check.argv");
                     }
                     if *configured > *registered {
-                        eprintln!(
+                        diag!(
                             "project check coverage is invalid: {configured} configured exceeds {registered} registered projects"
                         );
                     } else {
@@ -631,24 +633,24 @@ pub(crate) async fn run_doctor(
                             .saturating_sub(*configured)
                             .saturating_sub(unconfigured_projects.len());
                         if omitted > 0 {
-                            println!("  {omitted} additional projects need a check");
+                            outln!("  {omitted} additional projects need a check");
                         }
                     }
                 }
                 ProjectCheckConfiguration::Unavailable => {
-                    println!("\nProject check configuration is unavailable");
+                    outln!("\nProject check configuration is unavailable");
                 }
             }
         }
         if let Some(latency) = &response.rpc_latency {
-            println!(
+            outln!(
                 "\nLocal RPC latency (µs, rolling {} s)",
                 latency.window_seconds
             );
             for method in &latency.methods {
                 let call = method.duration_us;
                 let wait = method.store_wait_us;
-                println!(
+                outln!(
                     "{}  n={}  total {}/{}/{}  Store wait {}/{}/{}  (p50/p95/max)",
                     method.method,
                     method.count,
@@ -661,9 +663,9 @@ pub(crate) async fn run_doctor(
                 );
             }
             if !latency.slowest.is_empty() {
-                println!("Slowest calls (µs)");
+                outln!("Slowest calls (µs)");
                 for call in &latency.slowest {
-                    println!("{}  {}", call.method, call.duration_us);
+                    outln!("{}  {}", call.method, call.duration_us);
                 }
             }
         }
@@ -684,10 +686,10 @@ pub(crate) fn report_doctor_acl(
             if json_output {
                 print_value(&serde_json::json!({"foreign_data_dir_aces": entries}), true);
             } else {
-                eprintln!("{}", format_foreign_data_dir_aces(entries));
+                diag!("{}", format_foreign_data_dir_aces(entries));
             }
         }
-        Err(error) => eprintln!("data directory ACL report unavailable: {}", error.message),
+        Err(error) => diag!("data directory ACL report unavailable: {}", error.message),
     }
 }
 
@@ -714,7 +716,7 @@ pub(crate) fn format_foreign_data_dir_aces(entries: &[eliot_client::ForeignDataD
 
 fn print_foreign_data_dir_aces(entries: &[eliot_client::ForeignDataDirAce]) {
     if !entries.is_empty() {
-        println!("{}", format_foreign_data_dir_aces(entries));
+        outln!("{}", format_foreign_data_dir_aces(entries));
     }
 }
 
@@ -734,16 +736,22 @@ fn inherited_identity_context() -> bool {
 }
 
 pub(crate) fn print_profile_command_issue(issue: &ProfileCommandIssue) {
-    println!(
+    outln!(
         "Profile {} ({}) is missing its configured executable {} (profiles.{}.cmd)",
-        issue.profile, issue.harness, issue.configured_cmd, issue.profile
+        issue.profile,
+        issue.harness,
+        issue.configured_cmd,
+        issue.profile
     );
 }
 
 pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
-    println!(
+    outln!(
         "{:<12} {:<9} {:<14} {:<11} DOC",
-        "HARNESS", "INSTALLED", "VERSION", "CHECK"
+        "HARNESS",
+        "INSTALLED",
+        "VERSION",
+        "CHECK"
     );
     for entry in &response.harnesses {
         let check = match entry.check_outcome {
@@ -751,7 +759,7 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             HarnessCheckOutcome::Passed => "passed",
             HarnessCheckOutcome::Failed => "FAILED",
         };
-        println!(
+        outln!(
             "{:<12} {:<9} {:<14} {:<11} {}",
             entry.harness,
             yes_no(entry.installed),
@@ -770,13 +778,13 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
         match entry.check_outcome {
             HarnessCheckOutcome::NotChecked => {
                 if let Some(reason) = &entry.not_checked_reason {
-                    println!("  check: not checked ({})", reason.replace('_', " "));
+                    outln!("  check: not checked ({})", reason.replace('_', " "));
                 } else {
-                    println!("  check: not checked");
+                    outln!("  check: not checked");
                 }
             }
             HarnessCheckOutcome::Passed => {
-                println!(
+                outln!(
                     "  check: passed{}{checked_at}",
                     entry
                         .check_profile
@@ -785,7 +793,7 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
                 );
             }
             HarnessCheckOutcome::Failed => {
-                println!(
+                outln!(
                     "  check: FAILED{checked_at} (step {}){}",
                     entry.failure_step.as_deref().unwrap_or("?"),
                     entry
@@ -796,10 +804,10 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             }
         }
         if let Some(mismatch) = &entry.contract_mismatch {
-            println!("  contract mismatch: {mismatch}");
+            outln!("  contract mismatch: {mismatch}");
         }
         if let Some(agent) = &entry.check_agent {
-            println!("  check Agent: {agent}");
+            outln!("  check Agent: {agent}");
         }
     }
     for issue in &response.profile_command_issues {
@@ -811,28 +819,28 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
         match (&issue.replacement, harness) {
             (Some(replacement), _) => {
                 let version = replacement.version.as_deref().unwrap_or("version unknown");
-                println!("  installed replacement {} ({version})", replacement.cmd);
+                outln!("  installed replacement {} ({version})", replacement.cmd);
             }
             (None, Some(harness)) if harness.installed => {
                 let version = harness.version.as_deref().unwrap_or("version unknown");
-                println!("  installed version {version}, replacement path unavailable");
+                outln!("  installed version {version}, replacement path unavailable");
             }
-            (None, _) => println!(
+            (None, _) => outln!(
                 "  no installed replacement found. Install or repair {} first.",
                 issue.harness
             ),
         }
-        println!(
+        outln!(
             "  repair: remove `cmd` from `[profiles.{}]` and save Profiles to follow the vendor installation.",
             issue.profile
         );
     }
     if response.owner_rules_check_unavailable {
-        println!("Owner rules comparison unavailable");
+        outln!("Owner rules comparison unavailable");
     }
     if !response.owner_rules_drift.is_empty() {
         use eliot_core::api::OwnerRulesGlobalFileStatus::{Different, Match, Missing, Unreadable};
-        println!("Global instruction files compared with Swarm owner rules");
+        outln!("Global instruction files compared with Swarm owner rules");
         for file in &response.owner_rules_drift {
             let status = match file.status {
                 Match => "matches",
@@ -840,15 +848,15 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
                 Missing => "missing",
                 Unreadable => "unreadable",
             };
-            println!("  {} {} ({status})", file.harness, file.path);
+            outln!("  {} {} ({status})", file.harness, file.path);
         }
     }
-    println!("First-call input by profile (tokens)");
+    outln!("First-call input by profile (tokens)");
     if response.profile_first_calls.is_empty() {
-        println!("  No measured profile samples");
+        outln!("  No measured profile samples");
     }
     for sample in &response.profile_first_calls {
-        println!(
+        outln!(
             "  {} ({}, MCP {}) average {} over {} turns",
             sample.profile,
             sample.harness,
@@ -858,13 +866,13 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
         );
     }
     if response.profile_first_calls_truncated {
-        println!(
+        outln!(
             "  Limited to the newest {} retained turn rows",
             eliot_core::api::PROFILE_FIRST_CALL_WINDOW
         );
     }
     for sample in &response.profile_native_child_usage {
-        println!(
+        outln!(
             "  {} ({}, MCP {}) native children on {}/{} turns with known attribution ({} unknown). Median parent tokens with children {} (n={}), without children {} (n={})",
             sample.profile,
             sample.harness,
@@ -879,13 +887,13 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
         );
     }
     if response.profile_native_child_usage_truncated {
-        println!(
+        outln!(
             "  Native child comparison uses the newest {} retained turn rows",
             eliot_core::api::PROFILE_FIRST_CALL_WINDOW
         );
     }
     if !response.goal_check_deadlines.is_empty() {
-        println!("Goal check deadlines");
+        outln!("Goal check deadlines");
     }
     for check in &response.goal_check_deadlines {
         let source = match check.source {
@@ -894,17 +902,21 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
             GoalCheckDeadlineSource::Fallback => "fallback",
         };
         let subject = check.agent.as_deref().unwrap_or("project policy");
-        println!(
+        outln!(
             "  {} / {} / {}  {} ms ({source}, {} successful runs)",
-            check.project_id, subject, check.check_program, check.deadline_ms, check.history_size,
+            check.project_id,
+            subject,
+            check.check_program,
+            check.deadline_ms,
+            check.history_size,
         );
     }
     if let Some(attention) = &response.attention_thresholds
         && !attention.pairs.is_empty()
     {
-        println!("Attention thresholds");
+        outln!("Attention thresholds");
         for pair in &attention.pairs {
-            println!("  {} / {}", pair.project, pair.profile);
+            outln!("  {} / {}", pair.project, pair.profile);
             for (kind, value) in [
                 ("no_progress", pair.no_progress),
                 ("no_code_progress", pair.no_code_progress),
@@ -913,14 +925,15 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
                     Some(normal) => format!("p90 {normal} s"),
                     None => "fallback".to_owned(),
                 };
-                println!(
+                outln!(
                     "    {kind}  {} s ({basis}, {} successful turns)",
-                    value.threshold_secs, value.history_count,
+                    value.threshold_secs,
+                    value.history_count,
                 );
             }
         }
         if attention.truncated {
-            println!("  Additional profile/project pairs omitted");
+            outln!("  Additional profile/project pairs omitted");
         }
     }
 }
@@ -954,16 +967,21 @@ pub(crate) async fn run_heavy(
 }
 
 pub(crate) fn print_heavy_table(response: &ObserveHeavyResponse) {
-    println!(
+    outln!(
         "Heavy work over the last {} s (since {}):",
-        response.window_secs, response.since
+        response.window_secs,
+        response.since
     );
-    println!(
+    outln!(
         "{:<8} {:<8} {:<10} {:<10} {:<12} LATEST",
-        "AGENT", "EPISODES", "WALL_S", "CPU_S", "PEAK_RSS_B"
+        "AGENT",
+        "EPISODES",
+        "WALL_S",
+        "CPU_S",
+        "PEAK_RSS_B"
     );
     for totals in &response.agents {
-        println!(
+        outln!(
             "{:<8} {:<8} {:<10} {:<10} {:<12} {}",
             totals.agent,
             totals.episodes.len(),
@@ -978,10 +996,10 @@ pub(crate) fn print_heavy_table(response: &ObserveHeavyResponse) {
         );
     }
     if response.truncated {
-        println!("truncated: the window holds more episodes than shown");
+        outln!("truncated: the window holds more episodes than shown");
     }
     if response.agents.is_empty() {
-        println!("no heavy episodes in this window");
+        outln!("no heavy episodes in this window");
     }
 }
 
@@ -1059,16 +1077,16 @@ pub(crate) async fn run_diff(
                         text.push(character);
                     }
                 }
-                print!("{text}");
+                super::render::multiline(&text, false);
                 if file.truncated {
                     if !file.text.is_empty() && !file.text.ends_with('\n') {
-                        println!();
+                        outln!();
                     }
-                    println!("[Diff truncated for {}]", file.path);
+                    outln!("[Diff truncated for {}]", file.path);
                 }
             }
             if response.truncated {
-                eprintln!("Diff is truncated or has incomplete file coverage.");
+                diag!("Diff is truncated or has incomplete file coverage.");
             }
         }
     )
@@ -1177,19 +1195,20 @@ pub(crate) async fn run_result(
                 .map(|text| (turn, text))
         });
         if let Some((_, text)) = newest {
-            print!("{text}");
+            super::render::multiline(text, false);
             if !text.ends_with('\n') {
-                println!();
+                outln!();
             }
         } else if response.turns.is_empty() {
-            println!("No retained turns for Agent {}.", response.agent);
+            outln!("No retained turns for Agent {}.", response.agent);
         } else {
-            println!("No retained final answer text.");
+            outln!("No retained final answer text.");
         }
-        println!();
-        println!(
+        outln!();
+        outln!(
             "Agent: {} · generation: {}",
-            response.agent, response.generation
+            response.agent,
+            response.generation
         );
         if let Some(turn) = newest
             .map(|(turn, _)| turn)
@@ -1199,7 +1218,7 @@ pub(crate) async fn run_result(
                 .outcome
                 .as_ref()
                 .map(|value| format!("{value:?}").to_lowercase());
-            println!(
+            outln!(
                 "Turn {} · generation {} · state {} · status {}",
                 turn.turn_id,
                 turn.generation,
@@ -1211,7 +1230,7 @@ pub(crate) async fn run_result(
             );
         }
         if response.turns.len() > 1 || response.next.is_some() {
-            println!("Use --json to read additional turns and the page cursor.");
+            outln!("Use --json to read additional turns and the page cursor.");
         }
     });
     Ok(exit)
@@ -1329,23 +1348,13 @@ enum WatchAttempt<T> {
 
 /// Transient transport failures a watch rides out by re-issuing
 /// `events.subscribe` from its last cursor: the client-side absolute
-/// deadline, a dropped connection, a failed frame write, an undecodable
-/// frame, or the daemon closing the live event bus while draining. Domain
-/// rejections (including `history_gap`) are never transient.
+/// deadline, a dropped connection, a failed frame write, or the daemon
+/// closing the live event bus while draining.
 pub(crate) fn is_transient_watch_error(error: &CoreError) -> bool {
-    match error.code.as_str() {
-        "unknown" => [
-            "daemon RPC exceeded its absolute deadline",
-            "daemon closed the RPC connection",
-            "daemon response frame is invalid",
-        ]
-        .iter()
-        .any(|marker| error.message.contains(marker)),
-        "unavailable" => ["daemon RPC write failed", "event bus is closed"]
-            .iter()
-            .any(|marker| error.message.contains(marker)),
-        _ => false,
-    }
+    error.failure_where.as_deref() == Some("client.rpc.read_deadline")
+        || error.code == "unavailable"
+            && (error.failure_where.as_deref() == Some("client.ipc")
+                || error.message.contains("event bus is closed"))
 }
 
 /// The daemon is unreachable (not running, refused endpoint, unreadable data
@@ -1363,6 +1372,7 @@ pub(crate) fn watch_retry_delay(consecutive: u32) -> Duration {
     WATCH_RETRY_BASE
         .checked_mul(1 << shift)
         .unwrap_or(WATCH_MAX_BACKOFF)
+        .saturating_add(super::waits::retry_jitter())
         .min(WATCH_MAX_BACKOFF)
 }
 
@@ -1466,6 +1476,8 @@ pub(crate) async fn watch(
     after: Option<i64>,
     json_output: bool,
 ) -> Result<u8, Failure> {
+    let writer = super::render::StreamWriter::new()
+        .map_err(|error| Failure::new(1, format!("cannot start watch output: {error}")))?;
     let filter = EventsFilter {
         agents: agent.into_iter().map(str::to_owned).collect(),
         ..EventsFilter::default()
@@ -1545,7 +1557,24 @@ pub(crate) async fn watch(
             let value = serde_json::to_value(event).map_err(|_| {
                 Failure::new(1, "unavailable: cannot render typed events.subscribe event")
             })?;
-            print_value(&value, json_output);
+            let output = tokio::select! {
+                result = writer.value(&value, json_output) => result,
+                signal = tokio::signal::ctrl_c() => {
+                    return signal
+                        .map(|()| 0)
+                        .map_err(|error| Failure::new(1, format!("cannot listen for Ctrl+C: {error}")));
+                }
+            };
+            match output {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(0),
+                Err(error) => {
+                    return Err(Failure::new(
+                        1,
+                        format!("cannot write or flush watch output: {error}"),
+                    ));
+                }
+            }
         }
         // The server's scan cursor includes filtered-out records as well.
         after = response.next;
@@ -1749,12 +1778,21 @@ pub(crate) fn print_agent_table(
     byte_limited: bool,
 ) {
     if with_observations {
-        println!(
+        outln!(
             "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12} {:<14}",
-            "ID", "GEN", "STATE", "ACTIVITY", "ACT_TURN", "AGE", "LAST_OUT", "USAGE", "DATA", "OBS"
+            "ID",
+            "GEN",
+            "STATE",
+            "ACTIVITY",
+            "ACT_TURN",
+            "AGE",
+            "LAST_OUT",
+            "USAGE",
+            "DATA",
+            "OBS"
         );
     } else {
-        println!(
+        outln!(
             "{:<6} {:<4} {:<22} {:<14} {:<9} {:<12} {:<6} {:<11} {:<11} {:<6} {:<22}",
             "ID",
             "GEN",
@@ -1797,7 +1835,7 @@ pub(crate) fn print_agent_table(
                     }
                 })
                 .unwrap_or_else(|| "-".to_owned());
-            println!(
+            outln!(
                 "{:<6} {:<4} {:<22} {:<11} {:<12} {:<6} {:<11} {:<11} {:<12} {:<14}",
                 truncate_cell(&summary.id, 6),
                 summary.generation,
@@ -1816,7 +1854,7 @@ pub(crate) fn print_agent_table(
                     .checked_sub(summary.updated_at)
                     .filter(|age| *age >= 0),
             );
-            println!(
+            outln!(
                 "{:<6} {:<4} {:<22} {:<14} {:<9} {:<12} {:<6} {:<11} {:<11} {:<6} {:<22}",
                 truncate_cell(&summary.id, 6),
                 summary.generation,
@@ -1837,18 +1875,18 @@ pub(crate) fn print_agent_table(
             summary.native_notice.as_ref(),
             now_ms,
         ) {
-            println!("       {status}");
+            outln!("       {status}");
         }
     }
     if response.agents.is_empty() {
         if rejected_rows == 0 {
-            println!("(no Agents in scope for these filters)");
+            outln!("(no Agents in scope for these filters)");
         } else {
-            println!("(no valid Agent rows in this page)");
+            outln!("(no valid Agent rows in this page)");
         }
     }
     if with_observations {
-        println!(
+        outln!(
             "total {} shown {} rejected {} truncated {} byte-budget {} next {} (full record: swarm show <id>)",
             response.total,
             response.agents.len(),
@@ -1858,7 +1896,7 @@ pub(crate) fn print_agent_table(
             response.next.as_deref().unwrap_or("-"),
         );
     } else {
-        println!(
+        outln!(
             "total {} shown {} truncated {} next {} (full record: swarm show <id>)",
             response.total,
             response.agents.len(),
@@ -1905,7 +1943,7 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
     } else {
         "-".to_owned()
     };
-    println!(
+    outln!(
         "usage {scope} agents {} ({} observed native) generations {} truncated {} history {} (pruned_through {})",
         response.agents_included,
         response.observed_native_agents,
@@ -1918,8 +1956,8 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         },
         response.pruned_through,
     );
-    println!("  {}", response.history_reason);
-    println!(
+    outln!("  {}", response.history_reason);
+    outln!(
         "  turns counted {} with_usage {} without_usage {} excluded unknown {} running {}",
         response.turns.turns_counted,
         response.turns.turns_counted - response.turns.turns_without_usage,
@@ -1927,13 +1965,11 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         response.turns.turns_unknown_excluded,
         response.turns.turns_running_excluded,
     );
-    println!(
-        "  usage by role (input counts cache reads once; cache writes are in normalized input)"
-    );
-    println!(
+    outln!("  usage by role (input counts cache reads once; cache writes are in normalized input)");
+    outln!(
         "    context average uses retained session.usage observations; missing values are excluded"
     );
-    println!(
+    outln!(
         "    {:<10} {:>12} {:>8} {:>12} {:>8} {:>12} {:>8} {:>8} {:>9}",
         "ROLE",
         "INPUT",
@@ -1949,7 +1985,7 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         ("managers", &response.by_role.managers),
         ("executors", &response.by_role.executors),
     ] {
-        println!(
+        outln!(
             "    {:<10} {:>12} {:>8} {:>12} {:>8} {:>12} {:>8} {:>8} {:>9}",
             name,
             counter_cell(role.input_tokens),
@@ -1963,58 +1999,75 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         );
     }
     if response.swarm_mcp.is_empty() {
-        println!("  swarm MCP calls per turn: none retained");
+        outln!("  swarm MCP calls per turn: none retained");
     } else {
-        println!("  swarm MCP calls per turn:");
+        outln!("  swarm MCP calls per turn:");
         for usage in &response.swarm_mcp {
-            println!(
+            outln!(
                 "    {}#{} turn {} calls {} refusals {}",
-                usage.agent, usage.generation, usage.turn_id, usage.calls, usage.refusals
+                usage.agent,
+                usage.generation,
+                usage.turn_id,
+                usage.calls,
+                usage.refusals
             );
         }
     }
     if response.swarm_mcp_truncated {
-        println!("  swarm MCP usage limited to the most recent {MAX_SWARM_MCP_TURNS} turns");
+        outln!("  swarm MCP usage limited to the most recent {MAX_SWARM_MCP_TURNS} turns");
     }
-    println!("  first-call input (tokens)");
+    outln!("  first-call input (tokens)");
     if response.first_calls.is_empty() {
-        println!("    No measured turns");
+        outln!("    No measured turns");
     }
     for sample in &response.first_calls {
-        println!(
+        outln!(
             "    {}#{} turn {} input {}",
-            sample.agent, sample.generation, sample.turn_id, sample.input_tokens
+            sample.agent,
+            sample.generation,
+            sample.turn_id,
+            sample.input_tokens
         );
     }
     if response.first_calls_truncated {
-        println!(
+        outln!(
             "    Limited to the newest {} measured turns",
             eliot_core::api::MAX_FIRST_CALL_TURNS
         );
     }
     if !response.native_child_turns.is_empty() {
-        println!("  native children by turn");
+        outln!("  native children by turn");
         for turn in &response.native_child_turns {
             let children = match turn.has_native_children {
                 Some(true) => "yes",
                 Some(false) => "none observed",
                 None => "unbound",
             };
-            println!(
+            outln!(
                 "    {}#{} turn {} {children}",
-                turn.agent, turn.generation, turn.turn_id
+                turn.agent,
+                turn.generation,
+                turn.turn_id
             );
         }
     }
     if response.native_child_turns_truncated {
-        println!(
+        outln!(
             "    Limited to the newest {} retained turns",
             eliot_core::api::MAX_NATIVE_CHILD_TURN_MARKERS
         );
     }
-    println!(
+    outln!(
         "  {:<14} {:<7} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
-        "SCOPE", "COUNTED", "INPUT", "OUTPUT", "REASON", "THINK", "CACHE_R", "CACHE_W", "TOTAL"
+        "SCOPE",
+        "COUNTED",
+        "INPUT",
+        "OUTPUT",
+        "REASON",
+        "THINK",
+        "CACHE_R",
+        "CACHE_W",
+        "TOTAL"
     );
     for entry in &response.turns.by_scope {
         let total = counter_cell(entry.totals.reported_total());
@@ -2023,7 +2076,7 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         } else {
             ""
         };
-        println!(
+        outln!(
             "  {:<14} {:<7} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
             truncate_cell(&entry.scope, 14),
             entry.turns_counted,
@@ -2042,13 +2095,13 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         .iter()
         .any(|entry| entry.turns_missing.total_tokens > 0)
     {
-        println!("  * partial token count");
+        outln!("  * partial token count");
     }
-    println!(
+    outln!(
         "  turns missing counters: {}",
         missing_cell(&response.turns.turns_missing)
     );
-    println!(
+    outln!(
         "  sessions snapshots {} without_snapshot {} occupancy {} capacity {}",
         response.sessions.snapshots,
         response.sessions.generations_without_snapshot,
@@ -2067,7 +2120,7 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
             &response.sessions.cumulative_tokens.cache_write_tokens,
         ),
     ] {
-        println!(
+        outln!(
             "    cumulative {name}: total {} supplied {} missing {} complete {}",
             subtotal
                 .total
@@ -2080,18 +2133,20 @@ pub(crate) fn print_usage_table(response: &UsageSummaryResponse) {
         );
     }
     if response.sessions.cost_by_unit.is_empty() {
-        println!(
+        outln!(
             "    cost: none (snapshots without cost {})",
             response.sessions.snapshots_without_cost
         );
     } else {
         for cost in &response.sessions.cost_by_unit {
-            println!(
+            outln!(
                 "    cost [{}]: {} over {} snapshots",
-                cost.unit, cost.total_amount, cost.snapshots
+                cost.unit,
+                cost.total_amount,
+                cost.snapshots
             );
         }
-        println!(
+        outln!(
             "    snapshots without cost {}",
             response.sessions.snapshots_without_cost
         );
@@ -2194,7 +2249,7 @@ fn why_heading(response: &DiagnoseResponse) -> String {
 }
 
 fn print_why_diagnosis(response: &DiagnoseResponse) {
-    println!("{}", why_heading(response));
+    outln!("{}", why_heading(response));
     for step in &response.steps {
         let mut line = format!("  [{}]", step.kind);
         line.push_str(&format!(" {}", step.user_message()));
@@ -2207,17 +2262,17 @@ fn print_why_diagnosis(response: &DiagnoseResponse) {
         if let Some(ntstatus) = step.ntstatus.as_deref() {
             line.push_str(&format!(" {ntstatus}"));
         }
-        println!("{line}");
+        outln!("{line}");
         if let Some(origin) = step.origin.as_deref() {
-            println!("    {}", eliot_core::origin_words(origin));
+            outln!("    {}", eliot_core::origin_words(origin));
         }
     }
     if let Some(preceded_by) = response.preceded_by.as_deref() {
-        println!("  preceded by: {preceded_by}");
+        outln!("  preceded by: {preceded_by}");
     }
     for entry in &response.attention_steps {
         let reaction = &entry.reaction;
-        println!(
+        outln!(
             "  [monitoring, generation {}] {} ({})",
             entry.generation,
             reaction.step.replace('_', " "),
@@ -2225,7 +2280,7 @@ fn print_why_diagnosis(response: &DiagnoseResponse) {
         );
     }
     if let Some(crash) = response.previous_crash.as_ref() {
-        println!("  previous crash: {}", crash.summary());
+        outln!("  previous crash: {}", crash.summary());
     }
 }
 
