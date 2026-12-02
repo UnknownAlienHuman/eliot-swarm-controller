@@ -38,7 +38,7 @@ fn main() -> ExitCode {
     };
     let protocol_mode = matches!(
         &cli.command,
-        Some(CliCommand::Mcp(_) | CliCommand::Plugin(_))
+        Some(CliCommand::Mcp(_) | CliCommand::Plugin(_) | CliCommand::NativeAuthHelper { .. })
     ) || cli::foreground_daemon(cli.command.as_ref());
     render::configure(cli.json && !protocol_mode, cli.color);
     if !cli.operator_release_info && cli.operator_check_store.is_none() {
@@ -62,6 +62,16 @@ fn main() -> ExitCode {
                     }
                     Err(error) => report_failure(Failure::new(1, error.to_string())),
                 };
+            }
+            Some(CliCommand::NativeAuthHelper { stdio }) => {
+                if !*stdio {
+                    return report_failure(Failure::new(2, "native-auth-helper requires --stdio"));
+                }
+                return report_exit(
+                    eliot::native_auth_helper_stdio()
+                        .map(|()| 0)
+                        .map_err(Failure::for_read),
+                );
             }
             Some(command) => {
                 if let Err(failure) = cli::prepare_input(command) {

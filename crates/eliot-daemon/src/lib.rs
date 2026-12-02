@@ -54,5 +54,3 @@ pub use daemon::{
 };
 pub use logging::log_origin_rejection;
 pub use platform::data_dir::{DataDir, persist_selected_root};
-#[cfg(windows)]
-pub use platform::windows::{VendorLoginConsole, prepare_vendor_login_console};

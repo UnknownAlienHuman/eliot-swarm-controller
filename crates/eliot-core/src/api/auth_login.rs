@@ -1,7 +1,79 @@
 //! Local Owner sign-in requests and interactive desktop readback.
 
+use super::harness::NativeAuthState;
+use crate::Error;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::{ffi::OsString, path::PathBuf};
+
+pub const NATIVE_AUTH_HELPER_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_NATIVE_AUTH_HELPER_FRAME_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeAuthHelperRequest {
+    pub protocol_version: u32,
+    pub harness: String,
+    pub operation: NativeAuthOperation,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum NativeAuthOperation {
+    ResolveLogin,
+    Probe,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum NativeAuthHelperReply {
+    ResolveLogin {
+        protocol_version: u32,
+        invocation: Option<NativeAuthInvocationData>,
+    },
+    Probe {
+        protocol_version: u32,
+        state: NativeAuthState,
+    },
+    Error {
+        error: Error,
+    },
+}
+
+/// Serde's OsString encoding preserves Windows UTF-16 units and Unix bytes.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeAuthInvocationData {
+    #[serde(with = "native_executable")]
+    pub executable: PathBuf,
+    pub args: Vec<OsString>,
+}
+
+mod native_executable {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+    };
+
+    pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        if !path.is_absolute() {
+            return Err(ser::Error::custom(
+                "native executable path must be absolute",
+            ));
+        }
+        path.as_os_str().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        let path = PathBuf::from(OsString::deserialize(deserializer)?);
+        if !path.is_absolute() {
+            return Err(de::Error::custom("native executable path must be absolute"));
+        }
+        Ok(path)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

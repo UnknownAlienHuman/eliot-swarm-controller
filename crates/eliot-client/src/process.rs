@@ -2,8 +2,103 @@
 
 use crate::DaemonInfo;
 use eliot_core::{Error, Result};
-#[cfg(not(windows))]
-use std::path::Path;
+use std::{
+    ffi::OsString,
+    path::Path,
+    process::{Output, Stdio},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+/// Capture one local command under a single deadline and a byte limit per stream.
+/// The child inherits the caller's environment and working directory.
+#[expect(
+    clippy::disallowed_types,
+    reason = "This helper owns the bounded local child process."
+)]
+pub async fn bounded_output(
+    executable: &Path,
+    args: &[OsString],
+    input: Option<&[u8]>,
+    max_output_bytes: usize,
+    timeout: Duration,
+) -> Result<Output> {
+    if !executable.is_absolute() {
+        return Err(Error::new(
+            "invalid",
+            "local executable path must be absolute",
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Construct the local child that this helper captures and owns."
+    )]
+    let mut command = tokio::process::Command::new(executable);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    let mut child = command
+        .args(args)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| crate::io_error("start local child", error))?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    tokio::time::timeout_at(deadline, async {
+        let send = async move {
+            if let Some(mut stdin) = stdin {
+                stdin
+                    .write_all(input.expect("piped stdin has input"))
+                    .await
+                    .map_err(|error| crate::io_error("write local child input", error))?;
+            }
+            Ok(())
+        };
+        let wait = async {
+            child
+                .wait()
+                .await
+                .map_err(|error| crate::io_error("wait for local child", error))
+        };
+        let ((), status, stdout, stderr) = tokio::try_join!(
+            send,
+            wait,
+            read_child_stream(stdout, max_output_bytes),
+            read_child_stream(stderr, max_output_bytes),
+        )?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+    .await
+    .map_err(|_| Error::new("timeout", "local child exceeded its deadline"))?
+}
+
+async fn read_child_stream(stream: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    stream
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| crate::io_error("read local child output", error))?;
+    if bytes.len() > limit {
+        return Err(Error::new(
+            "output_too_large",
+            "local child exceeded its output limit",
+        ));
+    }
+    Ok(bytes)
+}
 
 /// Start a daemon process that is independent of the caller's Unix
 /// session, with standard streams disconnected.

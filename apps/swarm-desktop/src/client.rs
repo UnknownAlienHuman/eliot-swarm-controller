@@ -36,7 +36,9 @@ use eliot_core::api::{
     auth_login::{
         AuthDesktopClaimRequest, AuthDesktopClaimResponse, AuthDesktopPollRequest,
         AuthDesktopPollResponse, AuthDesktopReportRequest, AuthDesktopReportResponse,
-        AuthLoginRequest, AuthLoginResponse,
+        AuthLoginRequest, AuthLoginResponse, MAX_NATIVE_AUTH_HELPER_FRAME_BYTES,
+        NATIVE_AUTH_HELPER_PROTOCOL_VERSION, NativeAuthHelperReply, NativeAuthHelperRequest,
+        NativeAuthOperation,
     },
 };
 use eliot_core::{Command, Error, Result};
@@ -1077,6 +1079,80 @@ pub async fn auth_desktop_report(
     request: &AuthDesktopReportRequest,
 ) -> Result<AuthDesktopReportResponse> {
     eliot_client::client_call_typed(data_dir, "auth.desktop.report", request).await
+}
+
+/// Exchange one request with the installed sibling in this desktop's environment.
+#[cfg(windows)]
+pub(crate) async fn native_auth_helper(
+    harness: &str,
+    operation: NativeAuthOperation,
+) -> Result<NativeAuthHelperReply> {
+    let executable = std::env::current_exe()
+        .map_err(|error| Error::new("unavailable", format!("locate native auth helper: {error}")))?
+        .with_file_name("swarm.exe");
+    let request = NativeAuthHelperRequest {
+        protocol_version: NATIVE_AUTH_HELPER_PROTOCOL_VERSION,
+        harness: harness.to_owned(),
+        operation,
+    };
+    let bytes = serde_json::to_vec(&request)
+        .map_err(|_| Error::new("invalid", "could not encode native auth helper request"))?;
+    if bytes.len() > MAX_NATIVE_AUTH_HELPER_FRAME_BYTES {
+        return Err(Error::new(
+            "invalid",
+            "native auth helper request exceeds its byte limit",
+        ));
+    }
+    let timeout = match operation {
+        NativeAuthOperation::ResolveLogin => Duration::from_secs(5),
+        NativeAuthOperation::Probe => Duration::from_secs(30),
+    };
+    let output = eliot_client::process::bounded_output(
+        &executable,
+        &["native-auth-helper".into(), "--stdio".into()],
+        Some(&bytes),
+        MAX_NATIVE_AUTH_HELPER_FRAME_BYTES,
+        timeout,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(Error::new(
+            "unavailable",
+            "native auth helper exited unsuccessfully",
+        ));
+    }
+    let reply = serde_json::from_slice(&output.stdout)
+        .map_err(|_| Error::new("invalid_reply", "invalid native auth helper reply"))?;
+    if let NativeAuthHelperReply::Error { error } = reply {
+        return Err(error);
+    }
+    let version = match (&reply, operation) {
+        (
+            NativeAuthHelperReply::ResolveLogin {
+                protocol_version, ..
+            },
+            NativeAuthOperation::ResolveLogin,
+        )
+        | (
+            NativeAuthHelperReply::Probe {
+                protocol_version, ..
+            },
+            NativeAuthOperation::Probe,
+        ) => *protocol_version,
+        _ => {
+            return Err(Error::new(
+                "invalid_reply",
+                "native auth helper returned a different operation",
+            ));
+        }
+    };
+    if version != request.protocol_version {
+        return Err(Error::new(
+            "unsupported_protocol_version",
+            "native auth helper reply version differs from the request",
+        ));
+    }
+    Ok(reply)
 }
 
 pub async fn read_command(data_dir: &Path, id: &str) -> Result<Command> {

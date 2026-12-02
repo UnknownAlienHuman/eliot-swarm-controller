@@ -87,6 +87,11 @@ pub(crate) enum CliCommand {
     Daemon(DaemonArgs),
     /// Request an Owner-mediated native harness login.
     Auth(AuthArgs),
+    #[command(hide = true)]
+    NativeAuthHelper {
+        #[arg(long, required = true)]
+        stdio: bool,
+    },
     /// Create or tear down an isolated live-proof stand.
     Stand(StandArgs),
     /// Read daemon state without starting a daemon.
