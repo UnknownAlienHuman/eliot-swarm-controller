@@ -1439,7 +1439,7 @@ impl DesktopApp {
             self.details_section("summary", "Summary", summary, context),
         ));
 
-        // Task: the run's Git task record (`task.list`/`task.get`, read
+        // Task: the run's Git task record (`binding.list`/`binding.get`, read
         // while the section is open): the task text's first page and the
         // record's coverage, then the related data the readback holds
         // (profile, Goal and check).

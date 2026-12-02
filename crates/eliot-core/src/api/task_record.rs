@@ -1,4 +1,4 @@
-//! Read-only API for persisted Git task records.
+//! Read-only API for Agent-generation bindings to persisted Git task records.
 use crate::ErrorCode;
 use crate::{Error, Result, parse_agent_id, validate_command_id};
 use schemars::JsonSchema;
@@ -57,16 +57,16 @@ pub struct TaskSnapshotSource {
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskListRequest {
+pub struct BindingListRequest {
     pub agent: String,
     pub generation: i64,
-    #[serde(default = "default_task_limit")]
+    #[serde(default = "default_binding_limit")]
     pub limit: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<TaskListCursor>,
+    pub cursor: Option<BindingListCursor>,
 }
 
-impl TaskListRequest {
+impl BindingListRequest {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)?;
         if self.generation < 0
@@ -79,12 +79,12 @@ impl TaskListRequest {
                     || c.after.contains('\0')
             })
         {
-            return Err(Error::invalid_field("params", "task list request"));
+            return Err(Error::invalid_field("params", "binding.list request"));
         }
         Ok(())
     }
 
-    pub fn validate_response(&self, reply: &TaskListResponse) -> Result<()> {
+    pub fn validate_response(&self, reply: &BindingListResponse) -> Result<()> {
         reply.validate()?;
         if reply.agent != self.agent
             || reply.generation != self.generation
@@ -109,20 +109,20 @@ impl TaskListRequest {
         {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "task.list response is invalid",
+                "binding.list response is invalid",
             ));
         }
         Ok(())
     }
 }
 
-fn default_task_limit() -> usize {
+fn default_binding_limit() -> usize {
     50
 }
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskListCursor {
+pub struct BindingListCursor {
     pub agent: String,
     pub generation: i64,
     pub revision: i64,
@@ -131,7 +131,7 @@ pub struct TaskListCursor {
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskListItem {
+pub struct BindingListItem {
     pub task_command: String,
     pub task_ref: String,
     pub principal: Option<String>,
@@ -139,16 +139,16 @@ pub struct TaskListItem {
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskListResponse {
+pub struct BindingListResponse {
     pub agent: String,
     pub generation: i64,
     pub revision: i64,
-    pub tasks: Vec<TaskListItem>,
+    pub tasks: Vec<BindingListItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<TaskListCursor>,
+    pub next_cursor: Option<BindingListCursor>,
 }
 
-impl TaskListResponse {
+impl BindingListResponse {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)?;
         if self.generation < 0
@@ -167,7 +167,7 @@ impl TaskListResponse {
         {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "task.list response is invalid",
+                "binding.list response is invalid",
             ));
         }
         Ok(())
@@ -176,7 +176,7 @@ impl TaskListResponse {
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskGetRequest {
+pub struct BindingGetRequest {
     pub agent: String,
     pub generation: i64,
     pub task_command: String,
@@ -189,7 +189,7 @@ pub struct TaskGetRequest {
     pub offset: Option<usize>,
 }
 
-impl TaskGetRequest {
+impl BindingGetRequest {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)?;
         if self.generation < 0
@@ -209,12 +209,12 @@ impl TaskGetRequest {
             || self.offset.is_some_and(|offset| offset > 0)
                 && (self.revision.is_none() || self.content_digest.is_none())
         {
-            return Err(Error::invalid_field("params", "task record request"));
+            return Err(Error::invalid_field("params", "binding.get request"));
         }
         Ok(())
     }
 
-    pub fn validate_response(&self, reply: &TaskGetResponse) -> Result<()> {
+    pub fn validate_response(&self, reply: &BindingGetResponse) -> Result<()> {
         reply.validate()?;
         if reply.agent != self.agent
             || reply.generation != self.generation
@@ -232,7 +232,7 @@ impl TaskGetRequest {
         {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "task.get response is invalid",
+                "binding.get response is invalid",
             ));
         }
         Ok(())
@@ -241,7 +241,7 @@ impl TaskGetRequest {
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskGetResponse {
+pub struct BindingGetResponse {
     pub agent: String,
     pub generation: i64,
     pub task_command: String,
@@ -255,7 +255,7 @@ pub struct TaskGetResponse {
     pub next_offset: Option<usize>,
 }
 
-impl TaskGetResponse {
+impl BindingGetResponse {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)?;
         let valid_hex = |value: &str| value.bytes().all(|byte| byte.is_ascii_hexdigit());
@@ -275,7 +275,7 @@ impl TaskGetResponse {
         {
             return Err(Error::new(
                 ErrorCode::Unknown,
-                "task.get response is invalid",
+                "binding.get response is invalid",
             ));
         }
         Ok(())

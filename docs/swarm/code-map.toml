@@ -46,7 +46,7 @@ stage = 2
 target = "task-controller.md"
 why = "The task_record pane loader consumes the desktop client list and section requests."
 src = "checked"
-edits = [{ stage = 2, what = "Read Task sections using Task identity and retained Agent work summaries using binding methods. Preserve revision-coherent pane paging.", refs = ["apps/swarm-desktop/src/ui/pane_ui.rs:2499", "apps/swarm-desktop/src/ui/pane_ui.rs:2500", "apps/swarm-desktop/src/ui/pane_ui.rs:2521", "apps/swarm-desktop/src/ui/pane_ui.rs:2529"], symbols = ["task_record"] }]
+edits = [{ stage = 2, what = "Read retained Agent work summaries via binding.list and binding.get with revision-coherent paging. Read durable Task sections separately using Task identity.", refs = ["apps/swarm-desktop/src/ui/pane_ui.rs:2499", "apps/swarm-desktop/src/ui/pane_ui.rs:2500", "apps/swarm-desktop/src/ui/pane_ui.rs:2521", "apps/swarm-desktop/src/ui/pane_ui.rs:2529"], symbols = ["task_record"] }]
 take = "Retain the pane and revision-coherent section paging."
 
 [[entry]]
@@ -74,7 +74,7 @@ target = "cli-mcp.md"
 take = "client_call, client_call_typed, wait_command, wait_terminal, data_dir, Checked/METHODS идут через eliot-client/core; кешировать HarnessEntry UI projection по canonical data_dir + полной DaemonInfo identity (boot_id, pid, process_birth) + protocol version; дать typed bounded local-helper и generic prepared-console API без plugin callbacks"
 why = "макрос на 55 методов заменяется генерацией из реестра; desktop capability vocabulary и local native auth должны работать без регистрации/линковки plugin root"
 src = "checked"
-edits = [{ stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation and the shared bounded sibling transport for native auth.", symbols = ["harness_ui", "native_auth_helper"] }, { stage = 2, what = "Split Task and legacy binding reads over eliot-client. Feed Task admission and wait readback to automation callers while retaining interactive launch helper and queue.", refs = ["apps/swarm-desktop/src/client.rs:1831", "apps/swarm-desktop/src/client.rs:1847", "apps/swarm-desktop/src/client.rs:1224", "apps/swarm-desktop/src/client.rs:1115"], symbols = ["task_list", "task_get", "launch_queue", "enqueue_launch"] }]
+edits = [{ stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation and the shared bounded sibling transport for native auth.", symbols = ["harness_ui", "native_auth_helper"] }, { stage = 2, what = "Keep binding.list and binding.get for retained Agent work over eliot-client. Add separate durable Task reads, admission and wait readback while retaining interactive launch and queue.", refs = ["apps/swarm-desktop/src/client.rs:1831", "apps/swarm-desktop/src/client.rs:1847", "apps/swarm-desktop/src/client.rs:1224", "apps/swarm-desktop/src/client.rs:1115"], symbols = ["binding_list", "binding_get", "launch_queue", "enqueue_launch"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/live.rs"
@@ -461,7 +461,7 @@ target = "cli-mcp.md"
 take = "Discovery DTOs and a single operation registry with typed bindings, request and response schemas, mutation flags, principals, remote eligibility, deadlines and examples."
 why = "All RPC frontends share the registry and read-only and caller-retained mutation-ID queries."
 src = "checked"
-edits = [{ stage = 1, what = "Derive is_read_only and is_mutation_id_method from METHODS and the request schema. Expand the same declarations into typed daemon dispatch bindings.", symbols = ["is_read_only", "is_mutation_id_method"] }, { stage = 1, what = "Own the shared Checked trait and request and response validators used by desktop RPC." }, { stage = 2, what = "Register separate Task and legacy binding methods in the Stage 1 registry, with generated Checked contracts, exact request/receipt identities and principal visibility. The daemon macro dispatcher, CLI, desktop and MCP discovery use this registry.", refs = ["crates/eliot-core/src/api/discovery.rs:386", "crates/eliot-core/src/api/discovery.rs:828", "crates/eliot-core/src/api/discovery.rs:883", "crates/eliot-core/src/api/discovery.rs:412", "crates/eliot-core/src/api/discovery.rs:415", "crates/eliot-core/src/api/discovery.rs:620", "crates/eliot-core/src/api/discovery.rs:998", "crates/eliot-core/src/api/discovery.rs:761"], symbols = ["swarm_methods", "define_methods", "checked_requests", "is_mutation_id_method"] }]
+edits = [{ stage = 1, what = "Derive is_read_only and is_mutation_id_method from METHODS and the request schema. Expand the same declarations into typed daemon dispatch bindings.", symbols = ["is_read_only", "is_mutation_id_method"] }, { stage = 1, what = "Own the shared Checked trait and request and response validators used by desktop RPC." }, { stage = 2, what = "Keep binding.list and binding.get for retained Agent work. Register durable Task methods separately. The daemon macro dispatcher, CLI, desktop and MCP discovery share the registry and its Checked contracts and principal visibility.", refs = ["crates/eliot-core/src/api/discovery.rs:386", "crates/eliot-core/src/api/discovery.rs:828", "crates/eliot-core/src/api/discovery.rs:883", "crates/eliot-core/src/api/discovery.rs:412", "crates/eliot-core/src/api/discovery.rs:415", "crates/eliot-core/src/api/discovery.rs:620", "crates/eliot-core/src/api/discovery.rs:998", "crates/eliot-core/src/api/discovery.rs:761"], symbols = ["swarm_methods", "define_methods", "checked_requests", "is_mutation_id_method"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/api/agent_lifecycle.rs"
@@ -811,9 +811,9 @@ fate = "keep"
 stage = 2
 target = "task-controller.md"
 take = "Reuse section validation, manifest, digest and paging for distinct Task and legacy binding reads."
-why = "Router task_records, CLI task and desktop pane currently use Agent-scoped retained work-record DTOs backed by Git."
+why = "The binding handlers, CLI and desktop pane use Agent-generation work-record DTOs backed by Git."
 src = "checked"
-edits = [{ stage = 2, what = "Split durable Task reads from legacy Agent binding reads. Keep their request validation and revision-bound paging distinct.", refs = ["crates/eliot-core/src/api/task_record.rs:30", "crates/eliot-core/src/api/task_record.rs:60", "crates/eliot-core/src/api/task_record.rs:179", "crates/eliot-core/src/api/task_record.rs:244"], symbols = ["TaskSnapshotManifest", "TaskListRequest", "TaskGetRequest", "TaskGetResponse"] }]
+edits = [{ stage = 2, what = "Keep Binding DTOs and their validation for retained Agent records. Define separate durable Task read contracts.", refs = ["crates/eliot-core/src/api/task_record.rs:30", "crates/eliot-core/src/api/task_record.rs:60", "crates/eliot-core/src/api/task_record.rs:179", "crates/eliot-core/src/api/task_record.rs:244"], symbols = ["TaskSnapshotManifest", "BindingListRequest", "BindingGetRequest", "BindingGetResponse"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/api/timers.rs"
@@ -2223,9 +2223,9 @@ fate = "rewrite"
 stage = 2
 target = "automata.md"
 take = "Separate durable task.list/task.get from legacy binding.list/binding.get."
-why = "Both registered handlers currently authorize retained Agent work and read the Store work-record index or pinned Git sections."
+why = "Binding handlers authorize retained Agent work and read the Store work-record index or pinned Git sections."
 src = "checked"
-edits = [{ stage = 2, what = "Move existing Agent binding queries with their authority and paging. Route Task list/get to the current Store Task snapshot, including when Git export lags.", refs = ["crates/eliot-daemon/src/router/task_records.rs:6", "crates/eliot-daemon/src/router/task_records.rs:34"], symbols = ["task_list", "task_get"] }]
+edits = [{ stage = 2, what = "Keep binding.list and binding.get on the retained Agent queries with their authority and paging. Route Task list/get to the current Store Task snapshot, including when Git export lags.", refs = ["crates/eliot-daemon/src/router/task_records.rs:8", "crates/eliot-daemon/src/router/task_records.rs:36"], symbols = ["binding_list", "binding_get"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/tool_incident.rs"
@@ -3481,7 +3481,7 @@ stage = 2
 target = "store.md"
 why = "The router task record handlers consume these Agent-scoped Store queries."
 src = "checked"
-edits = [{ stage = 2, what = "Keep the existing keyset and exact Agent-generation binding queries as backing for binding.list/get. Router task_records uses these APIs today and must use the Task Store owner for task.list/get.", refs = ["crates/eliot-store/src/work_truth/task_records.rs:13", "crates/eliot-store/src/work_truth/task_records.rs:97"], symbols = ["task_record_list", "task_record_binding"] }]
+edits = [{ stage = 2, what = "Keep the keyset and exact Agent-generation binding queries as backing for binding.list and binding.get. Durable Task reads use the Task Store owner.", refs = ["crates/eliot-store/src/work_truth/task_records.rs:13", "crates/eliot-store/src/work_truth/task_records.rs:97"], symbols = ["task_record_list", "task_record_binding"] }]
 take = "Keep paged reads of retained Agent work bindings."
 
 [[entry]]
@@ -3520,7 +3520,7 @@ target = "cli-mcp.md"
 take = "ручные Request-литералы заменяются вызовом реестра METHODS; CLI-грамматика, обработчики и рендеры остаются ручными (backlog, этап 1; S1-03)"
 why = "операция описана 4-5 раз вручную (reuse-map)"
 src = "checked"
-edits = [{ stage = 1, what = "Add the hidden native-auth-helper subcommand with required --stdio.", symbols = ["CliCommand::NativeAuthHelper"] }, { stage = 2, what = "Split CLI task reads and legacy binding selectors. Keep the Task read module read-only and route mutations only through their authorized registry entries.", refs = ["crates/eliot/src/cli/args.rs:891", "crates/eliot/src/cli/args.rs:182"], symbols = ["TaskCommand"] }]
+edits = [{ stage = 1, what = "Add the hidden native-auth-helper subcommand with required --stdio.", symbols = ["CliCommand::NativeAuthHelper"] }, { stage = 2, what = "Keep Agent-generation selectors under swarm binding. Add a separate grammar for durable Task reads and route Task mutations through their authorized registry entries.", refs = ["crates/eliot/src/cli/args.rs:891", "crates/eliot/src/cli/args.rs:182"], symbols = ["BindingCommand"] }]
 
 [[entry]]
 path = "crates/eliot/src/cli/render.rs"
@@ -3610,14 +3610,14 @@ why = "Владельческое требование «приватный ст
 src = "checked"
 
 [[entry]]
-path = "crates/eliot/src/cli/task.rs"
+path = "crates/eliot/src/cli/binding.rs"
 fate = "keep"
 stage = 2
 target = "task-controller.md"
-take = "Use distinct Task and binding reads through eliot-client."
-why = "CLI run builds retained Agent binding requests and calls task.list/get through the shared eliot-client read path."
+take = "Keep retained Agent bindings readable through swarm binding list and get."
+why = "The CLI builds Binding requests with unchanged selectors and renders the existing output through the eliot-client read path."
 src = "checked"
-edits = [{ stage = 2, what = "Wire Task list/get and move existing Agent binding reads to binding.list/get. Keep section revision/digest/offset validation and read-only authority.", refs = ["crates/eliot/src/cli/task.rs:8", "crates/eliot/src/cli/task.rs:14", "crates/eliot/src/cli/task.rs:44"], symbols = ["task::run"] }]
+edits = [{ stage = 2, what = "Keep retained Agent binding reads on binding.list and binding.get with the existing section revision, digest and offset validation.", refs = ["crates/eliot/src/cli/binding.rs:10", "crates/eliot/src/cli/binding.rs:16", "crates/eliot/src/cli/binding.rs:46"], symbols = ["binding::run"] }]
 
 [[entry]]
 path = "crates/eliot/src/cli/update.rs"

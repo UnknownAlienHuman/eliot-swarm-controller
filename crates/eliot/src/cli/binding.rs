@@ -1,17 +1,19 @@
 use super::{
-    args::{TaskArgs, TaskCommand},
+    args::{BindingArgs, BindingCommand},
     support::{Failure, print_value, read_and_print},
 };
-use eliot_core::api::{TaskGetRequest, TaskGetResponse, TaskListRequest, TaskListResponse};
+use eliot_core::api::{
+    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
+};
 use std::path::PathBuf;
 
 pub(crate) async fn run(
-    args: TaskArgs,
+    args: BindingArgs,
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
     match args.command {
-        TaskCommand::List {
+        BindingCommand::List {
             agent,
             generation,
             limit,
@@ -27,7 +29,7 @@ pub(crate) async fn run(
                         "--cursor must be the JSON object returned as next_cursor",
                     )
                 })?;
-            let request = TaskListRequest {
+            let request = BindingListRequest {
                 agent,
                 generation,
                 limit,
@@ -36,12 +38,12 @@ pub(crate) async fn run(
             read_and_print!(
                 &data_dir,
                 json_output,
-                "task.list",
+                "binding.list",
                 request,
-                TaskListResponse
+                BindingListResponse
             )
         }
-        TaskCommand::Get {
+        BindingCommand::Get {
             agent,
             generation,
             task_command,
@@ -50,7 +52,7 @@ pub(crate) async fn run(
             content_digest,
             offset,
         } => {
-            let request = TaskGetRequest {
+            let request = BindingGetRequest {
                 agent,
                 generation,
                 task_command,
@@ -59,7 +61,13 @@ pub(crate) async fn run(
                 content_digest,
                 offset,
             };
-            read_and_print!(&data_dir, json_output, "task.get", request, TaskGetResponse)
+            read_and_print!(
+                &data_dir,
+                json_output,
+                "binding.get",
+                request,
+                BindingGetResponse
+            )
         }
     }
 }

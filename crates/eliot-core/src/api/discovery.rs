@@ -409,12 +409,12 @@ macro_rules! swarm_methods {
             CheckpointGet: "checkpoint.get", $crate::api::CheckpointGetRequest => $crate::api::CheckpointGetResponse,
                 false, [Owner, Agent], false, 30, direct checkpoint_get(request, principal),
                 "Read bounded metadata for one retained checkpoint at its exact Git object ID.", {"agent":"a1","generation":1,"checkpoint_ref":"refs/eliot/checkpoints/a1/g1/0000000000000001-01ARZ3NDEKTSV4RRFFQ69G5FAV","oid":"0000000000000000000000000000000000000001"};
-            TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
-                false, [Owner, Agent], false, 30, direct task_list(request, principal),
+            BindingList: "binding.list", $crate::api::BindingListRequest => $crate::api::BindingListResponse,
+                false, [Owner, Agent], false, 30, direct binding_list(request, principal),
                 "Page retained Store task bindings for one Agent generation.", {"agent":"a1","generation":1,"limit":10};
-            TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
-                false, [Owner, Agent], false, 30, direct task_get(request, principal),
-                "Read retained task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
+            BindingGet: "binding.get", $crate::api::BindingGetRequest => $crate::api::BindingGetResponse,
+                false, [Owner, Agent], false, 30, direct binding_get(request, principal),
+                "Read one retained Agent-generation binding's task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
             OwnerInbox: "owner.inbox", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, current),
                 "Read the Owner decision queue and offered actions.", {};
@@ -943,8 +943,8 @@ checked_requests! {
     super::AgentDiffRequest => super::AgentDiffResponse, AgentDiff;
     super::AgentProcessesRequest => super::AgentProcessesResponse, AgentProcesses;
     super::AgentStatsRequest => super::AgentStatsResponse, AgentStats;
-    super::TaskListRequest => super::TaskListResponse, TaskList;
-    super::TaskGetRequest => super::TaskGetResponse, TaskGet;
+    super::BindingListRequest => super::BindingListResponse, BindingList;
+    super::BindingGetRequest => super::BindingGetResponse, BindingGet;
     super::CheckpointListRequest => super::CheckpointListResponse, CheckpointList;
     super::CheckpointGetRequest => super::CheckpointGetResponse, CheckpointGet;
     super::ClaimListRequest => super::ClaimListResponse, ClaimList;

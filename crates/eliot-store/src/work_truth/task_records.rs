@@ -1,16 +1,16 @@
 //! Transactional reads of the persisted Git task index.
 use super::*;
 use eliot_core::ErrorCode;
-use eliot_core::api::{TaskListCursor, TaskListItem, TaskListRequest};
+use eliot_core::api::{BindingListCursor, BindingListItem, BindingListRequest};
 
 pub struct TaskRecordPage {
     pub revision: i64,
-    pub tasks: Vec<TaskListItem>,
-    pub next_cursor: Option<TaskListCursor>,
+    pub tasks: Vec<BindingListItem>,
+    pub next_cursor: Option<BindingListCursor>,
 }
 
 impl Store {
-    pub fn task_record_list(&self, request: &TaskListRequest) -> Result<TaskRecordPage> {
+    pub fn task_record_list(&self, request: &BindingListRequest) -> Result<TaskRecordPage> {
         request.validate()?;
         self.ensure_committed_reads()?;
         let tx = self.connection.unchecked_transaction().map_err(sql_error)?;
@@ -28,7 +28,7 @@ impl Store {
             if cursor.revision != revision {
                 return Err(Error::new(
                     ErrorCode::StaleCursor,
-                    "task list changed; restart the list",
+                    "binding.list changed; restart the list",
                 ));
             }
             let exists = tx.query_row(
@@ -39,7 +39,7 @@ impl Store {
             if !exists {
                 return Err(Error::new(
                     ErrorCode::InvalidCursor,
-                    "task cursor command does not exist",
+                    "binding.list cursor command does not exist",
                 ));
             }
         }
@@ -59,7 +59,7 @@ impl Store {
                     (request.limit + 1) as i64
                 ],
                 |row| {
-                    Ok(TaskListItem {
+                    Ok(BindingListItem {
                         task_command: row.get(0)?,
                         task_ref: row.get(1)?,
                         principal: row.get(2)?,
@@ -75,7 +75,7 @@ impl Store {
             tasks.truncate(request.limit);
         }
         let next_cursor = if more {
-            let cursor = TaskListCursor {
+            let cursor = BindingListCursor {
                 agent: request.agent.clone(),
                 generation: request.generation,
                 revision,

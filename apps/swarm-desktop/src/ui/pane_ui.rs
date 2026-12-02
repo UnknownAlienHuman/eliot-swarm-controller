@@ -14,7 +14,7 @@
 //! Agents and Details ride the Monitor's refresh chain, which follows
 //! `events.wait` on their Agents' fleet events as the Agents page does and
 //! waits while the window is minimized; Details › Task reads the run's Git
-//! task record (`task.list`, `task.get`) and Details › Work its checkpoints
+//! task record (`binding.list`, `binding.get`) and Details › Work its checkpoints
 //! and claims (`checkpoint.list`, `checkpoint.get`, `claim.list`) while
 //! their section is open, once per Agent run and on Refresh.
 
@@ -23,10 +23,10 @@ use std::sync::Arc;
 
 use eliot_core::api::{
     AgentDiffRequest, AgentDiffResponse, AgentGitResponse, AgentPatchDigestResponse,
-    AgentProcessesResponse, AgentStatsResponse, CheckpointGetResponse, CheckpointListResponse,
-    ClaimListResponse, GitDiffFile, GitDiffSource, GitIntegrateOutcome, GitIntegrateStatus,
-    GitView, MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, ObservationView,
-    TaskGetRequest, TaskListItem, TaskSnapshotManifest,
+    AgentProcessesResponse, AgentStatsResponse, BindingGetRequest, BindingListItem,
+    CheckpointGetResponse, CheckpointListResponse, ClaimListResponse, GitDiffFile, GitDiffSource,
+    GitIntegrateOutcome, GitIntegrateStatus, GitView, MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES,
+    MAX_DIFF_TEXT_HUNKS, ObservationView, TaskSnapshotManifest,
 };
 
 use super::*;
@@ -261,7 +261,7 @@ pub(super) struct TerminalState {
 }
 
 /// Details › Task's read of one Agent run's Git task record (§11.3):
-/// `task.list`, then the newest record's `manifest` and the first page of
+/// `binding.list`, then the newest record's `manifest` and the first page of
 /// its `task.md`, pinned to the manifest's Git revision.
 #[derive(Clone, Debug)]
 pub(super) struct TaskRecord {
@@ -275,7 +275,7 @@ pub(super) struct TaskRecord {
 
 #[derive(Clone, Debug)]
 pub(super) struct TaskRecordRead {
-    pub(super) item: TaskListItem,
+    pub(super) item: BindingListItem,
     /// The Git commit every section was read at.
     pub(super) revision: String,
     pub(super) manifest: TaskSnapshotManifest,
@@ -2493,11 +2493,11 @@ impl DesktopApp {
 }
 
 /// Read one Agent run's newest Git task record (§11.3 Task): the run's
-/// bindings (`task.list`), the newest record's coverage (`manifest`), then
+/// bindings (`binding.list`), the newest record's coverage (`manifest`), then
 /// the first page of its saved task text at that same Git revision. Never
 /// a reconstruction from the conversation.
 async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<TaskRecord, String> {
-    let list = client::task_list(data_dir, agent, generation)
+    let list = client::binding_list(data_dir, agent, generation)
         .await
         .map_err(|error| error.user_message())?;
     let records = list.tasks.len();
@@ -2509,7 +2509,7 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
             newest: None,
         });
     };
-    let section = |section: &str, revision: Option<String>| TaskGetRequest {
+    let section = |section: &str, revision: Option<String>| BindingGetRequest {
         agent: agent.to_owned(),
         generation,
         task_command: item.task_command.clone(),
@@ -2518,7 +2518,7 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
         content_digest: None,
         offset: None,
     };
-    let manifest_page = client::task_get(data_dir, &section("manifest", None))
+    let manifest_page = client::binding_get(data_dir, &section("manifest", None))
         .await
         .map_err(|error| error.user_message())?;
     let manifest: TaskSnapshotManifest = serde_json::from_str(&manifest_page.text)
@@ -2526,7 +2526,7 @@ async fn task_record(data_dir: &Path, agent: &str, generation: i64) -> Result<Ta
     let revision = manifest_page.revision;
     let text = if manifest.task_saved {
         Some(
-            client::task_get(data_dir, &section("task.md", Some(revision.clone())))
+            client::binding_get(data_dir, &section("task.md", Some(revision.clone())))
                 .await
                 .map(|page| (page.text, page.next_offset.is_some()))
                 .map_err(|error| error.user_message()),
