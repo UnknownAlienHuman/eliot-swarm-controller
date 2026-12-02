@@ -320,7 +320,10 @@ impl Router {
         let (client, version) = scope(principal)?;
         let request: InferenceTextRequest = decode_params(params.clone())?;
         request.validate()?;
-        if self.secret_policy_snapshot().contains_payload_secret(params) {
+        if self
+            .secret_policy_snapshot()
+            .contains_payload_secret(params)
+        {
             return Err(Error::new(
                 "secret_in_payload",
                 "inference request contains a known credential",
@@ -372,7 +375,10 @@ impl Router {
                 ));
             }
             Ok(metadata) if metadata.len() == 0 => {
-                return Err(Error::new("not_allowed", "private Claude login file is empty"));
+                return Err(Error::new(
+                    "not_allowed",
+                    "private Claude login file is empty",
+                ));
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

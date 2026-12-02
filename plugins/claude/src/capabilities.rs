@@ -5,8 +5,7 @@ use eliot_core::McpPolicy;
 use eliot_core::api::harness::{
     AdhocEffort, AdhocLaunchDefaults, DocumentedModelCatalog, LegacyPreWriteRefusal,
     ModelReaderOptions, NativeAccessBounds, NativeAuthCapability, NativeAuthCheck,
-    NativeAuthCommand, NativeAuthInvocation, NativeAuthState, NativeRoute,
-    ProfileCapabilities,
+    NativeAuthCommand, NativeAuthInvocation, NativeAuthState, NativeRoute, ProfileCapabilities,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting};

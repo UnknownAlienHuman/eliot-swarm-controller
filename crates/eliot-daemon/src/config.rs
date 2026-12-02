@@ -2053,9 +2053,7 @@ fn freeze_profile_quota_policy(
         };
         return Err(site.error(
             field,
-            &format!(
-                "this harness does not provide read-only quota; {remove} from this profile"
-            ),
+            &format!("this harness does not provide read-only quota; {remove} from this profile"),
             "profile_error",
         ));
     }

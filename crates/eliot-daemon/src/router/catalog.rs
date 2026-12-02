@@ -7,8 +7,8 @@
 use super::{MODE_OPEN, Principal, Router, catalog, now_ms, require_owner};
 use crate::adhoc::{DISCOVERY_RETRY_INTERVAL, DISCOVERY_RETRY_MAX, DiscoveryFailure};
 use eliot_core::api::harness::{
-    ModelsCatalogWatchRequest, ModelsCatalogWatchResponse, NativeRoute,
-    QuotaEvidence, QuotaWindowFacts,
+    ModelsCatalogWatchRequest, ModelsCatalogWatchResponse, NativeRoute, QuotaEvidence,
+    QuotaWindowFacts,
 };
 use eliot_core::api::{
     HARNESS_READ_TTL_MS, HarnessCandidate, HarnessCapabilities, HarnessEntry, HarnessListResponse,
@@ -2019,8 +2019,7 @@ pub(crate) fn external_route(
     profile: &Value,
     environment: &Value,
 ) -> Option<&'static str> {
-    HarnessCapabilities::of(harness)
-        .external_route?(profile, environment)
+    HarnessCapabilities::of(harness).external_route?(profile, environment)
 }
 
 /// Daemon-owned launch default for an omitted model, decided over the
