@@ -622,6 +622,9 @@ impl EventProcessor {
                     self.handle_child_notification(&method, params).await;
                     return;
                 }
+                if self.handle_late_sub_agent_activity(&method, &params).await {
+                    return;
+                }
                 // Only a non-retrying error for the owned thread itself
                 // can corroborate a SEND without an exact native turn ID.
                 // Turn-scoped notices may belong to an earlier request.
@@ -1220,6 +1223,9 @@ impl EventProcessor {
             }
             let result = match frame {
                 BufferedNativeFrame::Notification { method, params } => {
+                    if self.handle_late_sub_agent_activity(&method, &params).await {
+                        continue;
+                    }
                     self.process_notification(&method, params).await
                 }
                 BufferedNativeFrame::Request { id, method, params } => {
@@ -2513,6 +2519,7 @@ async fn run(
     mut controls: mpsc::Receiver<Control>,
     status_tx: watch::Sender<EventStatus>,
 ) {
+    let mut input_failure_reported = false;
     loop {
         let accept_frames = processor.accept_frames;
         tokio::select! {
@@ -2542,6 +2549,26 @@ async fn run(
                 processor.handle_frame(frame).await;
                 processor.report_gap_if_queue_empty(frames.is_empty()).await;
             }
+        }
+        // Full gaps close the Store gate when committed. A batch failure can
+        // latch input locally without such a gap. Report that before exposing
+        // the latch to the command actor.
+        if processor.status.failure.is_some()
+            && (!processor.gap_reported || processor.status.batch_unknown)
+            && !input_failure_reported
+        {
+            input_failure_reported = true;
+            let request = json!({
+                "credential": processor.credential,
+                "agent_id": processor.agent_id,
+                "generation": processor.generation,
+                "source": "stream",
+                "health": "error",
+            });
+            let _ = processor
+                .host
+                .call("source.health", request, Instant::now() + EVENT_DEADLINE)
+                .await;
         }
         processor.status.native_drained = processor.stop_drain.is_drained();
         let _ = status_tx.send(processor.status.clone());

@@ -656,6 +656,7 @@ fn dispatch_send_tx(
             "cannot dispatch input to a terminal Agent",
         ));
     }
+    source_batches::require_stream_input(tx, agent, agent_num)?;
     let ready = send_input_gate_open(tx, agent_num, agent.generation)?
         && !super::restart_queue::pending_before_resume(tx, agent_num, agent)?;
     let earliest = earliest_pending_send(tx, agent_num, agent.generation)?;

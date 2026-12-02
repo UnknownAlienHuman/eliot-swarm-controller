@@ -7011,6 +7011,8 @@ fn send_gate_open(connection: &Connection, agent_num: i64, generation: i64) -> R
     if agent.generation != generation
         || agent.state != AgentState::Idle
         || agent.active_turn.is_some()
+        || (core::api::HarnessCapabilities::of(&agent.harness).stream_failure_closes_input
+            && source_batches::stream_input_refusal(connection, agent_num, generation)?.is_some())
     {
         return Ok(false);
     }

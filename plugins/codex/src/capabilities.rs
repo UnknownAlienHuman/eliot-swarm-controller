@@ -88,6 +88,7 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
+        stream_failure_closes_input: true,
         legacy_pre_write_refusals: &[LegacyPreWriteRefusal::SendSourceGate {
             location: SEND_SOURCE_GATE_LOCATION,
             origin_evidence: SEND_SOURCE_GATE_EVIDENCE,

@@ -396,6 +396,7 @@ pub(super) fn admit_send_member(
             ),
         ));
     }
+    source_batches::require_stream_input(tx, agent, agent_num)?;
     let text = core::CommandText::required(&request.args)?.text;
     check_input(text)?;
     if request.args.get("context_items").is_some() {

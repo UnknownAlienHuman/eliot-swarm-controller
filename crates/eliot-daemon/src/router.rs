@@ -5804,6 +5804,8 @@ impl Router {
             }
             let observer_active =
                 agent.observe_only && store.observer_active(&agent.id, agent.generation)?;
+            let mut agent = agent;
+            agent.state = store.agent_input_state(&agent)?;
             (
                 agent,
                 source_states,
