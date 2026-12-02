@@ -2,6 +2,7 @@
 
 use super::*;
 use eliot_core::SecretPolicy;
+use eliot_core::api::harness::profile_blocks::{Block, split_blocks};
 use eliot_core::api::{
     OWNER_RULES_WARNING_BYTES, SettingsClientSource, SettingsHistoryStatus, SettingsReadIssue,
     SettingsReadResponse, SettingsReadWarning, SettingsSaveRequest, SettingsSaveResponse,
@@ -90,7 +91,7 @@ fn section_json(source: &str, name: &str) -> core::Result<JsonValue> {
     match toml::from_str::<toml::Table>(source) {
         Ok(parsed) => section_value(&parsed, name),
         Err(_) => {
-            let (parsed, invalid) = recovered_sections(&profiles_edit::split_blocks(source));
+            let (parsed, invalid) = recovered_sections(&split_blocks(source));
             if invalid.contains_key(name) {
                 return Err(core::Error::new(
                     "profile_error",
@@ -135,9 +136,8 @@ fn source_offset_from_message(source: &str, message: &str) -> Option<usize> {
 
 fn section_for_error(source: &str, error: &core::Error) -> Option<SettingsSection> {
     if let Some(offset) = source_offset_from_message(source, &error.message)
-        && let Some(section) =
-            profiles_edit::section_at_offset(&profiles_edit::split_blocks(source), offset)
-                .and_then(setting_section)
+        && let Some(section) = profiles_edit::section_at_offset(&split_blocks(source), offset)
+            .and_then(setting_section)
     {
         return Some(section);
     }
@@ -222,9 +222,7 @@ fn add_section_error_issue(
     }
 }
 
-fn recovered_sections(
-    blocks: &[profiles_edit::Block<'_>],
-) -> (toml::Table, BTreeMap<String, String>) {
+fn recovered_sections(blocks: &[Block<'_>]) -> (toml::Table, BTreeMap<String, String>) {
     let mut table = toml::Table::new();
     let mut invalid = BTreeMap::new();
     for section in SettingsSection::ALL {
@@ -247,10 +245,10 @@ fn recovered_sections(
 }
 
 fn project_source_sections(source: &str, sections: &[&str]) -> String {
-    project_source_blocks(&profiles_edit::split_blocks(source), sections)
+    project_source_blocks(&split_blocks(source), sections)
 }
 
-fn project_source_blocks(blocks: &[profiles_edit::Block<'_>], sections: &[&str]) -> String {
+fn project_source_blocks(blocks: &[Block<'_>], sections: &[&str]) -> String {
     let mut projected = String::new();
     for block in blocks {
         if block
@@ -280,7 +278,7 @@ fn decode_settings_config(
 fn read_projection<'a>(
     source: &'a str,
     document: Option<&toml::Spanned<DeTable<'a>>>,
-    recovery_blocks: &[profiles_edit::Block<'_>],
+    recovery_blocks: &[Block<'_>],
     sections: &[&str],
 ) -> (Cow<'a, str>, core::Result<FileConfig>) {
     if let Some(document) = document {
@@ -485,7 +483,7 @@ pub(crate) fn read_snapshot(
     let requested: BTreeSet<_> = sections.iter().copied().collect();
     let mut issues = Vec::new();
     let mut unreadable_sections = BTreeSet::new();
-    let blocks = LazyCell::new(|| profiles_edit::split_blocks(source));
+    let blocks = LazyCell::new(|| split_blocks(source));
     let (parsed, syntax_errors) = DeTable::parse_recoverable(source);
     let table = match syntax_errors.first() {
         Some(error) => Err(error.clone()),
@@ -1008,7 +1006,7 @@ pub(crate) fn prepare_candidate(
         ));
     }
     let original = original_file.as_deref().unwrap_or_default();
-    let blocks = profiles_edit::split_blocks(original);
+    let blocks = split_blocks(original);
     if sections.contains_key(&SettingsSection::Profiles) {
         let (parsed, errors) = DeTable::parse_recoverable(original);
         if let Some(reason) = profiles_edit::profile_source_problem(
@@ -1424,7 +1422,7 @@ fn validate_unselected_sections(
         Ok(before) => before,
         Err(_) => {
             let retained = |source: &str| {
-                profiles_edit::split_blocks(source)
+                split_blocks(source)
                     .into_iter()
                     .filter(|block| {
                         block
@@ -1564,7 +1562,7 @@ fn restart_required_for_change(
 /// verbatim. `split_blocks` keeps nested tables under their top-level owner.
 fn splice_sections(
     source: &str,
-    blocks: &[profiles_edit::Block<'_>],
+    blocks: &[Block<'_>],
     replacements: &BTreeMap<String, String>,
 ) -> String {
     let mut out = String::with_capacity(source.len());

@@ -7,7 +7,7 @@ use super::{
     observe::{build_report, child_capture_is_current, process_observation, source_is_unhealthy},
 };
 use crate::common::now_ms;
-use eliot_core::api::{agent_state_name, is_read_only_or_audit_profile};
+use eliot_core::api::{HarnessCapabilities, agent_state_name, is_read_only_or_audit_profile};
 use eliot_core::{Agent, AgentState, Error, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -624,7 +624,12 @@ pub(super) fn desired_incident(
 
     let no_code_threshold_ms = i64::try_from(no_code_window.as_millis()).ok()?;
     if config.no_code_progress.enabled
-        && !is_read_only_or_audit_profile(&captured.agent)
+        && !is_read_only_or_audit_profile(
+            &captured.agent,
+            HarnessCapabilities::declarations()
+                .iter()
+                .flat_map(|(_, caps)| caps.profile.read_only_markers.iter().copied()),
+        )
         && captured.agent.workspace.is_some()
         && captured.agent.state == AgentState::Busy
         && captured.source_healthy == Some(true)

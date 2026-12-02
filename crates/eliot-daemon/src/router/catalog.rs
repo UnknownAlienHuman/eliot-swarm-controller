@@ -8,6 +8,7 @@ use super::{MODE_OPEN, Principal, Router, catalog, now_ms, require_owner};
 use super::{RpcParams, RpcReply};
 use crate::adhoc::{DISCOVERY_RETRY_INTERVAL, DISCOVERY_RETRY_MAX, DiscoveryFailure};
 use eliot_core::api::harness::{
+    CatalogueProvider, HARNESS_UI_PROTOCOL_VERSION, HarnessProfileField, HarnessUiCapabilities,
     ModelsCatalogWatchRequest, ModelsCatalogWatchResponse, NativeRoute, QuotaEvidence,
     QuotaWindowFacts,
 };
@@ -136,6 +137,7 @@ impl Router {
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     candidates,
+                    ui: HarnessCapabilities::for_harness(harness).map(harness_ui),
                 });
             }
             harnesses
@@ -335,6 +337,14 @@ impl Router {
     ) -> Result<HarnessModelsResponse> {
         request.validate()?;
         let harness = request.harness.trim().to_owned();
+        if request.workspace.is_some()
+            && !HarnessCapabilities::of(&harness).models_workspace_preview
+        {
+            return Err(Error::new(
+                "invalid",
+                "workspace requires an OpenCode catalogue preview and a valid path",
+            ));
+        }
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
                 "unavailable",
@@ -2593,7 +2603,10 @@ fn alias_fallback(
         stale: false,
         refresh_failure: None,
         credential,
-        configure: eliot_core::api::ConfigureSupport::for_harness(harness),
+        configure: eliot_core::api::ConfigureSupport::from_capabilities(
+            harness,
+            HarnessCapabilities::for_harness(harness),
+        ),
     }
 }
 
@@ -2636,8 +2649,47 @@ fn native_models_response(
         stale: false,
         refresh_failure: None,
         credential,
-        configure: eliot_core::api::ConfigureSupport::for_harness(harness),
+        configure: eliot_core::api::ConfigureSupport::from_capabilities(
+            harness,
+            HarnessCapabilities::for_harness(harness),
+        ),
     })
+}
+
+fn harness_ui(capabilities: HarnessCapabilities) -> HarnessUiCapabilities {
+    let profile_fields = capabilities
+        .profile
+        .fields
+        .iter()
+        .map(|field| HarnessProfileField {
+            key: field.key.to_owned(),
+            label: field.label.to_owned(),
+            values: field
+                .values
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+            use_catalogue_efforts: field.use_catalogue_efforts,
+        })
+        .collect();
+    let catalogue_provider = match capabilities.catalogue_provider {
+        CatalogueProvider::Harness => CatalogueProvider::Harness,
+        CatalogueProvider::Fixed(provider) => CatalogueProvider::Fixed(provider.to_owned()),
+        CatalogueProvider::ModelFamily => CatalogueProvider::ModelFamily,
+        CatalogueProvider::ModelPrefix => CatalogueProvider::ModelPrefix,
+    };
+    HarnessUiCapabilities {
+        protocol_version: HARNESS_UI_PROTOCOL_VERSION,
+        profile_fields,
+        native_subagents_policy: capabilities.profile.native_subagents_policy,
+        catalogue_provider,
+        native_login: capabilities
+            .native_auth
+            .is_some_and(|auth| auth.login.is_some()),
+        signed_in_probe: capabilities
+            .native_auth
+            .is_some_and(|auth| auth.signed_in_check.is_some()),
+    }
 }
 
 /// Project model metadata. An aggregate page sets availability for ad-hoc rows.

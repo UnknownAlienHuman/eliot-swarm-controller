@@ -2,7 +2,7 @@
 
 use eliot_core::api::harness::{
     AdhocLaunchDefaults, AdhocModel, AdhocPermissions, LegacyPreWriteRefusal, NativeAccessBounds,
-    NativeRoute, ProfileCapabilities,
+    NativeRoute, ProfileCapabilities, ProfileFieldDeclaration,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
@@ -35,6 +35,12 @@ pub fn declaration() -> HarnessCapabilities {
         native_auth: None,
         native_route: NativeRoute::FixedCredential("antigravity-cli-keyring"),
         profile: ProfileCapabilities {
+            fields: &[ProfileFieldDeclaration {
+                key: "mode",
+                label: "Mode",
+                values: &crate::ANTIGRAVITY_MODES,
+                use_catalogue_efforts: false,
+            }],
             read_only_markers: &[("mode", "plan")],
             named_profile: Some(crate::profile_config::MAPPING),
             environment: eliot_core::api::harness::ProfileEnvironment {

@@ -11,9 +11,11 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
     time::Duration,
 };
 
+use eliot_core::api::HarnessListResponse;
 use eliot_core::api::{
     AgentArchiveRequest, AgentDeleteRequest, AgentGetRequest, AgentGetResponse, AgentListRequest,
     AgentListResponse, AgentResultRequest, AgentResultResponse, AgentTreeResponse, ArchivedFilter,
@@ -55,6 +57,12 @@ const CLEANUP_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// and platform-default precedence as the CLI.
 pub fn data_dir() -> Result<PathBuf> {
     eliot_client::resolve_data_dir(None)
+}
+
+pub async fn harness_ui(data_dir: &Path) -> Result<Weak<HarnessListResponse>> {
+    eliot_client::harness_ui(data_dir)
+        .await
+        .map(|inventory| Arc::downgrade(&inventory))
 }
 
 /// One fresh mutation id per user action. Callers retain it and pass it back

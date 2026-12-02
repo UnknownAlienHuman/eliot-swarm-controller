@@ -148,10 +148,13 @@ impl DesktopApp {
                 let (Some(index), Some(name)) = (index, self.editor.selected.clone()) else {
                     return;
                 };
-                let Some(form) = self.preset_fields(&name).get(field).cloned() else {
+                let Some(fields) = self.preset_fields(&name) else {
                     return;
                 };
-                let key = form.key;
+                let Some(form) = fields.get(field) else {
+                    return;
+                };
+                let key = form.key.as_str();
                 let current = match profiles::field(&self.editor.draft, &name, key) {
                     profiles::Field::Simple(value) => Some(value),
                     _ => None,
@@ -220,7 +223,13 @@ impl DesktopApp {
                 let Some(name) = self.editor.selected.clone() else {
                     return;
                 };
-                if profiles::native_subagents_allowed(&self.editor.draft, &name) == on {
+                let Some(policy) = self.preset_subagent_policy(&name) else {
+                    return;
+                };
+                if (!on && !policy.can_deny)
+                    || profiles::native_subagents_allowed(&self.editor.draft, &name, Some(policy))
+                        == on
+                {
                     return;
                 }
                 let draft = profiles::set_field(
@@ -367,10 +376,10 @@ impl DesktopApp {
 
     /// A preset's enumerated fields with its harness's values (effort from
     /// the catalogue of its model when the catalogue reports it).
-    pub(super) fn preset_fields(&self, name: &str) -> Vec<profiles::FormField> {
-        let Some(harness) = self.preset_harness(name) else {
-            return Vec::new();
-        };
+    fn preset_fields(&self, name: &str) -> Option<Vec<profiles::FormField>> {
+        let harness = self.preset_harness(name)?;
+        let inventory = self.harness_ui()?;
+        let ui = inventory.ui_for(&harness)?;
         let model = match profiles::field(&self.editor.draft, name, "model") {
             profiles::Field::Simple(model) => Some(model),
             _ => None,
@@ -380,10 +389,18 @@ impl DesktopApp {
                 .models
                 .iter()
                 .find(|entry| entry.harness == harness && entry.id == model)
-                .and_then(|entry| entry.efforts.clone()),
+                .and_then(|entry| entry.efforts.as_deref()),
             _ => None,
         };
-        profiles::form_fields(&harness, efforts.as_deref())
+        Some(profiles::profile_fields(ui, efforts))
+    }
+
+    fn preset_subagent_policy(
+        &self,
+        name: &str,
+    ) -> Option<eliot_core::api::native_profile::NativeSubagentsPolicy> {
+        let harness = self.preset_harness(name)?;
+        self.harness_ui()?.ui_for(&harness)?.native_subagents_policy
     }
 
     /// The selected preset's Model control: a field styled like the form's
@@ -450,12 +467,11 @@ impl DesktopApp {
             .filter(|_| self.editor.editable);
         let fields = selected
             .as_deref()
-            .map(|name| self.preset_fields(name))
-            .unwrap_or_default();
+            .and_then(|name| self.preset_fields(name));
         let model = selected
             .as_deref()
             .and_then(|name| self.preset_model_control(name, context));
-        let count = fields.len();
+        let count = fields.as_ref().map_or(0, Vec::len);
         let harness = selected
             .as_deref()
             .and_then(|name| self.preset_harness(name));
@@ -573,10 +589,11 @@ impl DesktopApp {
             profiles::Field::Absent => Some("self".to_owned()),
             profiles::Field::Complex => None,
         };
+        let policy = self.preset_subagent_policy(name);
         config_view::SubagentsForm {
             children,
-            native_allowed: profiles::native_subagents_allowed(draft, name),
-            native_can_deny: profiles::native_subagents_can_deny(draft, name),
+            native_allowed: profiles::native_subagents_allowed(draft, name, policy),
+            native_can_deny: policy.map(|policy| policy.can_deny),
             control,
         }
     }

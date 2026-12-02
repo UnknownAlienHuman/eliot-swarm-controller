@@ -843,18 +843,21 @@ impl Router {
             }
         }
 
-        let result = self
-            .inner
-            .store
-            .lock()
-            .await
-            .record_launch_instruction_delivery(
-                id,
-                &capture.facts,
-                expected_text.as_deref(),
-                delivered_text.as_deref(),
-                now_ms(),
-            );
+        let result = match super::instructions::validate_inventory(&capture.facts) {
+            Ok(()) => self
+                .inner
+                .store
+                .lock()
+                .await
+                .record_launch_instruction_delivery(
+                    id,
+                    &capture.facts,
+                    expected_text.as_deref(),
+                    delivered_text.as_deref(),
+                    now_ms(),
+                ),
+            Err(error) => Err(error),
+        };
         match result {
             Ok(_) => true,
             Err(error) => {

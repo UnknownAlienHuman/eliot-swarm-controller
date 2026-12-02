@@ -151,12 +151,9 @@ pub struct InstructionFileView {
 
 impl InstructionDeliveryView {
     pub fn validate(&self) -> Result<()> {
-        super::HarnessCapabilities::require_registered()?;
-        let inventory = super::HarnessCapabilities::project_instruction_inventory();
-        if self.files.len() != inventory.len()
-            || !inventory
-                .iter()
-                .any(|candidate| candidate.path == self.primary_path)
+        if self.files.len() > usize::from(u8::MAX)
+            || !safe_relative_path(&self.primary_path)
+            || !self.files.iter().any(|file| file.path == self.primary_path)
             || self
                 .source_workspace
                 .as_deref()
@@ -169,9 +166,7 @@ impl InstructionDeliveryView {
         }
         let mut seen = BTreeSet::new();
         for file in &self.files {
-            if !inventory
-                .iter()
-                .any(|candidate| candidate.path == file.path)
+            if !safe_relative_path(&file.path)
                 || !seen.insert(file.path.as_str())
                 || file.sha256.as_deref().is_some_and(|digest| {
                     digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())

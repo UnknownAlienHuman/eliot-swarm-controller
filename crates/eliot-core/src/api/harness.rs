@@ -21,6 +21,8 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+pub mod profile_blocks;
+
 pub use super::instructions::{ProjectInstructionRead, UserInstructionFiles};
 
 /// The native harness adapters the controller supports.
@@ -385,6 +387,7 @@ pub struct ViewProjectionRecovery {
 /// Native profile vocabulary used by the daemon and the desktop editor.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProfileCapabilities {
+    pub fields: &'static [ProfileFieldDeclaration],
     pub environment: ProfileEnvironment,
     /// The adapter's subscription is designated for the Owner's automatic-launch reserve.
     pub owner_subscription_reserve: bool,
@@ -401,6 +404,15 @@ pub struct ProfileCapabilities {
     /// Native approval selector in profile summaries. The default field is `approval_policy`.
     pub approval_field: Option<&'static str>,
     pub native_subagents_policy: Option<super::native_profile::NativeSubagentsPolicy>,
+}
+
+/// One profile editor field declared by the adapter.
+#[derive(Clone, Copy, Debug)]
+pub struct ProfileFieldDeclaration {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub values: &'static [&'static str],
+    pub use_catalogue_efforts: bool,
 }
 
 /// The adapter's schema and safety checks for the opaque local provider payload.
@@ -851,6 +863,51 @@ impl HarnessListRequest {
     }
 }
 
+/// Version of the data-only harness UI projection.
+pub const HARNESS_UI_PROTOCOL_VERSION: u32 = 1;
+
+/// Adapter vocabulary and availability for desktop controls.
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessUiCapabilities {
+    pub protocol_version: u32,
+    pub profile_fields: Vec<HarnessProfileField>,
+    pub native_subagents_policy: Option<super::native_profile::NativeSubagentsPolicy>,
+    pub catalogue_provider: CatalogueProvider<String>,
+    pub native_login: bool,
+    pub signed_in_probe: bool,
+}
+
+impl HarnessUiCapabilities {
+    pub fn profile_field(&self, key: &str) -> Option<&HarnessProfileField> {
+        self.profile_fields.iter().find(|field| field.key == key)
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessProfileField {
+    pub key: String,
+    pub label: String,
+    pub values: Vec<String>,
+    pub use_catalogue_efforts: bool,
+}
+
+impl HarnessProfileField {
+    pub fn values_for<'a>(&'a self, catalogue_efforts: Option<&'a [String]>) -> &'a [String] {
+        catalogue_efforts
+            .filter(|values| self.use_catalogue_efforts && !values.is_empty())
+            .unwrap_or(&self.values)
+    }
+}
+
+fn decode_ui_capabilities<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<HarnessUiCapabilities>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<HarnessUiCapabilities>(value)
+        .ok()
+        .filter(|ui| ui.protocol_version == HARNESS_UI_PROTOCOL_VERSION))
+}
+
 /// One harness installation fact.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessEntry {
@@ -875,6 +932,13 @@ pub struct HarnessEntry {
     /// version. Versioned vendor roots are considered before PATH. Absent for other harnesses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<Vec<HarnessCandidate>>,
+    /// UI vocabulary is independently optional for compatibility with older daemons.
+    #[serde(
+        default,
+        deserialize_with = "decode_ui_capabilities",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ui: Option<HarnessUiCapabilities>,
 }
 
 /// One discovered native install for a harness.
@@ -891,6 +955,16 @@ pub struct HarnessCandidate {
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessListResponse {
     pub harnesses: Vec<HarnessEntry>,
+}
+
+impl HarnessListResponse {
+    pub fn ui_for(&self, harness: &str) -> Option<&HarnessUiCapabilities> {
+        self.harnesses
+            .iter()
+            .find(|entry| entry.harness == harness)?
+            .ui
+            .as_ref()
+    }
 }
 
 /// Request for `harness.models`.
@@ -921,14 +995,13 @@ impl HarnessModelsRequest {
         validate_profile_opt(self.profile.as_deref())?;
         if let Some(workspace) = self.workspace.as_deref()
             && (self.agent.is_some()
-                || !HarnessCapabilities::of(self.harness.trim()).models_workspace_preview
                 || workspace.is_empty()
                 || workspace.len() > 4096
                 || workspace.chars().any(char::is_control))
         {
             return Err(Error::new(
                 "invalid",
-                "workspace requires an OpenCode catalogue preview and a valid path",
+                "workspace requires a valid path and cannot be combined with an Agent route",
             ));
         }
         if let Some(agent) = self.agent.as_deref() {
@@ -1139,15 +1212,14 @@ impl ConfigureSupport {
     /// Antigravity sets `model` and `thought_level` natively. Anything
     /// else has no verified mechanism. Claude effort applies only at
     /// launch (`--effort`), with no verified live switch.
-    pub fn for_harness(harness: &str) -> Self {
-        if !is_supported_harness(harness) {
+    pub fn from_capabilities(harness: &str, capabilities: Option<HarnessCapabilities>) -> Self {
+        let Some(capabilities) = capabilities else {
             let reason = format!("configure is not supported for the {harness} harness");
             return Self {
                 model_refusal: Some(reason.clone()),
                 effort_refusal: Some(reason),
             };
-        }
-        let capabilities = HarnessCapabilities::for_harness(harness).unwrap_or_default();
+        };
         Self {
             model_refusal: None,
             effort_refusal: capabilities.configure_effort_refusal.map(str::to_owned),
@@ -1843,11 +1915,14 @@ impl ModelsCatalogResponse {
 }
 
 /// Adapter rule for model IDs without a nonempty provider prefix.
-#[derive(Clone, Copy, Debug, Default)]
-pub enum CatalogueProvider {
+#[derive(
+    schemars::JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "provider")]
+pub enum CatalogueProvider<T = &'static str> {
     #[default]
     Harness,
-    Fixed(&'static str),
+    Fixed(T),
     ModelFamily,
     ModelPrefix,
 }
@@ -1855,22 +1930,29 @@ pub enum CatalogueProvider {
 /// Provider label for a model ID, resolved through the registered adapters.
 /// Panics if the built-in adapter declarations are not registered.
 pub fn catalog_provider(harness: &str, id: &str) -> String {
-    let strategy = HarnessCapabilities::of(harness).catalogue_provider;
-    let prefix = id.split_once('/').map(|(provider, _)| provider);
-    if let Some(provider) = prefix.filter(|provider| !provider.trim().is_empty()) {
-        return provider.to_owned();
+    HarnessCapabilities::of(harness)
+        .catalogue_provider
+        .label(harness, id)
+        .to_owned()
+}
+
+impl<T: AsRef<str>> CatalogueProvider<T> {
+    pub fn label<'a>(&'a self, harness: &'a str, id: &'a str) -> &'a str {
+        let prefix = id.split_once('/').map(|(provider, _)| provider);
+        if let Some(provider) = prefix.filter(|provider| !provider.trim().is_empty()) {
+            return provider;
+        }
+        match self {
+            Self::Harness => harness,
+            Self::Fixed(provider) => provider.as_ref(),
+            Self::ModelFamily => id
+                .split(['-', '_'])
+                .next()
+                .filter(|family| !family.trim().is_empty())
+                .unwrap_or(harness),
+            Self::ModelPrefix => prefix.unwrap_or(harness),
+        }
     }
-    match strategy {
-        CatalogueProvider::Harness => harness,
-        CatalogueProvider::Fixed(provider) => provider,
-        CatalogueProvider::ModelFamily => id
-            .split(['-', '_'])
-            .next()
-            .filter(|family| !family.trim().is_empty())
-            .unwrap_or(harness),
-        CatalogueProvider::ModelPrefix => prefix.unwrap_or(harness),
-    }
-    .to_owned()
 }
 
 /// Cursor for one catalogue entry: `harness:id`.

@@ -2,8 +2,10 @@
 use crate::data_dir::{DaemonInfo, DataDir};
 use crate::diagnostics::with_connect_hint;
 use crate::identity::{ClientIdentity, caller_identity_for_target};
+use eliot_core::api::harness::HARNESS_UI_PROTOCOL_VERSION;
 use eliot_core::api::{
-    CommandGetRequest, MAX_SWARM_WAIT_MS, SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
+    CommandGetRequest, HarnessListRequest, HarnessListResponse, MAX_SWARM_WAIT_MS,
+    SwarmWaitRequest, SwarmWaitResponse, WaitTurnRef,
 };
 use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
 use eliot_core::{
@@ -13,13 +15,34 @@ use eliot_core::{
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Mutex;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::codec::{Framed, LinesCodec};
 use ulid::Ulid;
 
 pub const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(35);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HarnessUiCacheKey {
+    data_dir: PathBuf,
+    boot_id: String,
+    pid: u32,
+    process_birth: String,
+    protocol_version: u32,
+}
+
+struct CachedHarnessUi {
+    key: HarnessUiCacheKey,
+    response: Arc<HarnessListResponse>,
+}
+
+static HARNESS_UI_CACHE: Mutex<Option<CachedHarnessUi>> = Mutex::const_new(None);
 
 /// Nonsemantic IPC timings. Handler time includes authentication, lock waits and
 /// Store work; the remaining round trip includes framing/serialization and I/O.
@@ -175,22 +198,110 @@ async fn open_client_daemon_info(path: &Path) -> Result<(DataDir, DaemonInfo)> {
     Ok((data_dir, info))
 }
 
-async fn client_call_with_identity_measured(
+/// Read the daemon-owned, data-only harness vocabulary through one
+/// authenticated snapshot. The cache is intentionally process-local: the
+/// daemon identity is part of its key, and an in-flight read is discarded if
+/// that identity changes before publication.
+pub async fn harness_ui(path: &Path) -> Result<Arc<HarnessListResponse>> {
+    let identity = caller_identity_for_target(path)?;
+    if !matches!(identity, ClientIdentity::Owner) {
+        return Err(Error::new(
+            "not_allowed",
+            "harness UI projection requires Owner authority",
+        ));
+    }
+    let mut cache = HARNESS_UI_CACHE.lock().await;
+    let (data_dir, info) = match open_client_daemon_info(path).await {
+        Ok(value) => value,
+        Err(error) => {
+            *cache = None;
+            return Err(error);
+        }
+    };
+    let key = match harness_ui_cache_key(path, &data_dir, &info) {
+        Ok(key) => key,
+        Err(error) => {
+            *cache = None;
+            return Err(error);
+        }
+    };
+    if let Some(cached) = cache.as_ref()
+        && cached.key == key
+    {
+        return Ok(Arc::clone(&cached.response));
+    }
+    // A changed key invalidates the old snapshot before any new read begins.
+    *cache = None;
+
+    let value = load_harness_ui(path, &data_dir, &info, ClientIdentity::Owner).await?;
+    let current_info = data_dir.read_daemon_info()?.ok_or_else(|| {
+        Error::new(
+            "unavailable",
+            "daemon stopped while reading harness UI projection",
+        )
+    })?;
+    let current_key = harness_ui_cache_key(path, &data_dir, &current_info)?;
+    if current_info != info || current_key != key {
+        return Err(Error::new(
+            "unavailable",
+            "daemon identity changed while reading harness UI projection",
+        ));
+    }
+    *cache = Some(CachedHarnessUi {
+        key,
+        response: Arc::clone(&value),
+    });
+    Ok(value)
+}
+
+fn harness_ui_cache_key(
     path: &Path,
-    method: &str,
-    params: Value,
+    data_dir: &DataDir,
+    info: &DaemonInfo,
+) -> Result<HarnessUiCacheKey> {
+    let data_dir = std::fs::canonicalize(data_dir.path()).map_err(|error| {
+        with_connect_hint(
+            path,
+            Error::new(
+                "data_dir_unavailable",
+                format!("canonicalize private daemon data directory: {error}"),
+            ),
+        )
+    })?;
+    Ok(HarnessUiCacheKey {
+        data_dir,
+        boot_id: info.boot_id.clone(),
+        pid: info.pid,
+        process_birth: info.process_birth.clone(),
+        protocol_version: HARNESS_UI_PROTOCOL_VERSION,
+    })
+}
+
+async fn load_harness_ui(
+    path: &Path,
+    data_dir: &DataDir,
+    info: &DaemonInfo,
     identity: ClientIdentity,
-    timings: Option<&mut CallTimings>,
-    swarm_mcp_call_id: Option<&str>,
-) -> Result<Value> {
-    let (data_dir, info) = open_client_daemon_info(path).await?;
-    let mut auth = match identity {
+) -> Result<Arc<HarnessListResponse>> {
+    let (auth, policy) = authenticated_parts(data_dir, identity)?;
+    let request = HarnessListRequest::default();
+    request.validate()?;
+    let value = raw_client_call(info, "harness.list", json!({}), auth, &policy)
+        .await
+        .map_err(|error| with_connect_hint(path, error))?;
+    let response: HarnessListResponse = decode_client_result("harness.list", Ok(value))?;
+    request.validate_response(&response)?;
+    Ok(Arc::new(response))
+}
+
+fn authenticated_parts(
+    data_dir: &DataDir,
+    identity: ClientIdentity,
+) -> Result<(Value, SecretPolicy)> {
+    let auth = match identity {
         ClientIdentity::Owner => {
             let token = data_dir.read_owner_token()?;
-            json!({
-                "kind": "owner",
-                "credential": token,
-            })
+            json!({"kind": "owner", "credential": token})
         }
         ClientIdentity::Agent {
             id,
@@ -211,11 +322,24 @@ async fn client_call_with_identity_measured(
             "credential": token,
         }),
     };
+    let credential = auth["credential"].as_str().unwrap_or("");
+    let policy = SecretPolicy::new([credential]);
+    Ok((auth, policy))
+}
+
+async fn client_call_with_identity_measured(
+    path: &Path,
+    method: &str,
+    params: Value,
+    identity: ClientIdentity,
+    timings: Option<&mut CallTimings>,
+    swarm_mcp_call_id: Option<&str>,
+) -> Result<Value> {
+    let (data_dir, info) = open_client_daemon_info(path).await?;
+    let (mut auth, policy) = authenticated_parts(&data_dir, identity)?;
     if let Some(call_id) = swarm_mcp_call_id {
         auth["swarm_mcp_call_id"] = json!(call_id);
     }
-    let credential = auth["credential"].as_str().unwrap_or("");
-    let policy = SecretPolicy::new([credential]);
     raw_client_call_measured(&info, method, params, auth, &policy, timings)
         .await
         .map_err(|error| with_connect_hint(path, error))

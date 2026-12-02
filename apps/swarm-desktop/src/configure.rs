@@ -12,9 +12,8 @@
 
 use eliot_core::Command;
 use eliot_core::api::{
-    AgentConfigView, AgentGetResponse, HarnessEntry, HarnessModelsResponse, HarnessUiCapabilities,
-    ModelsCatalogEntry,
-    ModelsCatalogResponse,
+    AgentConfigView, AgentGetResponse, HarnessEntry, HarnessModelsResponse, ModelsCatalogEntry,
+    ModelsCatalogResponse, harness::HarnessUiCapabilities,
 };
 use serde_json::Value;
 
@@ -303,7 +302,11 @@ pub fn as_catalog(
                 id: entry.id.clone(),
                 display_name: entry.display_name().to_owned(),
                 provider: ui
-                    .map(|ui| ui.catalogue_provider.label(&reply.harness, &entry.id).to_owned())
+                    .map(|ui| {
+                        ui.catalogue_provider
+                            .label(&reply.harness, &entry.id)
+                            .to_owned()
+                    })
                     .unwrap_or_default(),
                 efforts: entry
                     .efforts

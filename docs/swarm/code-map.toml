@@ -44,7 +44,7 @@ target = "cli-mcp.md"
 take = "client_call, client_call_typed, wait_command, wait_terminal, data_dir, Checked/METHODS идут через eliot-client/core; кешировать HarnessEntry UI projection по canonical data_dir + полной DaemonInfo identity (boot_id, pid, process_birth) + protocol version; дать typed bounded local-helper и generic prepared-console API без plugin callbacks"
 why = "макрос на 55 методов заменяется генерацией из реестра; desktop capability vocabulary и local native auth должны работать без регистрации/линковки plugin root"
 src = "reuse-map"
-edits = [{ stage = 1, what = "перенести RPC и client startup helpers; Checked reply calls должны быть pure core validation; добавить typed sibling helper transport и кеш HarnessEntry projection по canonical data-dir + DaemonInfo {boot_id,pid,process_birth} + protocol; отсутствующая/несовместимая projection отключает только зависящий control", refs = ["apps/swarm-desktop/src/client.rs:78-103", "apps/swarm-desktop/src/client.rs:106-145", "apps/swarm-desktop/src/client.rs:1551-1565", "crates/eliot-daemon/src/platform/data_dir.rs:198", "crates/eliot-daemon/src/platform/data_dir.rs:449-455"], symbols = ["client::call", "client::harness_models", "DaemonInfo::boot_id", "DaemonInfo::pid", "DaemonInfo::process_birth"] }]
+edits = [{ stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation. Keep the sibling native-auth transport for the native-auth slice.", symbols = ["harness_ui"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/live.rs"
@@ -91,7 +91,7 @@ target = "config.md"
 take = "перенести отображение frozen route/profile values и configure readback в workflow revision/editor; не объявлять requested model/effort эффективным до native readback"
 why = "Settings::from_reply читает profile_snapshot, latest configure revision и native model_verified/effort_verified из agent.get; целевой Task запускает закреплённый workflow/route revision"
 src = "checked"
-edits = [{ stage = 1, what = "provider label mapping читает data-only CatalogueProvider из cached harness.list projection; не вызывает глобальный catalog_provider registry helper", refs = ["apps/swarm-desktop/src/configure.rs:300", "crates/eliot-core/src/api/harness.rs:1855-1874"], symbols = ["catalog_provider"] }]
+edits = [{ stage = 1, what = "Read provider labels from the cached harness UI projection for the Agent route catalogue.", symbols = ["as_catalog"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/feed.rs"
@@ -211,7 +211,7 @@ target = "task-controller.md"
 take = "replace Agent launch/LaunchQueue with Task creation and selected route preflight; before first launch check only chosen route minimum version, capabilities and credential applicability, without reading secret values or requiring doctor results for every harness"
 why = "launch_ui currently submits Agent launch target/place/goal through eliot-client; Task claim is the new admission boundary, and one working provider must not be blocked by unrelated harnesses"
 src = "checked"
-edits = [{ stage = 1, what = "remove CLAUDE_EFFORT_LEVELS import from eliot::profile_vocabulary; populate launch effort vocabulary from the same cached adapter declaration projection used by profiles", refs = ["apps/swarm-desktop/src/ui/launch_ui.rs:433", "apps/swarm-desktop/src/ui/launch_ui.rs:471", "crates/eliot/src/lib.rs:21-25"], symbols = ["CLAUDE_EFFORT_LEVELS", "profile_vocabulary"] }]
+edits = [{ stage = 1, what = "Read profile and launch effort vocabulary from the same cached daemon projection.", symbols = ["picker_rows", "load_harness_ui"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/move_ui.rs"
@@ -343,7 +343,7 @@ target = "operations.md"
 take = "настройки учёта расхода"
 why = "учёт расхода на этапе 12 (migration.md)"
 src = "migration"
-edits = [{ stage = 1, what = "provider label для harness usage вычислять по cached HarnessEntry CatalogueProvider projection, без global registration", refs = ["apps/swarm-desktop/src/ui/settings_ui/usage.rs:55", "crates/eliot-core/src/api/harness.rs:1855-1874"], symbols = ["catalog_provider"] }]
+edits = [{ stage = 1, what = "Read usage provider labels from the cached harness UI projection.", symbols = ["usage_page"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/shell_ui.rs"
@@ -390,6 +390,7 @@ target = "cli-mcp.md"
 take = "Local RPC, private data directory reads, caller identity, daemon startup and process liveness"
 why = "Shared client for the CLI, MCP, desktop and daemon callers"
 src = "checked"
+edits = [{ stage = 1, what = "Cache harness UI capabilities by canonical data directory, daemon boot ID, PID, process birth and UI protocol version.", symbols = ["harness_ui"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/"
@@ -444,9 +445,9 @@ fate = "keep"
 stage = 1
 target = "cli-mcp.md"
 take = "сохранить InstructionDeliveryView DTO, но core validate проверяет только wire shape; adapter inventory membership проверяется daemon-side по registered declarations"
-why = "desktop Checked AgentGetRequest::validate_response вызывает InstructionDeliveryView::validate, который сейчас требует глобальную HarnessCapabilities registration и project inventory"
+why = "Agent reply validation checks instruction wire shape. The daemon supplies registered inventory policy before recording a capture."
 src = "checked"
-edits = [{ stage = 1, what = "убрать require_registered/project_instruction_inventory из client-reachable validator; сохранить pure path/status/size/hash checks, daemon сверяет файлы с зарегистрированным instruction inventory", refs = ["crates/eliot-core/src/api/instructions.rs:152-190", "crates/eliot-core/src/api/agent_requests.rs:36-44"], symbols = ["InstructionDeliveryView::validate", "HarnessCapabilities::require_registered", "project_instruction_inventory"] }]
+edits = [{ stage = 1, what = "Validate instruction paths, status, size and digests without reading the adapter registry. Daemon admission checks registered inventory membership.", symbols = ["InstructionDeliveryView::validate"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/api/auth_login.rs"
@@ -526,7 +527,7 @@ target = "routing.md"
 take = "replace the all-installed-harness doctor request with one selected route preflight for minimum version, capability and credential applicability; this preflight is not a quota read and does not require every harness doctor to pass. Remove legacy Agent heavy/session-growth view rows with their stage7 consumers"
 why = "HarnessDoctorRequest/HarnessDoctorResponse enumerates all harness installs and heavy DTOs bind Agent/generation; target launch checks only the chosen route before first Task claim"
 src = "checked"
-edits = [{ stage = 1, what = "сделать is_read_only_or_audit_profile независимым от HarnessCapabilities::declarations: передавать явные profile markers из daemon projection либо оставить adapter-specific классификацию daemon-side", refs = ["crates/eliot-core/src/api/observe.rs:830-843"], symbols = ["is_read_only_or_audit_profile", "HarnessCapabilities::declarations"] }, { stage = 7, what = "remove Agent HeavySummary/HeavyEpisode/SessionGrowth and legacy fleet doctor DTOs after the selected route preflight contract replaces the all-harness API", refs = ["crates/eliot-core/src/api/observe.rs:45-94", "crates/eliot-core/src/api/observe.rs:107-196", "crates/eliot-core/src/api/observe.rs:250-520"], symbols = ["HeavySummaryView", "SessionGrowthView", "HarnessDoctorRequest", "HarnessDoctorResponse"] }]
+edits = [{ stage = 1, what = "Classify read-only or audit profiles using the adapter markers passed explicitly by the daemon.", symbols = ["is_read_only_or_audit_profile"] }, { stage = 7, what = "remove Agent HeavySummary/HeavyEpisode/SessionGrowth and legacy fleet doctor DTOs after the selected route preflight contract replaces the all-harness API", refs = ["crates/eliot-core/src/api/observe.rs:45-94", "crates/eliot-core/src/api/observe.rs:107-196", "crates/eliot-core/src/api/observe.rs:250-520"], symbols = ["HeavySummaryView", "SessionGrowthView", "HarnessDoctorRequest", "HarnessDoctorResponse"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/api/project_assignment.rs"
@@ -668,7 +669,16 @@ target = "plugins/README.md"
 take = "DTO capabilities и metadata обнаружения входа сохраняются; external_route отделён от NativeQuotaReadback; ModelLoginSource::Keyring удалён, login revision Antigravity остаётся unknown до ACP"
 why = "установка харнессов и каталог моделей остаются; quota.rs удаляется на этапе 0"
 src = "checked"
-edits = [{ stage = 0, what = "добавить HarnessCapabilities.external_route независимо от quota_readback и временный retired_text_quota_holds для adapter-owned cleanup; удалить NativeQuotaReadback.route_refusal и ModelLoginSource::Keyring", refs = ["crates/eliot-core/src/api/harness.rs:271-275", "crates/eliot-core/src/api/harness.rs:314-320", "crates/eliot-core/src/api/harness.rs:506"], symbols = ["QuotaRouteRefusal", "NativeQuotaReadback::route_refusal", "ModelLoginSource::Keyring"] }, { stage = 1, what = "добавить serializable data-only HarnessUiCapabilities в HarnessEntry и чистое provider-label mapping; проецировать существующие ProfileCapabilities/native_auth availability/catalogue_provider из registered declaration; Core DTO validation и helpers reachable by clients не должны читать регистрацию; adapter checks для HarnessModelsRequest.workspace и ConfigureSupport выполняются daemon-side", refs = ["crates/eliot-core/src/api/harness.rs:385-404", "crates/eliot-core/src/api/harness.rs:463-487", "crates/eliot-core/src/api/harness.rs:718-756", "crates/eliot-core/src/api/harness.rs:854-894", "crates/eliot-core/src/api/harness.rs:918-953", "crates/eliot-core/src/api/harness.rs:1133-1154", "crates/eliot-core/src/api/harness.rs:1845-1874"], symbols = ["HarnessModelsRequest::validate", "ConfigureSupport::for_harness", "HarnessCapabilities::registration"] }, { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" }]
+edits = [{ stage = 0, what = "добавить HarnessCapabilities.external_route независимо от quota_readback и временный retired_text_quota_holds для adapter-owned cleanup; удалить NativeQuotaReadback.route_refusal и ModelLoginSource::Keyring", refs = ["crates/eliot-core/src/api/harness.rs:271-275", "crates/eliot-core/src/api/harness.rs:314-320", "crates/eliot-core/src/api/harness.rs:506"], symbols = ["QuotaRouteRefusal", "NativeQuotaReadback::route_refusal", "ModelLoginSource::Keyring"] }, { stage = 1, what = "Keep the data-only harness UI projection and pure provider label mapping. Validate request shape in Core and use registered adapter workspace and configure policy on the server.", symbols = ["HarnessEntry", "HarnessUiCapabilities", "HarnessModelsRequest::validate", "ConfigureSupport::from_capabilities"] }, { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" }]
+
+[[entry]]
+path = "crates/eliot-core/src/api/harness/profile_blocks.rs"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "Keep the source-preserving TOML table splitter shared by daemon configuration and desktop profile editing."
+why = "Both callers use the same parsed boundaries and original byte ranges."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/api/notify.rs"
@@ -1071,7 +1081,7 @@ target = "config.md"
 take = "оставить revision/profile section parsing и sanitized profile.list; профильный UI открывает source только при strict profile/proxy validation и отсутствии known-secret values. Workflow/routes edits используют собственные schema и revision"
 why = "section splitter сохраняет исходные TOML slices, editability прячет secret/unsafe profiles и proxy URL; list публикует ограниченные launchability summaries и отбрасывает secret-bearing summary целиком"
 src = "checked"
-edits = [{ stage = 1, what = "move pure Block/split_blocks/profile_draft_blocks parser to core and use it from daemon plus desktop; keep file IO, policy/redaction/editability, revisions and mutation owner in daemon; remove desktop-facing operator re-export after consumer moves", refs = ["crates/eliot-daemon/src/config/profiles_edit.rs:35-154", "crates/eliot-daemon/src/operator.rs:12", "apps/swarm-desktop/src/profiles.rs:131"], symbols = ["split_blocks", "profile_draft_blocks"] }]
+edits = [{ stage = 1, what = "Use the Core TOML splitter. Keep file IO, redaction, editability, revision handling and profile mutation in daemon configuration.", symbols = ["split_blocks", "profile_draft_blocks"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/config/projects.rs"
@@ -1623,7 +1633,7 @@ target = "routing.md"
 take = "квота из событий харнесса вместо адаптерного чтения; external_route остаётся отдельной capability; login revision Antigravity до ACP — unknown"
 why = "routing.md:44 «Чтение квот заменяет quota.rs … квота берётся из событий харнесса»; quota_for_snapshot (catalog.rs:889) получает квоту от адаптера, чьи чтения учётных данных уходят на этапе 0 (security.md:17), а замена — rate_limit_event на этапе 8 (backlog.md, этап 8)"
 src = "checked"
-edits = [{ stage = 0, what = "переименовать external_quota_route в external_route, читать HarnessCapabilities.external_route без quota_readback; удалить NativeLoginRevision::Keyring и его ветви", refs = ["crates/eliot-daemon/src/router/catalog.rs:911", "crates/eliot-daemon/src/router/catalog.rs:1913-2013", "crates/eliot-daemon/src/router/catalog.rs:2030-2036"], symbols = ["external_quota_route", "NativeLoginRevision::Keyring", "ModelLoginSource::Keyring"] }, { stage = 1, what = "harness.list builds serializable UI capability projection from registered declarations; pure DTO validation stays in core and adapter inventory/preview/configure eligibility stays server-side; preserve installed/version facts and source errors", refs = ["crates/eliot-daemon/src/router/catalog.rs:108-138", "crates/eliot-daemon/src/router/catalog.rs:421", "crates/eliot-core/src/api/harness.rs:856-893"] }]
+edits = [{ stage = 0, what = "переименовать external_quota_route в external_route, читать HarnessCapabilities.external_route без quota_readback; удалить NativeLoginRevision::Keyring и его ветви", refs = ["crates/eliot-daemon/src/router/catalog.rs:911", "crates/eliot-daemon/src/router/catalog.rs:1913-2013", "crates/eliot-daemon/src/router/catalog.rs:2030-2036"], symbols = ["external_quota_route", "NativeLoginRevision::Keyring", "ModelLoginSource::Keyring"] }, { stage = 1, what = "Project adapter declarations into the read-only harness inventory while retaining installation and source diagnostics. Enforce adapter workspace and configure policy server-side.", symbols = ["harness_inventory", "harness_models_until"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/checkpoint_reads.rs"
@@ -3576,7 +3586,7 @@ fate = "delete"
 stage = 12
 why = "reuse-map: Antigravity заменяется общим ACP (настоящий ACP v1 agy acp); ACP реализуется как второй харнесс (migration, этап 6); plugins/README.md относит Antigravity ко второй волне, конфликт отмечен; этап 12 — плагин Antigravity второй волны (migration.md)"
 src = "checked"
-edits = [{ stage = 0, what = "удалить quota_readback и ModelLoginSource::Keyring; объявить retired_text_quota_holds только этому адаптеру; передать внешние GEMINI_API_KEY/GOOGLE_API_KEY/GOOGLE_APPLICATION_CREDENTIALS в отдельную HarnessCapabilities.external_route", refs = ["plugins/antigravity/src/capabilities.rs:30-33", "plugins/antigravity/src/capabilities.rs:57-69"], symbols = ["ModelLoginSource::Keyring", "NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "передать mode choices и native_subagents_policy в data-only UI projection из этой же declaration; native_auth отсутствует, без нового vendor registry", refs = ["plugins/antigravity/src/capabilities.rs:37-51", "plugins/antigravity/src/profile_config.rs:69"], symbols = ["capabilities::declaration", "ANTIGRAVITY_MODES"] }, { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" }]
+edits = [{ stage = 0, what = "удалить quota_readback и ModelLoginSource::Keyring; объявить retired_text_quota_holds только этому адаптеру; передать внешние GEMINI_API_KEY/GOOGLE_API_KEY/GOOGLE_APPLICATION_CREDENTIALS в отдельную HarnessCapabilities.external_route", refs = ["plugins/antigravity/src/capabilities.rs:30-33", "plugins/antigravity/src/capabilities.rs:57-69"], symbols = ["ModelLoginSource::Keyring", "NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }, { stage = 12, what = "при подключении структурной ACP-квоты убрать временную retired_text_quota_holds capability вместе с Store cleanup и вызывающими" }]
 
 [[entry]]
 path = "plugins/antigravity/src/catalog_presentation.rs"
@@ -3723,7 +3733,7 @@ target = "plugins/claude-code.md"
 take = "quota_readback становится None; перенести external-route markers и uses_external_route из удаляемого quota.rs в capability внешнего маршрута; quota.read отвечает unsupported, ModelLoginSource::Files metadata сохраняется"
 why = "capabilities.rs:109-115 подключает quota.rs, который удаляется на этапе 0; backlog этап 0 (квота Claude до этапа 8 неизвестна)"
 src = "checked"
-edits = [{ stage = 0, what = "убрать quota_readback, сохранить EXTERNAL_ROUTE_MARKERS и непустой env-check в HarnessCapabilities.external_route", refs = ["plugins/claude/src/capabilities.rs:109-115", "plugins/claude/src/capabilities.rs:183-185", "plugins/claude/src/capabilities.rs:223-233", "plugins/claude/src/quota.rs:24-38"], symbols = ["external_quota_route", "EXTERNAL_ROUTE_MARKERS", "uses_external_route"] }, { stage = 1, what = "добавить profile fields в ту же data-only declaration projection и availability flags; sibling swarm сохраняет resolve/classify callbacks для bounded probe и resolve_login", refs = ["plugins/claude/src/capabilities.rs:30-46", "plugins/claude/src/capabilities.rs:90-96", "plugins/claude/src/capabilities.rs:109-112", "plugins/claude/src/profile_config.rs:83-95"], symbols = ["capabilities::declaration", "NativeAuthCommand::resolve", "NativeAuthCheck::classify", "CLAUDE_EFFORTS", "CLAUDE_PERMISSION_MODES"] }]
+edits = [{ stage = 0, what = "убрать quota_readback, сохранить EXTERNAL_ROUTE_MARKERS и непустой env-check в HarnessCapabilities.external_route", refs = ["plugins/claude/src/capabilities.rs:109-115", "plugins/claude/src/capabilities.rs:183-185", "plugins/claude/src/capabilities.rs:223-233", "plugins/claude/src/quota.rs:24-38"], symbols = ["external_quota_route", "EXTERNAL_ROUTE_MARKERS", "uses_external_route"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/claude/src/events.rs"
@@ -3824,7 +3834,7 @@ target = "plugins/codex.md"
 take = "сохранить quota_readback; route_binding classifier вынести в HarnessCapabilities.external_route, независимую от quota"
 why = "adopted proxy route не должен использовать прямой Codex account quota; тот же classifier нужен auth/launch preflight независимо от quota_readback"
 src = "checked"
-edits = [{ stage = 0, what = "перенести route_refusal closure из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/codex/src/capabilities.rs:145-156"], symbols = ["NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "добавить profile fields и native_subagents_policy в эту же data-only projection; root swarm сохраняет resolve/classify callbacks", refs = ["plugins/codex/src/capabilities.rs:100-110", "plugins/codex/src/capabilities.rs:122-137", "plugins/codex/src/profile_config.rs:27-50"], symbols = ["capabilities::declaration", "NativeAuthCommand::resolve", "NativeAuthCheck::classify"] }]
+edits = [{ stage = 0, what = "перенести route_refusal closure из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/codex/src/capabilities.rs:145-156"], symbols = ["NativeQuotaReadback::route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/codex/src/discovery.rs"
@@ -3931,7 +3941,7 @@ target = "plugins/muse-code.md"
 take = "сохранить native quota capability; перенести route_refusal в отдельную HarnessCapabilities.external_route"
 why = "альтернативный Muse route classifier нужен auth/launch preflight независимо от quota; код адаптера переписывается на этапе 12"
 src = "checked"
-edits = [{ stage = 0, what = "перенести route_refusal из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/muse/src/capabilities.rs:57-70", "plugins/muse/src/quota.rs:18-32"], symbols = ["NativeQuotaReadback::route_refusal", "route_refusal"] }, { stage = 1, what = "добавить profile fields, native_subagents_policy и auth availability в ту же data-only declaration projection; root swarm сохраняет resolve/classify callbacks", refs = ["plugins/muse/src/capabilities.rs:53-63", "plugins/muse/src/capabilities.rs:65-79", "plugins/muse/src/profile_config.rs:81-84"], symbols = ["capabilities::declaration", "NativeAuthCommand::resolve", "NativeAuthCheck::classify", "MUSE_APPROVALS", "MUSE_PERMISSIONS"] }]
+edits = [{ stage = 0, what = "перенести route_refusal из NativeQuotaReadback в HarnessCapabilities.external_route", refs = ["plugins/muse/src/capabilities.rs:57-70", "plugins/muse/src/quota.rs:18-32"], symbols = ["NativeQuotaReadback::route_refusal", "route_refusal"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/muse/src/quota.rs"
@@ -4285,7 +4295,7 @@ target = "plugins/opencode.md"
 take = "capability declaration сохраняется с Console selector opencode; устаревший opencode-go получает unsupported"
 why = "opencode-go quota/export удаляется на этапе 0, но Console route и адаптер остаются"
 src = "checked"
-edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs" }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "добавить profile-field (empty) и native auth availability в ту же data-only projection; root swarm сохраняет resolve/classify callbacks for local helper", refs = ["plugins/opencode/src/capabilities.rs:29-39", "plugins/opencode/src/capabilities.rs:42-78", "plugins/opencode/src/profile_config.rs:27-50"], symbols = ["capabilities::declaration", "NativeAuthCommand::resolve", "NativeAuthCheck::classify"] }]
+edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs" }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth callbacks used by the daemon projection.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/mod.rs"
@@ -4345,7 +4355,7 @@ target = "cli-mcp.md"
 take = "profile fields/choices and native-subagent policy come from cached UI projection; retain source-preserving TOML edits; share pure splitter/profile_draft_blocks in core with daemon rather than copy parsing into UI"
 why = "profiles.rs сейчас содержит vendor match vocabulary из eliot::profile_vocabulary и вызывает daemon native_subagents_policy/profile_draft_blocks; обе desktop зависимости снимаются без второй таблицы"
 src = "migration"
-edits = [{ stage = 1, what = "replace form_fields vendor match and native_subagents_policy_for_profile with serialized declaration projection; move shared pure split_blocks/profile_draft_blocks into core, preserve common parser for daemon and desktop", refs = ["apps/swarm-desktop/src/profiles.rs:11-103", "apps/swarm-desktop/src/profiles.rs:457-477", "crates/eliot-daemon/src/harness_capabilities.rs:7-8", "crates/eliot-daemon/src/config/profiles_edit.rs:128"], symbols = ["form_fields", "native_subagents_policy_for_profile", "native_subagents_policy", "profile_draft_blocks"] }, { stage = 12, what = "при замене Antigravity на общий ACP убрать только связанные с Antigravity profile controls; импорт eliot::profile_vocabulary переезжает на stage 1 вместе с общей UI projection" }]
+edits = [{ stage = 1, what = "Render profile fields and native subagent options from the daemon projection. Share the Core TOML splitter with the daemon.", symbols = ["profile_fields", "profile_draft_blocks", "native_subagents_allowed"] }, { stage = 12, what = "при замене Antigravity на общий ACP убрать только связанные с Antigravity profile controls; импорт eliot::profile_vocabulary переезжает на stage 1 вместе с общей UI projection" }]
 
 [[entry]]
 path = "crates/eliot/src/lib.rs"
@@ -4355,7 +4365,7 @@ target = "cli-mcp.md"
 take = "retain executable composition and adapter registration; stage1 removes desktop-facing profile_vocabulary exports after UI metadata is projected from the same adapter declarations; vendor callbacks remain in sibling swarm helper"
 why = "реестр генерирует диспетчер, роли и MCP, но не разбор CLI и UX (cli-mcp.md)"
 src = "reuse-map"
-edits = [{ stage = 12, what = "replace legacy Antigravity declaration with the qualified ACP-backed declaration while preserving its supported harness identity; desktop vocabulary export is already removed at stage1" }, { stage = 1, what = "keep register_harness_capabilities at root; move profile vocabulary into data-only adapter declarations and remove profile_vocabulary exports after all UI consumers use projection; native helper invokes existing resolve/classify callbacks", refs = ["crates/eliot/src/lib.rs:3-25"], symbols = ["register_harness_capabilities", "profile_vocabulary"] }]
+edits = [{ stage = 12, what = "replace legacy Antigravity declaration with the qualified ACP-backed declaration while preserving its supported harness identity; desktop vocabulary export is already removed at stage1" }, { stage = 1, what = "Register adapters at the executable composition root. Expose profile vocabulary through the daemon projection. Native-auth callbacks remain in the adapter declarations.", symbols = ["register_harness_capabilities"] }]
 
 [[entry]]
 path = "plugins/codex/src/native/mod.rs"
@@ -4737,7 +4747,7 @@ target = "cli-mcp.md"
 take = "сохранить native picker и клиентскую границу; этап0 снимает только обещание OpenCode Go"
 why = "Console selector остаётся opencode после снятия Go quota reader; общий typed client переносится на этапе1"
 src = "checked"
-edits = [{ stage = 0, what = "убрать OpenCode Go из подписи выбора, сохранить OpenCode/Console", refs = ["apps/swarm-desktop/src/picker.rs:180-190"] }, { stage = 1, what = "model/provider labels use CatalogueProvider data from cached HarnessEntry projection, not the registration-backed global catalog_provider helper", refs = ["apps/swarm-desktop/src/picker.rs:914-925", "crates/eliot-core/src/api/harness.rs:1855-1874"], symbols = ["catalog_provider"] }]
+edits = [{ stage = 0, what = "убрать OpenCode Go из подписи выбора, сохранить OpenCode/Console", refs = ["apps/swarm-desktop/src/picker.rs:180-190"] }, { stage = 1, what = "Use cached harness UI capabilities for provider labels and effort vocabulary.", symbols = ["provider_label_for", "effort_values", "manage_groups"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/capabilities.rs"

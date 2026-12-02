@@ -48,7 +48,7 @@ pub struct ProfilesData<'a> {
     /// The TOML source editor is shown.
     pub source_open: bool,
     /// The selected profile's enumerated fields, with its harness's values.
-    pub fields: Vec<FormField>,
+    pub fields: Option<Vec<FormField>>,
     /// The selected profile's Model control: a field that opens the
     /// catalogue picker as its flyout.
     pub model: Option<View>,
@@ -167,7 +167,9 @@ fn subagents_card(
             .keyed_children(start),
     ));
 
-    let native_note = if form.native_can_deny == Some(false) && form.native_allowed {
+    let native_note = if form.native_can_deny.is_none() {
+        "Native subagent policy is unavailable from Swarm.".to_owned()
+    } else if form.native_can_deny == Some(false) && form.native_allowed {
         format!("Allowed: {harness} has no per-session way to turn off its own native subagents.")
     } else if form.native_can_deny == Some(false) {
         format!(
@@ -186,7 +188,10 @@ fn subagents_card(
             switch(
                 "native",
                 form.native_allowed,
-                !busy && (!form.native_allowed || form.native_can_deny == Some(true)),
+                !busy
+                    && form
+                        .native_can_deny
+                        .is_some_and(|can_deny| !form.native_allowed || can_deny),
                 "The agent app's own subagents".to_owned(),
                 actions.native_toggled.clone(),
             ),
@@ -388,8 +393,20 @@ pub fn profiles_screen(data: ProfilesData<'_>, actions: ProfilesActions) -> View
                 with_error("model", crate::controls::form_row("Model", model, None)),
             ));
         }
-        for (index, field) in data.fields.iter().enumerate() {
-            let key = field.key;
+        if data.fields.is_none() && data.harness.is_some() {
+            form.push(KeyedView::new(
+                "profile-options-unavailable",
+                small("Harness profile options are unavailable from Swarm."),
+            ));
+        }
+        for (index, field) in data
+            .fields
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let key = field.key.as_str();
             // Only plain strings round-trip through the form; anything else
             // is edited in the source so its value cannot change.
             let control: View = match (
@@ -427,7 +444,7 @@ pub fn profiles_screen(data: ProfilesData<'_>, actions: ProfilesActions) -> View
             };
             form.push(KeyedView::new(
                 format!("field-{key}"),
-                with_error(key, crate::controls::form_row(field.label, control, None)),
+                with_error(key, crate::controls::form_row(&field.label, control, None)),
             ));
         }
         form.push(KeyedView::new(

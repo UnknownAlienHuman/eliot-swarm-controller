@@ -3,10 +3,10 @@
 use eliot_core::api::harness::{
     AdhocEffort, LaunchDefaultPolicy, LegacyPreWriteRefusal, NativeAccessBounds,
     NativeAuthCapability, NativeAuthCheck, NativeAuthCommand, NativeAuthInvocation,
-    NativeAuthState, NativeQuotaReadback, NativeRoute, ProfileCapabilities, QuotaResetUnit,
-    QuotaWindowProjection, QuotaWindowSlot,
+    NativeAuthState, NativeQuotaReadback, NativeRoute, ProfileCapabilities,
+    ProfileFieldDeclaration, QuotaResetUnit, QuotaWindowProjection, QuotaWindowSlot,
 };
-use eliot_core::api::native_profile::NativeSubagentsPolicy;
+use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
 use eliot_core::api::{HarnessCapabilities, InputTokenAccounting};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
@@ -20,6 +20,8 @@ pub(crate) const SEND_SOURCE_GATE_EVIDENCE: &str = "send gate refused on event-s
 const ROUTE_KIND_RESPONSES: &str = "codex_responses";
 const ROUTE_KIND_CHATGPT: &str = "codex_chatgpt";
 const CODEX_PROXY_SELECTOR_ENV_NAMES: &[&str] = &["CODEX_HOME", "CODEX_SQLITE_HOME"];
+const CODEX_PERMISSION_VALUES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
+const CODEX_APPROVAL_VALUES: &[&str] = &["never", "on-request"];
 const CODEX_QUOTA_WINDOW_PROJECTION: QuotaWindowProjection = QuotaWindowProjection {
     container_key: "rateLimits",
     observed_at_key: "liveWindowsObservedAtMs",
@@ -120,6 +122,26 @@ pub fn declaration() -> HarnessCapabilities {
             ],
         },
         profile: ProfileCapabilities {
+            fields: &[
+                ProfileFieldDeclaration {
+                    key: "effort",
+                    label: "Effort",
+                    values: &COMMON_EFFORTS,
+                    use_catalogue_efforts: true,
+                },
+                ProfileFieldDeclaration {
+                    key: "permissions",
+                    label: "Permissions",
+                    values: CODEX_PERMISSION_VALUES,
+                    use_catalogue_efforts: false,
+                },
+                ProfileFieldDeclaration {
+                    key: "approval_policy",
+                    label: "Approval policy",
+                    values: CODEX_APPROVAL_VALUES,
+                    use_catalogue_efforts: false,
+                },
+            ],
             read_only_markers: &[("collaboration_mode", "plan")],
             named_profile: Some(crate::profile_config::MAPPING),
             launch_model_scope: eliot_core::api::harness::LaunchModelScope::FixedRoute,

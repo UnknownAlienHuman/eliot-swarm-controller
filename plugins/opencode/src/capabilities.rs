@@ -40,6 +40,7 @@ pub fn declaration() -> HarnessCapabilities {
         native_route: NativeRoute::AuthIntegration,
         external_route: None,
         profile: ProfileCapabilities {
+            fields: &[],
             named_profile: Some(crate::profile_config::MAPPING),
             launch_model_scope: eliot_core::api::harness::LaunchModelScope::Check(
                 crate::profile_config::launch_model_stays_on_route,

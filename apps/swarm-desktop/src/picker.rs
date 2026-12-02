@@ -17,8 +17,7 @@ use std::collections::HashMap;
 
 use eliot_core::api::{
     HarnessEntry, HarnessListResponse, ModelsCatalogEntry, ModelsCatalogFailure,
-    ModelsCatalogResponse, ProfileSummary,
-    catalog_matches,
+    ModelsCatalogResponse, ProfileSummary, catalog_matches, harness::HarnessUiCapabilities,
 };
 
 use crate::settings::{ModelRef, Preferences};
@@ -693,18 +692,19 @@ fn harness_rows(
     }
     let mut provider: Option<(&str, bool)> = None;
     let mut ordered = models;
-    if code == "opencode" {
+    let group_by_provider = code == "opencode" && ui_for(inputs.harness_ui, code).is_some();
+    if group_by_provider {
         // Stable within a provider: the daemon sorts by id.
         ordered.sort_by(|left, right| left.provider.cmp(&right.provider));
     }
     for model in ordered {
-        if code == "opencode" && provider.map(|(name, _)| name) != Some(model.provider.as_str()) {
+        if group_by_provider && provider.map(|(name, _)| name) != Some(model.provider.as_str()) {
             let group = format!("{code}/{}", model.provider);
             let collapsed = !searching && inputs.prefs.group_collapsed(&group);
             provider = Some((model.provider.as_str(), collapsed));
             rows.push(Row::Provider {
                 key: format!("{code}:provider:{}", model.provider),
-                title: provider_label_for(inputs, code, &model.id),
+                title: provider_label_for(inputs.harness_ui, code, &model.id).unwrap_or_default(),
                 group,
                 collapsed,
             });
@@ -740,16 +740,18 @@ fn visible(inputs: &Inputs, model: &ModelsCatalogEntry) -> bool {
 }
 
 fn ui_for<'a>(
-    inputs: &'a Inputs<'a>,
+    inventory: Option<&'a HarnessListResponse>,
     harness: &str,
-) -> Option<&'a eliot_core::api::HarnessUiCapabilities> {
-    inputs.harness_ui.and_then(|list| list.ui_for(harness))
+) -> Option<&'a HarnessUiCapabilities> {
+    inventory?.ui_for(harness)
 }
 
-fn provider_label_for(inputs: &Inputs, harness: &str, id: &str) -> String {
-    ui_for(inputs, harness)
-        .map(|ui| ui.catalogue_provider.label(harness, id).to_owned())
-        .unwrap_or_default()
+fn provider_label_for(
+    inventory: Option<&HarnessListResponse>,
+    harness: &str,
+    id: &str,
+) -> Option<String> {
+    ui_for(inventory, harness).map(|ui| provider_label(ui.catalogue_provider.label(harness, id)))
 }
 
 fn effort_values(
@@ -760,10 +762,13 @@ fn effort_values(
     if inputs.effort_locked {
         return Vec::new();
     }
-    ui_for(inputs, harness)
-        .and_then(|ui| ui.profile_field("effort"))
-        .map(|field| field.values_for(catalogue_efforts).to_vec())
-        .unwrap_or_default()
+    let Some(ui) = ui_for(inputs.harness_ui, harness) else {
+        return Vec::new();
+    };
+    match ui.profile_field("effort") {
+        Some(field) if !field.use_catalogue_efforts => field.values.clone(),
+        _ => catalogue_efforts.unwrap_or_default().to_vec(),
+    }
 }
 
 /// A harness heading that collapses; a search shows every group open.
@@ -791,7 +796,8 @@ fn claude_rows(
     let code = "claude";
     let label = harness_label(code);
     let efforts = effort_values(inputs, code, None);
-    let named = query.is_empty() || text_matches(&[code, label, "anthropic", "default"], query);
+    let provider = provider_label_for(inputs.harness_ui, code, "").unwrap_or_default();
+    let named = query.is_empty() || text_matches(&[code, label, &provider, "default"], query);
     let searching = !query.is_empty();
     let models: Vec<&ModelsCatalogEntry> = reply
         .models
@@ -825,6 +831,8 @@ fn claude_rows(
     let unlisted = Availability::unlisted(Some(reply), code);
     let item = |key: String, model: Option<String>, title: String, detail: String| {
         let effort = row_effort(inputs, &key, code, model.as_deref(), None, None);
+        let provider = provider_label_for(inputs.harness_ui, code, model.as_deref().unwrap_or(""))
+            .unwrap_or_default();
         Item {
             current: is_current(inputs.current, code, model.as_deref(), None),
             favorite: model
@@ -843,7 +851,7 @@ fn claude_rows(
             default: false,
             disabled: None,
             hidden: false,
-            provider: provider_label_for(inputs, code, model.as_deref().unwrap_or("")),
+            provider,
             availability: unlisted,
         }
     };
@@ -931,21 +939,18 @@ fn remembered_item(
                 default: false,
                 disabled: None,
                 hidden: false,
-                provider: provider_label_for(inputs, &known.harness, &known.model),
+                provider: provider_label_for(inputs.harness_ui, &known.harness, &known.model)
+                    .unwrap_or_default(),
                 availability: Availability::unlisted(reply, &known.harness),
             }
         }
     };
-    item.detail = provider_label_for(inputs, &known.harness, &known.model)
-        .is_empty()
-        .then(|| harness_label(&known.harness).to_owned())
-        .unwrap_or_else(|| {
-            format!(
-                "{} · {}",
-                harness_label(&known.harness),
-                provider_label_for(inputs, &known.harness, &known.model)
-            )
-        });
+    let harness = harness_label(&known.harness);
+    item.detail = if item.provider.is_empty() {
+        harness.to_owned()
+    } else {
+        format!("{harness} · {}", item.provider)
+    };
     item.disabled = match installed {
         Some(false) => Some("not installed".to_owned()),
         // Claude Code has no catalogue to check against.
@@ -1010,7 +1015,8 @@ fn catalog_item(
         disabled: (model.availability == HELD)
             .then(|| "on hold: provider limit or outage".to_owned()),
         hidden: false,
-        provider: provider_label_for(inputs, &model.harness, &model.id),
+        provider: provider_label_for(inputs.harness_ui, &model.harness, &model.id)
+            .unwrap_or_default(),
         availability: Availability::of(&model.availability),
         key,
     }
@@ -1130,6 +1136,7 @@ pub struct ManageModel {
 /// opens every group it matches.
 pub fn manage_groups(
     reply: &ModelsCatalogResponse,
+    inventory: Option<&HarnessListResponse>,
     prefs: &Preferences,
     query: &str,
 ) -> Vec<ManageGroup> {
@@ -1158,13 +1165,7 @@ pub fn manage_groups(
                         harness: code.to_owned(),
                         provider: model.provider.clone(),
                         title: {
-                            let provider = reply
-                                .harnesses
-                                .iter()
-                                .find(|entry| entry.harness == code)
-                                .and_then(|entry| entry.ui.as_ref())
-                                .map(|ui| ui.catalogue_provider.label(code, &model.id));
-                            match provider {
+                            match provider_label_for(inventory, code, &model.id) {
                                 Some(provider) => format!("{} · {provider}", harness_label(code)),
                                 None => harness_label(code).to_owned(),
                             }

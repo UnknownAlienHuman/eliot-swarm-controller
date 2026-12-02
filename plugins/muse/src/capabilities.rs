@@ -3,9 +3,9 @@
 use eliot_core::api::harness::{
     AdhocEffort, LaunchDefaultPolicy, ModelReaderOptions, NativeAccessBounds, NativeAuthCapability,
     NativeAuthCheck, NativeAuthCommand, NativeAuthInvocation, NativeAuthState, NativeQuotaReadback,
-    NativeRoute, ProfileCapabilities, RetainedQuotaReadback,
+    NativeRoute, ProfileCapabilities, ProfileFieldDeclaration, RetainedQuotaReadback,
 };
-use eliot_core::api::native_profile::NativeSubagentsPolicy;
+use eliot_core::api::native_profile::{COMMON_EFFORTS, NativeSubagentsPolicy};
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
 use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
@@ -21,6 +21,7 @@ const ALTERNATE_ROUTE: &[&str] = &[
     "TBH_API_KEY",
     "TBH_BASE_URL",
 ];
+const MUSE_PERMISSION_VALUES: &[&str] = &["workspace-write", "danger-full-access"];
 
 pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'static str> {
     let alternate_route = profile.get("api_key_env").is_some_and(Value::is_string)
@@ -63,6 +64,26 @@ pub fn declaration() -> HarnessCapabilities {
         }),
         native_route: NativeRoute::FixedCredential("ambient"),
         profile: ProfileCapabilities {
+            fields: &[
+                ProfileFieldDeclaration {
+                    key: "effort",
+                    label: "Effort",
+                    values: &COMMON_EFFORTS,
+                    use_catalogue_efforts: true,
+                },
+                ProfileFieldDeclaration {
+                    key: "approval",
+                    label: "Approval",
+                    values: &crate::MUSE_APPROVALS,
+                    use_catalogue_efforts: false,
+                },
+                ProfileFieldDeclaration {
+                    key: "permissions",
+                    label: "Permissions",
+                    values: MUSE_PERMISSION_VALUES,
+                    use_catalogue_efforts: false,
+                },
+            ],
             named_profile: Some(crate::profile_config::MAPPING),
             environment: eliot_core::api::harness::ProfileEnvironment {
                 auth_scope: &["MUSE_AUTH_PATH", "META_API_KEY"],
