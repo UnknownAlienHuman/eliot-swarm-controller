@@ -11,6 +11,33 @@ use eliot_core::{InjectPoint, McpPolicy};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback, sandbox_permissions};
 use serde_json::Value;
 
+const ALTERNATE_ROUTE: &[&str] = &[
+    "MUSE_AUTH_PATH",
+    "MUSE_CONFIG_DIR",
+    "MUSE_API_KEY",
+    "MUSE_BASE_URL",
+    "META_API_KEY",
+    "META_BASE_URL",
+    "TBH_API_KEY",
+    "TBH_BASE_URL",
+];
+
+pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'static str> {
+    let alternate_route = profile.get("api_key_env").is_some_and(Value::is_string)
+        || eliot_plugin::quota::has_nonempty_env_marker(environment, ALTERNATE_ROUTE)
+        || environment
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(name, value)| {
+                name.eq_ignore_ascii_case("TBH_CREDENTIAL_BACKEND")
+                    && value
+                        .as_str()
+                        .is_some_and(|backend| !matches!(backend, "" | "file"))
+            });
+    alternate_route.then_some("Muse allowance requires the profile's native file-backed sign-in")
+}
+
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::Fixed("meta"),
@@ -59,13 +86,13 @@ pub fn declaration() -> HarnessCapabilities {
             unsupported_note: Some(
                 "Muse usage --json requires the installed Windows vendor launcher",
             ),
-            route_refusal: Some(crate::quota::route_refusal),
             ..quota_readback(
                 crate::quota::quota_evidence,
                 crate::quota::quota_usage_windows,
                 crate::allowance::source_note,
             )
         }),
+        external_route: Some(route_refusal),
         adhoc_effort: Some(AdhocEffort::Freeform),
         adhoc_launch: Some(adhoc_launch(
             sandbox_permissions(

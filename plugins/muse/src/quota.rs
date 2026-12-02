@@ -4,33 +4,6 @@ use eliot_core::api::harness::{QuotaEvidence, QuotaWindowBounds};
 use eliot_plugin::quota;
 use serde_json::Value;
 
-const ALTERNATE_ROUTE: &[&str] = &[
-    "MUSE_AUTH_PATH",
-    "MUSE_CONFIG_DIR",
-    "MUSE_API_KEY",
-    "MUSE_BASE_URL",
-    "META_API_KEY",
-    "META_BASE_URL",
-    "TBH_API_KEY",
-    "TBH_BASE_URL",
-];
-
-pub(crate) fn route_refusal(profile: &Value, environment: &Value) -> Option<&'static str> {
-    let alternate_route = profile.get("api_key_env").is_some_and(Value::is_string)
-        || quota::has_nonempty_env_marker(environment, ALTERNATE_ROUTE)
-        || environment
-            .as_object()
-            .into_iter()
-            .flatten()
-            .any(|(name, value)| {
-                name.eq_ignore_ascii_case("TBH_CREDENTIAL_BACKEND")
-                    && value
-                        .as_str()
-                        .is_some_and(|backend| !matches!(backend, "" | "file"))
-            });
-    alternate_route.then_some("Muse allowance requires the profile's native file-backed sign-in")
-}
-
 #[cfg(not(windows))]
 pub(crate) async fn read(_: eliot_plugin::protocol::QuotaReadParams) -> eliot_core::Result<Value> {
     Err(eliot_core::Error::new(
@@ -47,7 +20,7 @@ pub(crate) async fn read(
     use std::{path::Path, time::Duration};
     use tokio::time::Instant;
 
-    if let Some(reason) = route_refusal(&params.profile, &params.environment) {
+    if let Some(reason) = crate::capabilities::route_refusal(&params.profile, &params.environment) {
         return Err(quota::environment(reason));
     }
     let launcher = Path::new(crate::install::LAUNCHER_DIR).join(".muse-launcher.ps1");

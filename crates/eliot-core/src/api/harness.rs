@@ -260,7 +260,7 @@ pub fn mark_quota_windows_unknown(
     }
 }
 
-type QuotaRouteRefusal = fn(&serde_json::Value, &serde_json::Value) -> Option<&'static str>;
+pub type QuotaRouteRefusal = fn(&serde_json::Value, &serde_json::Value) -> Option<&'static str>;
 
 /// Adapter readback shape and route preflight for provider quota.
 #[derive(Clone, Copy, Debug)]
@@ -271,7 +271,6 @@ pub struct NativeQuotaReadback {
     pub adhoc_integration: Option<&'static str>,
     pub description: fn(&serde_json::Value) -> &'static str,
     pub unsupported_note: Option<&'static str>,
-    pub route_refusal: Option<QuotaRouteRefusal>,
     /// Adapter-declared mapping for typed sparse window observations.
     pub window_projection: Option<QuotaWindowProjection>,
 }
@@ -317,7 +316,6 @@ pub enum ModelLoginSource {
         default_root: &'static str,
         files: &'static [&'static str],
     },
-    Keyring(fn() -> Option<u64>),
 }
 
 /// Environment vocabulary contributed by an adapter. Stable selector names
@@ -531,6 +529,8 @@ pub struct HarnessCapabilities {
     pub model_catalogue_presentation: Option<ModelCataloguePresentation>,
     pub model_reader: ModelReaderOptions,
     pub model_login_source: Option<ModelLoginSource>,
+    /// Refuses native-login operations when the frozen route is external or ambiguous.
+    pub external_route: Option<QuotaRouteRefusal>,
     /// Preview each configured auth integration in its own native store.
     pub models_preview_auth_integrations: bool,
     /// The native model refusal permits cleanup before any initial turn work.

@@ -7,7 +7,7 @@
 use super::{MODE_OPEN, Principal, Router, catalog, now_ms, require_owner};
 use crate::adhoc::{DISCOVERY_RETRY_INTERVAL, DISCOVERY_RETRY_MAX, DiscoveryFailure};
 use eliot_core::api::harness::{
-    ModelLoginSource, ModelsCatalogWatchRequest, ModelsCatalogWatchResponse, NativeRoute,
+    ModelsCatalogWatchRequest, ModelsCatalogWatchResponse, NativeRoute,
     QuotaEvidence, QuotaWindowFacts,
 };
 use eliot_core::api::{
@@ -908,7 +908,7 @@ impl Router {
         // `harness.quota` see identical facts, and it is never cached.
         // Unavailable quota stays `unknown` via the existing projection,
         // never 0.
-        if let Some(note) = catalog::external_quota_route(&harness, &profile, &route.environment) {
+        if let Some(note) = catalog::external_route(&harness, &profile, &route.environment) {
             let mut response = eliot_core::api::HarnessQuotaResponse {
                 harness: harness.clone(),
                 scope,
@@ -1924,10 +1924,6 @@ struct ModelSourceIdentity {
 enum NativeLoginRevision {
     Untracked,
     Files(Vec<(std::path::PathBuf, Option<crate::adhoc::VersionKey>)>),
-    Keyring {
-        harness: String,
-        modified: Option<u64>,
-    },
 }
 
 impl NativeLoginRevision {
@@ -1945,7 +1941,6 @@ impl NativeLoginRevision {
             Self::Files(files) => files
                 .first()
                 .is_some_and(|(_, revision)| revision.is_some()),
-            Self::Keyring { modified, .. } => modified.is_some(),
             Self::Untracked => false,
         }
     }
@@ -1969,11 +1964,7 @@ impl NativeLoginRevision {
         };
         match HarnessCapabilities::of(harness).model_login_source {
             None => Self::Untracked,
-            Some(ModelLoginSource::Keyring(read_revision)) => Self::Keyring {
-                harness: harness.to_owned(),
-                modified: read_revision(),
-            },
-            Some(ModelLoginSource::Files {
+            Some(eliot_core::api::harness::ModelLoginSource::Files {
                 root_env,
                 default_root,
                 files,
@@ -2008,10 +1999,6 @@ impl NativeLoginRevision {
             Self::Files(files) => files
                 .iter()
                 .all(|(path, revision)| &Self::file_revision(path) == revision),
-            Self::Keyring { harness, modified } => {
-                matches!(HarnessCapabilities::of(harness).model_login_source,
-                    Some(ModelLoginSource::Keyring(read_revision)) if read_revision() == *modified)
-            }
         }
     }
 }
@@ -2027,13 +2014,13 @@ fn compare_catalog_models(
 /// and reader environment and returns a nonsecret refusal reason. The daemon
 /// applies that refusal before cache access or a provider read, so routing
 /// and `harness.quota` share the same decision.
-pub(crate) fn external_quota_route(
+pub(crate) fn external_route(
     harness: &str,
     profile: &Value,
     environment: &Value,
 ) -> Option<&'static str> {
-    let readback = HarnessCapabilities::of(harness).quota_readback?;
-    readback.route_refusal?(profile, environment)
+    HarnessCapabilities::of(harness)
+        .external_route?(profile, environment)
 }
 
 /// Daemon-owned launch default for an omitted model, decided over the

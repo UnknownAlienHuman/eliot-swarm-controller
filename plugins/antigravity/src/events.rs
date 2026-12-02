@@ -64,6 +64,50 @@ const MAX_STOP_REASON_BYTES: usize = 64;
 const MAX_STOP_ERROR_BYTES: usize = 2_048;
 const NATIVE_TRIGGER: &str = "PreInvocation";
 
+/// agy 1.5.10 emits this complete assistant warning before `end_turn`, with
+/// no structured quota error. Match the whole assembled answer only; never
+/// search arbitrary model prose for this phrase.
+fn quota_warning_hint(text: &str) -> Option<Value> {
+    let text = text.trim();
+    let text = text.strip_prefix("⚠ ").unwrap_or(text);
+    let suffix = text.strip_prefix(
+        "Individual quota reached. Please upgrade your subscription to increase your limits.",
+    )?;
+    let mut hint = json!({
+        "kind": "quota_exhausted",
+        "source": "text_warning",
+    });
+    if !suffix.is_empty() {
+        let duration = suffix.strip_prefix(" Resets in ")?.strip_suffix('.')?;
+        if let Some(delay) = reset_delay_ms(duration) {
+            hint["retry_after_ms"] = json!(delay);
+        }
+    }
+    Some(hint)
+}
+
+/// Parse the warning's restricted h/m/s duration form. Whitespace may
+/// separate components; unit order and all other syntax stay exact.
+fn reset_delay_ms(mut text: &str) -> Option<i64> {
+    let mut delay = 0_i64;
+    let mut found = false;
+    for (unit, scale) in [('h', 3_600_000_i64), ('m', 60_000), ('s', 1_000)] {
+        if let Some((number, rest)) = text.split_once(unit) {
+            if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            delay = delay.checked_add(number.parse::<i64>().ok()?.checked_mul(scale)?)?;
+            text = rest.trim_start();
+            found = true;
+        }
+    }
+    (found && text.is_empty()).then_some(delay)
+}
+
+fn quota_warning_error() -> Value {
+    json!({"code":"quota_exhausted", "message":"provider quota exhausted"})
+}
+
 fn stop_outcome(reason: &str, has_error: bool) -> TurnOutcome {
     if has_error || reason.eq_ignore_ascii_case("error") {
         return TurnOutcome::Failure;
@@ -967,22 +1011,18 @@ impl State {
 
     async fn settle_native_stop(&mut self, turn_id: String, stop: NativeStop) -> Result<()> {
         self.finish_assistant_text();
-        let observed_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
-        let restriction = (self.text_unavailable.is_none()
+        let provider_hint = (self.text_unavailable.is_none()
             && !self.text_truncated
             && matches!(stop.outcome, TurnOutcome::Success | TurnOutcome::Failure))
-        .then(|| crate::quota::turn_restriction(&self.text_accum, observed_at.unwrap_or(0)))
-        .flatten()
-        .map(|mut restriction| {
-            if observed_at.is_none() {
-                restriction.retry_after = None;
-            }
-            restriction
-        });
-        let outcome = if restriction.is_some() {
+        .then(|| quota_warning_hint(&self.text_accum))
+        .flatten();
+        let quota_warning = provider_hint.is_some();
+        let native_error = if quota_warning {
+            Some(quota_warning_error())
+        } else {
+            stop.error.clone()
+        };
+        let outcome = if quota_warning {
             TurnOutcome::Failure
         } else {
             stop.outcome
@@ -994,7 +1034,7 @@ impl State {
             status: status.to_owned(),
             native_status: stop.native_status.clone(),
             final_text: String::new(),
-            native_error: stop.error.clone(),
+            native_error: native_error.clone(),
             final_text_unavailable: reply_unavailable(
                 self.text_unavailable,
                 status,
@@ -1016,24 +1056,11 @@ impl State {
         if status == "completed" && !self.background_tools.is_empty() {
             data["native_followup_pending"] = json!(true);
         }
-        if let Some(error) = stop.error.clone() {
+        if let Some(error) = native_error {
             data["native_error"] = error;
         }
-        if let Some(restriction) = restriction {
-            eliot_plugin::session::attach_failure_origin(
-                &mut data,
-                "antigravity",
-                eliot_core::FailureOrigin::Provider,
-                "captured Antigravity native quota warning",
-                &self.policy,
-            );
-            data["native_error"] =
-                json!({"code":"quota_exhausted", "message":"provider quota exhausted"});
-            eliot_plugin::session::attach_provider_restriction(
-                &mut data,
-                restriction,
-                &self.policy,
-            );
+        if let Some(hint) = provider_hint {
+            data["provider_hint"] = hint;
         } else if status == "failed" {
             eliot_plugin::session::attach_failure_origin(
                 &mut data,
@@ -2650,22 +2677,13 @@ impl State {
             }
         };
         self.finish_assistant_text();
-        let observed_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
-        let restriction = (self.text_unavailable.is_none()
+        let provider_hint = (self.text_unavailable.is_none()
             && !self.text_truncated
             && matches!(status, "completed" | "failed"))
-        .then(|| crate::quota::turn_restriction(&self.text_accum, observed_at.unwrap_or(0)))
-        .flatten()
-        .map(|mut restriction| {
-            if observed_at.is_none() {
-                restriction.retry_after = None;
-            }
-            restriction
-        });
-        let quota_warning = restriction.is_some();
+        .then(|| quota_warning_hint(&self.text_accum))
+        .flatten();
+        let quota_warning = provider_hint.is_some();
+        let native_error = quota_warning.then(quota_warning_error);
         if quota_warning {
             status = "failed";
         }
@@ -2681,7 +2699,7 @@ impl State {
                 status: status.to_owned(),
                 native_status: native_status.clone(),
                 final_text: String::new(),
-                native_error: None,
+                native_error: native_error.clone(),
                 final_text_unavailable: reply_unavailable(
                     self.text_unavailable,
                     status,
@@ -2754,21 +2772,9 @@ impl State {
         if let Some(command) = command.as_deref() {
             data["command_id"] = json!(command);
         }
-        if let Some(restriction) = restriction {
-            eliot_plugin::session::attach_failure_origin(
-                &mut data,
-                "antigravity",
-                eliot_core::FailureOrigin::Provider,
-                "agy 1.5.10 complete native quota warning; ACP returns end_turn without a structured error",
-                &self.policy,
-            );
-            data["native_error"] =
-                json!({"code":"quota_exhausted", "message":"provider quota exhausted"});
-            eliot_plugin::session::attach_provider_restriction(
-                &mut data,
-                restriction,
-                &self.policy,
-            );
+        if let Some(hint) = provider_hint {
+            data["native_error"] = quota_warning_error();
+            data["provider_hint"] = hint;
         } else if failed {
             eliot_plugin::session::attach_failure_origin(
                 &mut data,

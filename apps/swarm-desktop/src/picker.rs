@@ -183,7 +183,7 @@ pub fn provider_label(provider: &str) -> String {
         "anthropic" => "Anthropic".to_owned(),
         "meta" => "Meta".to_owned(),
         "opencode" => "OpenCode".to_owned(),
-        "opencode-go" => "OpenCode Go".to_owned(),
+        "opencode-go" => "OpenCode".to_owned(),
         "openrouter" => "OpenRouter".to_owned(),
         "deepseek" => "DeepSeek".to_owned(),
         "gpt" => "GPT".to_owned(),

@@ -5,7 +5,7 @@
 файл без судьбы, незакрытое ребро открытого этапа, старая ссылка в целевых документах
 или порог слабее, чем в базовой ветке PR).
 """
-import pathlib, re, subprocess, sys, tomllib
+import json, pathlib, re, subprocess, sys, tomllib
 import os
 
 here = pathlib.Path(__file__).resolve().parent
@@ -112,8 +112,76 @@ def compare_thresholds(current, baseline, ref):
         fail.append(f"ratchet.toml меняет проверяемую спецификацию автоматов: {old_spec!r} → {new_spec!r}")
 
 
+def cycle_members(config, label):
+    """Validate the stored SCC partition; a missing table is not an empty graph."""
+    raw = config.get("cycle_members")
+    if not isinstance(raw, dict):
+        fail.append(f"{label}: cycle_members должен быть таблицей")
+        return {}
+    expected = set(config.get("max_cycle", {}))
+    if set(raw) != expected:
+        fail.append(f"{label}: cycle_members должен покрывать те же src-dir, что max_cycle")
+    result = {}
+    for src, components in raw.items():
+        if not isinstance(components, list):
+            fail.append(f"{label}: неверный список SCC для {src}")
+            continue
+        checked, seen = [], set()
+        for component in components:
+            if not isinstance(component, list) or len(component) < 2 or any(
+                    not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name)
+                    for name in component):
+                fail.append(f"{label}: SCC {src} должна содержать минимум два имени модулей")
+                continue
+            if component != sorted(set(component)) or seen.intersection(component):
+                fail.append(f"{label}: повтор/неотсортированные участники SCC {src}")
+                continue
+            seen.update(component)
+            checked.append(component)
+        if checked != sorted(checked):
+            fail.append(f"{label}: список SCC {src} должен быть отсортирован")
+        result[src] = checked
+    return result
+
+
+def read_cycles(src, revision=None):
+    args = [src, "--json"]
+    if revision is not None:
+        args += ["--revision", revision]
+    p = run("scc.py", *args)
+    if p.returncode != 0:
+        fail.append(f"scc.py не дал результата для {src} ({revision or 'worktree'})")
+        return None
+    try:
+        result = json.loads(p.stdout)
+        cycles = result["cycles"]
+        if not isinstance(cycles, list) or result["max_cycle"] != max(map(len, cycles), default=0):
+            raise ValueError("inconsistent cycle summary")
+        return result
+    except (ValueError, KeyError, TypeError) as error:
+        fail.append(f"scc.py: неверный результат для {src}: {error}")
+        return None
+
+
 base_cfg, base_ref = baseline_config()
 compare_thresholds(cfg, base_cfg, base_ref)
+current_members = cycle_members(cfg, "ratchet.toml")
+base_members = {}
+if base_cfg is not None and "cycle_members" in base_cfg:
+    base_members = cycle_members(base_cfg, f"база {base_ref}")
+elif base_cfg is not None:
+    # The first membership baseline is checked against actual base source,
+    # not accepted from an editable table in the same PR.
+    print("начальная проверка состава SCC по исходникам базовой ветки")
+    for src in base_cfg.get("max_cycle", {}):
+        result = read_cycles(src, base_ref)
+        if result is not None:
+            base_members[src] = result["cycles"]
+for src, components in current_members.items():
+    old = [set(component) for component in base_members.get(src, [])]
+    for component in components:
+        if not any(set(component) <= allowed for allowed in old):
+            fail.append(f"новый/расширенный состав SCC относительно базы: {src}: {', '.join(component)}")
 
 # 1. Рёбра крейтов
 dependency_check = run("deps.py", ".")
@@ -127,20 +195,20 @@ if dependency_summary and (int(dependency_summary.group(2)) != len(found)
     fail.append("deps.py: статус и число запрещённых рёбер не согласованы")
 allowed = set(cfg["allowed_violations"])
 fail += [f"новое запрещённое ребро: {l}" for l in sorted(found - allowed)]
-better += [f"ребро убрано, удалите из allowed_violations: {l}" for l in sorted(allowed - found)]
+fail += [f"ребро убрано, удалите из allowed_violations: {l}" for l in sorted(allowed - found)]
 
 # 2. Циклы модулей
 for src, limit in cfg["max_cycle"].items():
-    p = run("scc.py", src)
-    m = re.search(r"самый большой цикл (\d+)", p.stdout)
-    if not m or p.returncode != 0:
-        fail.append(f"scc.py не дал результата для {src}")
+    result = read_cycles(src)
+    if result is None:
         continue
-    n = int(m.group(1))
+    n = result["max_cycle"]
     if n > limit:
         fail.append(f"цикл модулей в {src}: {n} > порога {limit}")
     elif n < limit:
-        better.append(f"цикл модулей в {src}: {n} < порога {limit}, уменьшите max_cycle")
+        fail.append(f"цикл модулей в {src}: {n} < порога {limit}, уменьшите max_cycle")
+    if result["cycles"] != current_members.get(src):
+        fail.append(f"cycle_members для {src} не равен наблюдаемому составу SCC; удалите устаревшие исключения или исправьте новый цикл")
 
 # 3. Автоматы
 p = run("check.py", cfg["automata"]["spec"])

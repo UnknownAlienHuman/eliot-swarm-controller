@@ -344,6 +344,78 @@ impl Store {
         admin::attention(&self.connection, limit)
     }
 
+    /// Remove stale Antigravity quota holds that the retired text-warning
+    /// path could leave without a reset. Only an uninterrupted, attributable
+    /// hold with no outstanding or unresolved probe is eligible.
+    pub fn clear_legacy_antigravity_quota_holds(&mut self, now: i64) -> Result<Vec<core::Event>> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            let candidates = {
+                let mut statement = tx
+                    .prepare(
+                        "SELECT scope, held_since, source FROM provider_holds
+                         WHERE kind = 'quota' AND retry_after IS NULL
+                           AND state = 'held' AND probe_command IS NULL
+                           AND probe_outcome_unknown = 0
+                         ORDER BY held_since, scope",
+                    )
+                    .map_err(sql_error)?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .map_err(sql_error)?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(sql_error)?
+            };
+
+            let mut events = Vec::new();
+            for (scope, held_since, source) in candidates {
+                if !is_antigravity_hold_attribution(&tx, &scope, held_since, source.as_deref())? {
+                    continue;
+                }
+                let changed = tx
+                    .execute(
+                        "DELETE FROM provider_holds
+                         WHERE scope = ?1 AND held_since = ?2 AND source IS ?3
+                           AND kind = 'quota' AND retry_after IS NULL
+                           AND state = 'held' AND probe_command IS NULL
+                           AND probe_outcome_unknown = 0",
+                        params![scope, held_since, source],
+                    )
+                    .map_err(sql_error)?;
+                if changed == 1 {
+                    events.push(super::insert_daemon_event(
+                        &tx,
+                        now,
+                        "provider.hold_cleared",
+                        "provider",
+                        None,
+                        None,
+                        json!({
+                            "scope": scope,
+                            "kind": "quota",
+                            "held_since": held_since,
+                            "reason": "retired_antigravity_text_quota_warning",
+                        }),
+                    )?);
+                }
+            }
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(events)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
     /// Keyset page of ended maintenance Agents, independent of the hold
     /// result. Successful probes also need their scratch and session removed.
     pub fn ended_provider_probes(&self, after: i64) -> Result<Vec<(i64, String)>> {
@@ -1694,6 +1766,95 @@ fn release_probe_claim_tx(tx: &Transaction<'_>, command_id: &str, now: i64) -> R
         )
         .map_err(sql_error)?;
     Ok(changed == 1)
+}
+
+fn is_antigravity_hold_attribution(
+    tx: &Transaction<'_>,
+    scope: &str,
+    held_since: i64,
+    source: Option<&str>,
+) -> Result<bool> {
+    let source_harness = match source {
+        Some(source) => match serde_json::from_str::<ProviderHoldSource>(source) {
+            Ok(source) => Some(source.harness),
+            Err(_) => return Ok(false),
+        },
+        None => None,
+    };
+    if source_harness
+        .as_deref()
+        .is_some_and(|harness| harness != "antigravity")
+    {
+        return Ok(false);
+    }
+    let history = retained_hold_sources(tx, scope, held_since)?;
+    let history_harness = history.first().map(String::as_str);
+    let scope_harness = if source_harness.is_none() && history.is_empty() {
+        canonical_account_scope_harness(scope)
+    } else {
+        None
+    };
+    let Some(harness) = source_harness
+        .as_deref()
+        .or(history_harness)
+        .or(scope_harness)
+    else {
+        return Ok(false);
+    };
+    Ok(harness == "antigravity"
+        && !provider_scope_conflicts(scope, harness)
+        && history.iter().all(|recorded| recorded == harness))
+}
+
+fn canonical_account_scope_harness(scope: &str) -> Option<&'static str> {
+    let account = scope.strip_prefix("account:")?;
+    let name = account.strip_suffix(".antigravity")?;
+    let valid_name = !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    valid_name.then_some("antigravity")
+}
+
+fn retained_hold_sources(
+    tx: &Transaction<'_>,
+    scope: &str,
+    held_since: i64,
+) -> Result<Vec<String>> {
+    let mut statement = tx
+        .prepare(
+            "SELECT json_extract(data, '$.source.harness') FROM events
+             WHERE kind = 'provider.hold_updated'
+               AND json_extract(data, '$.scope') = ?1
+               AND json_type(data, '$.held_since') = 'integer'
+               AND json_extract(data, '$.held_since') = ?2
+               AND json_type(data, '$.source.harness') = 'text'
+             ORDER BY seq",
+        )
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map(params![scope, held_since], |row| row.get::<_, String>(0))
+        .map_err(sql_error)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)
+}
+
+fn provider_scope_conflicts(scope: &str, harness: &str) -> bool {
+    if let Some(profile) = scope.strip_prefix("profile:") {
+        return profile.is_empty();
+    }
+    let Some(account) = scope.strip_prefix("account:") else {
+        return true;
+    };
+    match account.split_once('.') {
+        Some((name, scoped_harness)) => {
+            name.is_empty()
+                || !core::api::is_supported_harness(scoped_harness)
+                || scoped_harness != harness
+        }
+        None => account.is_empty(),
+    }
 }
 
 fn pause_unknown_probe_tx(

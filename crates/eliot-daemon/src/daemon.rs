@@ -489,6 +489,7 @@ async fn initialize_runtime(
     let provider_scopes = crate::config::configured_provider_account_scopes(data_dir.path())
         .map_err(startup_config_failure)?;
     store.attribute_legacy_provider_holds(&provider_scopes)?;
+    store.clear_legacy_antigravity_quota_holds(now_ms())?;
     // Startup compaction is opt-in because converting an existing DB needs a
     // full VACUUM and temporary disk space. It shares the same preflight as
     // the offline owner command and runs before workers or IPC bind.

@@ -1075,7 +1075,7 @@ target = "daemon.md"
 take = "дедлайн на обработчик RPC по deadline_s реестра (сейчас ограничено только чтение строки, daemon.rs:2297); global_rules и project_rule_namespaces (daemon.rs:423–425) уйдут со старым движком правил на этапе 12"
 why = "daemon.md 41: дедлайн на каждый обработчик — этап 1; старый движок правил в том же файле не возвращается (migration.md 12)"
 src = "checked"
-edits = [{ stage = 1, what = "перенести семейство client_call*, wait_command/wait_terminal и клиентское ожидание выхода в eliot-client; серверный dispatch/listener остаётся демону" }, { stage = 3, what = "вызов router::run_tool_failure_attention (daemon.rs:825) убирается: сигнал ошибок инструмента входит в детектор no_progress (этап 3)" }, { stage = 7, what = "use eliot_core::api::{...} (daemon.rs:15) уходит с waits.rs; вызовы run_attention (daemon.rs:807) и run_completion_digest (daemon.rs:901) убираются на этапе 7" }, { stage = 9, what = "Mutex вокруг Store (store.lock(), daemon.rs:551 и 601) заменяется писателем Store на этапе 9" }, { stage = 0, what = "после Store open/legacy attribution до workers вызвать Store cleanup прежних Antigravity quota holds без retry_after", refs = ["crates/eliot-daemon/src/daemon.rs:480-492"], symbols = ["initialize_runtime"] }]
+edits = [{ stage = 1, what = "перенести семейство client_call*, wait_command/wait_terminal и клиентское ожидание выхода в eliot-client; серверный dispatch/listener остаётся демону" }, { stage = 3, what = "вызов router::run_tool_failure_attention (daemon.rs:825) убирается: сигнал ошибок инструмента входит в детектор no_progress (этап 3)" }, { stage = 7, what = "use eliot_core::api::{...} (daemon.rs:15) уходит с waits.rs; вызовы run_attention (daemon.rs:807) и run_completion_digest (daemon.rs:901) убираются на этапе 7" }, { stage = 9, what = "Mutex вокруг Store (store.lock(), daemon.rs:551 и 601) заменяется писателем Store на этапе 9" }, { stage = 0, what = "после Store open/legacy attribution до workers вызвать Store cleanup прежних Antigravity quota holds без retry_after", refs = ["crates/eliot-daemon/src/daemon.rs:480-492"], symbols = ["initialize_runtime"] }, { stage = 12, what = "при подключении структурных ACP quota-событий удалить clear_legacy_antigravity_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/daemon/workers.rs"
@@ -1559,7 +1559,7 @@ target = "cli-mcp.md"
 take = "проверку owner inbox (auth_login.rs:253-255) заменить на gate; вход auth.login и auth.desktop.* без изменений"
 why = "owner_inbox::check_binding (auth_login.rs:254) зависит от Owner inbox, который удаляется на этапе 7 (migration.md:34); gate сохраняется (cli-mcp.md:44, 102)"
 src = "checked"
-edits = [{ stage = 0, what = "harness_auth_applies продолжает исключать external_route из native auth-hold, независимо от quota_readback", refs = ["crates/eliot-daemon/src/router/auth_login.rs:167-179"], symbols = ["harness_auth_applies", "external_route"] }]
+edits = [{ stage = 0, what = "harness_auth_applies проверяет external_route независимо от quota_readback на том же build_process_environment, что запуск/metadata; partial pass_env_values и ambient fallback не использовать", refs = ["crates/eliot-daemon/src/router/auth_login.rs:167-179"], symbols = ["harness_auth_applies", "external_route", "build_process_environment"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/background_wake.rs"
@@ -1979,9 +1979,9 @@ fate = "keep"
 stage = 0
 target = "routing.md"
 take = "поддержание структурных provider holds сохраняется; cleanup завершённых legacy Antigravity quota holds использует один Store API со startup"
-why = "правок не видно"
+why = "разрешённая legacy probe не должна оставлять вечный quota Hold после удаления reader; cleanup принадлежит Store"
 src = "checked"
-edits = [{ stage = 0, what = "после разрешения legacy probe повторить ту же Store cleanup неподдерживаемого Antigravity quota hold; hint не читать", refs = ["crates/eliot-daemon/src/router/provider_resilience.rs:160-230"], symbols = ["maintain_provider_holds"] }]
+edits = [{ stage = 0, what = "после разрешения legacy probe повторить ту же Store cleanup неподдерживаемого Antigravity quota hold; hint не читать", refs = ["crates/eliot-daemon/src/router/provider_resilience.rs:160-230"], symbols = ["maintain_provider_holds"] }, { stage = 12, what = "при подключении структурных ACP quota-событий удалить clear_legacy_antigravity_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/quota.rs"
@@ -3056,7 +3056,7 @@ target = "routing.md"
 take = "Hold по точному сигналу; сохранить исходный retry_after вендора и причину игнора (provider_holds.rs:1568-1577); legacy-миграцию migrate_legacy_holds удалить вместе со схемой; migrate_legacy_holds удаляется на этапе 7 (backlog.md)"
 why = "Hold и SEND-пробы остаются; правка ошибок повторной попытки"
 src = "checked"
-edits = [{ stage = 6, what = "events.push(super::attention_steps::insert_attention_step(...)) (provider_holds.rs:1331) заменяется записью Hold (этап 6)" }, { stage = 0, what = "атомарно очистить только доказанные Antigravity quota held rows без retry_after/probe_command с durable hold_cleared; сохранить unknown probe claim и неоднозначную атрибуцию", refs = ["crates/eliot-store/src/provider_holds.rs:28-130", "crates/eliot-store/src/provider_holds.rs:1276-1388", "crates/eliot-store/src/provider_holds/admin.rs:148-165"], symbols = ["attribute_legacy_provider_holds"] }]
+edits = [{ stage = 6, what = "events.push(super::attention_steps::insert_attention_step(...)) (provider_holds.rs:1331) заменяется записью Hold (этап 6)" }, { stage = 0, what = "атомарно очистить только доказанные Antigravity quota held rows без retry_after/probe_command с durable hold_cleared; сохранить unknown probe claim и неоднозначную атрибуцию", refs = ["crates/eliot-store/src/provider_holds.rs:28-130", "crates/eliot-store/src/provider_holds.rs:1276-1388", "crates/eliot-store/src/provider_holds/admin.rs:148-165"], symbols = ["attribute_legacy_provider_holds"] }, { stage = 12, what = "при подключении структурных ACP quota-событий удалить clear_legacy_antigravity_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" }]
 
 [[entry]]
 path = "crates/eliot-store/src/provider_holds/"

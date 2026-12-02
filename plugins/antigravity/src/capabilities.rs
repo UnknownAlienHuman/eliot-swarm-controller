@@ -2,12 +2,12 @@
 
 use eliot_core::api::harness::{
     AdhocLaunchDefaults, AdhocModel, AdhocPermissions, LegacyPreWriteRefusal, NativeAccessBounds,
-    NativeQuotaReadback, NativeRoute, ProfileCapabilities,
+    NativeRoute, ProfileCapabilities,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
 use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, OwnerRulesDeliveryMethod};
 use eliot_core::{CommandVerb, InjectPoint, McpPolicy};
-use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
+use eliot_plugin::capabilities::adhoc_launch;
 use serde_json::Value;
 
 pub(crate) const CANCEL_TURN_REFUSAL: &str = "cancel does not match a healthy exact native turn";
@@ -27,10 +27,6 @@ pub fn declaration() -> HarnessCapabilities {
         ],
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::ModelFamily,
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
-        #[cfg(windows)]
-        model_login_source: Some(eliot_core::api::harness::ModelLoginSource::Keyring(|| {
-            eliot_plugin::quota::windows_credential_last_written(crate::quota::KEYRING_TARGET)
-        })),
         project_instruction_read: crate::instructions::PROJECT_READ,
         model_catalogue_presentation: Some(
             crate::catalog_presentation::model_catalogue_presentation,
@@ -54,17 +50,17 @@ pub fn declaration() -> HarnessCapabilities {
             native_subagents_policy: Some(NativeSubagentsPolicy::allow_by_default()),
             ..ProfileCapabilities::default()
         },
-        quota_readback: Some(NativeQuotaReadback {
-            route_refusal: Some(|_, environment| {
-                ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"]
-                    .into_iter()
-                    .any(|name| environment.get(name).and_then(Value::as_str).is_some_and(|text| !text.is_empty()))
-                    .then_some("Antigravity profile selects external auth; native keyring quota would describe another route")
-            }),
-            ..quota_readback(
-                crate::quota::quota_evidence,
-                crate::quota::quota_usage_windows,
-                |_| "Antigravity account quota; provider read-only values",
+        external_route: Some(|_, environment| {
+            eliot_plugin::quota::has_nonempty_env_marker(
+                environment,
+                &[
+                    "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY",
+                    "GOOGLE_APPLICATION_CREDENTIALS",
+                ],
+            )
+            .then_some(
+                "Antigravity profile selects external auth; native keyring quota would describe another route",
             )
         }),
         adhoc_launch: Some(AdhocLaunchDefaults {
