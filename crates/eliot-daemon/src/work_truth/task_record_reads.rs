@@ -2,7 +2,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    MAX_TASK_SOURCES, TASK_RECORD_TEXT_PAGE_BYTES, TaskGetRequest, TaskSnapshotManifest,
+    BindingGetRequest, MAX_TASK_SOURCES, TASK_RECORD_TEXT_PAGE_BYTES, TaskSnapshotManifest,
     TaskSnapshotOrigin, TaskSnapshotSource, inference::sha256_hex, is_git_oid, task_source_index,
 };
 
@@ -11,7 +11,7 @@ const MAX_TASK_SECTION_BYTES: usize = 1024 * 1024;
 pub(crate) async fn read_task_record_section(
     data_root: &Path,
     task_ref: &str,
-    request: &TaskGetRequest,
+    request: &BindingGetRequest,
     policy: &SecretPolicy,
 ) -> Result<(String, Option<usize>, String, String)> {
     let section = &request.section;

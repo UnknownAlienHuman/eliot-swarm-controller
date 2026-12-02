@@ -178,8 +178,8 @@ pub(crate) enum CliCommand {
     Git(GitArgs),
     /// Restore a retained private work-truth checkpoint.
     Checkpoint(CheckpointArgs),
-    /// Read retained Git task records.
-    Task(TaskArgs),
+    /// Read Git task records bound to an Agent generation.
+    Binding(BindingArgs),
     /// Read the current Git snapshot for an Agent's workspace.
     GitStatus(GitStatusArgs),
     /// Digest an Agent's patch for review: files, packages, new
@@ -882,13 +882,13 @@ pub(crate) struct CheckpointArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct TaskArgs {
+pub(crate) struct BindingArgs {
     #[command(subcommand)]
-    pub(crate) command: TaskCommand,
+    pub(crate) command: BindingCommand,
 }
 
 #[derive(Subcommand)]
-pub(crate) enum TaskCommand {
+pub(crate) enum BindingCommand {
     /// Page retained task bindings for one Agent generation.
     List {
         #[arg(long)]

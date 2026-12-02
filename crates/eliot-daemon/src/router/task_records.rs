@@ -1,14 +1,16 @@
 use super::*;
 use eliot_core::ErrorCode;
-use eliot_core::api::{TaskGetRequest, TaskGetResponse, TaskListRequest, TaskListResponse};
+use eliot_core::api::{
+    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
+};
 
 impl Router {
-    pub(super) async fn task_list(
+    pub(super) async fn binding_list(
         &self,
-        params: RpcParams<'_, eliot_core::api::TaskListRequest>,
+        params: RpcParams<'_, eliot_core::api::BindingListRequest>,
         principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::TaskListResponse>> {
-        let request: TaskListRequest = params.decode()?;
+    ) -> Result<RpcReply<eliot_core::api::BindingListResponse>> {
+        let request: BindingListRequest = params.decode()?;
         request.validate()?;
         let response = {
             let store = self.inner.store.lock().await;
@@ -19,7 +21,7 @@ impl Router {
                 request.generation,
             )?;
             let page = store.task_record_list(&request)?;
-            TaskListResponse {
+            BindingListResponse {
                 agent: request.agent.clone(),
                 generation: request.generation,
                 revision: page.revision,
@@ -28,15 +30,15 @@ impl Router {
             }
         };
         RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "task list response encoding failed"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "binding.list response encoding failed"))
     }
 
-    pub(super) async fn task_get(
+    pub(super) async fn binding_get(
         &self,
-        params: RpcParams<'_, eliot_core::api::TaskGetRequest>,
+        params: RpcParams<'_, eliot_core::api::BindingGetRequest>,
         principal: &Principal,
-    ) -> Result<RpcReply<eliot_core::api::TaskGetResponse>> {
-        let request: TaskGetRequest = params.decode()?;
+    ) -> Result<RpcReply<eliot_core::api::BindingGetResponse>> {
+        let request: BindingGetRequest = params.decode()?;
         request.validate()?;
         let offset = request.offset.unwrap_or(0);
         let (task_ref, store_revision) = {
@@ -84,7 +86,7 @@ impl Router {
                 ));
             }
         }
-        let response = TaskGetResponse {
+        let response = BindingGetResponse {
             agent: request.agent,
             generation: request.generation,
             task_command: request.task_command,
@@ -96,6 +98,6 @@ impl Router {
             next_offset,
         };
         RpcReply::encode(response)
-            .map_err(|_| Error::new(ErrorCode::Internal, "task record response encoding failed"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "binding.get response encoding failed"))
     }
 }

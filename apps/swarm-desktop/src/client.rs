@@ -1827,13 +1827,13 @@ pub async fn agent_stats(data_dir: &Path, id: &str) -> Result<eliot_core::api::A
 }
 
 /// The first page of one exact Agent run's retained task bindings
-/// (`task.list`), for Details › Task.
-pub async fn task_list(
+/// (`binding.list`), for Details › Task.
+pub async fn binding_list(
     data_dir: &Path,
     agent: &str,
     generation: i64,
-) -> Result<eliot_core::api::TaskListResponse> {
-    let request = eliot_core::api::TaskListRequest {
+) -> Result<eliot_core::api::BindingListResponse> {
+    let request = eliot_core::api::BindingListRequest {
         agent: agent.to_owned(),
         generation,
         limit: eliot_core::api::TASK_RECORD_PAGE_SIZE,
@@ -1842,12 +1842,12 @@ pub async fn task_list(
     call(data_dir, &request).await
 }
 
-/// One page of one allowlisted section of a task record (`task.get`); with
+/// One page of one allowlisted section of a task record (`binding.get`); with
 /// `revision`, pinned to that Git snapshot.
-pub async fn task_get(
+pub async fn binding_get(
     data_dir: &Path,
-    request: &eliot_core::api::TaskGetRequest,
-) -> Result<eliot_core::api::TaskGetResponse> {
+    request: &eliot_core::api::BindingGetRequest,
+) -> Result<eliot_core::api::BindingGetResponse> {
     call(data_dir, request).await
 }
 
