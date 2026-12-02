@@ -710,8 +710,8 @@ def check_transition_contracts(
             writes = clean(row.get("Что пишется", ""))
             if "attempt_id" not in guard and "attempt_id" not in writes:
                 problems.append(f"Attempt {event} не проверяет сохранённый, неотозванный attempt_id")
-    if "provider_hint" not in md or "только структурированный hold" not in md.lower():
-        problems.append("provider_hint должен оставаться информационным, а provider_hold — структурным событием")
+    if "provider_hint" not in md or "текст ошибки сам hold не создаёт" not in md.lower():
+        problems.append("provider_hint должен оставаться информационным: текст ошибки сам Hold не создаёт")
 
     for row in rows_as_dicts(integration_table):
         if clean(row.get("Событие", "")) == "ok":

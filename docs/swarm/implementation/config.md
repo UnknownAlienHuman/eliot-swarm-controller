@@ -104,7 +104,10 @@ artifact = "subject.commit"    # Candidate.commit либо frozen base_oid дл�
 
 [review]
 enabled = true                # политика проекта, а не обязательство каждой задачи
-reviewer = "other-family"     # другая семья моделей, если доступна
+independence = "prefer"       # prefer: лучшая доступная независимость ревьюера и разборщика, работа не ждёт; require: ждать маршрут другой модели (routing.md)
+
+[plan]
+manager = "auto"               # auto: менеджера цели назначает controller; owner: только task.manager.start
 
 [merge]
 mode = "squash"
@@ -127,6 +130,8 @@ usd = "unknown"                # число или "unknown" (подписка):
 extend_attempts = 3            # порция авто-продления
 extend_wall_hours = 4
 max_auto_extends = 2           # после стольких авто-продлений решает владелец
+child_attempts = 4             # детская порция корню за каждого ребёнка принятого плана менеджера, не больше 10 порций
+child_wall_hours = 2
 
 [limits]
 turn_max_min = 60
@@ -164,15 +169,18 @@ reserve = 1                    # оставлено владельцу; 0 <= res
 id = "codex-gpt-x-acct-1"
 harness = "codex"
 model = "gpt-x"
+family = "openai"              # семья модели: по ней выбирается независимый ревьюер и разборщик
 account = "acct-1"
 priority = 1
 fallback = []                  # только явно разрешённые владельцем route id, без циклов
 price = "unknown"              # "unknown" или [вход, выход] в USD за 1M токенов
 turn_max_min = 55              # необязательно; не выше общего и нативного предела
-verified_version = "<проверенная версия>" # заменяется фактической версией после квалификации
+verified_version = "<проверенная версия>" # заменяется фактической версией после квалификации; обновление харнесса переквалифицируется само (hooks.md)
 
 [probe]
-probe_min = 15                 # раз в probe_min проба Hold без until (routing.md)
+probe_min = 15                 # первая проба Hold без until; интервал растёт вдвое (routing.md)
+probe_max_min = 120            # потолок интервала проб
+breaker_turns = 3              # подряд неудачных ходов route без структурного класса до Hold breaker
 
 [cloud]
 poll_s = 30                    # интервал опроса облачного исполнителя

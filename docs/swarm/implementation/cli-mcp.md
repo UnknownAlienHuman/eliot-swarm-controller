@@ -180,7 +180,7 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 | send / note / done / blocked | Команда агента с id; done запускает проверку, не ставит Task done |
 | check / merge | Проверка кандидата либо постановка в очередь; не обходят gate |
 | console / bg | Сессия и фоновые процессы через свой runtime/custody |
-| inbox / approve | Решение конкретного Gate с актуальными rev/candidate |
+| inbox / approve | inbox — всё, что ждёт: Task в held, Hold маршрутов и открытые Gate, с причиной и следующим автоматическим шагом; approve — решение конкретного Gate с актуальными rev/candidate |
 | stop / resume | Долговечный owner_stop и явное разрешение продолжить |
 | interrupt / steer | Текущий ход или следующий, если нативный steer недоступен |
 | configure effort | Owner override следующего хода того же Attempt по [routing.md](routing.md#параметры-следующего-хода); закреплённая model не меняется |
@@ -198,7 +198,7 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | Метод | Допуск и аргументы | Результат |
 | --- | --- | --- |
 | task.create | owner, либо допустимый project trigger; устойчивый id, полная definition. `definition.mode` — `direct` по умолчанию или `aggregate`; aggregate имеет `kind=report` и создаётся в `held(children)` с `plan_ready=false` | Созданная Task с rev и budget_root_id; повтор id возвращает тот же результат |
-| task.manager.start | owner либо текущий ProjectAssignment manager для проекта; `{id, task_id, expected_rev}`. Только второй вариант требует действующую project lease | Один bounded manager Attempt на том же goal budget; сохраняет источник полномочия, не создаёт analyst split или отдельный child Task |
+| task.manager.start | Явное назначение; по умолчанию менеджера цели назначает controller. Owner либо текущий ProjectAssignment manager для проекта; `{id, task_id, expected_rev}`. Только второй вариант требует действующую project lease | Один bounded manager Attempt на том же goal budget; сохраняет источник полномочия, не создаёт analyst split или отдельный child Task |
 | task.plan | текущий manager Attempt; `{id, task_id, rev, gen, attempt_id, full_next_child_set}`. Полный набор содержит retained child id/rev и новые definitions, allocations и criteria mapping | `accepted_pending` с `plan_pending_id`; manager останавливается и drain-ится, после чего controller атомарно применяет один edit `rev+1` и создаёт дочерние Task только после финального учёта usage. Повтор того же id сохраняет те же child ids |
 | task.edit | owner либо назначенный manager в пределах scope/бюджета; expected_rev, полная проверенная definition. Изменение parent доступно owner, требует expected_rev обоих родителей, quiescent subtree и того же budget_root_id | Применённая rev+1 либо accepted_pending с pending_edit_id; aggregate остаётся aggregate. Reparent и проверка scope/ролей существующих детей атомарны; при уже ожидающей иной правке — edit_pending, без перезаписи тела |
 | task.cancel | owner; expected_rev, reason | Принятый cancel либо pending cancel во время уже отправленного эффекта; done-публикация не откатывается |
