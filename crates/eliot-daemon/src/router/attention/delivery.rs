@@ -17,6 +17,14 @@ const REPORT_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(15);
 impl Router {
     pub(crate) async fn report_daemon_attention(&self, message: String) -> Result<()> {
         let id = ulid::Ulid::new().to_string();
+        self.report_daemon_attention_with_id(&id, message).await
+    }
+
+    pub(crate) async fn report_daemon_attention_with_id(
+        &self,
+        id: &str,
+        message: String,
+    ) -> Result<()> {
         let message = self.secret_policy_snapshot().redact_text(&message);
         Box::pin(self.submit(
             &json!({"id": id, "verb": "notify", "args": {
@@ -27,7 +35,7 @@ impl Router {
             "daemon.attention",
         ))
         .await?;
-        wait_for_applied(self, &id).await
+        wait_for_applied(self, id).await
     }
 }
 

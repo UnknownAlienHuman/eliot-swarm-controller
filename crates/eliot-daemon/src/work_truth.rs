@@ -37,7 +37,7 @@ pub(crate) use restore::{
 };
 mod task_inputs;
 pub(crate) mod task_record_reads;
-pub(crate) use task_inputs::{read_handoff_task, record_task_inputs};
+pub(crate) use task_inputs::{read_handoff_task, record_task_inputs, render_task_definition};
 
 const GIT_TIME: Duration = Duration::from_secs(30);
 const CHECKPOINT_CAPTURE_TIME: Duration = Duration::from_secs(90);
@@ -1384,6 +1384,7 @@ pub(crate) enum TaskExportOutcome {
 enum TaskDefinitionRef {
     Absent,
     Oid(String),
+    Unexpected,
 }
 
 /// Publish one Store task-definition revision into its private, parented Git
@@ -1398,63 +1399,69 @@ pub(crate) async fn export_task_revision(
 ) -> Result<TaskExportOutcome> {
     let parsed = ulid::Ulid::from_string(task_id)
         .map_err(|_| Error::new(ErrorCode::Invalid, "task definition id is invalid"))?;
-    if parsed.to_string() != task_id || rev < 0 {
+    if parsed.to_string() != task_id || rev < 1 {
         return Err(Error::new(
             ErrorCode::Invalid,
             "task definition metadata is invalid",
         ));
     }
-    if parent_rev.is_some() != parent_oid.is_some()
-        || parent_rev.is_some_and(|value| value < 0 || value >= rev)
+    if parent_rev != (rev > 1).then_some(rev - 1)
+        || parent_rev.is_some() != parent_oid.is_some()
+        || parent_oid.is_some_and(|oid| !eliot_core::api::is_git_oid(oid))
     {
         return Err(Error::new(
             ErrorCode::Invalid,
             "task definition parent is invalid",
         ));
     }
-    if let Some(oid) = parent_oid {
-        if !eliot_core::api::is_git_oid(oid) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "task definition parent is invalid",
-            ));
-        }
-    }
-
-    if parent_oid.is_some() && crate::work_truth_repo::find(data_root).await?.is_none() {
-        return Ok(TaskExportOutcome::Conflict(
-            "task definition parent is missing",
-        ));
-    }
     let _write_lane = crate::work_truth_repo::write_lane().await;
-    let root = crate::work_truth_repo::open_without_workspace(data_root).await?;
+    let Some(root) =
+        crate::work_truth_repo::open_without_workspace(data_root, parent_oid.is_none()).await?
+    else {
+        return Ok(TaskExportOutcome::Conflict(
+            "Task definition repository is missing.",
+        ));
+    };
     let git = GitProbe::new()?;
     let deadline = Instant::now() + GIT_TIME;
     let reference = format!("refs/eliot/task-definitions/{task_id}");
-    let expected_parent = parent_oid.unwrap_or_else(|| "0000000000000000000000000000000000000000");
-    let digest = hex::encode(Sha256::digest(text.as_bytes()));
+    // An empty normal CAS value requires a nonexistent ref in either object format.
+    let expected_parent = parent_oid.unwrap_or("");
+    let path = format!("tasks/{task_id}/task.md");
+    let digest = eliot_core::api::inference::sha256_hex(text.as_bytes());
+    let parent = parent_rev.map_or_else(|| "none".to_owned(), |value| value.to_string());
+    let message = format!(
+        "eliot task definition\ntask: {task_id}\nrev: {rev}\nparent-rev: {parent}\nparent-oid: {}\ncontent-sha256: {digest}",
+        parent_oid.unwrap_or("none"),
+    );
+    let identity = TaskRevisionIdentity {
+        parent_oid,
+        message: &message,
+        path: &path,
+        digest: &digest,
+    };
 
     match read_task_definition_ref(&git, &root, &reference, deadline).await? {
+        TaskDefinitionRef::Oid(oid) if oid == expected_parent => {}
         TaskDefinitionRef::Oid(oid) => {
-            if task_definition_matches(
-                &git, &root, &oid, task_id, rev, parent_rev, parent_oid, &digest, deadline,
-            )
-            .await?
-            {
+            if task_definition_matches(&git, &root, &oid, &identity, deadline).await? {
                 return Ok(TaskExportOutcome::Published(oid));
             }
-            if oid != expected_parent {
-                return Ok(TaskExportOutcome::Conflict(
-                    "task definition ref has an unexpected tip",
-                ));
-            }
+            return Ok(TaskExportOutcome::Conflict(
+                "Task definition ref has an unexpected tip.",
+            ));
         }
         TaskDefinitionRef::Absent if parent_oid.is_some() => {
             return Ok(TaskExportOutcome::Conflict(
-                "task definition parent is missing",
+                "Task definition parent ref is missing.",
             ));
         }
         TaskDefinitionRef::Absent => {}
+        TaskDefinitionRef::Unexpected => {
+            return Ok(TaskExportOutcome::Conflict(
+                "Task definition ref has an unexpected type.",
+            ));
+        }
     }
 
     let blob = write_blob(&git, &root, text.as_bytes(), deadline).await?;
@@ -1494,10 +1501,6 @@ pub(crate) async fn export_task_revision(
         deadline,
     )
     .await?;
-    let message = format!(
-        "eliot task definition\ntask: {task_id}\nrev: {rev}\nparent-rev: {}\nparent-oid: {expected_parent}\ncontent-sha256: {digest}\n",
-        parent_rev.map_or_else(|| "none".to_owned(), |value| value.to_string())
-    );
     let mut commit_args = IDENTITY.to_vec();
     commit_args.extend(["commit-tree", tree.as_str(), "--no-gpg-sign"]);
     if let Some(parent) = parent_oid {
@@ -1508,41 +1511,39 @@ pub(crate) async fn export_task_revision(
     let updated = git
         .workspace_input_command(
             &root,
-            &["update-ref", &reference, &commit, expected_parent],
+            &[
+                "update-ref",
+                "--no-deref",
+                &reference,
+                &commit,
+                expected_parent,
+            ],
             &[],
             deadline,
         )
-        .await?;
-    if updated.code == 0 {
+        .await;
+    if updated.is_ok_and(|reply| reply.code == 0) {
         return Ok(TaskExportOutcome::Published(commit));
     }
 
-    match read_task_definition_ref(&git, &root, &reference, Instant::now() + GIT_TIME).await? {
+    let deadline = Instant::now() + GIT_TIME;
+    match read_task_definition_ref(&git, &root, &reference, deadline).await? {
         TaskDefinitionRef::Oid(oid)
-            if task_definition_matches(
-                &git,
-                &root,
-                &oid,
-                task_id,
-                rev,
-                parent_rev,
-                parent_oid,
-                &digest,
-                Instant::now() + GIT_TIME,
-            )
-            .await? =>
+            if oid != expected_parent
+                && task_definition_matches(&git, &root, &oid, &identity, deadline).await? =>
         {
             Ok(TaskExportOutcome::Published(oid))
         }
         TaskDefinitionRef::Oid(oid) if oid == expected_parent => Err(Error::new(
             ErrorCode::Unavailable,
-            "task definition export CAS did not publish",
+            "Task definition export CAS did not publish",
         )),
-        TaskDefinitionRef::Oid(_) => Ok(TaskExportOutcome::Conflict(
-            "task definition ref changed during publication",
+        TaskDefinitionRef::Absent if parent_oid.is_none() => Err(Error::new(
+            ErrorCode::Unavailable,
+            "Task definition export CAS did not publish",
         )),
-        TaskDefinitionRef::Absent => Ok(TaskExportOutcome::Conflict(
-            "task definition ref disappeared during publication",
+        _ => Ok(TaskExportOutcome::Conflict(
+            "Task definition ref changed during publication.",
         )),
     }
 }
@@ -1553,35 +1554,51 @@ async fn read_task_definition_ref(
     reference: &str,
     deadline: Instant,
 ) -> Result<TaskDefinitionRef> {
-    let target = format!("{reference}^{{commit}}");
     let result = git
         .workspace_command(
             root,
-            &["rev-parse", "--verify", "--quiet", &target],
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)%00%(objectname)%00%(symref)%00%(objecttype)",
+                reference,
+            ],
             deadline,
         )
         .await?;
-    if result.code == 1 {
-        return Ok(TaskDefinitionRef::Absent);
-    }
     if result.code != 0 {
         return Err(Error::new(
             ErrorCode::Unavailable,
             "task definition ref read failed",
         ));
     }
-    Ok(TaskDefinitionRef::Oid(first_line(&result.stdout)?))
+    if result.stdout.is_empty() {
+        return Ok(TaskDefinitionRef::Absent);
+    }
+    let raw = first_line(&result.stdout)?;
+    let mut fields = raw.split('\0');
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(name), Some(oid), Some(""), Some("commit"))
+            if name == reference && eliot_core::api::is_git_oid(oid) =>
+        {
+            Ok(TaskDefinitionRef::Oid(oid.to_owned()))
+        }
+        _ => Ok(TaskDefinitionRef::Unexpected),
+    }
+}
+
+struct TaskRevisionIdentity<'a> {
+    parent_oid: Option<&'a str>,
+    message: &'a str,
+    path: &'a str,
+    digest: &'a str,
 }
 
 async fn task_definition_matches(
     git: &GitProbe,
     root: &Path,
     oid: &str,
-    task_id: &str,
-    rev: i64,
-    parent_rev: Option<i64>,
-    parent_oid: Option<&str>,
-    digest: &str,
+    identity: &TaskRevisionIdentity<'_>,
     deadline: Instant,
 ) -> Result<bool> {
     let show = git
@@ -1598,48 +1615,16 @@ async fn task_definition_matches(
     let (parents, message) = body
         .split_once('\0')
         .ok_or_else(|| Error::new(ErrorCode::Unavailable, "task definition read failed"))?;
-    let actual_parents: Vec<_> = parents.split_whitespace().collect();
-    let expected_parent = parent_rev.is_some();
-    if actual_parents.len() != if expected_parent { 1 } else { 0 } {
-        return Ok(false);
-    }
-    let mut fields = HashMap::new();
-    for line in message.lines() {
-        if let Some((key, value)) = line.split_once(": ") {
-            fields.insert(key, value);
-        }
-    }
-    let rev_text = rev.to_string();
-    if fields.get("task").copied() != Some(task_id)
-        || fields.get("rev").copied() != Some(rev_text.as_str())
-        || fields.get("content-sha256").copied() != Some(digest)
+    if parents != identity.parent_oid.unwrap_or("")
+        || message.trim_end_matches(['\r', '\n']) != identity.message
     {
         return Ok(false);
     }
-    let metadata_parent = fields.get("parent-oid").copied().unwrap_or_default();
-    if expected_parent {
-        if Some(actual_parents[0]) != parent_oid
-            || actual_parents[0] != metadata_parent
-            || fields
-                .get("parent-rev")
-                .and_then(|value| value.parse::<i64>().ok())
-                != parent_rev
-        {
-            return Ok(false);
-        }
-    } else if metadata_parent != "0000000000000000000000000000000000000000"
-        || fields.get("parent-rev").copied() != Some("none")
-    {
-        return Ok(false);
-    }
-    let path = format!("{oid}:tasks/{task_id}/task.md");
+    let path = format!("{oid}:{}", identity.path);
     let tree = git
         .workspace_command(root, &["cat-file", "blob", &path], deadline)
         .await?;
-    if tree.code != 0 || hex::encode(Sha256::digest(&tree.stdout)) != digest {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(tree.code == 0 && eliot_core::api::inference::sha256_hex(&tree.stdout) == identity.digest)
 }
 
 /// Write the task record once. A successor on the same branch reuses it.

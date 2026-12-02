@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = ACCEPTED_DEFINITIONS_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_DEFINITIONS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -53,6 +53,7 @@ const FIRST_OWNER_MESSAGE_VERSION: i64 = 159;
 const OWNER_INBOX_GOAL_STATUS_VERSION: i64 = 160;
 const EVENT_PRUNE_COVERAGE_VERSION: i64 = 161;
 const ACCEPTED_DEFINITIONS_VERSION: i64 = 162;
+const TASK_DEFINITIONS_VERSION: i64 = 163;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -2940,6 +2941,73 @@ impl Store {
                  CREATE INDEX agents_routing_account ON agents(routing_account)
                      WHERE routing_account IS NOT NULL;",
                 Some(ACCEPTED_DEFINITIONS_VERSION),
+            )?;
+        }
+        if current < TASK_DEFINITIONS_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE tasks (
+                     id TEXT PRIMARY KEY,
+                     rev INTEGER NOT NULL CHECK (rev > 0),
+                     status TEXT NOT NULL,
+                     gen INTEGER NOT NULL DEFAULT 0 CHECK (gen >= 0),
+                     request TEXT NOT NULL,
+                     scope TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     mode TEXT NOT NULL,
+                     review INTEGER NOT NULL,
+                     depends TEXT NOT NULL,
+                     prev_status TEXT,
+                     held_reason TEXT,
+                     held_reason_before TEXT,
+                     gate_wait TEXT,
+                     pending TEXT NOT NULL DEFAULT '[]',
+                     pending_edit_id TEXT,
+                     parent TEXT REFERENCES tasks(id),
+                     children TEXT NOT NULL DEFAULT '[]',
+                     plan_ready INTEGER NOT NULL DEFAULT 0,
+                     plan_pending_id TEXT,
+                     budget_root_id TEXT NOT NULL REFERENCES tasks(id),
+                     split_by_attempt_id TEXT,
+                     creation_workflow_rev INTEGER NOT NULL CHECK (creation_workflow_rev > 0),
+                     workflow_rev INTEGER,
+                     policy_rev INTEGER,
+                     queue_ticket INTEGER NOT NULL DEFAULT 0,
+                     hard INTEGER NOT NULL DEFAULT 0,
+                     attempts_left INTEGER NOT NULL CHECK (attempts_left >= 0),
+                     wall_left_min INTEGER NOT NULL CHECK (wall_left_min >= 0),
+                     usd_left REAL,
+                     counters TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 CREATE TABLE task_admissions (
+                     id TEXT PRIMARY KEY,
+                     principal TEXT NOT NULL,
+                     method TEXT NOT NULL,
+                     digest BLOB NOT NULL,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     receipt TEXT NOT NULL,
+                     created_at INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 CREATE TABLE export_pending (
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     rev INTEGER NOT NULL CHECK (rev > 0),
+                     parent_rev INTEGER,
+                     definition TEXT NOT NULL,
+                     exported_oid TEXT,
+                     blocked_reason TEXT,
+                     notice_id TEXT,
+                     notice_applied INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY(task_id, rev),
+                     FOREIGN KEY(task_id, parent_rev) REFERENCES export_pending(task_id, rev),
+                     CHECK ((rev = 1 AND parent_rev IS NULL)
+                         OR (rev > 1 AND parent_rev IS NOT NULL AND parent_rev = rev - 1))
+                 ) WITHOUT ROWID;
+                 CREATE INDEX export_pending_unpublished ON export_pending(task_id, rev)
+                     WHERE exported_oid IS NULL;
+                 CREATE INDEX export_pending_unnotified ON export_pending(task_id, rev)
+                     WHERE blocked_reason IS NOT NULL AND notice_applied = 0;",
+                Some(TASK_DEFINITIONS_VERSION),
             )?;
         }
         Ok(())

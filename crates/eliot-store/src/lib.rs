@@ -383,6 +383,8 @@ pub use switch::{
     SwitchLiveCheckout, SwitchReservation, SwitchWork,
 };
 mod swarm_usage;
+mod tasks;
+pub use tasks::{TaskCreationPolicy, TaskExport, TaskExportNotice};
 mod work_truth;
 pub use work_truth::{
     CheckpointRestoreAdmission, CheckpointRestoreIntent, CheckpointRestoreWriterObservation,

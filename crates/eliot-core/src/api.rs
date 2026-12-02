@@ -61,6 +61,8 @@ mod rule_edit;
 mod rules;
 mod script_edit;
 mod scripts;
+mod task;
+pub use task::*;
 mod task_record;
 mod turn_preview;
 pub use task_record::*;

@@ -2337,6 +2337,7 @@ error_codes! {
     Timeout => "timeout",
     TrackedContent => "tracked_content",
     TransferInProgress => "transfer_in_progress",
+    TransitionNotAllowed => "transition_not_allowed",
     TransportClosed => "transport_closed",
     TransportWrite => "transport_write",
     Unavailable => "unavailable",

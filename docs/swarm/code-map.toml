@@ -806,6 +806,15 @@ why = "DTO проверяет только origin/tool/call_id/method/turn/statu
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-core/src/api/task.rs"
+fate = "keep"
+stage = 2
+target = "task-controller.md"
+take = "Define checked admission, current Task views and revision-bound section reads."
+why = "Durable Task requests and views use the shared registry independently of Agent bindings."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-core/src/api/task_record.rs"
 fate = "keep"
 stage = 2
@@ -3321,6 +3330,15 @@ why = "курсор правил переписывается в триггер�
 src = "inventory"
 
 [[entry]]
+path = "crates/eliot-store/src/tasks.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Own Task rows, admission receipts and durable revision export intents."
+why = "Task admission commits the definition, receipt and export intent through one Store writer."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/schema.rs"
 fate = "rewrite"
 stage = 7
@@ -3607,6 +3625,15 @@ stage = 7
 target = "operations.md"
 take = "swarm stand up/down/list/prune: приватный стенд"
 why = "Владельческое требование «приватный стенд» сохраняется; AGENTS.md (раздел «Приватный стенд и desktop») прямо требует swarm stand up/down, файл — их реализация; причина «стенд не возвращён» противоречит спецификации."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot/src/cli/task.rs"
+fate = "keep"
+stage = 2
+target = "cli-mcp.md"
+take = "Construct checked Task definitions and reads through eliot-client."
+why = "The standalone Task command uses the same admission and reads as MCP."
 src = "checked"
 
 [[entry]]

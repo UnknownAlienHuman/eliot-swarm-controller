@@ -1,6 +1,6 @@
 use super::{
     args::{TaskArgs, TaskCommand},
-    support::{Failure, load_text, mutate_and_print, mutation_id, read_and_print},
+    support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
 use eliot_core::api::{
     TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest, TaskGetResponse,
@@ -9,16 +9,8 @@ use eliot_core::api::{
 use std::path::PathBuf;
 
 fn definition(path: Option<PathBuf>, json: Option<String>) -> Result<TaskDefinition, Failure> {
-    let input = match json {
-        Some(json) => {
-            if json.len() > super::support::MAX_TEXT_BYTES {
-                return Err(Failure::new(2, "definition JSON exceeds the input limit"));
-            }
-            json
-        }
-        None => load_text(None, path.as_deref())?
-            .ok_or_else(|| Failure::new(2, "--definition is required"))?,
-    };
+    let input = load_text(json, path.as_deref())?
+        .ok_or_else(|| Failure::new(2, "--definition or --definition-json is required"))?;
     serde_json::from_str(&input).map_err(|_| {
         Failure::new(
             2,

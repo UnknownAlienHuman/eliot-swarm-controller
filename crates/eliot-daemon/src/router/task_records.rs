@@ -2,9 +2,75 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
+    TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskListRequest,
+    TaskListResponse, TaskMutationResponse,
 };
 
 impl Router {
+    pub(super) async fn task_create(
+        &self,
+        params: RpcParams<'_, TaskCreateRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        // The accepted workflow reader is wired once its Store owner lands.
+        let workflow = None;
+        let change = store.create_task(
+            &principal_name(principal),
+            &request,
+            workflow,
+            &policy,
+            now_ms(),
+        )?;
+        self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_edit(
+        &self,
+        params: RpcParams<'_, TaskEditRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        let change = store.edit_task(&principal_name(principal), &request, &policy, now_ms())?;
+        self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_list(
+        &self,
+        params: RpcParams<'_, TaskListRequest>,
+    ) -> Result<RpcReply<TaskListResponse>> {
+        let request = params.decode()?;
+        let page = self.inner.store.lock().await.list_tasks(&request)?;
+        task_reply(page)
+    }
+
+    pub(super) async fn task_get(
+        &self,
+        params: RpcParams<'_, TaskGetRequest>,
+    ) -> Result<RpcReply<TaskGetResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let (task, definition) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_definition(&request.task_id)?;
+        let response = crate::work_truth::task_record_reads::read_task_definition_section(
+            task,
+            &definition,
+            &request,
+            &self.secret_policy_snapshot(),
+        )?;
+        task_reply(response)
+    }
+
     pub(super) async fn binding_list(
         &self,
         params: RpcParams<'_, eliot_core::api::BindingListRequest>,
@@ -100,4 +166,9 @@ impl Router {
         RpcReply::encode(response)
             .map_err(|_| Error::new(ErrorCode::Internal, "binding.get response encoding failed"))
     }
+}
+
+fn task_reply<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
+    RpcReply::encode(value)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task response encoding failed"))
 }

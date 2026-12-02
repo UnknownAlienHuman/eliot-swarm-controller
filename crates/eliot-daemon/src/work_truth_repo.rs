@@ -133,9 +133,17 @@ pub(crate) async fn open(data_root: &Path, workspace: &str) -> Result<PathBuf> {
 /// discovery is still used to reject a data root inside a checkout or its
 /// common directory; a missing repository is initialized only after that
 /// containment check succeeds.
-pub(crate) async fn open_without_workspace(data_root: &Path) -> Result<PathBuf> {
+pub(crate) async fn open_without_workspace(
+    data_root: &Path,
+    initialize: bool,
+) -> Result<Option<PathBuf>> {
     let git = GitProbe::new()?;
-    let root = canonical_root(data_root)?;
+    let root = fs::canonicalize(data_root).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "private daemon data directory is unavailable",
+        )
+    })?;
     let mut protected = Vec::new();
     for args in [
         &["rev-parse", "--show-toplevel"][..],
@@ -144,21 +152,33 @@ pub(crate) async fn open_without_workspace(data_root: &Path) -> Result<PathBuf> 
         let result = git
             .workspace_command(
                 &root,
-                &args,
+                args,
                 Instant::now() + std::time::Duration::from_secs(30),
             )
             .await?;
-        if result.code == 0 {
-            if let Some(path) = std::str::from_utf8(&result.stdout)
+        if result.code == 0
+            && let Some(path) = std::str::from_utf8(&result.stdout)
                 .ok()
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
-            {
-                protected.push(canonical_root(path)?);
-            }
+        {
+            protected.push(canonical_root(path)?);
         }
     }
-    open_checked(data_root, &protected, &git).await
+    if initialize {
+        return open_checked(data_root, &protected, &git).await.map(Some);
+    }
+    let repository = find(data_root).await?;
+    if repository
+        .as_ref()
+        .is_some_and(|path| protected.iter().any(|root| path.starts_with(root)))
+    {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "private work-truth repository must be outside the project Git repository",
+        ));
+    }
+    Ok(repository)
 }
 
 async fn open_checked(data_root: &Path, protected: &[PathBuf], git: &GitProbe) -> Result<PathBuf> {
@@ -200,7 +220,7 @@ async fn open_checked(data_root: &Path, protected: &[PathBuf], git: &GitProbe) -
 
     require_plain_path(&repository)?;
 
-    if is_bare(&git, &repository).await? {
+    if is_bare(git, &repository).await? {
         return Ok(repository);
     }
     if fs::read_dir(&repository)
@@ -231,7 +251,7 @@ async fn open_checked(data_root: &Path, protected: &[PathBuf], git: &GitProbe) -
             "private work-truth repository initialization failed",
         ));
     }
-    if !is_bare(&git, &repository).await? {
+    if !is_bare(git, &repository).await? {
         return Err(Error::new(
             ErrorCode::Unavailable,
             "private work-truth repository verification failed",
