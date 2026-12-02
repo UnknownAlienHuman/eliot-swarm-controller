@@ -1,6 +1,6 @@
 # Конфигурация конвейера: workflow.toml, routes.toml, triggers.toml
 
-> Целевые форматы v2.6, уточнены 01.12.2026. [Store](store.md) хранит принятую ревизию, Git — её экспорт. Числа ниже — стартовая политика, не замер.
+> Целевые форматы v2.6, уточнены 02.12.2026. [Store](store.md) хранит принятую ревизию, Git — её экспорт. Числа ниже — стартовая политика, не замер.
 
 **Зачем.** Весь конвейер описан файлами work-truth.git: роли, этапы, проверки, гейты, бюджет, сроки. Чтобы развернуть другое производство, меняются файлы, а не код. Один записываемый источник настроек.
 
@@ -109,7 +109,7 @@ reviewer = "other-family"     # другая семья моделей, если
 [merge]
 mode = "squash"
 
-[gate]                         # auto | owner
+[gate]                         # auto | owner; гейты Task не применяются к обычным Agent-командам
 claim = "auto"                 # старт задачи; owner требует открытого Gate
 replace_executor = "auto"      # замена исполнителя
 accept_review = "auto"         # принять вердикт ревью
@@ -117,10 +117,10 @@ merge = "auto"                 # push main
 cleanup = "auto"               # удаление веток и worktree
 deploy = "owner"
 analysis_verdict = "auto"      # вердикт разбора
-budget_extend = "auto"         # продление бюджета задачи на одну порцию; ход с неизвестной ценой решает владелец
+budget_extend = "auto"         # свободные средства родителя либо внешняя порция корню; детали ниже
 dependency = "auto"            # отказ зависимости: auto — задача ждёт dep_resolved без запроса владельца; owner — Gate владельцу
 
-[budget]                       # общий предел Task для новых Attempt всех ролей; reservation/debit/release/resume: task-controller.md
+[budget]                       # общий начальный лимит budget_root для всех потомков/ролей; учёт: task-controller.md
 attempts = 6
 wall_hours = 8
 usd = "unknown"                # число или "unknown" (подписка): тогда предел задают попытки и время
@@ -141,7 +141,9 @@ held_ttl_min = 240
 disk_reserve_mb = 256     # минимальный резерв тома; 5% — только предупреждение
 ```
 
-`attempts` задаёт число новых Attempt, доступных Task, а не число resume того же Attempt. Их per-Attempt reservation, момент списания/освобождения при launch failure и допуск resume уже оплаченной сессии определяет [task-controller.md](task-controller.md#цель-не-бросается-но-платные-попытки-конечны). Нулевой остаток блокирует новое назначение роли; расход wall/USD и продолжение уже назначенного Attempt проверяются по этому же контракту.
+`attempts` задаёт число новых Attempt во всём immutable `budget_root_id`, а не отдельный кошелёк каждой Task и не число resume того же Attempt. Начальный лимит workflow закрепляется за budget_root и расходуется всеми ролями и потомками; allocations дочерних Task резервируют средства у родителя. Только root может получить новую внешнюю порцию; его `auto_extends` расходуют общий `max_auto_extends` для всего дерева. `budget_extend` дочерней Task берёт только незарезервированные средства родителя и не создаёт новый лимит/counter. Per-Attempt reservation, момент списания/освобождения при launch failure и допуск resume уже оплаченной сессии определяет [task-controller.md](task-controller.md#цель-не-бросается-но-платные-попытки-конечны). Нулевой остаток блокирует новое назначение роли; расход wall/USD и продолжение уже назначенного Attempt проверяются по этому же контракту.
+
+Task definition имеет `mode = "direct"` по умолчанию или `mode = "aggregate"`. Aggregate root — `kind = "report"`, начинается в `held(children)` с `plan_ready = false`; bounded manager Attempt планирует на том же goal budget, без отдельного analyst split. Принятый полный child plan применяется атомарно только после остановки и drain менеджера; retained child ids/revisions, новые определения, budget allocations и criteria mapping проходят валидацию вместе. Детали переходов и полей — [automata.md](automata.md) и [task-controller.md](task-controller.md).
 
 Пороги детектора (тишина, нет прогресса, отказы ревью, дедлайны ходов, false_done) в этот файл не входят: их место — [task-controller.md](task-controller.md), до замера они стартовые (гипотеза).
 

@@ -1,16 +1,16 @@
 # Демон: супервизия, захват, сверка (eliot-daemon)
 
-> Целевой контракт v2.6, уточнён 01.12.2026. [Архитектура](../ARCHITECTURE.md), [граф](../GRAPH.md), [сценарии](scenarios.md).
+> Целевой контракт v2.6, уточнён 02.12.2026. [Архитектура](../ARCHITECTURE.md), [граф](../GRAPH.md), [сценарии](scenarios.md).
 
-**Зачем.** Падение участника не теряет задачу и не останавливает независимые проекты.
+**Зачем.** Падение участника не теряет Task или обычную чат-сессию и не останавливает независимые проекты.
 
-**Владеет.** Дерево супервизии, scheduler, восстановление runtime, дедуплицированная очередь reconcile и эксклюзивное владение каталогом данных. Политикой Task владеет task controller, SQL — Store.
+**Владеет.** Дерево супервизии, scheduler, восстановление Runtime для обоих immutable ExecutionScope вариантов (`AgentGeneration` и `TaskAttempt`), дедуплицированная очередь reconcile и эксклюзивное владение каталогом данных. Политикой Task владеет task controller, project assignment — project API, SQL — Store.
 
 **Вход.** События Store и runtime, wake, ближайшие дедлайны, типизированные запросы API.
 
 **Выход.** Условные переходы Store, долговечные команды runtime, работа интегратору и уведомления.
 
-**Инварианты.** Эффект после COMMIT; gen и attempt_id проверяются до действия; неизвестный исход сначала сверяется; контроллеры общаются через Store/Event; блокирующее IO вне исполнительных потоков tokio.
+**Инварианты.** Эффект после COMMIT; каждый Runtime и receipt остаётся привязан к исходному ExecutionScope; Task rev/gen/attempt_id и project manager epoch/revision проверяются до соответствующей мутации; неизвестный исход сначала сверяется; контроллеры общаются через Store/Event; блокирующее IO вне исполнительных потоков tokio.
 
 **Зависит от.** [store.md](store.md), [runtime.md](runtime.md), [task-controller.md](task-controller.md), [integrator.md](integrator.md).
 
@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | Служба ОС | Процесс демона | Перезапуск с лимитом, затем независимое уведомление |
 | Демон | Writer, контроллеры, API | Отказ writer закрывает dispatch и завершает демон; прочие акторы перезапускаются независимо |
-| Harness supervisor | Actor и runtime каждого Attempt | Переподключение либо подтверждение смерти и resume |
+| Harness supervisor | Actor и Runtime каждого immutable ExecutionScope | Переподключение либо подтверждение смерти и resume |
 | Интегратор на репозиторий | Очередь и check runner | Сверка незавершённого шага; чужие репозитории продолжают |
 | Runtime вне дерева демона | Харнесс, его процессы и дедлайны | Контракт A: смерть runtime прерывает исполнение, работа остаётся в Task и Git |
 | Forge process | Короткий forge/Git вызов | Изолированная Git-конфигурация и явно выбранная auth; ответ или unknown по записанному шагу |
@@ -36,7 +36,7 @@
 ### Локальный канал Windows
 
 - CLI подключается к именованному pipe, имя которого определяется выбранным data-dir/экземпляром демона. DACL разрешает подключение текущему владельцу, а `PIPE_REJECT_REMOTE_CLIENTS` отказывает клиентам по сети; права текущей учётки не разделяют владельца, daemon и его агента.
-- При соединении стороны сверяют daemon instance и `proto_version`. Для владельческого RPC используется owner principal, для hook/runtime — Attempt-scoped credential и актуальные task/rev/gen/attempt_id. Один PID, pipe path, environment marker или SID не доказывает полномочия Attempt.
+- При соединении стороны сверяют daemon instance и `proto_version`. Для владельческого RPC используется owner principal, для hook/runtime — credential текущей ExecutionScope owner binding. TaskAttempt дополнительно проверяет актуальную rev перед новым действием, а поздний receipt привязывает к исходной frozen rev/gen/attempt_id. Один PID, pipe path, environment marker или SID не доказывает полномочия scope.
 - API server проверяет process identity и OS token клиента; CLI проверяет identity listener до доверия его ответам. Windows предоставляет PID клиента и сервера через [GetNamedPipeClientProcessId](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid) и [GetNamedPipeServerProcessId](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeserverprocessid). Один PID не доказывает trust; ACL, instance/protocol handshake и credential проверяются на Windows.
 - Owner principal задаёт полномочие внутри приложения, но локальная pipe ACL/SID не доказывает присутствие владельца-человека: hostile agent shell под той же учёткой может обращаться к доступному ему CLI/pipe. Это не обещает барьер approval против same-user кода.
 - Эти правила защищают от удалённого клиента, чужой учётки и случайной подмены endpoint. Same-user процесс может иметь те же права Windows; это не локальный sandbox.
@@ -44,7 +44,7 @@
 
 ## Захват задачи
 
-Claim — IMMEDIATE-транзакция: idempotency/admission, ready, актуальная rev, зависимости, область записи, ёмкость аккаунта, Hold, бюджет и обратное давление; затем Task claimed, новый executor Attempt, gen и намерение запуска. Конкурирующий claim другой операции получает task_busy.
+Task claim — IMMEDIATE-транзакция: idempotency/admission, ready, актуальная rev, зависимости, область записи, ёмкость аккаунта, Hold, бюджет и обратное давление; затем Task claimed, новый executor Attempt, gen и намерение запуска. Обычный чат идёт через AgentGeneration и тот же supervisor/custody/delivery/capacity путь, без фиктивных Task, Attempt, budget или gates. Project manager mutation проверяет актуальный ProjectAssignment epoch/revision; stale manager epoch отвергается.
 
 Вне транзакции можно читать профиль и Git, но резервирование worktree и нативный запуск выполняются **после** записи намерения. Повтор подготовки по тому же Attempt возвращает тот же Workspace. Сбой между claim и подготовкой не создаёт второй Attempt. Ошибка подготовки завершается фактом launch_failed; claim_ttl отзывает опоздавший запуск по его id. Правила — [automata.md](automata.md).
 
@@ -56,15 +56,15 @@ GitHub для claim не нужен: определения и состояни�
 
 ## Восстановление и смена поколения
 
-Падение actor в демоне означает переподключение к прежнему runtime. Смерть runtime означает проверку семейства процессов, затем resume той же нативной сессии и Attempt. Смена харнесса или отказ от resume — новый Attempt через тот же gate replace_executor; качество требует analysis Verdict, проверенный отказ маршрута допускает явно настроенный fallback без LLM-разбора.
+Падение actor в демоне означает переподключение к прежнему Runtime. Смерть Runtime означает проверку семейства процессов, затем resume той же нативной сессии и immutable ExecutionScope. Для TaskAttempt смена харнесса или отказ от resume — новый Attempt через gate replace_executor; для AgentGeneration используется существующий chat handoff contract. Ни один из путей не переназначает старые receipts новому владельцу.
 
 Смена поколения имеет три границы:
 
-1. Store отзывает старые полномочия и фиксирует новое поколение/намерение. Старые rev/gen/attempt_id не могут сообщить успешный результат.
+1. Store отзывает старые полномочия и фиксирует новое поколение/намерение. Task revision update сохраняет Attempt/ExecutionScope owner identity, но меняет authorized rev для новых действий; уже начатые эффекты остаются под исходными frozen fences. Смена owner identity использует новый scope.
 2. Runtime получает idempotent cancel/interrupt и сохраняет запрос. Ответ «запрос принят» ещё не подтверждает остановку.
 3. Runtime/сверка подтверждает завершённый ход, выход всех подконтрольных процессов и дочитанный поток. Только после этого возможны WIP-коммит и передача Workspace.
 
-WIP проходит сканирование секретов; archive-ref — `refs/swarm/archive/<task>-g<n>`. Если остановку нельзя подтвердить, Workspace остаётся в quarantine; новый исполнитель получает отдельное место от согласованного SHA. Новый gen не разрешает повторить неизвестный внешний эффект старого. Для remote вместо PID сверяется external_ref; отсутствие API отмены даёт orphan, а не фиктивную остановку.
+WIP Task проходит сканирование секретов; archive-ref — `refs/swarm/archive/<task>-g<n>`. Если остановку нельзя подтвердить, соответствующий Workspace остаётся в quarantine; новый Task executor получает отдельное место от согласованного SHA. Новое поколение любого scope не разрешает повторить неизвестный внешний эффект старого. Для remote вместо PID сверяется external_ref; отсутствие API отмены даёт orphan, а не фиктивную остановку.
 
 ## Сверка вместо доверия
 
@@ -80,7 +80,7 @@ Watch — сигнал перечитать, а не журнал. Controller д
 | claimed без завершённого запуска | claim_ttl/launch_failed по автомату; поздний runtime отвергается, Workspace не освобождается без остановки |
 | Шаг/команда с неизвестным исходом | Прочитать origin или runtime по сохранённому id, не отправлять эффект вслепую |
 
-Курсор сверки Git хранится в Store. После восстановления backup сначала применяются подтверждённые команды владельца; старые gen не оживают до сверки.
+Курсор сверки Git хранится в Store. После восстановления backup сначала применяются подтверждённые команды владельца; replay/adopt runtime tails требует точного исходного scope, source receipt и start intent. Старые поколения не оживают до сверки.
 
 Elapsed timers controller при простое процесса не объявляются истёкшими только по wall clock. После рестарта сначала сверяются runtime, его durable elapsed time и фактические исходы. Сроки, зависящие от календарного времени (Grant, JWT, cron, retention), используют UTC и проверяются после resume/reboot; monotonic counters не сериализуются через reboot. Локальный сон ОС не входит в интервалы runtime по контракту [runtime.md](runtime.md); системные часы назад не увеличивают сохранённый бюджет. При подозрительном скачке UTC новые remote-auth действия ждут достоверного времени. Общая классификация сроков и сон описаны в [operations.md](operations.md).
 
