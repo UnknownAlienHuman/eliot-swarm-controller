@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DEFINITION_ENTRIES: usize = 256;
+const MAX_ROUTING_ENTRIES: usize = 512;
 const MAX_ID_BYTES: usize = 128;
 const MAX_TEXT_BYTES: usize = 4096;
 
@@ -34,17 +35,6 @@ fn require_text(value: &str, field: &str) -> Result<()> {
         Err(Error::new(
             ErrorCode::Invalid,
             format!("{field} is empty or exceeds its bound"),
-        ))
-    }
-}
-
-fn require_count<T>(values: &[T], field: &str) -> Result<()> {
-    if values.len() <= MAX_DEFINITION_ENTRIES {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::Invalid,
-            format!("{field} has too many entries"),
         ))
     }
 }
@@ -91,7 +81,7 @@ pub struct WorkflowEditRequest {
 
 pub type WorkflowEditResponse = WorkflowGetResponse;
 
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutesDefinition {
     #[serde(default)]
@@ -113,27 +103,40 @@ impl RoutesDefinition {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.account.is_empty() || self.account.len() > MAX_DEFINITION_ENTRIES {
+        if self.account.is_empty() || self.account.len() > MAX_ROUTING_ENTRIES {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "routes must define bounded accounts",
             ));
         }
-        require_count(&self.route, "routes")?;
-        if self.route.is_empty() {
+        if self.route.is_empty() || self.route.len() > MAX_ROUTING_ENTRIES {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "routes must define at least one route",
+                "routes must define a bounded set of routes",
             ));
         }
-        require_count(&self.legacy_account, "legacy_account")?;
+        if self.legacy_account.len() > MAX_ROUTING_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "too many legacy account mappings",
+            ));
+        }
         for (id, account) in &self.account {
             require_id(id, "account id")?;
             account.validate()?;
         }
         let mut ids = BTreeSet::new();
+        let mut legacy_profiles = BTreeSet::new();
         for route in &self.route {
             route.validate(&self.account, &mut ids)?;
+            if let Some(profile) = &route.legacy_profile
+                && !legacy_profiles.insert((&route.harness, profile, &route.account))
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "duplicate legacy profile route",
+                ));
+            }
             for fallback in &route.fallback {
                 if !ids.contains(fallback)
                     && !self.route.iter().any(|candidate| candidate.id == *fallback)
@@ -218,10 +221,10 @@ pub struct AccountDefinition {
 
 impl AccountDefinition {
     fn validate(&self) -> Result<()> {
-        if self.max_live == 0 || self.max_live > i64::MAX as u64 || self.reserve > self.max_live {
+        if self.max_live > i64::MAX as u64 || self.reserve > self.max_live {
             return Err(Error::new(
                 ErrorCode::Invalid,
-                "account max_live must be positive and bounded, and reserve must not exceed max_live",
+                "account max_live must be bounded, and reserve must not exceed max_live",
             ));
         }
         Ok(())
@@ -243,6 +246,10 @@ pub struct RouteDefinition {
     pub verified_version: String,
     #[serde(default)]
     pub turn_max_min: Option<u64>,
+    /// A migrated profile retains its native model selection until the Owner
+    /// replaces this route with a concrete definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_profile: Option<String>,
 }
 
 impl RouteDefinition {
@@ -287,6 +294,15 @@ impl RouteDefinition {
             }
         }
         require_text(&self.verified_version, "verified_version")?;
+        if let Some(profile) = &self.legacy_profile {
+            require_id(profile, "legacy profile")?;
+            if self.verified_version != UNVERIFIED_ROUTE_VERSION {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "a legacy profile route cannot declare a verified version",
+                ));
+            }
+        }
         if self.turn_max_min == Some(0) {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -294,6 +310,79 @@ impl RouteDefinition {
             ));
         }
         validate_price(&self.price)
+    }
+}
+
+pub const UNVERIFIED_ROUTE_VERSION: &str = "unverified";
+pub const NATIVE_DEFAULT_ROUTE_MODEL: &str = "native-default";
+
+pub fn default_legacy_account_id(harness: &str, account: &str) -> String {
+    let digest = super::inference::sha256_hex(format!("{harness}\0{account}").as_bytes());
+    format!("legacy-{digest}")
+}
+
+pub fn default_legacy_profile_account_id(harness: &str, profile: &str) -> String {
+    let digest = super::inference::sha256_hex(format!("{harness}\0{profile}").as_bytes());
+    format!("profile-{digest}")
+}
+
+impl RoutesDefinition {
+    /// Seed a profile and its historical capacity principal, using only
+    /// nonsecret fields. An existing configuration entry wins over a retained
+    /// snapshot of the same profile.
+    pub fn seed_legacy_profile(
+        &mut self,
+        profile: &str,
+        harness: &str,
+        model: Option<&str>,
+        legacy_account: Option<&str>,
+        max_live: Option<u64>,
+    ) {
+        let account = if let Some(name) = legacy_account {
+            let id = default_legacy_account_id(harness, name);
+            if !self.account.contains_key(&id) {
+                self.legacy_account.push(LegacyAccountMapping {
+                    harness: harness.to_owned(),
+                    legacy_account: name.to_owned(),
+                    account: id.clone(),
+                });
+            }
+            id
+        } else {
+            default_legacy_profile_account_id(harness, profile)
+        };
+        self.account
+            .entry(account.clone())
+            .or_insert(AccountDefinition {
+                max_live: max_live.unwrap_or(i64::MAX as u64),
+                reserve: 0,
+            });
+        if self.route.iter().any(|route| {
+            route.legacy_profile.as_deref() == Some(profile)
+                && route.harness == harness
+                && route.account == account
+        }) {
+            return;
+        }
+        let digest =
+            super::inference::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
+        let family = model
+            .and_then(super::model_family)
+            .unwrap_or_else(|| harness.to_owned());
+        let model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned();
+        self.route.push(RouteDefinition {
+            id: format!("legacy-route-{digest}"),
+            harness: harness.to_owned(),
+            model,
+            family,
+            account,
+            priority: 1,
+            fallback: Vec::new(),
+            price: serde_json::Value::String("unknown".into()),
+            verified_version: UNVERIFIED_ROUTE_VERSION.into(),
+            turn_max_min: None,
+            legacy_profile: Some(profile.to_owned()),
+        });
     }
 }
 

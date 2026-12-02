@@ -3,13 +3,22 @@
 use super::*;
 use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{
-    RoutesDefinition, RoutesEditRequest, RoutesGetResponse, WorkflowDefinition,
-    WorkflowEditRequest, WorkflowGetResponse,
+    BudgetDefinition, NATIVE_DEFAULT_ROUTE_MODEL, ReviewDefinition, RoutesDefinition,
+    RoutesEditRequest, RoutesGetResponse, WorkflowDefinition, WorkflowEditRequest,
+    WorkflowGetResponse, default_legacy_account_id, default_legacy_profile_account_id,
 };
 use serde::{Serialize, de::DeserializeOwned};
 
 const ROUTES: &str = "routes";
 const WORKFLOW: &str = "workflow";
+
+/// The immutable inputs task.create copies under the Store writer guard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedWorkflowPolicy {
+    pub workflow_rev: i64,
+    pub budget: BudgetDefinition,
+    pub review: ReviewDefinition,
+}
 
 impl Store {
     pub fn routes_definition(&self) -> Result<RoutesGetResponse> {
@@ -23,6 +32,24 @@ impl Store {
         Ok(WorkflowGetResponse {
             workflow_rev,
             definition,
+        })
+    }
+
+    pub fn current_workflow_policy(&self) -> Result<AcceptedWorkflowPolicy> {
+        let WorkflowGetResponse {
+            workflow_rev,
+            definition,
+        } = self.workflow_definition()?;
+        let definition = definition.ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "no accepted workflow; Owner can use workflow.edit",
+            )
+        })?;
+        Ok(AcceptedWorkflowPolicy {
+            workflow_rev,
+            budget: definition.budget,
+            review: definition.review,
         })
     }
 
@@ -131,7 +158,8 @@ impl Store {
     pub fn bootstrap_definitions(
         &mut self,
         workflow: Option<&WorkflowDefinition>,
-        routes: Option<&RoutesDefinition>,
+        routes: Option<RoutesDefinition>,
+        seed_retained_routes: bool,
     ) -> Result<()> {
         if workflow.is_none() && routes.is_none() {
             return Ok(());
@@ -147,16 +175,64 @@ impl Store {
             workflow.validate()?;
             insert_definition(&tx, WORKFLOW, 1, workflow)?;
         }
-        if let Some(routes) = routes
+        if let Some(mut routes) = routes
             && revision(&tx, ROUTES)? == 0
         {
+            if seed_retained_routes {
+                seed_retained_profiles(&tx, &mut routes)?;
+            }
             routes.validate()?;
-            capacity::migrate_account_bindings_tx(&tx, routes)?;
-            provider_holds::migrate_route_holds_tx(&tx, 1, routes)?;
-            insert_definition(&tx, ROUTES, 1, routes)?;
+            capacity::migrate_account_bindings_tx(&tx, &routes)?;
+            provider_holds::migrate_route_holds_tx(&tx, 1, &routes)?;
+            insert_definition(&tx, ROUTES, 1, &routes)?;
         }
         commit_transaction(tx, &self.write_faulted)
     }
+}
+
+fn seed_retained_profiles(tx: &Transaction<'_>, routes: &mut RoutesDefinition) -> Result<()> {
+    let mut statement = tx
+        .prepare(
+            "SELECT profile, harness, profile_snapshot FROM agents WHERE observe_only = 0
+         AND (capacity_generation IS NOT NULL OR (archived = 0 AND native_ref IS NOT NULL))
+         ORDER BY updated_at DESC, id DESC",
+        )
+        .map_err(sql_error)?;
+    let agents = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(sql_error)?;
+    for agent in agents {
+        let (profile, harness, snapshot) = agent.map_err(sql_error)?;
+        if !core::api::is_supported_harness(&harness) {
+            continue;
+        }
+        let snapshot = decode_json(&snapshot)?;
+        let account = snapshot["account"].as_str();
+        let scope = match account {
+            Some(account) => format!("account:{account}"),
+            None => format!("profile:{profile}"),
+        };
+        let max_live = snapshot["capacity_scopes"].as_array().and_then(|scopes| {
+            scopes
+                .iter()
+                .find(|bound| bound["scope"].as_str() == Some(scope.as_str()))
+                .and_then(|bound| bound["max_live"].as_u64())
+        });
+        routes.seed_legacy_profile(
+            &profile,
+            &harness,
+            profile_model(&snapshot),
+            account,
+            max_live,
+        );
+    }
+    Ok(())
 }
 
 fn next_revision(current: i64) -> Result<i64> {
@@ -262,13 +338,7 @@ pub(super) fn legacy_account(routes: &RoutesDefinition, harness: &str, legacy: &
         .iter()
         .find(|entry| entry.harness == harness && entry.legacy_account == legacy)
         .map(|entry| entry.account.clone())
-        .unwrap_or_else(|| {
-            // An unambiguous separator and a length bound keep the pair distinct
-            // even when either component contains a hyphen.
-            let digest =
-                core::api::inference::sha256_hex(format!("{harness}\0{legacy}").as_bytes());
-            format!("legacy-{digest}")
-        })
+        .unwrap_or_else(|| default_legacy_account_id(harness, legacy))
 }
 
 pub(super) fn frozen_binding(agent: &Agent) -> Result<Option<AcceptedRouteBinding>> {
@@ -286,6 +356,12 @@ pub(super) fn frozen_binding(agent: &Agent) -> Result<Option<AcceptedRouteBindin
         .transpose()
 }
 
+fn profile_model(snapshot: &Value) -> Option<&str> {
+    snapshot["model"]
+        .as_str()
+        .or_else(|| snapshot["daemon_model"].as_str())
+}
+
 pub(super) fn resolve_route(
     routes_rev: i64,
     routes: &RoutesDefinition,
@@ -297,11 +373,13 @@ pub(super) fn resolve_route(
         .get("account")
         .and_then(Value::as_str)
         .map(|legacy| legacy_account(routes, &agent.harness, legacy));
-    let model = agent.profile_snapshot["model"]
-        .as_str()
-        .or_else(|| agent.profile_snapshot["daemon_model"].as_str());
+    let model = profile_model(&agent.profile_snapshot);
+    let legacy_profile_account = legacy
+        .clone()
+        .unwrap_or_else(|| default_legacy_profile_account_id(&agent.harness, &agent.profile));
     let route_matches = |route: &&core::api::RouteDefinition| {
         route.harness == agent.harness
+            && route.legacy_profile.is_none()
             && model.is_none_or(|model| route.model == model)
             && legacy
                 .as_ref()
@@ -313,12 +391,17 @@ pub(super) fn resolve_route(
             .iter()
             .find(|route| route.id == binding.route_id)
     } else {
+        let seeded = routes.route.iter().find(|route| {
+            route.legacy_profile.as_deref() == Some(agent.profile.as_str())
+                && route.harness == agent.harness
+                && route.account == legacy_profile_account
+        });
         let named = routes
             .route
             .iter()
             .filter(route_matches)
             .find(|route| route.id == agent.profile);
-        named.or_else(|| {
+        named.or(seeded).or_else(|| {
             let mut matching = routes.route.iter().filter(route_matches);
             let first = matching.next()?;
             matching.next().is_none().then_some(first)
@@ -350,7 +433,11 @@ pub(super) fn resolve_route(
         routes_rev,
         harness: route.harness.clone(),
         verified_version: route.verified_version.clone(),
-        model: route.model.clone(),
+        model: if route.legacy_profile.is_some() {
+            model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned()
+        } else {
+            route.model.clone()
+        },
         account_id: route.account.clone(),
         process_profile_id: agent.profile.clone(),
         process_profile_rev,
@@ -363,7 +450,7 @@ pub(super) fn resolve_route(
             ));
         }
         return Ok(original);
-    } else if model.is_none() {
+    } else if model.is_none() && route.legacy_profile.is_none() {
         return Err(Error::new(
             ErrorCode::ProfileError,
             "accepted route requires an explicit matching profile model",

@@ -25,6 +25,7 @@ mod canonical;
 mod capacity;
 mod control_failures;
 mod definitions;
+pub use definitions::AcceptedWorkflowPolicy;
 mod failed_custody;
 mod launch_queue;
 mod launch_refusal;

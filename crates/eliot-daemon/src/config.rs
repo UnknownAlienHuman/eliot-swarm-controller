@@ -1634,9 +1634,9 @@ impl DaemonConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountEntry {
-    // Read legacy source bytes without applying or re-saving their policy.
+    // Import once into the accepted Account policy.
     #[serde(default, rename = "max_live")]
-    _legacy_max_live: Option<serde::de::IgnoredAny>,
+    legacy_max_live: Option<u64>,
 }
 /// Owner-set bounds for the daemon-wide, per-project and per-assignment
 /// admission scopes (`global:swarm`, `project:<id>`, `manager_assignment:<id>`).
@@ -1733,7 +1733,7 @@ struct ProfileEntry {
     #[serde(default)]
     account: Option<String>,
     #[serde(default, rename = "max_live")]
-    _legacy_max_live: Option<serde::de::IgnoredAny>,
+    legacy_max_live: Option<u64>,
     #[serde(default)]
     context_ceiling_tokens: Option<i64>,
     #[serde(default, rename = "quota_reserve_percent")]
@@ -2310,20 +2310,23 @@ pub(crate) fn bootstrap_definitions(
 ) -> core::Result<()> {
     use core::api::{RoutesDefinition, WorkflowDefinition};
     let workflow = if store.workflow_definition()?.workflow_rev == 0 {
-        read_definition_source(data_root, "workflow.toml")?
-            .as_deref()
-            .map(WorkflowDefinition::from_toml)
-            .transpose()?
+        Some(
+            read_definition_source(data_root, "workflow.toml")?
+                .as_deref()
+                .map(WorkflowDefinition::from_toml)
+                .transpose()?
+                .unwrap_or_default(),
+        )
     } else {
         None
     };
-    let routes = if store.routes_definition()?.routes_rev == 0 {
-        read_definition_source(data_root, "routes.toml")?
-            .as_deref()
-            .map(RoutesDefinition::from_toml)
-            .transpose()?
+    let (routes, seed_retained_routes) = if store.routes_definition()?.routes_rev == 0 {
+        match read_definition_source(data_root, "routes.toml")? {
+            Some(source) => (Some(RoutesDefinition::from_toml(&source)?), false),
+            None => (Some(seed_configured_routes(data_root)?), true),
+        }
     } else {
-        None
+        (None, false)
     };
     if let Some(workflow) = &workflow {
         require_definition_safe(workflow, policy)?;
@@ -2331,7 +2334,49 @@ pub(crate) fn bootstrap_definitions(
     if let Some(routes) = &routes {
         require_definition_safe(routes, policy)?;
     }
-    store.bootstrap_definitions(workflow.as_ref(), routes.as_ref())
+    store.bootstrap_definitions(workflow.as_ref(), routes, seed_retained_routes)
+}
+
+fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDefinition> {
+    let mut routes = core::api::RoutesDefinition::default();
+    if let Some(source) = read_config_source(data_root)? {
+        let config = parse_config(&settings::project_source_sections(
+            &source,
+            &["profiles", "accounts"],
+        ))?;
+        let mut profiles: Vec<_> = config.profiles.iter().collect();
+        profiles.sort_unstable_by_key(|(name, _)| name.as_str());
+        for (name, entry) in profiles {
+            let profile = entry.get_ref();
+            let harness = profile.harness.trim();
+            if !core::api::is_supported_harness(harness) || validate_profile_name(name).is_err() {
+                continue;
+            }
+            let account = profile.account.as_deref();
+            let max_live = match account {
+                Some(account) => {
+                    let Some(entry) = config.accounts.get(account) else {
+                        continue;
+                    };
+                    entry.get_ref().legacy_max_live
+                }
+                None => profile.legacy_max_live,
+            };
+            let model = profile
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty());
+            routes.seed_legacy_profile(name, harness, model, account, max_live);
+        }
+    }
+    // Existing Owner ad-hoc entry points use these profile identities.
+    // Native discovery still runs through ordinary launch preparation.
+    for &harness in core::api::SUPPORTED_HARNESSES {
+        let profile = crate::adhoc::adhoc_profile_name(harness);
+        routes.seed_legacy_profile(&profile, harness, None, None, None);
+    }
+    Ok(routes)
 }
 
 pub(crate) fn load_routing_config(data_root: &Path) -> core::Result<RoutingConfig> {

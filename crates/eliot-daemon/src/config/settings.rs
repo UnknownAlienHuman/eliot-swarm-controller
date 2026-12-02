@@ -225,7 +225,7 @@ fn recovered_sections(blocks: &[Block<'_>]) -> (toml::Table, BTreeMap<String, St
     (table, invalid)
 }
 
-fn project_source_sections(source: &str, sections: &[&str]) -> String {
+pub(super) fn project_source_sections(source: &str, sections: &[&str]) -> String {
     project_source_blocks(&split_blocks(source), sections)
 }
 
