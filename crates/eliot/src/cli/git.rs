@@ -2,7 +2,7 @@ use super::{
     args::{GitCommand, GitIntegrateArgs},
     support::{
         Failure, command_state_result, print_value_or_human, response_exit_code, submit_and_print,
-        submit_command, submit_request, wait_deadline,
+        submit_command_at, submit_request, wait_deadline,
     },
     waits::WaitClient,
 };
@@ -48,7 +48,7 @@ pub(crate) async fn run(
         return submit_and_print(data_dir, &request, json_output).await;
     }
     let deadline = wait_deadline(timeout_seconds)?;
-    let submitted = submit_command(data_dir, &request).await?;
+    let submitted = submit_command_at(data_dir, &request, Some(deadline)).await?;
     let command = WaitClient::Caller(data_dir)
         .command(&submitted.command_id, deadline)
         .await?;
@@ -81,56 +81,56 @@ pub(crate) async fn run(
 
 fn print_integration(result: &GitIntegrateOutcome, command_id: &str, state: CommandState) {
     if result.cleanup_pending {
-        println!("Integration scratch cleanup is pending");
+        outln!("Integration scratch cleanup is pending");
     }
     match result.status {
         GitIntegrateStatus::Merged => {
-            println!(
+            outln!(
                 "Merged and checked {}",
                 result.integration_oid.as_deref().unwrap_or("")
             );
             if let Some(update) = &result.fast_forward {
-                println!("Fast-forwarded local branch");
-                println!("{}", fence_untrusted_text(&update.branch));
+                outln!("Fast-forwarded local branch");
+                outln!("{}", fence_untrusted_text(&update.branch));
             }
             if let Some(code) = &result.failure_code {
-                println!("{}", reason_words(code));
+                outln!("{}", reason_words(code));
             }
         }
         GitIntegrateStatus::Conflict => {
-            println!("Merge conflict");
+            outln!("Merge conflict");
             if !result.conflict_paths.is_empty() {
-                println!(
+                outln!(
                     "{}",
                     fence_untrusted_text(&result.conflict_paths.join("\n"))
                 );
             }
             if result.conflict_paths_truncated {
-                println!("Additional conflict paths omitted");
+                outln!("Additional conflict paths omitted");
             }
         }
         GitIntegrateStatus::CheckFailed => {
-            println!("Project check failed");
+            outln!("Project check failed");
             if let Some(check) = &result.check_failure {
                 if check.classification == GitIntegrateCheckClassification::CombinationOnly {
-                    println!("The check passed for each branch in isolation");
+                    outln!("The check passed for each branch in isolation");
                 }
                 if !check.failed_branches.is_empty() {
-                    println!("Branches failing the project check");
-                    println!(
+                    outln!("Branches failing the project check");
+                    outln!(
                         "{}",
                         fence_untrusted_text(&check.failed_branches.join("\n"))
                     );
                 }
                 if !check.unknown_branches.is_empty() {
-                    println!("Branches with an unconfirmed check result");
-                    println!(
+                    outln!("Branches with an unconfirmed check result");
+                    outln!(
                         "{}",
                         fence_untrusted_text(&check.unknown_branches.join("\n"))
                     );
                 }
                 if !check.tail.is_empty() {
-                    println!("{}", fence_untrusted_text(&check.tail));
+                    outln!("{}", fence_untrusted_text(&check.tail));
                 }
             }
         }
@@ -141,9 +141,9 @@ fn print_integration(result: &GitIntegrateOutcome, command_id: &str, state: Comm
                 CommandState::Cancelled => "Integration cancelled",
                 _ => "The integration result couldn't be confirmed",
             };
-            println!("{summary}. Command {command_id}");
+            outln!("{summary}. Command {command_id}");
             if let Some(code) = &result.failure_code {
-                println!("{}", reason_words(code));
+                outln!("{}", reason_words(code));
             }
         }
     }

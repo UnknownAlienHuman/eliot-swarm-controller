@@ -234,7 +234,7 @@ pub(crate) async fn up(
             purpose: SWARM_STAND_ARTIFACT_PURPOSE.to_owned(),
             expires_at: Some(expires_at),
         };
-        let registered = eliot_client::client_call_typed::<_, ArtifactView>(
+        let registered = crate::cli::support::call_typed::<_, ArtifactView>(
             parent_dir,
             "artifact.register",
             &request,
@@ -289,7 +289,7 @@ pub(crate) async fn up(
             true,
         );
     } else {
-        println!("{data_dir}");
+        outln!("{data_dir}");
     }
     Ok(0)
 }
@@ -358,7 +358,7 @@ fn former_value(former: Option<&(String, String)>) -> Value {
 
 fn print_former(former: Option<&(String, String)>) {
     if let Some((action, path)) = former {
-        println!("  former-location registration {path}: {action}");
+        outln!("  former-location registration {path}: {action}");
     }
 }
 
@@ -381,28 +381,30 @@ pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure
         print_value(&payload, true);
     } else if outcome.state == "removed" {
         if let Some(blocker) = &outcome.force_blocker {
-            eprintln!("Forced shutdown after graceful drain failed: {blocker}");
+            diag!("Forced shutdown after graceful drain failed: {blocker}");
         }
         if let Some(pid) = outcome.daemon_pid {
-            println!(
+            outln!(
                 "Removed {} after daemon PID {} and its owned processes exited",
-                outcome.data_dir, pid
+                outcome.data_dir,
+                pid
             );
         } else {
-            println!("Removed read-only Store copy {}", outcome.data_dir);
+            outln!("Removed read-only Store copy {}", outcome.data_dir);
         }
         print_former(outcome.former_registration.as_ref());
         print_external_summary(&outcome.cleanup);
     } else {
         if let Some(blocker) = &outcome.force_blocker {
-            eprintln!("Forced shutdown after graceful drain failed: {blocker}");
+            diag!("Forced shutdown after graceful drain failed: {blocker}");
         }
         match outcome.daemon_pid {
-            Some(pid) => eprintln!(
+            Some(pid) => diag!(
                 "Retained {} (daemon PID {} stopped) because one or more external Git resources or creation records were kept or unknown:",
-                outcome.data_dir, pid
+                outcome.data_dir,
+                pid
             ),
-            None => eprintln!(
+            None => diag!(
                 "Retained read-only Store copy {} because one or more creation records were kept or unknown:",
                 outcome.data_dir
             ),
@@ -410,9 +412,9 @@ pub(crate) async fn down(path: PathBuf, json_output: bool) -> Result<u8, Failure
         print_former(outcome.former_registration.as_ref());
         print_external_summary(&outcome.cleanup);
         for message in &outcome.cleanup.unusable_records {
-            println!("  {message}");
+            outln!("  {message}");
         }
-        eprintln!(
+        diag!(
             "Clean, merge or repair kept items, then retry: swarm stand down \"{}\"",
             outcome.data_dir
         );
@@ -566,7 +568,7 @@ fn scan_registry() -> Result<StandRegistryScan, Failure> {
 
 fn print_unusable(unusable: &[UnusableStandRegistration]) {
     for item in unusable {
-        println!("{} | unusable: {}", item.registry_path, item.detail);
+        outln!("{} | unusable: {}", item.registry_path, item.detail);
     }
 }
 
@@ -603,10 +605,10 @@ pub(crate) async fn list(json_output: bool) -> Result<u8, Failure> {
     if json_output {
         print_value(&payload, true);
     } else if stands.is_empty() && unusable.is_empty() {
-        println!("No registered stands.");
+        outln!("No registered stands.");
     } else {
         for item in &stands {
-            println!(
+            outln!(
                 "{} | alive={} | expired={} | expires_at={}{}",
                 item["data_dir"].as_str().unwrap_or(""),
                 item["alive"].as_bool().unwrap_or(false),
@@ -637,7 +639,7 @@ async fn stand_prune_agent() -> Result<Option<StandPruneAgent>, Failure> {
         return Ok(None);
     };
     let identity: IdentityResponse =
-        eliot_client::client_call_typed(&parent, "api.identity", &IdentityRequest::default())
+        crate::cli::support::call_typed(&parent, "api.identity", &IdentityRequest::default())
             .await
             .map_err(Failure::for_read)?;
     match (
@@ -808,7 +810,7 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
     if json_output {
         print_value(&payload, true);
     } else if results.is_empty() && unusable.is_empty() {
-        println!("No registered stands to prune.");
+        outln!("No registered stands to prune.");
     } else {
         for item in &results {
             let why = item
@@ -821,7 +823,7 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                         .map(|reason| format!(" ({reason})"))
                 })
                 .unwrap_or_default();
-            println!(
+            outln!(
                 "{} | outcome={}{why}",
                 item["data_dir"].as_str().unwrap_or(""),
                 item["outcome"].as_str().unwrap_or(""),
@@ -830,9 +832,9 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                 item["former_registration"]["path"].as_str(),
                 item["former_registration"]["action"].as_str(),
             ) {
-                println!("  former-location registration {path}: {action}");
+                outln!("  former-location registration {path}: {action}");
             } else if let Some(path) = item["former_registry"].as_str() {
-                println!("  registered at the former location {path}");
+                outln!("  registered at the former location {path}");
             }
             for key in ["external_worktrees", "external_branches"] {
                 for detail in item[key]
@@ -841,7 +843,7 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                     .flatten()
                     .filter_map(|outcome| outcome["detail"].as_str())
                 {
-                    println!("  {detail}");
+                    outln!("  {detail}");
                 }
             }
             print_skipped_foreign_workspaces(
@@ -853,7 +855,7 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                println!("  {message}");
+                outln!("  {message}");
             }
         }
         print_unusable(&unusable);
@@ -864,7 +866,7 @@ pub(crate) async fn prune(json_output: bool) -> Result<u8, Failure> {
 fn print_external_summary(cleanup: &StandExternalCleanupReport) {
     print_skipped_foreign_workspaces(cleanup.skipped_foreign_workspaces as u64);
     for wt in &cleanup.worktrees {
-        println!(
+        outln!(
             "  external worktree {} (branch {}): {}{}",
             wt.worktree_path,
             wt.branch,
@@ -873,7 +875,7 @@ fn print_external_summary(cleanup: &StandExternalCleanupReport) {
         );
     }
     for branch in &cleanup.branches {
-        println!(
+        outln!(
             "  external branch {} in {}: {}{}",
             branch.branch,
             branch.repo_common_dir,
@@ -885,7 +887,7 @@ fn print_external_summary(cleanup: &StandExternalCleanupReport) {
 
 fn print_skipped_foreign_workspaces(count: u64) {
     if count != 0 {
-        println!("  Skipped {count} workspace records outside the stand");
+        outln!("  Skipped {count} workspace records outside the stand");
     }
 }
 

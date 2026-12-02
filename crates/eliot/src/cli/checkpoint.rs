@@ -88,13 +88,13 @@ pub(crate) async fn run(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: CheckpointRestoreResponse =
-                eliot_client::client_call_typed(&data_dir, "checkpoint.restore", &request)
+                crate::cli::support::call_typed(&data_dir, "checkpoint.restore", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             let value = serde_json::to_value(&response)
                 .map_err(|_| Failure::new(4, "checkpoint restore response is invalid"))?;
             print_value_or_human(&value, json_output, || {
-                println!(
+                outln!(
                     "Restored {} paths at HEAD {}",
                     response.paths.len(),
                     response.head

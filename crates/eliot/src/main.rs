@@ -1,4 +1,5 @@
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, Parser, error::ErrorKind};
+use clap_complete::Generator;
 use std::{
     env,
     path::{Path, PathBuf},
@@ -9,11 +10,66 @@ mod cli;
 mod mcp;
 
 use cli::args::{
-    Cli, CliCommand, MaintenanceArgs, MaintenanceCommand, McpArgs, PluginArgs, PluginCommand,
+    Cli, CliCommand, ColorChoice, MaintenanceArgs, MaintenanceCommand, McpArgs, PluginArgs,
+    PluginCommand,
 };
+use cli::render;
 use cli::support::Failure;
 
 fn main() -> ExitCode {
+    let mut cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let json = env::args_os().nth(1).is_some_and(|arg| arg == "--json");
+            render::configure(json, ColorChoice::Auto);
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                render::local_output(error.to_string().as_bytes());
+                return report_exit(Ok(0));
+            }
+            let message = error.to_string();
+            return report_failure(Failure::new(
+                2,
+                message.strip_prefix("error: ").unwrap_or(&message),
+            ));
+        }
+    };
+    let protocol_mode = matches!(
+        &cli.command,
+        Some(CliCommand::Mcp(_) | CliCommand::Plugin(_))
+    ) || cli::foreground_daemon(cli.command.as_ref());
+    render::configure(cli.json && !protocol_mode, cli.color);
+    if !cli.operator_release_info && cli.operator_check_store.is_none() {
+        match cli.command.as_mut() {
+            None => {
+                let mut help = Cli::command().render_long_help().to_string();
+                if !help.ends_with('\n') {
+                    help.push('\n');
+                }
+                render::local_output(help.as_bytes());
+                return report_exit(Ok(0));
+            }
+            Some(CliCommand::Completion { shell }) => {
+                let mut command = Cli::command().bin_name("swarm");
+                command.build();
+                let mut output = Vec::new();
+                return match shell.try_generate(&command, &mut output) {
+                    Ok(()) => {
+                        render::local_output(&output);
+                        report_exit(Ok(0))
+                    }
+                    Err(error) => report_failure(Failure::new(1, error.to_string())),
+                };
+            }
+            Some(command) => {
+                if let Err(failure) = cli::prepare_input(command) {
+                    return report_failure(failure);
+                }
+            }
+        }
+    }
     if let Err(error) = eliot_plugin::install::register_declarations([
         eliot_plugin_codex::install::discovery(),
         eliot_plugin_claude::install::discovery(),
@@ -23,7 +79,6 @@ fn main() -> ExitCode {
     ]) {
         return report_failure(Failure::new(1, error.to_string()));
     }
-    let cli = Cli::parse();
     if let Err(error) = eliot::register_harness_capabilities() {
         return report_failure(Failure::new(1, error.to_string()));
     }
@@ -34,16 +89,16 @@ fn main() -> ExitCode {
         };
     }
     if cli.operator_release_info {
-        println!(
-            "{}",
-            serde_json::json!({
+        cli::support::print_value(
+            &serde_json::json!({
                 "version": format!("swarm {}", env!("ELIOT_BUILD_VERSION")),
                 "git_sha": option_env!("ELIOT_BUILD_GIT_SHA").filter(|sha| !sha.is_empty()),
                 "store_schema": eliot_daemon::operator::STORE_SCHEMA_VERSION,
                 "backup_update": true,
-            })
+            }),
+            true,
         );
-        return ExitCode::SUCCESS;
+        return report_exit(Ok(0));
     }
     if let Err(error) =
         eliot_plugin::text_inference::register(eliot_plugin_claude::inference::ADAPTER)
@@ -125,12 +180,8 @@ async fn run_inner(cli: Cli) -> ExitCode {
         command,
         ..
     } = cli;
-    // Build top-level help before entering dispatch's large async frame.
     let Some(command) = command else {
-        let mut command = Cli::command();
-        let _ = command.print_help();
-        println!();
-        return ExitCode::SUCCESS;
+        unreachable!("empty invocation was handled before runtime startup");
     };
 
     let mut doctor_acl_report = if matches!(&command, CliCommand::Doctor) {
@@ -190,7 +241,7 @@ async fn run_inner(cli: Cli) -> ExitCode {
                         }
                     };
                 if root_acl_repaired {
-                    eprintln!("data directory ACL repaired during startup");
+                    render::diagnostic(format_args!("data directory ACL repaired during startup"));
                 }
                 if let Some(report) = doctor_acl_report.as_mut()
                     && (root_acl_repaired || report.is_err())
@@ -203,14 +254,34 @@ async fn run_inner(cli: Cli) -> ExitCode {
                     Box::pin(cli::run_daemon(args, data_dir, json_output, id)).await
                 }
                 command => {
-                    Box::pin(cli::dispatch(
+                    let interruptible = !matches!(
+                        &command,
+                        CliCommand::Mcp(_)
+                            | CliCommand::Stand(_)
+                            | CliCommand::Store(_)
+                            | CliCommand::Watch(_)
+                    );
+                    let operation = Box::pin(cli::dispatch(
                         command,
                         data_dir,
                         json_output,
                         id,
                         doctor_acl_report,
-                    ))
-                    .await
+                    ));
+                    if interruptible {
+                        tokio::select! {
+                            biased;
+                            result = operation => result,
+                            signal = tokio::signal::ctrl_c() => {
+                                match signal {
+                                    Ok(()) => render::interruption(),
+                                    Err(error) => Err(Failure::new(1, format!("cannot listen for Ctrl+C: {error}"))),
+                                }
+                            }
+                        }
+                    } else {
+                        operation.await
+                    }
                 }
             }
         }
@@ -219,10 +290,7 @@ async fn run_inner(cli: Cli) -> ExitCode {
 }
 
 fn report_exit(result: Result<u8, Failure>) -> ExitCode {
-    match result {
-        Ok(exit_code) => ExitCode::from(exit_code),
-        Err(failure) => report_failure(failure),
-    }
+    ExitCode::from(render::finish(result))
 }
 
 async fn run_plugin_command(command: PluginCommand) -> Result<u8, Failure> {
@@ -267,15 +335,7 @@ async fn run_plugin_command(command: PluginCommand) -> Result<u8, Failure> {
 }
 
 fn report_failure(failure: Failure) -> ExitCode {
-    eprintln!("error: {}", failure.message);
-    if !failure.diagnostics.is_empty()
-        && let Ok(diagnostics) = serde_json::to_string(&failure.diagnostics)
-    {
-        // Escaped structured text preserves both actual stderr sources and their
-        // truncation/EOF/read-error flags without terminal control sequences.
-        eprintln!("stderr diagnostics: {diagnostics}");
-    }
-    ExitCode::from(failure.exit_code)
+    report_exit(Err(failure))
 }
 
 fn resolve_data_dir(argument: Option<&Path>) -> Result<PathBuf, Failure> {

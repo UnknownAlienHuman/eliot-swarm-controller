@@ -22,29 +22,34 @@ pub(crate) fn run_store(
             let value = serde_json::to_value(&preview)
                 .map_err(|_| Failure::new(1, "retention preview could not be encoded"))?;
             print_value_or_human(&value, json_output, || {
-                println!("Retention preview at {} ms (snapshot)", preview.as_of_ms);
+                outln!("Retention preview at {} ms (snapshot)", preview.as_of_ms);
                 for row in &preview.rows {
                     let oldest = row
                         .oldest_kept_ms
                         .map_or_else(|| "-".to_owned(), |ms| ms.to_string());
-                    println!(
+                    outln!(
                         "{} / {}  delete {}  keep {}  oldest kept {} ms",
-                        row.table, row.class, row.would_delete, row.kept, oldest
+                        row.table,
+                        row.class,
+                        row.would_delete,
+                        row.kept,
+                        oldest
                     );
                     for (reason, count) in &row.protected {
-                        println!("  {reason}  {count}");
+                        outln!("  {reason}  {count}");
                     }
                 }
-                println!(
+                outln!(
                     "Event cursor floor {} -> {}",
-                    preview.current_pruned_through, preview.projected_pruned_through
+                    preview.current_pruned_through,
+                    preview.projected_pruned_through
                 );
             });
             Ok(0)
         }
         StoreCommand::Compact => {
             let outcome = eliot_daemon::compact_store_offline(&data_dir, |estimate| {
-                eprintln!(
+                diag!(
                     "Store compaction requires an estimated {} bytes (twice the DB and WAL combined). {} bytes are available (DB {} bytes, WAL {} bytes).",
                     estimate.estimated_required_bytes,
                     estimate.available_bytes,
@@ -56,12 +61,12 @@ pub(crate) fn run_store(
             let value = serde_json::to_value(&outcome)
                 .map_err(|_| Failure::new(1, "store compaction response is invalid"))?;
             print_value_or_human(&value, json_output, || {
-                println!("Store compaction complete.");
-                println!("Converted: {}", outcome.converted);
-                println!("Pages reclaimed: {}", outcome.pages_reclaimed);
-                println!("Freelist pages remaining: {}", outcome.freelist_pages);
+                outln!("Store compaction complete.");
+                outln!("Converted: {}", outcome.converted);
+                outln!("Pages reclaimed: {}", outcome.pages_reclaimed);
+                outln!("Freelist pages remaining: {}", outcome.freelist_pages);
                 if let Some(estimate) = &outcome.estimate {
-                    println!(
+                    outln!(
                         "Disk preflight: database {} bytes, WAL {} bytes, estimated free space required {} bytes, available {} bytes",
                         estimate.main_database_bytes,
                         estimate.wal_bytes,

@@ -77,7 +77,7 @@ async fn read(
 ) -> Option<UpdateHealthResponse> {
     timeout_at(
         deadline,
-        eliot_client::client_call_typed(path, RPC, request),
+        crate::cli::support::call_typed(path, RPC, request),
     )
     .await
     .ok()?

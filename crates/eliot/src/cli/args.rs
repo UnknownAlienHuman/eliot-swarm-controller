@@ -1,6 +1,6 @@
 //! Clap argument definitions for the `swarm` CLI, kept apart from dispatch.
 use super::support::{DEFAULT_WAIT_SECONDS, PAGE_SIZE};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Args)]
@@ -39,7 +39,7 @@ pub(crate) struct OptionalAgent {
     name = "swarm",
     version = env!("ELIOT_BUILD_VERSION"),
     about = "Local controller for coding-agent sessions",
-    after_help = "Exit codes:\n  0  Success or accepted\n  1  Definite failure or missing result\n  2  Invalid input\n  3  Rejected before effect\n  4  Unknown outcome or invalid response\n  5  Wait expired\n  6  Still pending\n  7  Interrupted or cancelled"
+    after_help = "Example:\n  swarm send agent-1 \"Please review the latest change\"\n\nExit codes:\n  0  Success or accepted\n  1  Definite failure or missing result\n  2  Invalid input\n  3  Rejected before effect\n  4  Unknown outcome or invalid response\n  5  Wait expired\n  6  Still pending\n  7  Interrupted or cancelled"
 )]
 pub(crate) struct Cli {
     #[arg(long, hide = true, exclusive = true)]
@@ -55,6 +55,14 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) json: bool,
 
+    /// Control color in human-readable terminal output.
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    pub(crate) color: ColorChoice,
+
+    /// Disable interactive prompts.
+    #[arg(long = "no-input", global = true)]
+    pub(crate) _no_input: bool,
+
     /// External ULID for a durable mutation. Eliot prints generated IDs before sending.
     #[arg(long, global = true, value_name = "ULID")]
     pub(crate) id: Option<String>,
@@ -67,6 +75,8 @@ pub(crate) struct Cli {
 // function instead of accumulating every argument builder in this enum's frame.
 #[derive(Subcommand)]
 pub(crate) enum CliCommand {
+    /// Generate shell completion scripts without connecting to the daemon.
+    Completion { shell: clap_complete::Shell },
     /// Plan or apply cleanup for retained Agent artifacts and stale projects.
     Cleanup(CleanupArgs),
     /// Register an artifact directory owned by this Agent generation.
@@ -225,6 +235,14 @@ pub(crate) enum CliCommand {
     /// Internal plugin entry point used by the daemon.
     #[command(hide = true)]
     Plugin(PluginArgs),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub(crate) enum ColorChoice {
+    #[default]
+    Auto,
+    Always,
+    Never,
 }
 
 #[derive(Args)]
@@ -544,8 +562,13 @@ pub(crate) struct LaunchArgs {
     /// and, for an Agent principal, its parent's frozen profile.
     #[arg(long, value_name = "AGENT")]
     pub(crate) parent: Option<String>,
-    #[arg(value_name = "PROMPT")]
+    /// Optional initial prompt. A successful `--wait` requires a positively
+    /// observed successful turn outcome; process exit alone is not success.
+    #[arg(value_name = "PROMPT", conflicts_with = "text_file")]
     pub(crate) prompt: Option<String>,
+    /// Read the prompt from a UTF-8 file, or `-` for stdin.
+    #[arg(long = "text-file", value_name = "PATH", conflicts_with = "prompt")]
+    pub(crate) text_file: Option<PathBuf>,
     /// A file the Agent must read, relative to the workspace (repeatable,
     /// up to 16). The daemon delivers its content with path, digest and
     /// completeness in the first input.
@@ -584,12 +607,18 @@ pub(crate) struct LaunchQueueArgs {
 pub(crate) struct SendArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
-    #[arg(value_name = "TEXT", allow_hyphen_values = true)]
-    pub(crate) text: String,
+    /// Message text; use `--` before text beginning with a hyphen.
+    #[arg(value_name = "TEXT", required_unless_present = "text_file")]
+    pub(crate) text: Option<String>,
+    /// Read message text from a UTF-8 file, or `-` for stdin.
+    #[arg(long = "text-file", value_name = "PATH", conflicts_with = "text")]
+    pub(crate) text_file: Option<PathBuf>,
     /// A file the Agent must read, relative to its workspace (repeatable,
     /// up to 16), delivered with path, digest and completeness.
     #[arg(long = "source", value_name = "PATH")]
     pub(crate) sources: Vec<String>,
+    /// Wait for a positively observed outcome of this input; timeout or
+    /// interruption does not cancel the admitted work.
     #[arg(long)]
     pub(crate) wait: bool,
     /// Wait this many seconds for the exact input outcome.
@@ -608,8 +637,13 @@ pub(crate) struct SendArgs {
 pub(crate) struct ResumeArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
-    #[arg(value_name = "PROMPT", allow_hyphen_values = true)]
+    /// Optional prompt; `--wait` with a prompt requires a positively observed
+    /// successful turn outcome. Process exit alone is not success.
+    #[arg(value_name = "PROMPT", conflicts_with = "text_file")]
     pub(crate) prompt: Option<String>,
+    /// Read prompt text from a UTF-8 file, or `-` for stdin.
+    #[arg(long = "text-file", value_name = "PATH", conflicts_with = "prompt")]
+    pub(crate) text_file: Option<PathBuf>,
     #[arg(long)]
     pub(crate) wait: bool,
     #[command(flatten)]
@@ -622,8 +656,10 @@ pub(crate) struct ResumeArgs {
 pub(crate) struct SteerArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
-    #[arg(value_name = "TEXT", allow_hyphen_values = true)]
-    pub(crate) text: String,
+    #[arg(value_name = "TEXT", required_unless_present = "text_file")]
+    pub(crate) text: Option<String>,
+    #[arg(long = "text-file", value_name = "PATH", conflicts_with = "text")]
+    pub(crate) text_file: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) generation: GenerationArgs,
     #[arg(long, value_name = "TURN")]
@@ -634,8 +670,10 @@ pub(crate) struct SteerArgs {
 pub(crate) struct InjectCliArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
-    #[arg(value_name = "TEXT", allow_hyphen_values = true)]
-    pub(crate) text: String,
+    #[arg(value_name = "TEXT", required_unless_present = "text_file")]
+    pub(crate) text: Option<String>,
+    #[arg(long = "text-file", value_name = "PATH", conflicts_with = "text")]
+    pub(crate) text_file: Option<PathBuf>,
     #[arg(long, alias = "at", value_parser = ["soonest", "next_input", "turn_safe_point", "active_turn"], default_value = "next_input")]
     pub(crate) point: String,
     #[command(flatten)]
@@ -1682,8 +1720,10 @@ pub(crate) enum MsgCommand {
 pub(crate) struct MsgSendArgs {
     #[arg(long, value_name = "AGENT")]
     pub(crate) to: Vec<String>,
-    #[arg(value_name = "TEXT", allow_hyphen_values = true)]
-    pub(crate) text: String,
+    #[arg(value_name = "TEXT", required_unless_present = "text_file")]
+    pub(crate) text: Option<String>,
+    #[arg(long = "text-file", value_name = "PATH", conflicts_with = "text")]
+    pub(crate) text_file: Option<PathBuf>,
     #[arg(long, value_name = "LABEL")]
     pub(crate) thread: Option<String>,
     #[arg(long, value_name = "DELIVERY")]
@@ -1978,13 +2018,23 @@ pub(crate) enum GoalCommand {
 }
 
 #[derive(Args)]
+#[command(group(
+    clap::ArgGroup::new("goal_text")
+        .required(true)
+        .multiple(false)
+        .args(["text", "positional_text", "text_file"])
+))]
 pub(crate) struct GoalSetArgs {
     #[arg(value_name = "AGENT")]
     pub(crate) agent: String,
     #[arg(long, value_parser = ["eliot", "native"], default_value = "eliot")]
     pub(crate) mode: String,
-    #[arg(long, value_name = "TEXT")]
-    pub(crate) text: String,
+    #[arg(long, value_name = "TEXT", group = "goal_text")]
+    pub(crate) text: Option<String>,
+    #[arg(value_name = "TEXT", group = "goal_text")]
+    pub(crate) positional_text: Option<String>,
+    #[arg(long = "text-file", value_name = "PATH", group = "goal_text")]
+    pub(crate) text_file: Option<PathBuf>,
     /// Explicit check argv; pass last since it consumes the remaining arguments.
     #[arg(long, num_args = 1.., allow_hyphen_values = true, value_name = "ARG")]
     pub(crate) check: Vec<String>,
@@ -2118,7 +2168,13 @@ pub(crate) enum ProjectCommand {
     /// Read or change current project manager assignments.
     Assignment(ProjectAssignmentArgs),
     /// Queue soonest context for every visible working Agent in a project.
-    Broadcast { project: String, text: String },
+    Broadcast {
+        project: String,
+        #[arg(value_name = "TEXT", required_unless_present = "text_file")]
+        text: Option<String>,
+        #[arg(long = "text-file", value_name = "PATH", conflicts_with = "text")]
+        text_file: Option<PathBuf>,
+    },
     /// Change unused manager capacity or priority within the Owner grant.
     Budget {
         project: String,

@@ -7,10 +7,11 @@ use super::args::{
 };
 use super::support::read_and_print;
 use super::support::{
-    DEFAULT_WAIT_SECONDS, Failure, INTERRUPTED_EXIT_CODE, MAX_ANSWERS_FILE_BYTES, MAX_TEXT_BYTES,
-    command_value, mutation_id, parse_goal_json, print_value, response_exit_code, submit_and_print,
-    submit_command, submit_request, submit_value, turn_exit_code, turn_value, validate_limit,
-    validate_no_policy, wait_deadline, wait_for_command, wait_for_linked_turn, wait_for_turn,
+    DEFAULT_WAIT_SECONDS, Failure, INTERRUPTED_EXIT_CODE, MAX_ANSWERS_FILE_BYTES, command_value,
+    mutation_id, parse_goal_json, print_value, response_exit_code, submit_and_print,
+    submit_command, submit_command_at, submit_request, submit_value, turn_exit_code, turn_value,
+    validate_limit, validate_no_policy, wait_deadline, wait_for_command, wait_for_linked_turn,
+    wait_for_turn,
 };
 use super::waits::{WaitClient, unsettled};
 use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
@@ -164,7 +165,7 @@ pub(crate) async fn run_quota(
     let request = HarnessQuotaRequest { harness, profile };
     request.validate().map_err(Failure::for_read)?;
     let response: HarnessQuotaResponse =
-        eliot_client::client_call_typed(&data_dir, "harness.quota", &request)
+        crate::cli::support::call_typed(&data_dir, "harness.quota", &request)
             .await
             .map_err(Failure::for_read)?;
     request
@@ -176,10 +177,11 @@ pub(crate) async fn run_quota(
         print_value(&value, true);
         return Ok(0);
     }
-    println!("Quota {} ({})", response.scope, response.status);
-    println!(
+    outln!("Quota {} ({})", response.scope, response.status);
+    outln!(
         "Quota reserve {}% (recommended {}%)",
-        response.effective_reserve_percent, RECOMMENDED_QUOTA_RESERVE_PERCENT
+        response.effective_reserve_percent,
+        RECOMMENDED_QUOTA_RESERVE_PERCENT
     );
     if let Some(readback) = &response.reserve_readback {
         let reading = match readback.status {
@@ -195,23 +197,25 @@ pub(crate) async fn run_quota(
         } else {
             "admit"
         };
-        println!("Quota reserve reading {reading}, unknown policy {policy}");
+        outln!("Quota reserve reading {reading}, unknown policy {policy}");
     }
-    println!(
+    outln!(
         "Provider reading at {} ms (TTL {} ms, credential {})",
-        response.fetched_at_ms, response.ttl_ms, response.credential
+        response.fetched_at_ms,
+        response.ttl_ms,
+        response.credential
     );
     if let Some(note) = &response.note {
-        println!("{note}");
+        outln!("{note}");
     }
     if let Some(details) = &response.details {
         print_value(details, false);
     }
     if response.observed_usage.is_empty() {
-        println!("Observed Owner and automation usage unavailable for this route");
+        outln!("Observed Owner and automation usage unavailable for this route");
     }
     for window in &response.observed_usage {
-        println!("{} observed Swarm usage", window.label);
+        outln!("{} observed Swarm usage", window.label);
         print_quota_origin("Owner", &window.by_origin.owner);
         print_quota_origin("Automation", &window.by_origin.automation);
         for (label, origin) in [
@@ -222,7 +226,7 @@ pub(crate) async fn run_quota(
                 print_quota_origin(label, origin);
             }
         }
-        println!(
+        outln!(
             "  Coverage {} of {} overlapping turns counted across {} Agents. {}",
             window.coverage.turns_counted,
             window.coverage.turns_overlapping,
@@ -236,12 +240,13 @@ pub(crate) async fn run_quota(
 fn print_quota_origin(label: &str, origin: &QuotaUsageOrigin) {
     use super::reads::counter_cell;
 
-    println!(
+    outln!(
         "  {label} {} recorded turns ({} without usage)",
-        origin.turns_counted, origin.turns_without_usage
+        origin.turns_counted,
+        origin.turns_without_usage
     );
     for scope in &origin.by_scope {
-        println!(
+        outln!(
             "    {} tokens ({} turns) input {} output {} reasoning {} thinking {} cache read {} cache write {} total {}",
             scope.scope,
             scope.turns_counted,
@@ -298,6 +303,7 @@ pub(crate) async fn run_launch(
         base,
         parent,
         prompt,
+        text_file: _,
         sources,
         no_policy,
         goal_json,
@@ -381,12 +387,21 @@ pub(crate) async fn run_launch(
     {
         return Err(Failure::new(2, "--cmd must not be empty"));
     }
-    validate_text(prompt.as_deref())?;
+    let workspace = workspace
+        .map(|path| {
+            path.into_os_string().into_string().map_err(|_| {
+                Failure::new(
+                    2,
+                    "launch workspace cannot be represented as UTF-8 in the request",
+                )
+            })
+        })
+        .transpose()?;
     let no_policy = validate_no_policy(no_policy)?;
     let goal = parse_goal_json(goal_json)?;
     let deadline = wait_deadline(timeout_seconds)?;
     let args = json!(eliot_core::api::LaunchCommandArgs {
-        workspace: workspace.map(|path| path.to_string_lossy().into_owned()),
+        workspace,
         chat: chat.then_some(true),
         profile,
         role,
@@ -413,7 +428,7 @@ pub(crate) async fn run_launch(
         };
         request.validate().map_err(Failure::for_mutation)?;
         let receipt: eliot_core::api::LaunchIntentView =
-            eliot_client::client_call_typed(&data_dir, "launch.enqueue", &request)
+            crate::cli::support::call_typed(&data_dir, "launch.enqueue", &request)
                 .await
                 .map_err(Failure::for_mutation)?;
         if receipt.id != request.id {
@@ -424,7 +439,7 @@ pub(crate) async fn run_launch(
         return Ok(u8::from(rejected));
     }
     let params = submit_request(id, None, "launch", args)?;
-    let submitted = submit_command(&data_dir, &params).await?;
+    let submitted = submit_command_at(&data_dir, &params, Some(deadline)).await?;
     let submit_exit = response_exit_code(submitted.state);
     if matches!(submit_exit, 1 | 3 | 4) {
         print_value(&submit_value(&submitted)?, json_output);
@@ -473,7 +488,7 @@ pub(crate) async fn run_launch_queue(
         };
         request.validate().map_err(Failure::for_read)?;
         let reply: eliot_core::api::LaunchIntentView =
-            eliot_client::client_call_typed(&data_dir, "launch.intent.get", &request)
+            crate::cli::support::call_typed(&data_dir, "launch.intent.get", &request)
                 .await
                 .map_err(Failure::for_read)?;
         if reply.id != request.id {
@@ -484,7 +499,7 @@ pub(crate) async fn run_launch_queue(
         let request = eliot_core::api::LaunchQueueListRequest { project, after };
         request.validate().map_err(Failure::for_read)?;
         let reply: eliot_core::api::LaunchQueueView =
-            eliot_client::client_call_typed(&data_dir, "launch.queue", &request)
+            crate::cli::support::call_typed(&data_dir, "launch.queue", &request)
                 .await
                 .map_err(Failure::for_read)?;
         json!(reply)
@@ -497,6 +512,7 @@ pub(crate) async fn run_send(
     SendArgs {
         agent,
         text,
+        text_file: _,
         sources,
         wait,
         wait_seconds,
@@ -508,7 +524,7 @@ pub(crate) async fn run_send(
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
-    validate_text(Some(&text))?;
+    let text = super::support::required_text(text)?;
     let deadline = if wait || wait_seconds.is_some() {
         Some(wait_deadline(wait_seconds.unwrap_or(timeout_seconds))?)
     } else {
@@ -521,7 +537,7 @@ pub(crate) async fn run_send(
     let mut params = submit_request(id, Some(agent), "send", args)?;
     params.expected_generation = generation;
     params.probe = probe;
-    let submitted = submit_command(&data_dir, &params).await?;
+    let submitted = submit_command_at(&data_dir, &params, deadline).await?;
     let submit_exit = response_exit_code(submitted.state);
     if matches!(submit_exit, 1 | 3 | 4) {
         print_value(&submit_value(&submitted)?, json_output);
@@ -546,6 +562,7 @@ pub(crate) async fn run_resume(
     ResumeArgs {
         agent,
         prompt,
+        text_file: _,
         wait,
         generation: GenerationArgs { generation },
         timeout_seconds,
@@ -554,7 +571,6 @@ pub(crate) async fn run_resume(
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
-    validate_text(prompt.as_deref())?;
     let deadline = if wait {
         Some(wait_deadline(timeout_seconds)?)
     } else {
@@ -565,7 +581,7 @@ pub(crate) async fn run_resume(
     });
     let mut params = submit_request(id, Some(agent), "resume", args)?;
     params.expected_generation = generation;
-    let submitted = submit_command(&data_dir, &params).await?;
+    let submitted = submit_command_at(&data_dir, &params, deadline).await?;
     let submit_exit = response_exit_code(submitted.state);
     if matches!(submit_exit, 1 | 3 | 4) {
         print_value(&submit_value(&submitted)?, json_output);
@@ -600,6 +616,7 @@ pub(crate) async fn run_steer(
     SteerArgs {
         agent,
         text,
+        text_file: _,
         generation: GenerationArgs { generation },
         turn,
     }: SteerArgs,
@@ -607,7 +624,7 @@ pub(crate) async fn run_steer(
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
-    validate_text(Some(&text))?;
+    let text = super::support::required_text(text)?;
     let (generation, turn, capture) =
         resolve_exact_turn_target(&data_dir, "steer", &agent, generation, turn).await?;
     let mut params = submit_request(id, Some(agent), "steer", json!(CommandText { text: &text }))?;
@@ -620,6 +637,7 @@ pub(crate) async fn run_inject(
     InjectCliArgs {
         agent,
         text,
+        text_file: _,
         point,
         generation: GenerationArgs { generation },
         turn,
@@ -630,7 +648,7 @@ pub(crate) async fn run_inject(
     json_output: bool,
     id: Option<String>,
 ) -> Result<u8, Failure> {
-    validate_text(Some(&text))?;
+    let text = super::support::required_text(text)?;
     let point = match point.as_str() {
         "soonest" => InjectPoint::Soonest,
         "next_input" => InjectPoint::NextInput,
@@ -655,8 +673,8 @@ pub(crate) async fn run_inject(
     if !wait {
         return submit_and_print(&data_dir, &params, json_output).await;
     }
-    let submitted = submit_command(&data_dir, &params).await?;
     let deadline = wait_deadline(DEFAULT_WAIT_SECONDS)?;
+    let submitted = submit_command_at(&data_dir, &params, Some(deadline)).await?;
     let command = WaitClient::Caller(&data_dir)
         .inject(submitted.command_id, deadline)
         .await?;
@@ -699,7 +717,7 @@ pub(crate) async fn run_compact(
         None => {
             let retained = if supplied_id {
                 let query = CommandGetRequest::new(&params.id);
-                match eliot_client::client_call_typed::<_, eliot_core::Command>(
+                match crate::cli::support::call_typed::<_, eliot_core::Command>(
                     &data_dir,
                     "command.get",
                     &query,
@@ -722,11 +740,11 @@ pub(crate) async fn run_compact(
                         .generation
                 }
             };
-            eprintln!("compact target: agent={agent} generation={generation}");
+            diag!("compact target: agent={agent} generation={generation}");
             Some(generation)
         }
     };
-    let submitted = submit_command(&data_dir, &params).await?;
+    let submitted = submit_command_at(&data_dir, &params, deadline).await?;
     let submit_exit = response_exit_code(submitted.state);
     if matches!(submit_exit, 1 | 3 | 4) {
         print_value(&submit_value(&submitted)?, json_output);
@@ -878,7 +896,7 @@ pub(crate) async fn run_worktree(
             let deadline = wait_deadline(DEFAULT_WAIT_SECONDS)?;
             let mut params = submit_request(id, Some(agent), "worktree.remove", json!({}))?;
             params.expected_generation = generation;
-            let submitted = submit_command(&data_dir, &params).await?;
+            let submitted = submit_command_at(&data_dir, &params, Some(deadline)).await?;
             let submit_exit = response_exit_code(submitted.state);
             if matches!(submit_exit, 1 | 3 | 4) {
                 print_value(&submit_value(&submitted)?, json_output);
@@ -951,7 +969,7 @@ pub(crate) async fn run_reparent(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: eliot_core::api::ReparentResponse =
-        eliot_client::client_call_typed(&data_dir, "swarm.reparent", &request)
+        crate::cli::support::call_typed(&data_dir, "swarm.reparent", &request)
             .await
             .map_err(Failure::for_mutation)?;
     if response.id != request.id {
@@ -997,12 +1015,13 @@ pub(crate) async fn run_switch(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let mut response: eliot_core::api::SwitchResponse =
-        eliot_client::client_call_typed(&data_dir, "swarm.switch", &request)
+        super::support::call_typed_at(&data_dir, "swarm.switch", &request, deadline)
             .await
             .map_err(Failure::for_mutation)?;
     request
         .validate_response(&response)
         .map_err(Failure::invalid_response)?;
+    super::render::observe(&json!({"state": response.state}));
     if let Some(deadline) = deadline
         && coordination_pending(response.state)
     {
@@ -1074,7 +1093,7 @@ pub(crate) async fn run_handoff(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let mut response: eliot_core::api::HandoffResponse =
-        eliot_client::client_call_typed(&data_dir, "swarm.handoff", &request)
+        super::support::call_typed_at(&data_dir, "swarm.handoff", &request, deadline)
             .await
             .map_err(Failure::for_mutation)?;
     request
@@ -1213,7 +1232,7 @@ async fn read_agent_for_control(data_dir: &Path, agent: &str) -> Result<AgentGet
     let params = AgentGetRequest::new(agent);
     params.validate().map_err(Failure::for_read)?;
     let response: AgentGetResponse =
-        eliot_client::client_call_typed(data_dir, "agent.get", &params)
+        crate::cli::support::call_typed(data_dir, "agent.get", &params)
             .await
             .map_err(Failure::for_read)?;
     params
@@ -1238,7 +1257,7 @@ pub(crate) async fn resolve_exact_turn_target(
     let capture = capture_exact_turn(data_dir, verb, agent).await?;
     let resolved_generation = generation.unwrap_or(capture.generation);
     let resolved_turn = turn.unwrap_or_else(|| capture.turn_id.clone());
-    eprintln!("{verb} target: agent={agent} generation={resolved_generation} turn={resolved_turn}");
+    diag!("{verb} target: agent={agent} generation={resolved_generation} turn={resolved_turn}");
     let submitted = ExactTurnCapture {
         verb,
         agent: agent.to_owned(),
@@ -1293,19 +1312,6 @@ pub(crate) fn read_answers_file(path: &Path) -> Result<Value, Failure> {
         )
     })?;
     Ok(answers)
-}
-
-pub(crate) fn validate_text(text: Option<&str>) -> Result<(), Failure> {
-    if let Some(text) = text.filter(|text| text.len() > MAX_TEXT_BYTES) {
-        return Err(Failure::new(
-            2,
-            format!(
-                "input is {} bytes; the maximum is {MAX_TEXT_BYTES}",
-                text.len()
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// Bounded wait over a frozen set of child commands/turns. Positional ids are
@@ -1437,7 +1443,7 @@ pub(crate) async fn swarm_digest(
     let params = SwarmDigestRequest::new(mutation_id(id)?, to, mode, commands, turns);
     params.validate().map_err(Failure::for_mutation)?;
     let response: SwarmDigestResponse =
-        eliot_client::client_call_typed(data_dir, "swarm.digest", &params)
+        crate::cli::support::call_typed(data_dir, "swarm.digest", &params)
             .await
             .map_err(Failure::for_mutation)?;
     params
@@ -1586,7 +1592,7 @@ pub(crate) async fn run_tree_change(
     if let Some(archived) = archived {
         params["archived"] = json!(archived);
     }
-    let value: Value = eliot_client::client_call_typed(&data_dir, method, &params)
+    let value: Value = crate::cli::support::call_typed(&data_dir, method, &params)
         .await
         .map_err(Failure::for_mutation)?;
     print_value(&value, json_output);

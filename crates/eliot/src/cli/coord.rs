@@ -54,7 +54,7 @@ pub(crate) async fn run_cmd(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: eliot_core::api::FailedCustodyResolveResponse =
-                eliot_client::client_call_typed(&data_dir, "agent.custody.resolve", &request)
+                crate::cli::support::call_typed(&data_dir, "agent.custody.resolve", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if response.id != request.id
@@ -81,7 +81,7 @@ pub(crate) async fn run_cmd(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: SettleStoppedResponse =
-                eliot_client::client_call_typed(&data_dir, "command.settle_stopped", &request)
+                crate::cli::support::call_typed(&data_dir, "command.settle_stopped", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if response.id != request.id
@@ -96,7 +96,7 @@ pub(crate) async fn run_cmd(
             let value = serde_json::to_value(&response)
                 .map_err(|_| Failure::new(4, "stop settlement response is invalid"))?;
             print_value_or_human(&value, json_output, || {
-                println!(
+                outln!(
                     "Historical settlement {}: {} proven stop(s), {} linked interrupt fallback(s), {} exact request-reply receipt(s), {} stop(s) still awaiting proof.",
                     if response.applied {
                         "applied"
@@ -112,9 +112,9 @@ pub(crate) async fn run_cmd(
                     response.request_replies.len(),
                     response.awaiting_proof.len()
                 );
-                println!("Review digest: {}", response.review);
+                outln!("Review digest: {}", response.review);
                 for stop in &response.stops {
-                    println!(
+                    outln!(
                         "  Agent {} generation {} · command {} · mark stopped: {}{}",
                         stop.agent,
                         stop.generation,
@@ -126,7 +126,7 @@ pub(crate) async fn run_cmd(
                             .unwrap_or_default()
                     );
                     if let Some(fallback) = &stop.interrupt_fallback {
-                        println!(
+                        outln!(
                             "    Owner interrupt {} → applied by fallback stop · turn {} · {}",
                             fallback.command_id,
                             fallback.turn_id.as_deref().unwrap_or("<idle>"),
@@ -135,10 +135,10 @@ pub(crate) async fn run_cmd(
                     }
                 }
                 for command in &response.awaiting_proof {
-                    println!("  Awaiting process or reader proof: {command}");
+                    outln!("  Awaiting process or reader proof: {command}");
                 }
                 for reply in &response.request_replies {
-                    println!(
+                    outln!(
                         "  Agent {} generation {} · {} command {} · request {} · turn {} · native receipt event {}",
                         reply.agent,
                         reply.generation,
@@ -150,7 +150,7 @@ pub(crate) async fn run_cmd(
                     );
                 }
                 if let Some(next) = response.next.as_deref() {
-                    println!("Continue with --after {next}");
+                    outln!("Continue with --after {next}");
                 }
             });
             Ok(0)
@@ -162,7 +162,7 @@ pub(crate) async fn run_cmd(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: eliot_core::api::CommandCancelResponse =
-                eliot_client::client_call_typed(&data_dir, "command.cancel", &request)
+                crate::cli::support::call_typed(&data_dir, "command.cancel", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             if response.command_id != request.command_id
@@ -181,7 +181,7 @@ pub(crate) async fn run_cmd(
             let params = CommandGetRequest::new(command_id);
             params.validate().map_err(Failure::for_read)?;
             let response: CoreCommand =
-                eliot_client::client_call_typed(&data_dir, "command.get", &params)
+                crate::cli::support::call_typed(&data_dir, "command.get", &params)
                     .await
                     .map_err(Failure::for_read)?;
             params
@@ -189,27 +189,27 @@ pub(crate) async fn run_cmd(
                 .map_err(Failure::invalid_response)?;
             let result = command_value(response.clone())?;
             print_value_or_human(&result, json_output, || {
-                println!(
+                outln!(
                     "Command {} · {} · {}",
                     response.id,
                     response.verb,
                     format!("{:?}", response.state).to_lowercase()
                 );
-                println!("Method: {}", response.method);
+                outln!("Method: {}", response.method);
                 if let Some(target) = response.target.as_deref() {
-                    println!("Target: {target}");
+                    outln!("Target: {target}");
                 }
                 if let Some(generation) = response.generation {
-                    println!("Generation: {generation}");
+                    outln!("Generation: {generation}");
                 }
                 if let Some(turn) = response.turn_id.as_deref() {
-                    println!("Turn: {turn}");
+                    outln!("Turn: {turn}");
                 }
                 if let Some(request) = response.request_id.as_deref() {
-                    println!("Request: {request}");
+                    outln!("Request: {request}");
                 }
                 if let Some(outcome) = &response.outcome {
-                    println!("Outcome: {outcome}");
+                    outln!("Outcome: {outcome}");
                 }
             });
             Ok(0)
@@ -320,6 +320,7 @@ pub(crate) async fn run_msg(
         MsgCommand::Send(MsgSendArgs {
             to,
             text,
+            text_file: _,
             thread,
             reply_to,
             mode,
@@ -332,7 +333,7 @@ pub(crate) async fn run_msg(
                 to,
                 mode,
                 wake: !no_wake,
-                text,
+                text: super::support::required_text(text)?,
                 thread,
                 reply_to_delivery: reply_to,
             };
@@ -461,7 +462,7 @@ pub(crate) async fn run_inbox(
             "owner.inbox"
         };
         let response: OwnerInboxResponse =
-            eliot_client::client_call_typed(&data_dir, method, &request)
+            crate::cli::support::call_typed(&data_dir, method, &request)
                 .await
                 .map_err(Failure::for_read)?;
         return print_owner_inbox(&response, json_output);
@@ -524,7 +525,7 @@ async fn decide_inbox(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: OwnerDecideResponse =
-        eliot_client::client_call_typed(data_dir, "owner.decide", &request)
+        crate::cli::support::call_typed(data_dir, "owner.decide", &request)
             .await
             .map_err(Failure::for_mutation)?;
     let value = serde_json::to_value(response)
@@ -560,7 +561,7 @@ async fn bulk_decide_inbox(
                 };
                 request.effective_limit().map_err(Failure::for_read)?;
                 let response: OwnerInboxResponse =
-                    eliot_client::client_call_typed(data_dir, "owner.inbox", &request)
+                    crate::cli::support::call_typed(data_dir, "owner.inbox", &request)
                         .await
                         .map_err(Failure::for_read)?;
                 for item in response.items.into_iter().filter(|item| item.kind == kind) {
@@ -636,7 +637,7 @@ async fn bulk_decide_inbox(
     };
     request.validate().map_err(Failure::for_mutation)?;
     let response: OwnerBulkDecideResponse =
-        eliot_client::client_call_typed(data_dir, "owner.decide.bulk", &request)
+        crate::cli::support::call_typed(data_dir, "owner.decide.bulk", &request)
             .await
             .map_err(Failure::for_mutation)?;
     print_owner_bulk_decisions(&response, json_output)
@@ -670,14 +671,14 @@ fn print_owner_bulk_decisions(
     if json_output {
         print_value(&value, true);
     } else {
-        println!(
+        outln!(
             "Bulk owner decisions: {} applied, {} skipped, {} failed.",
             response.applied.len(),
             response.skipped.len(),
             response.failed.len()
         );
         for item in &response.applied {
-            println!(
+            outln!(
                 "  Applied {}/{}@{} · {} · id={}",
                 item.item.kind.as_str(),
                 item.item.subject,
@@ -687,7 +688,7 @@ fn print_owner_bulk_decisions(
             );
         }
         for item in &response.skipped {
-            println!(
+            outln!(
                 "  Skipped {}/{}@{} · {} · id={}",
                 item.item.kind.as_str(),
                 item.item.subject,
@@ -698,7 +699,7 @@ fn print_owner_bulk_decisions(
         }
         for item in &response.failed {
             let certainty = if item.uncertain { "unknown" } else { "failed" };
-            println!(
+            outln!(
                 "  {certainty} {}/{}@{} · {}: {} · id={}",
                 item.item.kind.as_str(),
                 item.item.subject,
@@ -761,7 +762,7 @@ async fn run_mail_inbox(
             Some(end) => {
                 match timeout_at(
                     end,
-                    eliot_client::client_call_typed(&data_dir, "mail.inbox", &request),
+                    crate::cli::support::call_typed(&data_dir, "mail.inbox", &request),
                 )
                 .await
                 {
@@ -780,7 +781,7 @@ async fn run_mail_inbox(
                     }
                 }
             }
-            None => eliot_client::client_call_typed(&data_dir, "mail.inbox", &request)
+            None => crate::cli::support::call_typed(&data_dir, "mail.inbox", &request)
                 .await
                 .map_err(Failure::for_read)?,
         };
@@ -824,13 +825,13 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
         print_value(&value, true);
     } else {
         if let Some(waiting) = response.waiting_over_24h {
-            println!("{waiting} Owner decisions waiting more than 24 hours.");
+            outln!("{waiting} Owner decisions waiting more than 24 hours.");
         }
         if response.items.is_empty() {
             if response.waiting_over_24h.is_some_and(|count| count > 0) {
-                println!("No visible decisions on this page.");
+                outln!("No visible decisions on this page.");
             } else {
-                println!("Owner inbox is clear.");
+                outln!("Owner inbox is clear.");
             }
         }
         for item in &response.items {
@@ -844,48 +845,50 @@ fn print_owner_inbox(response: &OwnerInboxResponse, json_output: bool) -> Result
             } else {
                 format!("{seconds}s")
             };
-            println!("{}@{} · {age}", item.cursor(), item.revision);
-            println!("  {}", item.reason);
+            outln!("{}@{} · {age}", item.cursor(), item.revision);
+            outln!("  {}", item.reason);
             if let Some(group) = item.group.as_ref().filter(|group| group.affected > 1) {
-                println!("  {} affected Agents", group.affected);
+                outln!("  {} affected Agents", group.affected);
             }
             if let Some(detail) = &item.detail {
-                println!("  {detail}");
+                outln!("  {detail}");
             }
             if let Some(history) = &item.audit_history {
                 for entry in history {
-                    println!("  Audit cycle {} · auditor {}", entry.cycle, entry.auditor);
+                    outln!("  Audit cycle {} · auditor {}", entry.cycle, entry.auditor);
                     if let Some(successor) = &entry.successor {
-                        println!("    Successor: {successor}");
+                        outln!("    Successor: {successor}");
                     }
                     for line in entry.text.lines() {
-                        println!("    {line}");
+                        outln!("    {line}");
                     }
                 }
             }
             if let Some(instructions) = &item.instructions {
-                println!("  Run:");
+                outln!("  Run:");
                 for line in instructions.lines() {
-                    println!("    {line}");
+                    outln!("    {line}");
                 }
             }
             if let Some(action) = &item.recommended {
-                println!("  Recommended: {} {}", action.method, action.args);
+                outln!("  Recommended: {} {}", action.method, action.args);
             } else if item.kind == OwnerInboxKind::Stuck {
-                println!("  No safe recommended action.");
+                outln!("  No safe recommended action.");
             }
             for action in &item.choices {
                 if item.recommended.as_ref() == Some(action) {
                     continue;
                 }
-                println!(
+                outln!(
                     "  Choice: {} → {} {}",
-                    action.choice, action.method, action.args
+                    action.choice,
+                    action.method,
+                    action.args
                 );
             }
         }
         if let Some(next) = &response.next {
-            println!("Next: {next}");
+            outln!("Next: {next}");
         }
     }
     Ok(0)
@@ -1009,7 +1012,7 @@ pub(crate) async fn run_var(
                     Some(end) => {
                         match timeout_at(
                             end,
-                            eliot_client::client_call_typed(&data_dir, "var.get", &request),
+                            crate::cli::support::call_typed(&data_dir, "var.get", &request),
                         )
                         .await
                         {
@@ -1030,7 +1033,7 @@ pub(crate) async fn run_var(
                             }
                         }
                     }
-                    None => eliot_client::client_call_typed(&data_dir, "var.get", &request)
+                    None => crate::cli::support::call_typed(&data_dir, "var.get", &request)
                         .await
                         .map_err(Failure::for_read)?,
                 };
@@ -1080,7 +1083,7 @@ pub(crate) async fn run_identity(data_dir: PathBuf, json_output: bool) -> Result
     let request = IdentityRequest {};
     request.validate().map_err(Failure::for_read)?;
     let response: IdentityResponse =
-        eliot_client::client_call_typed(&data_dir, "api.identity", &request)
+        crate::cli::support::call_typed(&data_dir, "api.identity", &request)
             .await
             .map_err(Failure::for_read)?;
     let value = serde_json::to_value(response)

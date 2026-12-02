@@ -60,6 +60,12 @@ pub(super) async fn stand_owner_call_typed<P: Serialize + ?Sized, R: Deserialize
     eliot_daemon::operator::verify_stand_marker(&canonical, &registration)?;
     let token = eliot_daemon::operator::verify_stand_target(&canonical, &registration)?
         .ok_or_else(|| CoreError::new("not_allowed", "stand has no live owner binding"))?;
+    if eliot_core::api::discovery::is_mutation_id_method(method) {
+        let id = payload["id"]
+            .as_str()
+            .ok_or_else(|| CoreError::new("invalid", "mutation requires an id"))?;
+        super::render::mutation_id(id)?;
+    }
     let value =
         eliot_client::client_call_with_owner_credential(&canonical, method, payload, &token)
             .await?;
@@ -311,7 +317,7 @@ async fn status_inner(
         if use_stand_owner {
             stand_owner_call_typed(data_dir, "daemon.status", &request).await
         } else {
-            eliot_client::client_call_typed(data_dir, "daemon.status", &request).await
+            crate::cli::support::call_typed(data_dir, "daemon.status", &request).await
         }
     };
     let response: DaemonStatusResponse = timeout_at(Instant::now() + Duration::from_secs(3), call)
@@ -341,7 +347,7 @@ async fn agents_inner(
         let page: AgentListResponse = if use_stand_owner {
             stand_owner_call_typed(data_dir, "agent.list", &request).await
         } else {
-            eliot_client::client_call_typed(data_dir, "agent.list", &request).await
+            crate::cli::support::call_typed(data_dir, "agent.list", &request).await
         }
         .map_err(Failure::for_read)?;
         request

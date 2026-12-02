@@ -491,27 +491,27 @@ fn report_result(result: &Value, json_output: bool) {
                 .get("would")
                 .and_then(Value::as_str)
                 .unwrap_or("review");
-            println!(
+            outln!(
                 "dry run: would {operation} systemd user unit {unit} ({would}); no OS mutations performed"
             );
-            println!("Unit file: {unit_file}");
+            outln!("Unit file: {unit_file}");
             if let Some(contents) = result.get("unit_contents").and_then(Value::as_str) {
-                println!("Unit contents:\n{contents}");
+                outln!("Unit contents:\n{contents}");
             }
             if let Some(commands) = result.get("commands").and_then(Value::as_array) {
                 for command in commands.iter().filter_map(Value::as_str) {
-                    println!("Would run: {command}");
+                    outln!("Would run: {command}");
                 }
             }
         }
-        "installed" => println!("installed and enabled systemd user unit {unit} ({unit_file})"),
+        "installed" => outln!("installed and enabled systemd user unit {unit} ({unit_file})"),
         "updated" => {
-            println!("updated and enabled verified systemd user unit {unit} ({unit_file})")
+            outln!("updated and enabled verified systemd user unit {unit} ({unit_file})")
         }
-        "already_installed" => println!("systemd user unit already installed and enabled: {unit}"),
-        "removed" => println!("removed verified systemd user unit {unit}"),
-        "not_installed" => println!("no systemd user unit is installed for this data directory"),
-        _ => println!("systemd user autostart returned state {state} for {unit}"),
+        "already_installed" => outln!("systemd user unit already installed and enabled: {unit}"),
+        "removed" => outln!("removed verified systemd user unit {unit}"),
+        "not_installed" => outln!("no systemd user unit is installed for this data directory"),
+        _ => outln!("systemd user autostart returned state {state} for {unit}"),
     }
 }
 

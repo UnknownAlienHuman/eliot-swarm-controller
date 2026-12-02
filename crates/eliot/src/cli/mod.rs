@@ -1,6 +1,8 @@
 //! Thin dispatch for the `swarm` CLI.
 //! Each command family owns its `CliCommand` arms outright; this
 //! module only routes a parsed command to the owning family runner.
+#[macro_use]
+pub(crate) mod render;
 mod agents;
 pub(crate) mod args;
 mod auth;
@@ -25,11 +27,52 @@ mod task;
 mod update;
 mod waits;
 
-use self::args::{AuthCommand, CliCommand, LsArgs, PageArgs, StandAction};
+use self::args::{
+    AuthCommand, CliCommand, DaemonArgs, GoalArgs, GoalCommand, LsArgs, MsgArgs, MsgCommand,
+    PageArgs, ProjectArgs, ProjectCommand, StandAction,
+};
 use self::support::Failure;
 pub(crate) use daemon::run_daemon;
 pub(crate) use reads::report_doctor_acl;
 use std::path::{Path, PathBuf};
+
+pub(crate) fn foreground_daemon(command: Option<&CliCommand>) -> bool {
+    matches!(
+        command,
+        Some(CliCommand::Daemon(DaemonArgs {
+            foreground: true,
+            action: None,
+            ..
+        }))
+    )
+}
+
+pub(crate) fn prepare_input(command: &mut CliCommand) -> Result<(), Failure> {
+    let (text, file) = match command {
+        CliCommand::Launch(args) => (&mut args.prompt, args.text_file.take()),
+        CliCommand::Resume(args) => (&mut args.prompt, args.text_file.take()),
+        CliCommand::Send(args) => (&mut args.text, args.text_file.take()),
+        CliCommand::Steer(args) => (&mut args.text, args.text_file.take()),
+        CliCommand::Inject(args) => (&mut args.text, args.text_file.take()),
+        CliCommand::Msg(MsgArgs {
+            command: MsgCommand::Send(args),
+        }) => (&mut args.text, args.text_file.take()),
+        CliCommand::Project(ProjectArgs {
+            command: ProjectCommand::Broadcast {
+                text, text_file, ..
+            },
+        }) => (text, text_file.take()),
+        CliCommand::Goal(GoalArgs {
+            command: GoalCommand::Set(args),
+        }) => {
+            args.text = args.text.take().or_else(|| args.positional_text.take());
+            (&mut args.text, args.text_file.take())
+        }
+        _ => return Ok(()),
+    };
+    *text = support::load_text(text.take(), file.as_deref())?;
+    Ok(())
+}
 
 pub(crate) fn read_only_stand(
     command: CliCommand,
@@ -51,7 +94,7 @@ pub(crate) fn read_only_stand(
                 &serde_json::json!({"mode":"read_only", "event_high_water":high_water}),
                 json_output,
                 || {
-                    println!("Read-only Store snapshot · event high-water {high_water}");
+                    outln!("Read-only Store snapshot · event high-water {high_water}");
                 },
             );
         }
@@ -130,6 +173,7 @@ pub(crate) async fn dispatch(
             unreachable!("daemon commands bypass general CLI dispatch")
         }
         CliCommand::Mcp(args) => daemon::run_mcp(args, data_dir, json_output).await,
+        CliCommand::Completion { .. } => unreachable!("completion is handled before dispatch"),
         CliCommand::Status => daemon::run_status(data_dir, json_output).await,
         CliCommand::Autonomy(args) => autonomy::run(args, &data_dir, json_output).await,
         CliCommand::Maintenance(args) => daemon::run_maintenance(args, data_dir, json_output).await,

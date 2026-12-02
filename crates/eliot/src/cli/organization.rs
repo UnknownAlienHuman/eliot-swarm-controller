@@ -34,7 +34,7 @@ pub(super) async fn run_chat(
             };
             request.validate().map_err(Failure::for_read)?;
             let response: ChatOrganizationResponse =
-                eliot_client::client_call_typed(data_dir, "chat.organization", &request)
+                crate::cli::support::call_typed(data_dir, "chat.organization", &request)
                     .await
                     .map_err(Failure::for_read)?;
             request
@@ -56,7 +56,7 @@ pub(super) async fn run_chat(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: ChatOrganizationMutationResponse =
-                eliot_client::client_call_typed(data_dir, "chat.attach", &request)
+                crate::cli::support::call_typed(data_dir, "chat.attach", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -77,7 +77,7 @@ pub(super) async fn run_chat(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: ChatOrganizationMutationResponse =
-                eliot_client::client_call_typed(data_dir, "chat.detach", &request)
+                crate::cli::support::call_typed(data_dir, "chat.detach", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -103,7 +103,7 @@ pub(super) async fn run_chat(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: ChatOrganizationMutationResponse =
-                eliot_client::client_call_typed(data_dir, "chat.tag", &request)
+                crate::cli::support::call_typed(data_dir, "chat.tag", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
@@ -133,7 +133,7 @@ pub(super) async fn run_chat(
             };
             request.validate().map_err(Failure::for_mutation)?;
             let response: ChatOrganizationMutationResponse =
-                eliot_client::client_call_typed(data_dir, "chat.group", &request)
+                crate::cli::support::call_typed(data_dir, "chat.group", &request)
                     .await
                     .map_err(Failure::for_mutation)?;
             request
