@@ -4,9 +4,9 @@ use super::*;
 use eliot_core::SecretPolicy;
 use eliot_core::api::harness::profile_blocks::{Block, split_blocks};
 use eliot_core::api::{
-    OWNER_RULES_WARNING_BYTES, SettingsClientSource, SettingsHistoryStatus, SettingsReadIssue,
-    SettingsReadResponse, SettingsReadWarning, SettingsSaveRequest, SettingsSaveResponse,
-    SettingsSection,
+    DEFAULT_CHATS_ROOT, OWNER_RULES_WARNING_BYTES, SettingsClientSource, SettingsHistoryStatus,
+    SettingsReadIssue, SettingsReadResponse, SettingsReadWarning, SettingsSaveRequest,
+    SettingsSaveResponse, SettingsSection, section_name, section_source, section_value,
 };
 use eliot_store::Store;
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -41,22 +41,6 @@ impl SettingsAuthor {
     }
 }
 
-fn section_name(section: SettingsSection) -> &'static str {
-    match section {
-        SettingsSection::Profiles => "profiles",
-        SettingsSection::Routing => "routing",
-        SettingsSection::Projects => "projects",
-        SettingsSection::Daemon => "daemon",
-        SettingsSection::Automation => "automation",
-        SettingsSection::Mail => "mail",
-        SettingsSection::CloudMcp => "cloud_mcp",
-        SettingsSection::Desktop => "desktop",
-        SettingsSection::Accounts => "accounts",
-        SettingsSection::Proxies => "proxies",
-        SettingsSection::OwnerRules => "owner_rules",
-    }
-}
-
 fn restart_required(sections: impl IntoIterator<Item = SettingsSection>) -> Vec<SettingsSection> {
     let mut result: Vec<_> = sections
         .into_iter()
@@ -70,10 +54,6 @@ fn restart_required(sections: impl IntoIterator<Item = SettingsSection>) -> Vec<
     result.sort();
     result.dedup();
     result
-}
-
-fn empty_object() -> JsonValue {
-    JsonValue::Object(JsonMap::new())
 }
 
 fn carries_redaction(value: &JsonValue) -> bool {
@@ -297,133 +277,6 @@ fn read_projection<'a>(
     let config =
         toml::from_str(&projected).map_err(|error| super::map_toml_error(&projected, error));
     (Cow::Owned(projected), config)
-}
-
-/// One section of an already-parsed file as the settings reader shows it.
-fn section_value(parsed: &toml::Table, name: &str) -> core::Result<JsonValue> {
-    let Some(value) = parsed.get(name) else {
-        let mut value = match name {
-            "routing" => serde_json::json!({"default": [], "auto_handoff": true}),
-            "desktop" => desktop_default(),
-            _ => empty_object(),
-        };
-        if name == "daemon" {
-            add_attention_settings_defaults(&mut value, super::default_attention_suspicion_secs());
-        }
-        return Ok(value);
-    };
-    let mut value = serde_json::to_value(value)
-        .map_err(|_| core::Error::new("internal", "settings section could not be encoded"))?;
-    if name == "projects" {
-        super::projects::canonicalize_project_settings(&mut value, false)?;
-    }
-    if name == "routing" {
-        value
-            .as_object_mut()
-            .ok_or_else(|| {
-                core::Error::new("source_integrity", "routing settings are not an object")
-            })?
-            .entry("auto_handoff")
-            .or_insert(JsonValue::Bool(true));
-    }
-    if name == "daemon" {
-        add_attention_settings_defaults(&mut value, super::default_attention_suspicion_secs());
-    }
-    if name == "desktop" {
-        let object = value.as_object_mut().ok_or_else(|| {
-            core::Error::new("source_integrity", "desktop settings are not an object")
-        })?;
-        // Every field reads with its default, except `theme`, which an
-        // older file may omit and the reader keeps verbatim.
-        if let JsonValue::Object(defaults) = desktop_default() {
-            for (key, default) in defaults {
-                if key != "theme" {
-                    object.entry(key).or_insert(default);
-                }
-            }
-        }
-    }
-    if name == "automation" {
-        let automation = value.as_object_mut().ok_or_else(|| {
-            core::Error::new("source_integrity", "automation settings are not an object")
-        })?;
-        automation
-            .entry("auto_cleanup_after")
-            .or_insert(JsonValue::String("7d".to_owned()));
-    }
-    Ok(value)
-}
-
-/// Add the validated effective defaults used by the daemon for attention settings.
-fn add_attention_settings_defaults(value: &mut JsonValue, legacy_secs: i64) {
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-    let legacy_secs = object
-        .get("attention_suspicion_secs")
-        .and_then(JsonValue::as_i64)
-        .unwrap_or(legacy_secs);
-    let attention = object
-        .entry("attention")
-        .or_insert_with(|| serde_json::json!({}));
-    let Some(attention) = attention.as_object_mut() else {
-        return;
-    };
-    for (name, timed) in [
-        ("no_progress", true),
-        ("no_code_progress", true),
-        ("children_unattended", true),
-        ("source_unhealthy", false),
-        ("agent_lost", false),
-        ("provider_refusal", false),
-        ("session_growth", false),
-        ("repeated_command_failure", false),
-    ] {
-        let config = attention
-            .entry(name)
-            .or_insert_with(|| serde_json::json!({}));
-        let Some(config) = config.as_object_mut() else {
-            continue;
-        };
-        config.entry("enabled").or_insert(JsonValue::Bool(true));
-        if timed {
-            config
-                .entry("threshold_secs")
-                .or_insert(JsonValue::from(legacy_secs));
-        }
-    }
-    if let Some(no_progress) = attention
-        .get_mut("no_progress")
-        .and_then(JsonValue::as_object_mut)
-    {
-        no_progress
-            .entry("interrupt")
-            .or_insert(JsonValue::Bool(false));
-    }
-    if let Some(session_growth) = attention
-        .get_mut("session_growth")
-        .and_then(JsonValue::as_object_mut)
-    {
-        session_growth
-            .entry("switch")
-            .or_insert(JsonValue::Bool(false));
-    }
-}
-/// The desktop section a file without one reads as.
-fn desktop_default() -> JsonValue {
-    serde_json::json!({
-        "theme": "system",
-        "window": null,
-        "startup": "new_task",
-        "favorite_models": [],
-        "recent_models": [],
-        "collapsed_projects": [],
-        "last_access": null,
-        "model_visibility": [],
-        "collapsed_model_groups": [],
-        "display_names": [],
-        "panels": null,
-    })
 }
 
 /// One-time daemon-startup settlement of crash-left pending settings history
@@ -1310,106 +1163,15 @@ fn replacements(
         }
         result.insert(
             section_name(*section).to_owned(),
-            section_source(*section, value, desktop_present)?,
+            section_source(
+                *section,
+                value,
+                desktop_present,
+                eliot_client::data_dir::equivalent_chat_roots,
+            )?,
         );
     }
     Ok(result)
-}
-
-const DEFAULT_CHATS_ROOT: &str = "default_chats_root";
-
-/// The displayed path which still represents the implicit default. An edit
-/// to chats_root that differs from it requests an explicit path.
-fn implicit_chats_root(value: &JsonValue) -> Option<&JsonValue> {
-    let default = value.get(DEFAULT_CHATS_ROOT)?;
-    let proposed = value.get("chats_root")?.as_str()?;
-    super::projects::equivalent_chat_roots(proposed, default.as_str()?).then_some(default)
-}
-
-/// One section's replacement TOML; empty when the section is removed (an
-/// empty or default section reads as its default).
-fn section_source(
-    section: SettingsSection,
-    value: &JsonValue,
-    desktop_present: bool,
-) -> core::Result<String> {
-    if value.as_object().is_none() {
-        return Err(core::Error::new(
-            "invalid",
-            "settings sections must be objects",
-        ));
-    }
-    if (is_default_section(section, value)
-        && (section != SettingsSection::Desktop || !desktop_present))
-        || value.as_object().is_some_and(JsonMap::is_empty)
-    {
-        return Ok(String::new());
-    }
-    let mut normalized = value.clone();
-    if section == SettingsSection::Daemon {
-        let daemon = normalized.as_object_mut().expect("section object checked");
-        if daemon
-            .remove(DEFAULT_CHATS_ROOT)
-            .is_some_and(|value| !value.is_string())
-        {
-            return Err(core::Error::new(
-                "profile_error",
-                "daemon.default_chats_root must be a string",
-            ));
-        }
-        if implicit_chats_root(value).is_some() {
-            daemon.remove("chats_root");
-        }
-    }
-    if section == SettingsSection::Projects {
-        super::projects::canonicalize_project_settings(&mut normalized, true)?;
-    }
-    if section == SettingsSection::Desktop
-        && let Some(object) = normalized.as_object_mut()
-    {
-        // TOML has no null: omit the optional fields the reader shows as
-        // null, so a JSON null round-trips.
-        for field in ["window", "last_access", "panels"] {
-            if object.get(field).is_some_and(JsonValue::is_null) {
-                object.remove(field);
-            }
-        }
-    }
-    let section_value = toml::Value::try_from(normalized).map_err(|_| {
-        core::Error::new(
-            "profile_error",
-            "settings section contains a non-TOML value",
-        )
-    })?;
-    let name = section_name(section).to_owned();
-    let mut root = toml::map::Map::new();
-    root.insert(name, section_value);
-    toml::to_string(&toml::Value::Table(root)).map_err(|_| {
-        core::Error::new(
-            "profile_error",
-            "settings section could not be encoded as TOML",
-        )
-    })
-}
-
-/// A section as the settings reader shows it once a save stored `value`
-/// (TOML has no null; an empty or default section reads as its default).
-/// An editor compares a read with this to tell its own save from another
-/// writer's (the stale-revision rule in `docs/spec/configuration.md`).
-/// `None` when `value` cannot be stored. Preserve the draft's default-root
-/// display metadata when the draft keeps that root implicit.
-pub fn stored_section(section: SettingsSection, value: &JsonValue) -> Option<JsonValue> {
-    let source = section_source(section, value, true).ok()?;
-    let mut stored = section_json(&source, section_name(section)).ok()?;
-    if section == SettingsSection::Daemon
-        && stored.get("chats_root").is_none()
-        && value.get("chats_root").is_some()
-        && let Some(default) = value.get(DEFAULT_CHATS_ROOT)
-    {
-        stored["chats_root"] = default.clone();
-        stored[DEFAULT_CHATS_ROOT] = default.clone();
-    }
-    Some(stored)
 }
 
 fn validate_unselected_sections(
@@ -1496,20 +1258,6 @@ fn validate_candidate_for_sections(
     let names: Vec<_> = names.into_iter().collect();
     let projected = project_source_sections(candidate, &names);
     validate_candidate(&projected)
-}
-
-fn is_default_section(section: SettingsSection, value: &JsonValue) -> bool {
-    match section {
-        SettingsSection::Routing => value == &serde_json::json!({"default": []}),
-        SettingsSection::OwnerRules => {
-            value == &serde_json::json!({}) || value == &serde_json::json!({"text": ""})
-        }
-        SettingsSection::Desktop => {
-            value == &desktop_default()
-                || value == &serde_json::json!({"theme": "system", "window": null})
-        }
-        _ => false,
-    }
 }
 
 fn has_desktop_section(source: &str) -> bool {

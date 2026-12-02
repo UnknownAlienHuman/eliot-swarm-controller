@@ -434,7 +434,15 @@ fn saved_here<'a>(
     saves
         .into_iter()
         .filter_map(|sent| sent.get(&section))
-        .any(|sent| eliot_daemon::stored_settings_section(section, sent).as_ref() == Some(read))
+        .any(|sent| {
+            eliot_core::api::stored_settings_section(
+                section,
+                sent,
+                eliot_client::data_dir::equivalent_chat_roots,
+            )
+            .as_ref()
+                == Some(read)
+        })
 }
 
 /// Whether a section's draft differs from a stored value as a save would
@@ -1850,7 +1858,7 @@ impl DesktopApp {
         let repairing = self.repairing_settings();
         let _task = context.spawn_background(move |_| {
             let result = if repairing {
-                client::block_on(eliot_daemon::save_settings_for_repair(&data_dir, &request))
+                client::block_on(config_client::save_settings_for_repair(&data_dir, &request))
             } else {
                 client::block_on(config_client::save_settings(&data_dir, &request))
             };
@@ -1980,7 +1988,7 @@ impl DesktopApp {
         let repairing = self.repairing_settings();
         let _task = context.spawn_background(move |_| {
             let result = if repairing {
-                eliot_daemon::read_settings_for_repair(&data_dir)
+                client::block_on(config_client::read_settings_for_repair(&data_dir))
             } else {
                 client::block_on(config_client::read_settings(&data_dir))
             };

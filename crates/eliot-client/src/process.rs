@@ -4,11 +4,53 @@ use crate::DaemonInfo;
 use eliot_core::{Error, Result};
 use std::{
     ffi::OsString,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+/// Locate the Swarm executable packaged beside the current client.
+pub fn sibling_swarm_executable() -> Result<PathBuf> {
+    let mut executable = std::env::current_exe()
+        .map_err(|error| crate::io_error("locate current executable", error))?;
+    executable.set_file_name(format!("swarm{}", std::env::consts::EXE_SUFFIX));
+    Ok(executable)
+}
+
+/// Exchange one JSON frame delimited by stdin EOF with a sibling helper.
+pub async fn sibling_helper<Request: serde::Serialize, Reply: serde::de::DeserializeOwned>(
+    subcommand: &str,
+    request: &Request,
+    frame_limit: usize,
+    timeout: Duration,
+) -> Result<Reply> {
+    let executable = sibling_swarm_executable()?;
+    let input = serde_json::to_vec(request)
+        .map_err(|_| Error::new("invalid", format!("could not encode {subcommand} request")))?;
+    if input.len() > frame_limit {
+        return Err(Error::new(
+            "invalid",
+            format!("{subcommand} request exceeds its byte limit"),
+        ));
+    }
+    let output = bounded_output(
+        &executable,
+        &[subcommand.into(), "--stdio".into()],
+        Some(&input),
+        frame_limit,
+        timeout,
+    )
+    .await?;
+    if !output.status.success() {
+        return Err(Error::new(
+            "unavailable",
+            format!("{subcommand} exited unsuccessfully"),
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| Error::new("invalid_reply", format!("invalid {subcommand} reply")))
+}
 
 /// Capture one local command under a single deadline and a byte limit per stream.
 /// The child inherits the caller's environment and working directory.

@@ -3,7 +3,7 @@
 //! The daemon stays the sole controller: this binary performs no automation,
 //! owns no database, embeds no WebView and spawns no second executor. Live
 //! operations use the daemon's typed RPC client. Settings repair while the
-//! daemon is offline uses the same typed settings operations in its library.
+//! daemon is offline uses the sibling Swarm executable.
 //! WinUI 3 controls come from the `windows-reactor` dependency, used only on
 //! Windows; other platforms build a stub that explains the requirement so the
 //! default workspace build and Ubuntu CI stay green.
@@ -118,9 +118,6 @@ fn main() {
         Err(error) if !error.use_stderr() => error.exit(),
         Err(error) => startup::fatal(error.to_string().trim_end()),
     };
-    if let Err(error) = eliot::register_harness_capabilities() {
-        startup::fatal(&error.to_string());
-    }
     let workspace = args
         .workspace
         .map(|workspace| {

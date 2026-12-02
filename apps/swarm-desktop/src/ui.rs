@@ -1215,7 +1215,7 @@ pub fn run(workspace: Option<PathBuf>) -> Result<(), String> {
     let size = closed
         .map(|closed| (closed.width, closed.height))
         .filter(|&(width, height)| {
-            eliot_daemon::desktop_window_in_bounds(width, height, None, None)
+            eliot_core::api::desktop_window_in_bounds(width, height, None, None)
         })
         .or(window.map(|saved| (saved.width, saved.height)));
     if let (Some(data_dir), Some((width, height))) = (close_note.data_dir(), size) {

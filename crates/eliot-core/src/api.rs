@@ -16,6 +16,7 @@ pub use cleanup::*;
 pub mod auth_login;
 mod config_views;
 mod coordination;
+pub mod desktop_recovery;
 mod digests;
 pub mod discovery;
 mod git;
@@ -104,13 +105,17 @@ pub use agent_views::{
     valid_project_policy_opt_out_reason,
 };
 pub use config_views::{
-    CONFIG_REVISION_HEX_LEN, MAX_LISTED_PROFILES, MAX_OWNER_RULES_BYTES, MAX_PROFILES_SOURCE_BYTES,
-    OWNER_RULES_WARNING_BYTES, PROJECT_RULES_WARNING_BYTES, ProfileListRequest,
-    ProfileListResponse, ProfileSummary, REDACTION_MARKER, RoutingPreviewRequest,
-    RoutingPreviewResponse, RuleListEntry, RuleListRequest, RuleListResponse, SettingsClientSource,
-    SettingsHistoryEntry, SettingsHistoryStatus, SettingsReadIssue, SettingsReadRequest,
-    SettingsReadResponse, SettingsReadWarning, SettingsSaveRequest, SettingsSaveResponse,
-    SettingsSection,
+    CONFIG_REVISION_HEX_LEN, DEFAULT_CHATS_ROOT, DESKTOP_WINDOW_MIN, MAX_LISTED_PROFILES,
+    MAX_OWNER_RULES_BYTES, MAX_PROFILES_SOURCE_BYTES, OWNER_RULES_WARNING_BYTES,
+    PROJECT_RULES_WARNING_BYTES, ProfileListRequest, ProfileListResponse, ProfileSummary,
+    ProjectPolicyBudget, ProjectPolicyCheck, ProjectPolicyConfig, REDACTION_MARKER,
+    RoutingPreviewRequest, RoutingPreviewResponse, RuleListEntry, RuleListRequest,
+    RuleListResponse, SettingsClientSource, SettingsHistoryEntry, SettingsHistoryStatus,
+    SettingsReadIssue, SettingsReadRequest, SettingsReadResponse, SettingsReadWarning,
+    SettingsSaveRequest, SettingsSaveResponse, SettingsSection, config_error_at,
+    default_attention_suspicion_secs, desktop_window_in_bounds, normalize_project_command_argv,
+    normalize_project_policy, section_name, section_source, section_value, source_location,
+    stored_settings_section, validate_absolute_setting_path,
 };
 pub use coordination::{
     ClaimConflict, ClaimListRequest, ClaimListResponse, ClaimReleaseRequest, ClaimReleaseResponse,

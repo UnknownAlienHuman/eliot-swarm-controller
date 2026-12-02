@@ -17,6 +17,125 @@ pub const OWNER_STOP_FILE: &str = "owner-stop";
 const MAX_SELECTED_ROOT_BYTES: usize = 32 * 1024;
 pub const AGENT_ROOT_LOCATOR: &str = "swarm-data-root";
 
+/// Keep filesystem spelling for opens. Drive aliases, separators and casing
+/// must compare consistently for all Windows chat-root containment checks.
+pub fn path_comparison_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(eliot_core::workspace_path_key(&path.to_string_lossy()).as_ref())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Match an alternate spelling of the displayed default without accepting
+/// paths that fail the ordinary chat-root component checks.
+pub fn equivalent_chat_roots(left: &str, right: &str) -> bool {
+    match (
+        resolve_chat_directory(Path::new(left)),
+        resolve_chat_directory(Path::new(right)),
+    ) {
+        (Ok(left), Ok(right)) => path_comparison_key(&left) == path_comparison_key(&right),
+        _ => false,
+    }
+}
+
+pub fn chats_root_error(reason: &str) -> Error {
+    Error::new("profile_error", format!("daemon.chats_root {reason}"))
+}
+
+pub fn resolve_chat_directory(root: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let text = root
+        .to_str()
+        .ok_or_else(|| chats_root_error("must be valid UTF-8"))?;
+    eliot_core::api::validate_absolute_setting_path(text).map_err(chats_root_error)?;
+
+    // Inspect the supplied spelling before canonicalization can erase a link
+    // or junction. Nonexistent suffixes are allowed for exclusive creation.
+    let mut prefix = PathBuf::new();
+    for component in root.components() {
+        match component {
+            Component::ParentDir | Component::CurDir => {
+                return Err(chats_root_error("must not contain traversal components"));
+            }
+            #[cfg(windows)]
+            Component::Prefix(drive) => {
+                if !matches!(
+                    drive.kind(),
+                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+                ) {
+                    return Err(chats_root_error("must use a local Windows drive"));
+                }
+                // A drive prefix by itself is not a filesystem location.
+                // Inspect it once the root separator has been appended.
+                prefix.push(component);
+                continue;
+            }
+            #[cfg(windows)]
+            Component::Normal(name)
+                if name
+                    .to_str()
+                    .is_none_or(|name| name.ends_with(['.', ' ']) || name.contains(':')) =>
+            {
+                return Err(chats_root_error(
+                    "contains an invalid Windows path component",
+                ));
+            }
+            _ => prefix.push(component),
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink()
+                    || crate::platform::is_reparse_point(&metadata) =>
+            {
+                return Err(chats_root_error("traverses a link or reparse point"));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(chats_root_error(
+                    "contains a component that is not a directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(chats_root_error(&format!(
+                    "could not be inspected: {error}"
+                )));
+            }
+        }
+    }
+
+    resolve_existing_prefix(root)
+        .map_err(|error| chats_root_error(&format!("could not be resolved: {error}")))
+}
+
+pub fn resolve_existing_prefix(path: &Path) -> std::io::Result<PathBuf> {
+    let mut existing = std::path::absolute(path)?;
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::canonicalize(&existing) {
+            Ok(mut resolved) => {
+                resolved.extend(suffix.into_iter().rev());
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = existing.file_name() else {
+                    return Err(error);
+                };
+                suffix.push(name.to_owned());
+                if !existing.pop() {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// The small local endpoint record consumed by the CLI during daemon discovery.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonInfo {

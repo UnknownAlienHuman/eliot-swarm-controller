@@ -556,6 +556,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2",
+ "toml",
  "toml_parser",
  "url",
 ]
@@ -2284,10 +2285,8 @@ version = "0.2.0-dev"
 dependencies = [
  "chrono",
  "clap",
- "eliot",
  "eliot-client",
  "eliot-core",
- "eliot-daemon",
  "futures-util",
  "pulldown-cmark",
  "serde",

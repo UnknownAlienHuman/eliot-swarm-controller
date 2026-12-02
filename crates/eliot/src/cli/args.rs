@@ -92,6 +92,11 @@ pub(crate) enum CliCommand {
         #[arg(long, required = true)]
         stdio: bool,
     },
+    #[command(hide = true)]
+    DesktopRecoveryHelper {
+        #[arg(long, required = true)]
+        stdio: bool,
+    },
     /// Create or tear down an isolated live-proof stand.
     Stand(StandArgs),
     /// Read daemon state without starting a daemon.

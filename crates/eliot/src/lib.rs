@@ -1,4 +1,4 @@
-//! Composition shared by the controller and the desktop settings editor.
+//! Composition and local helper entry points for the Swarm executable.
 
 use eliot_core::api::{
     HarnessCapabilities,
@@ -7,11 +7,17 @@ use eliot_core::api::{
         NativeAuthHelperReply, NativeAuthHelperRequest, NativeAuthInvocationData,
         NativeAuthOperation,
     },
+    desktop_recovery::{
+        DESKTOP_RECOVERY_HELPER_PROTOCOL_VERSION, DesktopRecoveryHelperReply,
+        DesktopRecoveryHelperRequest, DesktopRecoveryOperation,
+        MAX_DESKTOP_RECOVERY_HELPER_FRAME_BYTES,
+    },
     harness::NativeAuthState,
 };
 use eliot_core::{Error, Result};
 use std::{
     io::{self, Read, Write},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -34,42 +40,135 @@ pub fn register_harness_capabilities() -> eliot_core::Result<()> {
 
 /// Answer one local helper request, delimited by stdin EOF.
 pub fn native_auth_helper_stdio() -> Result<()> {
-    let reply = read_native_auth_request().and_then(native_auth_reply);
-    let mut bytes =
-        serde_json::to_vec(&reply.unwrap_or_else(|error| NativeAuthHelperReply::Error { error }))
-            .map_err(|_| Error::new("internal", "could not encode native auth helper reply"))?;
-    if bytes.len() >= MAX_NATIVE_AUTH_HELPER_FRAME_BYTES {
-        bytes = serde_json::to_vec(&NativeAuthHelperReply::Error {
-            error: Error::new(
-                "output_too_large",
-                "native auth helper reply exceeds its byte limit",
-            ),
-        })
-        .map_err(|_| Error::new("internal", "could not encode native auth helper error"))?;
+    helper_stdio(
+        "native auth helper",
+        MAX_NATIVE_AUTH_HELPER_FRAME_BYTES,
+        native_auth_reply,
+        |error| NativeAuthHelperReply::Error { error },
+    )
+}
+
+fn helper_stdio<Request: serde::de::DeserializeOwned, Reply: serde::Serialize>(
+    name: &str,
+    limit: usize,
+    handle: impl FnOnce(Request) -> Result<Reply>,
+    error_reply: impl Fn(Error) -> Reply,
+) -> Result<()> {
+    let reply = read_helper_request(name, limit)
+        .and_then(handle)
+        .unwrap_or_else(&error_reply);
+    let encode = |reply| {
+        serde_json::to_vec(reply)
+            .map_err(|_| Error::new("internal", format!("could not encode {name} reply")))
+    };
+    let mut bytes = encode(&reply)?;
+    if bytes.len() >= limit {
+        bytes = encode(&error_reply(Error::new(
+            "output_too_large",
+            format!("{name} reply exceeds its byte limit"),
+        )))?;
     }
     bytes.push(b'\n');
     let mut stdout = io::stdout().lock();
     stdout
         .write_all(&bytes)
         .and_then(|()| stdout.flush())
-        .map_err(|_| Error::new("unavailable", "could not write native auth helper reply"))
+        .map_err(|_| Error::new("unavailable", format!("could not write {name} reply")))
 }
 
-fn read_native_auth_request() -> Result<NativeAuthHelperRequest> {
+fn read_helper_request<Request: serde::de::DeserializeOwned>(
+    name: &str,
+    limit: usize,
+) -> Result<Request> {
     let mut bytes = Vec::new();
     io::stdin()
         .lock()
-        .take(MAX_NATIVE_AUTH_HELPER_FRAME_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::new("invalid", "could not read native auth helper request"))?;
-    if bytes.len() > MAX_NATIVE_AUTH_HELPER_FRAME_BYTES {
+        .map_err(|_| Error::new("invalid", format!("could not read {name} request")))?;
+    if bytes.len() > limit {
         return Err(Error::new(
             "invalid",
-            "native auth helper request exceeds its byte limit",
+            format!("{name} request exceeds its byte limit"),
         ));
     }
     serde_json::from_slice(&bytes)
-        .map_err(|_| Error::new("invalid", "invalid native auth helper request"))
+        .map_err(|_| Error::new("invalid", format!("invalid {name} request")))
+}
+
+/// Run one offline desktop operation without starting or connecting to a daemon.
+pub fn desktop_recovery_helper_stdio() -> Result<()> {
+    helper_stdio(
+        "desktop recovery helper",
+        MAX_DESKTOP_RECOVERY_HELPER_FRAME_BYTES,
+        desktop_recovery_reply,
+        |error| DesktopRecoveryHelperReply::Error { error },
+    )
+}
+
+fn desktop_recovery_reply(
+    request: DesktopRecoveryHelperRequest,
+) -> Result<DesktopRecoveryHelperReply> {
+    let DesktopRecoveryHelperRequest {
+        protocol_version,
+        data_dir,
+        operation,
+    } = request;
+    if protocol_version != DESKTOP_RECOVERY_HELPER_PROTOCOL_VERSION {
+        return Err(Error::new(
+            "unsupported_protocol_version",
+            format!(
+                "desktop recovery helper requires protocol version {DESKTOP_RECOVERY_HELPER_PROTOCOL_VERSION}"
+            ),
+        ));
+    }
+    let data_dir = PathBuf::from(data_dir);
+    if !data_dir.is_absolute() {
+        return Err(Error::new(
+            "invalid",
+            "desktop recovery requires an absolute data directory",
+        ));
+    }
+    if !eliot_client::client_is_owner(&data_dir)? {
+        return Err(Error::new(
+            "not_allowed",
+            "desktop recovery requires the local Owner",
+        ));
+    }
+    Ok(match operation {
+        DesktopRecoveryOperation::ReadSettings => {
+            register_harness_capabilities()?;
+            DesktopRecoveryHelperReply::ReadSettings {
+                protocol_version,
+                response: eliot_daemon::read_settings_for_repair(&data_dir)?,
+            }
+        }
+        DesktopRecoveryOperation::SaveSettings(request) => {
+            register_harness_capabilities()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| {
+                    Error::new("internal", "could not start the desktop recovery runtime")
+                })?;
+            DesktopRecoveryHelperReply::SaveSettings {
+                protocol_version,
+                response: runtime
+                    .block_on(eliot_daemon::save_settings_for_repair(&data_dir, &request))?,
+            }
+        }
+        DesktopRecoveryOperation::CreatePrivateDataDirectory => {
+            let data_dir = eliot_daemon::bootstrap::ensure_private_data_dir(&data_dir)?;
+            DesktopRecoveryHelperReply::CreatePrivateDataDirectory {
+                protocol_version,
+                data_dir: data_dir.into_os_string(),
+            }
+        }
+        DesktopRecoveryOperation::PersistSelectedDataDirectory => {
+            eliot_daemon::persist_selected_root(&data_dir)?;
+            DesktopRecoveryHelperReply::PersistSelectedDataDirectory { protocol_version }
+        }
+    })
 }
 
 fn native_auth_reply(request: NativeAuthHelperRequest) -> Result<NativeAuthHelperReply> {

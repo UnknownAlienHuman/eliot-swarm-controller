@@ -766,9 +766,11 @@ impl HarnessCapabilities {
         Self::for_harness(harness).unwrap_or_default()
     }
 
-    /// Capabilities of a supported native harness, or `None` for any other name.
+    /// Look up an adapter when this process has registered its declarations.
     pub fn for_harness(harness: &str) -> Option<Self> {
-        Self::registered()
+        BUILTIN_CAPABILITIES
+            .get()?
+            .declarations
             .iter()
             .find_map(|(name, caps)| (*name == harness).then_some(*caps))
     }

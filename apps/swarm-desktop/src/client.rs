@@ -1090,42 +1090,22 @@ pub(crate) async fn native_auth_helper(
     harness: &str,
     operation: NativeAuthOperation,
 ) -> Result<NativeAuthHelperReply> {
-    let executable = std::env::current_exe()
-        .map_err(|error| Error::new("unavailable", format!("locate native auth helper: {error}")))?
-        .with_file_name("swarm.exe");
     let request = NativeAuthHelperRequest {
         protocol_version: NATIVE_AUTH_HELPER_PROTOCOL_VERSION,
         harness: harness.to_owned(),
         operation,
     };
-    let bytes = serde_json::to_vec(&request)
-        .map_err(|_| Error::new("invalid", "could not encode native auth helper request"))?;
-    if bytes.len() > MAX_NATIVE_AUTH_HELPER_FRAME_BYTES {
-        return Err(Error::new(
-            "invalid",
-            "native auth helper request exceeds its byte limit",
-        ));
-    }
     let timeout = match operation {
         NativeAuthOperation::ResolveLogin => Duration::from_secs(5),
         NativeAuthOperation::Probe => Duration::from_secs(30),
     };
-    let output = eliot_client::process::bounded_output(
-        &executable,
-        &["native-auth-helper".into(), "--stdio".into()],
-        Some(&bytes),
+    let reply = eliot_client::process::sibling_helper(
+        "native-auth-helper",
+        &request,
         MAX_NATIVE_AUTH_HELPER_FRAME_BYTES,
         timeout,
     )
     .await?;
-    if !output.status.success() {
-        return Err(Error::new(
-            "unavailable",
-            "native auth helper exited unsuccessfully",
-        ));
-    }
-    let reply = serde_json::from_slice(&output.stdout)
-        .map_err(|_| Error::new("invalid_reply", "invalid native auth helper reply"))?;
     if let NativeAuthHelperReply::Error { error } = reply {
         return Err(error);
     }

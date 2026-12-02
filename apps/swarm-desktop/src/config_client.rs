@@ -14,6 +14,19 @@
 
 use std::path::Path;
 
+#[cfg(windows)]
+use std::{path::PathBuf, time::Duration};
+
+#[cfg(windows)]
+use eliot_core::api::{
+    SettingsReadRequest,
+    desktop_recovery::{
+        DESKTOP_RECOVERY_HELPER_PROTOCOL_VERSION, DesktopRecoveryHelperReply,
+        DesktopRecoveryHelperRequest, DesktopRecoveryOperation,
+        MAX_DESKTOP_RECOVERY_HELPER_FRAME_BYTES,
+    },
+};
+
 use eliot_core::AgentState;
 use eliot_core::api::harness::{
     MAX_CATALOG_LIMIT, ModelsCatalogWatchRequest, ModelsCatalogWatchResponse,
@@ -53,6 +66,160 @@ pub async fn save_settings(
     request: &SettingsSaveRequest,
 ) -> Result<SettingsSaveResponse> {
     settings::save(data_dir, request).await
+}
+
+#[cfg(windows)]
+async fn desktop_recovery(
+    data_dir: &Path,
+    operation: DesktopRecoveryOperation,
+) -> Result<DesktopRecoveryHelperReply> {
+    use DesktopRecoveryHelperReply as Reply;
+    use DesktopRecoveryOperation as Operation;
+
+    let may_write = match &operation {
+        Operation::ReadSettings => false,
+        Operation::SaveSettings(request) => !request.dry_run,
+        Operation::CreatePrivateDataDirectory | Operation::PersistSelectedDataDirectory => true,
+    };
+    let request = DesktopRecoveryHelperRequest {
+        protocol_version: DESKTOP_RECOVERY_HELPER_PROTOCOL_VERSION,
+        data_dir: data_dir.as_os_str().to_owned(),
+        operation,
+    };
+    let uncertain = |error: Error| {
+        if may_write && error.code != "invalid" {
+            Error::new(
+                "unknown",
+                format!(
+                    "Desktop recovery outcome is unknown: {}",
+                    error.user_message()
+                ),
+            )
+        } else {
+            error
+        }
+    };
+    let reply = eliot_client::process::sibling_helper(
+        "desktop-recovery-helper",
+        &request,
+        MAX_DESKTOP_RECOVERY_HELPER_FRAME_BYTES,
+        Duration::from_secs(60),
+    )
+    .await
+    .map_err(uncertain)?;
+    if let Reply::Error { error } = reply {
+        return Err(error);
+    }
+    let version = match (&request.operation, &reply) {
+        (
+            Operation::ReadSettings,
+            Reply::ReadSettings {
+                protocol_version, ..
+            },
+        )
+        | (
+            Operation::SaveSettings(_),
+            Reply::SaveSettings {
+                protocol_version, ..
+            },
+        )
+        | (
+            Operation::CreatePrivateDataDirectory,
+            Reply::CreatePrivateDataDirectory {
+                protocol_version, ..
+            },
+        )
+        | (
+            Operation::PersistSelectedDataDirectory,
+            Reply::PersistSelectedDataDirectory { protocol_version },
+        ) => *protocol_version,
+        _ => {
+            return Err(uncertain(Error::new(
+                "invalid_reply",
+                "desktop recovery helper returned a different operation",
+            )));
+        }
+    };
+    if version != request.protocol_version {
+        return Err(uncertain(Error::new(
+            "unsupported_protocol_version",
+            "desktop recovery helper reply version differs from the request",
+        )));
+    }
+    Ok(reply)
+}
+
+#[cfg(windows)]
+pub async fn read_settings_for_repair(data_dir: &Path) -> Result<SettingsReadResponse> {
+    let DesktopRecoveryHelperReply::ReadSettings { response, .. } =
+        desktop_recovery(data_dir, DesktopRecoveryOperation::ReadSettings).await?
+    else {
+        return Err(Error::new(
+            "invalid_reply",
+            "expected settings repair readback",
+        ));
+    };
+    SettingsReadRequest::default().validate_response(&response)?;
+    Ok(response)
+}
+
+#[cfg(windows)]
+pub async fn save_settings_for_repair(
+    data_dir: &Path,
+    request: &SettingsSaveRequest,
+) -> Result<SettingsSaveResponse> {
+    request.validate()?;
+    let DesktopRecoveryHelperReply::SaveSettings { response, .. } = desktop_recovery(
+        data_dir,
+        DesktopRecoveryOperation::SaveSettings(request.clone()),
+    )
+    .await?
+    else {
+        return Err(Error::new(
+            "invalid_reply",
+            "expected settings repair save readback",
+        ));
+    };
+    request.validate_response(&response).map_err(|_| {
+        Error::new(
+            "unknown",
+            "settings save response could not be validated; reread the settings",
+        )
+    })?;
+    Ok(response)
+}
+
+#[cfg(windows)]
+pub async fn create_private_data_dir(data_dir: &Path) -> Result<PathBuf> {
+    let DesktopRecoveryHelperReply::CreatePrivateDataDirectory { data_dir, .. } = desktop_recovery(
+        data_dir,
+        DesktopRecoveryOperation::CreatePrivateDataDirectory,
+    )
+    .await?
+    else {
+        return Err(Error::new(
+            "invalid_reply",
+            "expected private data directory readback",
+        ));
+    };
+    let data_dir = PathBuf::from(data_dir);
+    if !data_dir.is_absolute() {
+        return Err(Error::new(
+            "unknown",
+            "desktop recovery returned an invalid data directory",
+        ));
+    }
+    Ok(data_dir)
+}
+
+#[cfg(windows)]
+pub async fn persist_selected_root(data_dir: &Path) -> Result<()> {
+    desktop_recovery(
+        data_dir,
+        DesktopRecoveryOperation::PersistSelectedDataDirectory,
+    )
+    .await
+    .map(drop)
 }
 
 /// Unregister projects (Remove project in the sidebar): the `projects`
