@@ -40,6 +40,7 @@ mod verbatim;
 
 pub use agent_start::{
     AgentStartParams, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
+    TaskRevisionAck, TaskRevisionChangedParams, task_revision_digest,
 };
 pub use background_wake::{
     BACKGROUND_SERVER_TOPIC, BACKGROUND_WAKE_AMBIGUOUS_TAIL, BACKGROUND_WAKE_NOTE_KIND,
@@ -132,8 +133,8 @@ pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
     AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
     CommandScope, ExecutionScope, NativeWorkEvidence, RecoveryEvidence, TaskAttempt,
-    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
-    TaskExecutionTransition, reduce_task_execution,
+    TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
+    TaskExecutionState, TaskExecutionTransition, reduce_task_execution,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 
@@ -2306,6 +2307,7 @@ error_codes! {
     RpcResponseWriteFailed => "rpc_response_write_failed",
     RuleActionBindingInvalid => "rule_action_binding_invalid",
     RuleKeyUnavailable => "rule_key_unavailable",
+    ScopeConflict => "scope_conflict",
     ScopeMismatch => "scope_mismatch",
     ScopeUnverified => "scope_unverified",
     SecretInConfig => "secret_in_config",

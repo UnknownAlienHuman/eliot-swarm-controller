@@ -9,7 +9,7 @@ use eliot_core::api::{
 };
 use eliot_core::{
     AcceptedRouteBinding, ClaimBlocker, ClaimBlockerReason, CommandScope, Error, ErrorCode, Event,
-    NativeWorkEvidence, Result, TaskNativeSession,
+    NativeWorkEvidence, Result, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
 };
 use eliot_store::{TaskClaimInput, TaskIntentKind, TaskRuntimeIntent, TaskStopProof};
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ use ulid::Ulid;
 
 const BATCH: usize = 32;
 const DISPATCH_LIMIT: usize = 4;
+const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.";
 
 impl Router {
     pub(crate) async fn run_task_scheduler(
@@ -42,12 +43,11 @@ impl Router {
             self.claim_ready_tasks(&shutdown).await?;
             self.dispatch_task_intents(&mut workers, &mut in_flight)
                 .await?;
-            let deadline = self
-                .inner
-                .store
-                .lock()
-                .await
-                .next_task_scheduler_deadline()?;
+            let deadline = self.inner.store.lock().await.next_task_scheduler_deadline(
+                now_ms(),
+                &in_flight,
+                workers.len() < DISPATCH_LIMIT,
+            )?;
             tokio::select! {
                 wake = wait_for_task_scheduler(&mut events, &mut configuration, &mut shutdown, deadline) => wake?,
                 worker = workers.join_next(), if !workers.is_empty() => {
@@ -151,12 +151,11 @@ impl Router {
         if workers.len() == DISPATCH_LIMIT {
             return Ok(());
         }
-        let intents = self
-            .inner
-            .store
-            .lock()
-            .await
-            .pending_task_runtime_intents(BATCH)?;
+        let intents = self.inner.store.lock().await.pending_task_runtime_intents(
+            BATCH,
+            now_ms(),
+            in_flight,
+        )?;
         for intent in intents {
             let attempt = intent.scope.attempt_id.clone();
             if in_flight.insert(attempt.clone()) {
@@ -226,6 +225,7 @@ impl Router {
                 }
             }
             TaskIntentKind::Readback => self.reconcile_task_start(&intent).await,
+            TaskIntentKind::RevisionChanged => self.dispatch_task_revision(intent).await,
         }
     }
 
@@ -263,6 +263,13 @@ impl Router {
 
     async fn dispatch_task_start(&self, intent: TaskRuntimeIntent) -> Result<()> {
         let scope = intent.scope.clone();
+        if matches!(
+            intent.dispatch_state,
+            eliot_store::TaskDispatchState::Sending | eliot_store::TaskDispatchState::Unknown
+        ) && self.edited_start_is_superseded(&intent).await?
+        {
+            return self.reconcile_edited_task_start(&intent).await;
+        }
         let (qualification, project, task_md) = match self.task_start_inputs(&intent).await {
             Ok(inputs) => inputs,
             Err(error) if transient_admission_change(&error) => return Ok(()),
@@ -343,15 +350,9 @@ impl Router {
         eliot_core::api::ProjectRegistrationView,
         String,
     )> {
-        let (project, route, definition) = {
+        let task_md = self.task_card_for_intent(intent).await?;
+        let (project, route) = {
             let store = self.inner.store.lock().await;
-            let (task, definition) = store.task_definition(&intent.scope.task)?;
-            if task.rev != intent.scope.rev || task.r#gen != intent.scope.r#gen {
-                return Err(Error::new(
-                    ErrorCode::StaleRevision,
-                    "Task start scope has been superseded",
-                ));
-            }
             let project = store
                 .get_project_registration("owner", &intent.project_id)?
                 .ok_or_else(|| {
@@ -361,7 +362,7 @@ impl Router {
                     )
                 })?;
             let route = store.selected_route(&intent.attempt.route_binding.route_id)?;
-            (project, route, definition)
+            (project, route)
         };
         let qualification = self.task_route_qualification(&route, false).await?;
         if intent.qualification_binding.as_ref() != Some(&qualification)
@@ -380,12 +381,307 @@ impl Router {
                 "Task route qualification is no longer current",
             ));
         }
+        Ok((qualification, project, task_md))
+    }
+
+    async fn edited_start_is_superseded(&self, intent: &TaskRuntimeIntent) -> Result<bool> {
+        let (task, _) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_definition(&intent.scope.task)?;
+        Ok(task.rev > intent.scope.rev)
+    }
+
+    /// Render the Store definition fenced by this exact TaskAttempt revision.
+    /// Initial start and revision.changed use the same card renderer, while
+    /// updates additionally refuse a stale/current-definition mismatch.
+    async fn task_card_for_intent(&self, intent: &TaskRuntimeIntent) -> Result<String> {
+        let (task, definition) = {
+            let store = self.inner.store.lock().await;
+            store.task_definition(&intent.scope.task)?
+        };
+        if task.rev != intent.scope.rev || task.r#gen != intent.scope.r#gen {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Task scope no longer names the current revision",
+            ));
+        }
+        if definition.project_id != intent.project_id {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Task project changed during runtime dispatch",
+            ));
+        }
+        let policy = self.secret_policy_snapshot();
+        let encoded = serde_json::to_value(&definition)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task definition could not be encoded"))?;
+        if policy.contains_native_value(&encoded) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task definition contains a native credential",
+            ));
+        }
         let task_md = crate::work_truth::render_task_definition(
             &intent.scope.task,
             intent.scope.rev,
             &definition,
         )?;
-        Ok((qualification, project, task_md))
+        if policy.contains_native_secret(&task_md) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Rendered Task card contains a native credential",
+            ));
+        }
+        Ok(task_md)
+    }
+
+    async fn reconcile_edited_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
+        let scope = intent.scope.clone();
+        match self.inner.plugin_host.read_live_task_start(&scope).await {
+            Ok(Some(session)) => {
+                if let Err(error) = session.validate() {
+                    let events = self
+                        .inner
+                        .store
+                        .lock()
+                        .await
+                        .defer_edited_task_start(&scope, now_ms())?;
+                    self.publish_locked(&events);
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "task.edited_start_readback_invalid",
+                        &[],
+                        Some(&error),
+                    );
+                    return Ok(());
+                }
+                let change = self.inner.store.lock().await.record_task_native_session(
+                    &scope,
+                    &session.native_scope,
+                    &session.native_ref,
+                    now_ms(),
+                )?;
+                self.publish_locked(&change.events);
+            }
+            Ok(None) => {
+                let events = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .defer_edited_task_start(&scope, now_ms())?;
+                self.publish_locked(&events);
+            }
+            Err(error) => {
+                let events = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .defer_edited_task_start(&scope, now_ms())?;
+                self.publish_locked(&events);
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "task.edited_start_readback_deferred",
+                    &[],
+                    Some(&error),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn dispatch_task_revision(&self, intent: TaskRuntimeIntent) -> Result<()> {
+        let scope = intent.scope.clone();
+        if intent.dispatch_state == eliot_store::TaskDispatchState::Applied {
+            return self.send_task_revision_initial_turn(&scope).await;
+        }
+        if !matches!(
+            intent.dispatch_state,
+            eliot_store::TaskDispatchState::Planned
+                | eliot_store::TaskDispatchState::Sending
+                | eliot_store::TaskDispatchState::Unknown
+        ) {
+            return Ok(());
+        }
+        let params = if intent.dispatch_state == eliot_store::TaskDispatchState::Planned {
+            match self.inner.plugin_host.task_revision_ready(&scope).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let events = self.inner.store.lock().await.defer_task_revision(
+                        &scope,
+                        false,
+                        now_ms(),
+                    )?;
+                    self.publish_locked(&events);
+                    return Ok(());
+                }
+                Err(error) => {
+                    return self
+                        .defer_task_revision(
+                            &scope,
+                            false,
+                            "task.revision_readiness_deferred",
+                            &error,
+                        )
+                        .await;
+                }
+            }
+            let task_md = match self.task_card_for_intent(&intent).await {
+                Ok(task_md) => task_md,
+                Err(error) => {
+                    return self
+                        .defer_task_revision(&scope, false, "task.revision_card_deferred", &error)
+                        .await;
+                }
+            };
+            if let Err(error) = self
+                .inner
+                .workspaces
+                .refresh_task_workspace_card(&intent, &task_md)
+                .await
+            {
+                return self
+                    .defer_task_revision(&scope, false, "task.revision_workspace_deferred", &error)
+                    .await;
+            }
+            let params = TaskRevisionChangedParams {
+                scope: scope.clone(),
+                task_md_digest: eliot_core::task_revision_digest(task_md.as_bytes()),
+            };
+            if !self
+                .inner
+                .store
+                .lock()
+                .await
+                .begin_task_revision(&params, now_ms())?
+            {
+                return Ok(());
+            }
+            params
+        } else {
+            TaskRevisionChangedParams {
+                scope: scope.clone(),
+                task_md_digest: intent.revision_digest.clone().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task revision intent has no frozen card digest",
+                    )
+                })?,
+            }
+        };
+
+        if intent.dispatch_state == eliot_store::TaskDispatchState::Planned {
+            match self.inner.plugin_host.apply_task_revision(&params).await {
+                Ok(ack) => self.settle_task_revision(&params, Some(ack)).await,
+                Err(error) => {
+                    self.defer_task_revision(&scope, true, "task.revision_unconfirmed", &error)
+                        .await
+                }
+            }
+        } else {
+            match self.inner.plugin_host.read_task_revision(&params).await {
+                Ok(Some(ack)) => self.settle_task_revision(&params, Some(ack)).await,
+                Ok(None) => self.settle_task_revision(&params, None).await,
+                Err(error) => {
+                    self.defer_task_revision(&scope, true, "task.revision_unconfirmed", &error)
+                        .await
+                }
+            }
+        }
+    }
+
+    async fn settle_task_revision(
+        &self,
+        params: &TaskRevisionChangedParams,
+        ack: Option<TaskRevisionAck>,
+    ) -> Result<()> {
+        if let Some(ack) = ack.as_ref()
+            && (ack.scope != params.scope || ack.task_md_digest != params.task_md_digest)
+        {
+            let error = Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task revision receipt does not match its committed operation",
+            );
+            return self
+                .defer_task_revision(&params.scope, true, "task.revision_unconfirmed", &error)
+                .await;
+        }
+        let change =
+            self.inner
+                .store
+                .lock()
+                .await
+                .settle_task_revision(params, ack.as_ref(), now_ms())?;
+        self.publish_locked(&change.events);
+        if change.value {
+            self.send_task_revision_initial_turn(&params.scope).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_task_revision_initial_turn(&self, scope: &CommandScope) -> Result<()> {
+        let turn_op_id = format!("task-turn-{}", scope.op_id);
+        if !self
+            .inner
+            .store
+            .lock()
+            .await
+            .begin_task_initial_turn(scope, &turn_op_id, now_ms())?
+        {
+            return Ok(());
+        }
+        let turn_id = match self
+            .inner
+            .plugin_host
+            .send_task_revision_turn(scope, TASK_INITIAL_INPUT)
+            .await
+        {
+            Ok(turn_id) => turn_id,
+            Err(error) => {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .mark_task_turn_unknown(scope, now_ms())?;
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "task.revision_turn_unconfirmed",
+                    &[],
+                    Some(&error),
+                );
+                return Ok(());
+            }
+        };
+        let change = self.inner.store.lock().await.record_task_turn(
+            scope,
+            &turn_op_id,
+            &turn_id,
+            &operation_id(),
+            now_ms(),
+        )?;
+        self.publish_locked(&change.events);
+        Ok(())
+    }
+
+    async fn defer_task_revision(
+        &self,
+        scope: &CommandScope,
+        unknown: bool,
+        log_kind: &str,
+        error: &Error,
+    ) -> Result<()> {
+        let events = self
+            .inner
+            .store
+            .lock()
+            .await
+            .defer_task_revision(scope, unknown, now_ms())?;
+        self.publish_locked(&events);
+        crate::logging::record(&self.secret_policy_snapshot(), log_kind, &[], Some(error));
+        Ok(())
     }
 
     async fn task_attempt_runtime(
@@ -483,7 +779,7 @@ impl Router {
             target_environment,
             initial_turn_op_id: operation_id(),
             stop_op_id: operation_id(),
-            initial_input: "Read .swarm/task.md and carry out the task in this workspace. Keep the task file outside your changes.".into(),
+            initial_input: TASK_INITIAL_INPUT.into(),
             resume_session,
         })
     }

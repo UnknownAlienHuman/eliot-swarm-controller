@@ -4,11 +4,13 @@ use super::tasks::enum_text;
 use super::*;
 use eliot_core::{
     AcceptedRouteBinding, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
-    CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskExecutionEvent,
-    TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, WorkspacePreparationInput,
+    CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskEditRuntime,
+    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
+    WorkspacePreparationInput,
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
-        TaskCancelRequest, TaskDefinition, TaskMode, TaskMutationResponse, TaskStatus,
+        TaskCancelRequest, TaskDefinition, TaskEditRequest, TaskMode, TaskMutationResponse,
+        TaskStatus,
     },
     reduce_task_execution,
 };
@@ -25,6 +27,54 @@ mod runtime {
     };
     use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+    const TASK_RUNTIME_DISPATCH: &str = "
+        WITH dispatch AS (
+          SELECT i.scope_json, i.op_id, i.created_at,
+                 CASE
+                    WHEN i.kind='revision_changed' AND i.state<>'applied'
+                      OR i.kind='start' AND i.state IN ('sending','unknown')
+                    THEN i.updated_at+1000
+                    ELSE i.updated_at
+                 END AS deadline,
+                 CASE
+                    WHEN i.kind='stop' THEN 0
+                    WHEN i.state IN ('sending','unknown') THEN 1
+                    ELSE 2
+                 END AS priority
+          FROM task_runtime_intents i
+          JOIN tasks t ON t.id=i.task_id
+          JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
+          JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+          WHERE i.attempt_id NOT IN (SELECT value FROM json_each(?2)) AND (
+            i.kind IN ('start','stop') AND i.state='planned'
+            OR (
+              i.kind='start' AND i.state IN ('sending','unknown') AND i.rev<t.rev
+              AND t.current_attempt_id=i.attempt_id AND t.status IN ('claimed','running')
+              AND a.status IN ('starting','running') AND a.authorized_rev=t.rev
+            )
+            OR (
+              i.kind='revision_changed' AND i.state IN ('sending','unknown')
+              AND c.process_identity_json IS NOT NULL
+            )
+            OR (
+              i.kind='revision_changed' AND i.state IN ('planned','applied')
+              AND t.current_attempt_id=i.attempt_id AND t.rev=i.rev AND t.gen=i.gen
+              AND t.status IN ('claimed','running') AND a.authorized_rev=i.rev
+              AND a.status IN ('starting','running') AND c.process_identity_json IS NOT NULL
+              AND (t.status='running' OR a.deadline_ms>?1)
+              AND (
+                (i.state='planned' AND NOT EXISTS (
+                   SELECT 1 FROM task_runtime_intents old
+                   WHERE old.attempt_id=i.attempt_id AND old.rev<i.rev
+                     AND old.kind IN ('start','revision_changed','readback')
+                     AND old.state IN ('planned','sending','unknown')
+                ))
+                OR (i.state='applied' AND c.turn_start_op_id IS NOT 'task-turn-' || i.op_id)
+              )
+            )
+          )
+        )";
+
     pub(super) fn load_task_runtime_intent_on(
         conn: &Connection,
         scope: &CommandScope,
@@ -32,7 +82,7 @@ mod runtime {
         scope.validate()?;
         let row = conn
         .query_row(
-            "SELECT i.scope_json,i.kind,i.state,i.updated_at,
+            "SELECT i.scope_json,i.kind,i.state,i.updated_at,i.reason,
                     t.project_id,a.role,a.n,a.authorized_rev,a.status,a.budget_charge,
                     a.native_work,a.deadline_ms,a.route_binding_json,
                     c.custody_namespace,c.workspace_json,c.workspace_ready,c.workspace_state,
@@ -41,7 +91,7 @@ mod runtime {
                     w.definition,c.turn_start_op_id,c.turn_start_state,
                     (SELECT scope_json FROM task_runtime_intents si
                       WHERE si.task_id=i.task_id AND si.gen=i.gen AND si.attempt_id=i.attempt_id
-                        AND si.kind='start' ORDER BY si.created_at,si.op_id LIMIT 1)
+                        AND si.kind='start' ORDER BY si.created_at,si.rev,si.op_id LIMIT 1)
              FROM task_runtime_intents i
              JOIN tasks t ON t.id=i.task_id
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
@@ -55,20 +105,20 @@ mod runtime {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(6)?,
                     row.get::<_, i64>(7)?,
-                    row.get::<_, String>(8)?,
+                    row.get::<_, i64>(8)?,
                     row.get::<_, String>(9)?,
                     row.get::<_, String>(10)?,
-                    row.get::<_, i64>(11)?,
-                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(11)?,
+                    row.get::<_, i64>(12)?,
                     row.get::<_, String>(13)?,
-                    row.get::<_, Option<String>>(14)?,
-                    row.get::<_, bool>(15)?,
-                    row.get::<_, String>(16)?,
-                    row.get::<_, Option<String>>(17)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, bool>(16)?,
+                    row.get::<_, String>(17)?,
                     row.get::<_, Option<String>>(18)?,
                     row.get::<_, Option<String>>(19)?,
                     row.get::<_, Option<String>>(20)?,
@@ -80,6 +130,7 @@ mod runtime {
                     row.get::<_, Option<String>>(26)?,
                     row.get::<_, Option<String>>(27)?,
                     row.get::<_, Option<String>>(28)?,
+                    row.get::<_, Option<String>>(29)?,
                 ))
             },
         )
@@ -90,6 +141,7 @@ mod runtime {
             kind,
             dispatch,
             updated_at,
+            reason,
             project_id,
             role,
             n,
@@ -175,6 +227,28 @@ mod runtime {
                 })
             })
             .transpose()?;
+        let intent_kind = read_runtime_enum(&kind)?;
+        let revision_digest = if intent_kind == TaskIntentKind::RevisionChanged {
+            match reason {
+                Some(digest) => {
+                    eliot_core::TaskRevisionChangedParams {
+                        scope: scope.clone(),
+                        task_md_digest: digest.clone(),
+                    }
+                    .validate()?;
+                    Some(digest)
+                }
+                None if dispatch == "planned" => None,
+                None => {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task revision intent has no task.md digest",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         Ok(Some(TaskRuntimeIntent {
             scope: scope.clone(),
             project_id,
@@ -183,7 +257,7 @@ mod runtime {
                 .as_deref()
                 .map(decode_runtime_json)
                 .transpose()?,
-            intent_kind: read_runtime_enum(&kind)?,
+            intent_kind,
             dispatch_state: read_runtime_enum(&dispatch)?,
             workspace,
             custody_namespace,
@@ -204,6 +278,7 @@ mod runtime {
                 .map(read_runtime_enum)
                 .transpose()?,
             changed_at_ms: updated_at,
+            revision_digest,
         }))
     }
 
@@ -216,21 +291,37 @@ mod runtime {
             load_task_runtime_intent_on(&self.connection, scope)
         }
 
-        pub fn pending_task_runtime_intents(&self, limit: usize) -> Result<Vec<TaskRuntimeIntent>> {
+        pub fn pending_task_runtime_intents(
+            &self,
+            limit: usize,
+            now: i64,
+            in_flight: &std::collections::HashSet<String>,
+        ) -> Result<Vec<TaskRuntimeIntent>> {
             self.ensure_committed_reads()?;
-            let scopes = read_intent_scopes(
-                &self.connection,
-                "SELECT scope_json FROM task_runtime_intents
-             WHERE kind IN ('start','stop') AND state='planned'
-               AND (?1 IS NULL OR op_id>?1)
-             ORDER BY created_at,op_id LIMIT ?2",
-                None,
-                limit,
-            )?;
+            if limit == 0 || limit > MAX_PAGE_ENTRIES {
+                return Err(Error::invalid_field("limit", "Task runtime page size"));
+            }
+            let excluded = encode_runtime_json(in_flight)?;
+            let mut statement = self
+                .connection
+                .prepare_cached(&format!(
+                    "{TASK_RUNTIME_DISPATCH}
+                 SELECT scope_json FROM dispatch WHERE deadline<=?1
+                 ORDER BY priority,deadline,created_at,op_id LIMIT ?3",
+                ))
+                .map_err(sql_error)?;
+            let scopes = statement
+                .query_map(params![now, excluded, limit as i64], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(sql_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error)?;
             scopes
                 .iter()
-                .map(|scope| {
-                    load_task_runtime_intent_on(&self.connection, scope)?.ok_or_else(|| {
+                .map(|raw| {
+                    let scope: CommandScope = decode_runtime_json(raw)?;
+                    load_task_runtime_intent_on(&self.connection, &scope)?.ok_or_else(|| {
                         Error::new(
                             ErrorCode::SourceIntegrity,
                             "Task runtime intent disappeared",
@@ -238,6 +329,303 @@ mod runtime {
                     })
                 })
                 .collect()
+        }
+
+        /// Commit a revision.changed dispatch only while the current Attempt
+        /// still owns the live Task revision. The digest is retained in the
+        /// intent reason so retries cannot silently change the native payload.
+        pub fn begin_task_revision(
+            &mut self,
+            request: &eliot_core::TaskRevisionChangedParams,
+            now: i64,
+        ) -> Result<bool> {
+            request.validate()?;
+            self.task_write(|tx| {
+                let scope_json = encode_runtime_json(&request.scope)?;
+                let row: Option<(String, String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT kind,state,reason FROM task_runtime_intents
+                         WHERE op_id=?1 AND scope_json=?2",
+                        params![request.scope.op_id, scope_json],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(sql_error)?;
+                let Some((kind, dispatch, reason)) = row else {
+                    return Ok(false);
+                };
+                if kind != "revision_changed" {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task operation is not a revision.changed intent",
+                    ));
+                }
+                if let Some(reason) = reason
+                    && reason != request.task_md_digest
+                {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Task revision intent is bound to another task.md digest",
+                    ));
+                }
+                if dispatch != "planned" {
+                    return Ok(false);
+                }
+                let state = load_task_execution_state_on(tx, &request.scope.task)?;
+                let Some(attempt) = state.current_attempt.as_ref() else {
+                    return Ok(false);
+                };
+                let live = request.scope.rev == state.rev
+                    && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
+                    && scope_matches_attempt(&request.scope, attempt)
+                    && attempt.authorized_rev == request.scope.rev
+                    && (state.status == TaskStatus::Running
+                        || (state.status == TaskStatus::Claimed && now < attempt.deadline_ms))
+                    && matches!(
+                        attempt.status,
+                        AttemptStatus::Starting | AttemptStatus::Running
+                    );
+                if !live {
+                    return Ok(false);
+                }
+                let process_live: bool = tx
+                    .query_row(
+                        "SELECT process_identity_json IS NOT NULL FROM task_attempt_custody
+                         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                        params![
+                            request.scope.task,
+                            request.scope.r#gen,
+                            request.scope.attempt_id
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_error)?
+                    .unwrap_or(false);
+                if !process_live {
+                    return Ok(false);
+                }
+                let old_unresolved: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                           SELECT 1 FROM task_runtime_intents old
+                           WHERE old.task_id=?1 AND old.gen=?2 AND old.attempt_id=?3
+                             AND old.rev<?4
+                             AND old.kind IN ('start','revision_changed','readback')
+                             AND old.state IN ('planned','sending','unknown')
+                         )",
+                        params![
+                            request.scope.task,
+                            request.scope.r#gen,
+                            request.scope.attempt_id,
+                            request.scope.rev
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql_error)?;
+                if old_unresolved {
+                    return Ok(false);
+                }
+                let changed = tx
+                    .execute(
+                        "UPDATE task_runtime_intents
+                         SET state='sending',reason=?2,updated_at=?3
+                         WHERE op_id=?1 AND kind='revision_changed' AND state='planned'
+                           AND scope_json=?4",
+                        params![request.scope.op_id, request.task_md_digest, now, scope_json],
+                    )
+                    .map_err(sql_error)?;
+                Ok(changed == 1)
+            })
+        }
+
+        /// Settle an exact revision receipt. A null readback is an absence
+        /// proof only for the current live revision; an obsolete revision is
+        /// retired instead of being made dispatchable again.
+        pub fn settle_task_revision(
+            &mut self,
+            request: &eliot_core::TaskRevisionChangedParams,
+            ack: Option<&eliot_core::TaskRevisionAck>,
+            now: i64,
+        ) -> Result<Change<bool>> {
+            request.validate()?;
+            if let Some(ack) = ack {
+                ack.scope.validate()?;
+                eliot_core::TaskRevisionChangedParams {
+                    scope: ack.scope.clone(),
+                    task_md_digest: ack.task_md_digest.clone(),
+                }
+                .validate()?;
+                if ack.scope != request.scope {
+                    return Err(Error::new(
+                        ErrorCode::ScopeMismatch,
+                        "Task revision ACK scope does not match its request",
+                    ));
+                }
+                if ack.task_md_digest != request.task_md_digest {
+                    return Err(Error::new(
+                        ErrorCode::StaleRevision,
+                        "Task revision ACK digest does not match its request",
+                    ));
+                }
+            }
+            self.task_write(|tx| {
+                let scope_json = encode_runtime_json(&request.scope)?;
+                let row: Option<(String, String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT kind,state,reason FROM task_runtime_intents
+                         WHERE op_id=?1 AND scope_json=?2",
+                        params![request.scope.op_id, scope_json],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(sql_error)?;
+                let Some((kind, dispatch, reason)) = row else {
+                    return Err(Error::new(
+                        ErrorCode::NotFound,
+                        "Task revision intent was not found",
+                    ));
+                };
+                if kind != "revision_changed" {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task operation is not a revision.changed intent",
+                    ));
+                }
+                if reason.as_deref() != Some(request.task_md_digest.as_str()) {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Task revision intent digest does not match its request",
+                    ));
+                }
+                let state = load_task_execution_state_on(tx, &request.scope.task)?;
+                let current = state.rev == request.scope.rev
+                    && state.current_attempt.as_ref().is_some_and(|attempt| {
+                        scope_matches_attempt(&request.scope, attempt)
+                            && attempt.authorized_rev == request.scope.rev
+                            && (state.status == TaskStatus::Running
+                                || (state.status == TaskStatus::Claimed
+                                    && now < attempt.deadline_ms))
+                    });
+                if ack.is_some() {
+                    if dispatch == "applied" {
+                        return Ok(Change {
+                            value: current,
+                            events: Vec::new(),
+                        });
+                    }
+                    if !matches!(dispatch.as_str(), "sending" | "unknown") {
+                        return Ok(Change {
+                            value: false,
+                            events: Vec::new(),
+                        });
+                    }
+                    let changed = tx
+                        .execute(
+                            "UPDATE task_runtime_intents SET state='applied',updated_at=?2
+                             WHERE op_id=?1 AND kind='revision_changed'
+                               AND state IN ('sending','unknown') AND scope_json=?3",
+                            params![request.scope.op_id, now, scope_json],
+                        )
+                        .map_err(sql_error)?;
+                    let events = if changed == 1 {
+                        vec![insert_daemon_event(
+                            tx,
+                            now,
+                            "task.revision_acknowledged",
+                            "task",
+                            None,
+                            None,
+                            json!({
+                                "scope": request.scope,
+                                "task_md_digest": request.task_md_digest
+                            }),
+                        )?]
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(Change {
+                        value: changed == 1 && current,
+                        events,
+                    });
+                }
+                let next_state = if current { "planned" } else { "superseded" };
+                let _changed = tx
+                    .execute(
+                        "UPDATE task_runtime_intents SET state=?2,updated_at=?3
+                         WHERE op_id=?1 AND kind='revision_changed'
+                           AND state IN ('sending','unknown') AND scope_json=?4",
+                        params![request.scope.op_id, next_state, now, scope_json],
+                    )
+                    .map_err(sql_error)?;
+                Ok(Change {
+                    value: false,
+                    events: Vec::new(),
+                })
+            })
+        }
+
+        /// Move a revision command back to retryable Planned or retain its
+        /// unknown outcome. The latter emits one owner wait notification.
+        pub fn defer_task_revision(
+            &mut self,
+            scope: &CommandScope,
+            unknown: bool,
+            now: i64,
+        ) -> Result<Vec<Event>> {
+            scope.validate()?;
+            self.task_write(|tx| {
+                let scope_json = encode_runtime_json(scope)?;
+                let kind: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM task_runtime_intents
+                         WHERE op_id=?1 AND scope_json=?2",
+                        params![scope.op_id, scope_json],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_error)?;
+                if kind.as_deref() != Some("revision_changed") {
+                    return Ok(Vec::new());
+                }
+                let changed = if unknown {
+                    tx.execute(
+                        "UPDATE task_runtime_intents SET state='unknown',updated_at=?2
+                         WHERE op_id=?1 AND kind='revision_changed' AND state='sending'
+                           AND scope_json=?3",
+                        params![scope.op_id, now, scope_json],
+                    )
+                } else {
+                    tx.execute(
+                        "UPDATE task_runtime_intents SET state='planned',updated_at=?2
+                         WHERE op_id=?1 AND kind='revision_changed'
+                           AND state IN ('planned','sending') AND scope_json=?3",
+                        params![scope.op_id, now, scope_json],
+                    )
+                }
+                .map_err(sql_error)?;
+                if changed != 1 || !unknown {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![insert_daemon_event(
+                    tx,
+                    now,
+                    "x.user.notify",
+                    "daemon",
+                    None,
+                    None,
+                    json!({
+                        "title": "Task revision change is waiting",
+                        "message": "The Task runtime revision change has an unknown outcome; the scheduler will read it back before retrying.",
+                        "task_id": scope.task,
+                        "rev": scope.rev,
+                        "gen": scope.r#gen,
+                        "attempt_id": scope.attempt_id,
+                        "operation_id": scope.op_id,
+                        "reason": "revision_unknown"
+                    }),
+                )?])
+            })
         }
 
         pub fn task_runtime_recovery_intents(
@@ -386,6 +774,39 @@ mod runtime {
             self.task_write(|tx| Self::mark_task_start_unknown_on(tx, scope, native_work, now))
         }
 
+        pub fn defer_edited_task_start(
+            &mut self,
+            scope: &CommandScope,
+            now: i64,
+        ) -> Result<Vec<Event>> {
+            scope.validate()?;
+            self.task_write(|tx| {
+                require_start_receipt_state(tx, scope, &["sending", "unknown"])?;
+                tx.execute(
+                    "UPDATE task_runtime_intents SET state='unknown',updated_at=?2
+                     WHERE op_id=?1",
+                    params![scope.op_id, now],
+                ).map_err(sql_error)?;
+                let noticed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE kind='task.edit_start_waiting'
+                       AND json_extract(data,'$.operation_id')=?1)",
+                    [&scope.op_id], |row| row.get(0),
+                ).map_err(sql_error)?;
+                if noticed {
+                    return Ok(Vec::new());
+                }
+                let data = json!({
+                    "task_id":scope.task,"attempt_id":scope.attempt_id,"operation_id":scope.op_id,
+                    "title":"Task start is awaiting readback after edit",
+                    "message":"Swarm will reconcile the original start, or stop its Attempt when the claim deadline expires.",
+                });
+                Ok(vec![
+                    insert_daemon_event(tx, now, "task.edit_start_waiting", "task", None, None, data.clone())?,
+                    insert_daemon_event(tx, now, "x.user.notify", "daemon", None, None, data)?,
+                ])
+            })
+        }
+
         fn mark_task_start_unknown_on(
             tx: &Transaction<'_>,
             scope: &CommandScope,
@@ -500,12 +921,12 @@ mod runtime {
             native_scope: &str,
             native_ref: &str,
             now: i64,
-        ) -> Result<()> {
+        ) -> Result<Change<bool>> {
             scope.validate()?;
             require_native_key(native_scope, "native_scope")?;
             require_native_key(native_ref, "native_ref")?;
             self.task_write(|tx| {
-                require_start_receipt_state(tx, scope, &["sending", "unknown"])?;
+                require_start_receipt_state(tx, scope, &["sending", "unknown", "applied"])?;
                 let existing: (Option<String>, Option<String>) = tx
                     .query_row(
                         "SELECT native_scope,native_ref FROM task_attempt_custody
@@ -543,7 +964,25 @@ mod runtime {
                     ],
                 )
                 .map_err(sql_error)?;
-                Ok(())
+                let state = load_task_execution_state_on(tx, &scope.task)?;
+                let mut events = Vec::new();
+                if let Some(attempt) = state.current_attempt.as_ref()
+                    && scope_matches_attempt(scope, attempt)
+                {
+                    let edited_resume = existing.1.is_some() && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents current
+                           JOIN task_runtime_intents prior ON prior.attempt_id=current.attempt_id
+                           WHERE current.op_id=?1 AND current.state='sending'
+                             AND (prior.kind='revision_changed' OR
+                                  (prior.kind='start' AND prior.state='applied' AND prior.rev<current.rev)))",
+                        [&scope.op_id], |row| row.get::<_, bool>(0),
+                    ).map_err(sql_error)?;
+                    if scope.rev < state.rev || edited_resume {
+                        reconcile_edited_start_on(tx, &state, attempt, scope, now, &mut events)?;
+                        return Ok(Change { value: true, events });
+                    }
+                }
+                Ok(Change { value: false, events })
             })
         }
 
@@ -558,29 +997,52 @@ mod runtime {
             scope.validate()?;
             require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
-            require_start_receipt_state(tx, scope, &["sending"])?;
-            let task_attempt: Option<(String, String)> = tx.query_row(
-                "SELECT t.status,a.status FROM tasks t JOIN task_attempts a
-                   ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
-                 WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.current_attempt_id=?4",
-                params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-                |row| Ok((row.get(0)?,row.get(1)?)),
-            ).optional().map_err(sql_error)?;
-            if !task_attempt.as_ref().is_some_and(|(task_status, attempt_status)|
-                matches!(read_runtime_enum::<TaskStatus>(task_status), Ok(TaskStatus::Claimed))
-                    && matches!(read_runtime_enum::<AttemptStatus>(attempt_status), Ok(AttemptStatus::Starting))) {
-                return Ok(false);
-            }
-            let changed = tx
-                .execute(
-                    "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',updated_at=?5
+                let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
+                    return Ok(false);
+                };
+                let state = load_task_execution_state_on(tx, &scope.task)?;
+                if scope.rev != state.rev
+                    || scope.validate_for(&intent.attempt).is_err()
+                    || state
+                        .current_attempt
+                        .as_ref()
+                        .is_none_or(|attempt| attempt.id != scope.attempt_id)
+                    || (state.status == TaskStatus::Claimed && now >= intent.attempt.deadline_ms)
+                {
+                    return Ok(false);
+                }
+                let command_allowed = match intent.intent_kind {
+                    TaskIntentKind::Start => {
+                        intent.dispatch_state == TaskDispatchState::Sending
+                            && state.status == TaskStatus::Claimed
+                            && intent.attempt.status == AttemptStatus::Starting
+                    }
+                    TaskIntentKind::RevisionChanged => {
+                        intent.dispatch_state == TaskDispatchState::Applied
+                            && turn_op_id == format!("task-turn-{}", scope.op_id)
+                            && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
+                            && matches!(
+                                intent.attempt.status,
+                                AttemptStatus::Starting | AttemptStatus::Running
+                            )
+                    }
+                    _ => false,
+                };
+                if !command_allowed {
+                    return Ok(false);
+                }
+                let changed = tx.execute(
+                    "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
+                         turn_id=NULL,updated_at=?5
                      WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND native_scope IS NOT NULL
-                       AND native_ref IS NOT NULL AND turn_start_op_id IS NULL",
-                    params![scope.task, scope.r#gen, scope.attempt_id, turn_op_id, now],
+                       AND native_ref IS NOT NULL AND process_identity_json IS NOT NULL
+                       AND (turn_start_op_id IS NULL OR (?6 AND turn_start_op_id<>?4))",
+                    params![scope.task, scope.r#gen, scope.attempt_id, turn_op_id, now,
+                        intent.intent_kind == TaskIntentKind::RevisionChanged],
                 )
                 .map_err(sql_error)?;
-            Ok(changed == 1)
-        })
+                Ok(changed == 1)
+            })
         }
 
         pub fn mark_task_turn_unknown(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
@@ -610,6 +1072,23 @@ mod runtime {
             require_nonempty(stop_op_id, "Task stop operation ID")?;
             require_native_key(turn_id, "turn_id")?;
             self.task_write(|tx| {
+                let state = load_task_execution_state_on(tx, &scope.task)?;
+                let superseded = state.rev != scope.rev || state.r#gen != scope.r#gen
+                    || state.current_attempt.as_ref().is_none_or(|attempt| attempt.id != scope.attempt_id);
+                let intent = load_task_runtime_intent_on(tx, scope)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Task turn scope was not found")
+                })?;
+                let revision_turn = intent.intent_kind == TaskIntentKind::RevisionChanged;
+                let turn_authorized = if revision_turn {
+                    intent.dispatch_state == TaskDispatchState::Applied
+                        && turn_op_id == format!("task-turn-{}", scope.op_id)
+                } else {
+                    intent.intent_kind == TaskIntentKind::Start && matches!(intent.dispatch_state,
+                        TaskDispatchState::Sending | TaskDispatchState::Unknown | TaskDispatchState::Applied)
+                };
+                if !turn_authorized {
+                    return Err(Error::new(ErrorCode::Conflict, "Task turn scope has no sent start or acknowledged revision"));
+                }
                 let receipt: Option<(Option<String>, Option<String>, Option<String>)> = tx
                     .query_row(
                         "SELECT turn_id,turn_start_op_id,turn_start_state FROM task_attempt_custody
@@ -626,6 +1105,9 @@ mod runtime {
                     ));
                 };
                 if stored_op.as_deref() != Some(turn_op_id) {
+                    if superseded {
+                        return Ok(Change { value: false, events: Vec::new() });
+                    }
                     return Err(Error::new(
                         ErrorCode::Conflict,
                         "Task turn operation does not match its committed intent",
@@ -639,7 +1121,7 @@ mod runtime {
                         ));
                     }
                     return Ok(Change {
-                        value: true,
+                        value: !superseded,
                         events: Vec::new(),
                     });
                 }
@@ -649,18 +1131,39 @@ mod runtime {
                         "Task initial turn is not awaiting a receipt",
                     ));
                 }
-                require_start_receipt_state(tx, scope, &["sending", "unknown"])?;
-                let state = load_task_execution_state_on(tx, &scope.task)?;
-                let transition = reduce_task_execution(
-                    &state,
-                    &TaskExecutionEvent::LaunchApplied {
-                        scope: scope.clone(),
-                        native_work: NativeWorkEvidence::Observed,
-                        now_ms: now,
-                        stop_op_id: stop_op_id.to_owned(),
-                    },
-                )?;
-                let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+                let (accepted, mut events) = if superseded {
+                    tx.execute(
+                        "UPDATE task_attempts SET native_work='observed',
+                             budget_charge=CASE WHEN budget_charge='reserved' THEN 'spent' ELSE budget_charge END,
+                             updated_at=?4 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                        params![scope.task, scope.r#gen, scope.attempt_id, now],
+                    ).map_err(sql_error)?;
+                    let mut events = vec![insert_daemon_event(tx, now, "task.turn_superseded", "task", None, None,
+                        json!({"scope":scope,"turn_id":turn_id,"turn_op_id":turn_op_id}))?];
+                    if !revision_turn && let Some(attempt) = state.current_attempt.as_ref()
+                        && scope_matches_attempt(scope, attempt)
+                    {
+                        reconcile_edited_start_on(tx, &state, attempt, scope, now, &mut events)?;
+                    }
+                    (false, events)
+                } else if revision_turn && state.status == TaskStatus::Running
+                    && intent.attempt.status == AttemptStatus::Running
+                {
+                    (true, Vec::new())
+                } else {
+                    let transition = reduce_task_execution(
+                        &state,
+                        &TaskExecutionEvent::LaunchApplied {
+                            scope: scope.clone(),
+                            native_work: NativeWorkEvidence::Observed,
+                            now_ms: now,
+                            stop_op_id: stop_op_id.to_owned(),
+                        },
+                    )?;
+                    let accepted = transition.facts.iter().any(|fact| matches!(fact,
+                        TaskExecutionFact::LaunchApplied { .. }));
+                    (accepted, persist_task_execution_transition_tx(tx, &transition, None, now)?)
+                };
                 tx.execute(
                 "UPDATE task_attempt_custody SET turn_id=?4,turn_start_state='applied',updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
@@ -673,10 +1176,10 @@ mod runtime {
                     params![scope.op_id, now],
                 )
                 .map_err(sql_error)?;
-                let accepted = transition
-                    .facts
-                    .iter()
-                    .any(|fact| matches!(fact, TaskExecutionFact::LaunchApplied { .. }));
+                if accepted && revision_turn && state.status == TaskStatus::Running {
+                    events.push(insert_daemon_event(tx, now, "task.turn_started", "task", None, None,
+                        json!({"scope":scope,"turn_id":turn_id}))?);
+                }
                 Ok(Change {
                     value: accepted,
                     events,
@@ -696,7 +1199,7 @@ mod runtime {
             require_nonempty(stop_op_id, "Task stop operation ID")?;
             self.task_write(|tx| {
             let allowed_states: &[&str] = if native_work == NativeWorkEvidence::ConfirmedAbsent {
-                &["planned", "sending"]
+                &["planned", "sending", "superseded"]
             } else {
                 &["sending", "unknown"]
             };
@@ -705,6 +1208,9 @@ mod runtime {
                 Error::new(ErrorCode::NotFound, "Task start intent was not found")
             })?;
             let current_start_absent = native_work == NativeWorkEvidence::ConfirmedAbsent;
+            if intent.dispatch_state == TaskDispatchState::Superseded {
+                return Ok(Change { value: false, events: Vec::new() });
+            }
             let mut native_work = native_work;
             if current_start_absent {
                 let unresolved: bool = tx.query_row(
@@ -733,7 +1239,22 @@ mod runtime {
                 }
             }
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            let events = if current_start_absent && intent.attempt.status == AttemptStatus::Stopping {
+            let edited_start = scope.rev < intent.attempt.authorized_rev;
+            let events = if current_start_absent && edited_start {
+                if matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
+                    && (state.status == TaskStatus::Running || now < intent.attempt.deadline_ms)
+                    && intent.attempt.status == AttemptStatus::Starting
+                    && state.current_attempt.as_ref().is_some_and(|attempt| attempt.id == scope.attempt_id)
+                {
+                    let replacement = CommandScope {
+                        op_id: Ulid::new().to_string(),
+                        rev: intent.attempt.authorized_rev,
+                        ..scope.clone()
+                    };
+                    insert_task_intent_tx(tx, &replacement, TaskIntentKind::Start, None, now)?;
+                }
+                Vec::new()
+            } else if current_start_absent && intent.attempt.status == AttemptStatus::Stopping {
                 // A committed Cancel or TTL already owns the stop path. Settle
                 // only this unspawned start so that stop can prove its absence.
                 Vec::new()
@@ -917,6 +1438,12 @@ mod runtime {
             let (kind, event) = match kind {
                 TaskIntentKind::Stop => ("stop", "task.stop_unknown"),
                 TaskIntentKind::Readback => ("readback", "task.custody_readback_unknown"),
+                TaskIntentKind::RevisionChanged => {
+                    return Err(Error::invalid_field(
+                        "intent_kind",
+                        "Task stop or readback custody operation",
+                    ));
+                }
                 TaskIntentKind::Start => {
                     return Err(Error::invalid_field("kind", "Task custody operation"));
                 }
@@ -1072,6 +1599,14 @@ mod runtime {
             ).map_err(sql_error)?;
             settle_task_readback_on(tx, start, now)?;
             retire_unknown_task_starts(tx, start, now)?;
+            // The exact endpoint has exited. Any revision ACK it applied
+            // remains history; a resumed endpoint needs its own boundary ACK.
+            tx.execute(
+                "UPDATE task_runtime_intents SET state='superseded',updated_at=?4
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='revision_changed'
+                   AND state IN ('planned','sending','unknown','applied')",
+                params![start.task, start.r#gen, start.attempt_id, now],
+            ).map_err(sql_error)?;
             events.push(insert_daemon_event(tx, now, "task.custody_reaped", "task", None, None,
                 json!({"start":start,"stop":stop_scope,"proof":proof}))?);
             Ok(Change { value: retry, events })
@@ -1091,8 +1626,11 @@ mod runtime {
             "SELECT i.scope_json FROM task_runtime_intents i
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
              JOIN tasks t ON t.id=i.task_id AND t.current_attempt_id=i.attempt_id
-             WHERE i.kind='start' AND i.state IN ('planned','sending','unknown') AND t.status='claimed'
+             WHERE i.kind='start' AND i.state IN ('planned','sending','unknown','applied','refused') AND t.status='claimed'
                AND a.status='starting' AND a.deadline_ms<=?1
+               AND i.op_id=(SELECT latest.op_id FROM task_runtime_intents latest
+                 WHERE latest.attempt_id=i.attempt_id AND latest.kind='start'
+                 ORDER BY latest.created_at DESC,latest.rev DESC,latest.op_id DESC LIMIT 1)
              ORDER BY a.deadline_ms,i.op_id LIMIT ?2",
         ).map_err(sql_error)?;
             let rows = statement
@@ -1135,8 +1673,9 @@ mod runtime {
                 let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
                 tx.execute(
                     "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
-                 WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-                   AND kind='start' AND state='planned'",
+                 WHERE task_id=?3 AND gen=?5 AND attempt_id=?6
+                   AND ((op_id=?1 AND rev=?4 AND kind='start') OR kind='revision_changed')
+                   AND state='planned'",
                     params![
                         scope.op_id,
                         now,
@@ -1186,26 +1725,32 @@ mod runtime {
         })
         }
 
-        pub fn next_task_scheduler_deadline(&self) -> Result<Option<i64>> {
+        pub fn next_task_scheduler_deadline(
+            &self,
+            now: i64,
+            in_flight: &std::collections::HashSet<String>,
+            dispatch_capacity: bool,
+        ) -> Result<Option<i64>> {
             self.ensure_committed_reads()?;
-            self.connection
-            .query_row(
-                "SELECT MIN(deadline) FROM (
-                    SELECT a.deadline_ms AS deadline FROM task_attempts a JOIN tasks t
-                      ON t.id=a.task_id AND t.current_attempt_id=a.attempt_id
-                    WHERE t.status='claimed' AND a.status='starting'
-                    UNION ALL
-                    SELECT json_extract(b.value,'$.retry_at_ms') AS deadline FROM tasks t
-                    JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
-                      WHERE task_id=t.id AND method='task.claim' ORDER BY created_at DESC,id DESC LIMIT 1)
-                    JOIN json_each(r.receipt,'$.claim_blockers') b
-                    WHERE t.status='ready' AND json_extract(r.receipt,'$.task.rev')=t.rev
-                      AND json_extract(b.value,'$.retry_at_ms')>r.created_at
-                )",
-                [],
+            let excluded = encode_runtime_json(in_flight)?;
+            self.connection.query_row(
+                &format!("{TASK_RUNTIME_DISPATCH}
+                    SELECT MIN(deadline) FROM (
+                        SELECT a.deadline_ms AS deadline FROM task_attempts a JOIN tasks t
+                          ON t.id=a.task_id AND t.current_attempt_id=a.attempt_id
+                        WHERE t.status='claimed' AND a.status='starting'
+                        UNION ALL
+                        SELECT json_extract(b.value,'$.retry_at_ms') FROM tasks t
+                        JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
+                          WHERE task_id=t.id AND method='task.claim' ORDER BY created_at DESC,id DESC LIMIT 1)
+                        JOIN json_each(r.receipt,'$.claim_blockers') b
+                        WHERE t.status='ready' AND json_extract(r.receipt,'$.task.rev')=t.rev
+                          AND json_extract(b.value,'$.retry_at_ms')>r.created_at
+                        UNION ALL SELECT deadline FROM dispatch WHERE ?3
+                    )"),
+                params![now, excluded, dispatch_capacity],
                 |row| row.get(0),
-            )
-            .map_err(sql_error)
+            ).map_err(sql_error)
         }
     }
 
@@ -1261,7 +1806,61 @@ mod runtime {
     }
 
     fn scope_matches_attempt(scope: &CommandScope, attempt: &TaskAttempt) -> bool {
-        scope.validate_for(attempt).is_ok()
+        scope.rev <= attempt.authorized_rev && scope.validate_owner(attempt).is_ok()
+    }
+
+    fn reconcile_edited_start_on(
+        tx: &Transaction<'_>,
+        state: &TaskExecutionState,
+        attempt: &TaskAttempt,
+        start: &CommandScope,
+        now: i64,
+        events: &mut Vec<Event>,
+    ) -> Result<()> {
+        let changed = tx
+            .execute(
+                "UPDATE task_runtime_intents SET state='applied',updated_at=?2
+             WHERE op_id=?1 AND kind='start' AND state IN ('sending','unknown')",
+                params![start.op_id, now],
+            )
+            .map_err(sql_error)?;
+        if changed == 1 {
+            events.push(insert_daemon_event(
+                tx,
+                now,
+                "task.start_reconciled",
+                "task",
+                None,
+                None,
+                json!({"scope":start}),
+            )?);
+        }
+        if !matches!(
+            attempt.status,
+            AttemptStatus::Starting | AttemptStatus::Running
+        ) || !matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
+            || (state.status == TaskStatus::Claimed && now >= attempt.deadline_ms)
+        {
+            return Ok(());
+        }
+        let retained: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_runtime_intents
+               WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND rev=?4 AND kind='revision_changed'
+                 AND state IN ('planned','sending','unknown','applied'))",
+                params![attempt.task, attempt.r#gen, attempt.id, state.rev],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if !retained {
+            let scope = CommandScope {
+                op_id: Ulid::new().to_string(),
+                rev: state.rev,
+                ..start.clone()
+            };
+            insert_task_intent_tx(tx, &scope, TaskIntentKind::RevisionChanged, None, now)?;
+        }
+        Ok(())
     }
 
     fn route_qualification_is_exact(
@@ -1497,7 +2096,7 @@ mod workspaces {
             scope: &CommandScope,
             input: &WorkspacePreparationInput,
             now: i64,
-        ) -> Result<()> {
+        ) -> Result<TaskWorkspaceCustody> {
             self.task_write(|tx| {
             let intent = planned_workspace_intent(tx, scope, now)?;
             if input.project != intent.project_id
@@ -1512,7 +2111,7 @@ mod workspaces {
             }
             if let Some(saved) = intent.workspace.and_then(|workspace| workspace.preparation) {
                 if &saved == input {
-                    return Ok(());
+                    return read_workspace(tx, scope);
                 }
                 return Err(Error::new(ErrorCode::IdentityChanged, "Task Workspace reservation changed"));
             }
@@ -1520,7 +2119,8 @@ mod workspaces {
                 "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state='reserved',updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
                 params![scope.task, scope.r#gen, scope.attempt_id, encode_json(input)?, now],
-            ))
+            ))?;
+            read_workspace(tx, scope)
         })
         }
 
@@ -1819,6 +2419,7 @@ pub enum TaskIntentKind {
     Start,
     Stop,
     Readback,
+    RevisionChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1893,6 +2494,7 @@ pub struct TaskRuntimeIntent {
     pub turn_id: Option<String>,
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
+    pub revision_digest: Option<String>,
     pub changed_at_ms: i64,
 }
 
@@ -2228,6 +2830,9 @@ pub(crate) fn persist_task_execution_transition_tx(
     for intent in &transition.intents {
         let (scope, kind, reason) = match intent {
             TaskExecutionIntent::Start { scope } => (scope, TaskIntentKind::Start, None),
+            TaskExecutionIntent::RevisionChanged { scope } => {
+                (scope, TaskIntentKind::RevisionChanged, None)
+            }
             TaskExecutionIntent::Stop { scope, reason } => {
                 (scope, TaskIntentKind::Stop, Some(reason.as_str()))
             }
@@ -2253,32 +2858,7 @@ pub(crate) fn persist_task_execution_transition_tx(
                 Error::new(ErrorCode::SourceIntegrity, "Task intent has no Attempt")
             })?;
         scope.validate_for(attempt)?;
-        let kind = enum_text(kind)?;
-        let scope_json = encode_json(scope)?;
-        let existing: Option<(String, String, Option<String>)> = db!(tx
-            .query_row(
-                "SELECT scope_json,kind,reason FROM task_runtime_intents WHERE op_id=?1",
-                [&scope.op_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional());
-        if let Some((retained, retained_kind, retained_reason)) = existing {
-            if retained != scope_json
-                || retained_kind != kind
-                || retained_reason.as_deref() != reason
-            {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "Task runtime operation ID is already bound",
-                ));
-            }
-            continue;
-        }
-        db!(tx.execute(
-            "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?9)",
-            params![scope.op_id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,kind,reason,scope_json,now],
-        ));
+        insert_task_intent_tx(tx, scope, kind, reason, now)?;
     }
     transition
         .facts
@@ -2297,6 +2877,191 @@ pub(crate) fn persist_task_execution_transition_tx(
             insert_daemon_event(tx, now, kind, "task", None, None, json!(fact))
         })
         .collect()
+}
+
+fn insert_task_intent_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    kind: TaskIntentKind,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    scope.validate()?;
+    let kind = enum_text(kind)?;
+    let scope_json = encode_json(scope)?;
+    let existing: Option<(String, String, Option<String>)> = db!(tx
+        .query_row(
+            "SELECT scope_json,kind,reason FROM task_runtime_intents WHERE op_id=?1",
+            [&scope.op_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional());
+    if let Some((retained, retained_kind, retained_reason)) = existing {
+        if retained != scope_json || retained_kind != kind || retained_reason.as_deref() != reason {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "Task runtime operation ID is already bound",
+            ));
+        }
+    } else {
+        db!(tx.execute(
+            "INSERT INTO task_runtime_intents(op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'planned',?8,?9,?9)",
+            params![scope.op_id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,kind,reason,scope_json,now],
+        ));
+    }
+    Ok(())
+}
+
+fn edit_task_execution_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    expected_rev: i64,
+    definition: &TaskDefinition,
+    unmet_dependency: Option<String>,
+    now: i64,
+) -> Result<i64> {
+    let state = load_task_execution_state_on(tx, task_id)?;
+    let active = matches!(state.status, TaskStatus::Claimed | TaskStatus::Running);
+    let scope_conflict = if active && unmet_dependency.is_none() {
+        task_writer_scope_blockers_on(tx, task_id, definition)?
+            .into_iter()
+            .next()
+    } else {
+        None
+    };
+    let runtime = if active && unmet_dependency.is_none() && scope_conflict.is_none() {
+        state
+            .current_attempt
+            .as_ref()
+            .map(|attempt| {
+                let latest: Option<String> = db!(tx
+                    .query_row(
+                        "SELECT state FROM task_runtime_intents
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
+                 ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT 1",
+                        params![task_id, attempt.r#gen, attempt.id],
+                        |row| row.get(0),
+                    )
+                    .optional());
+                let op_id = || Ulid::new().to_string();
+                Ok::<_, Error>(match (attempt.status, latest.as_deref()) {
+                    (AttemptStatus::Starting, Some("planned")) => {
+                        TaskEditRuntime::ReplacePlanned { op_id: op_id() }
+                    }
+                    (AttemptStatus::Starting | AttemptStatus::Running, Some("applied")) => {
+                        TaskEditRuntime::Existing { op_id: op_id() }
+                    }
+                    _ => TaskEditRuntime::AwaitStart,
+                })
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let edited = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::Edit {
+            expected_rev,
+            unmet_dependency,
+            scope_conflict,
+            runtime,
+        },
+    )?;
+    if active && let Some(attempt) = &edited.state.current_attempt {
+        db!(tx.execute(
+            "UPDATE task_attempts SET authorized_rev=?4,updated_at=?5
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND authorized_rev=?6",
+            params![
+                task_id,
+                attempt.r#gen,
+                attempt.id,
+                attempt.authorized_rev,
+                now,
+                expected_rev
+            ],
+        ));
+        supersede_unsent_task_commands(tx, attempt, now)?;
+        for intent in &edited.intents {
+            match intent {
+                TaskExecutionIntent::Start { scope } => {
+                    insert_task_intent_tx(tx, scope, TaskIntentKind::Start, None, now)?;
+                }
+                TaskExecutionIntent::RevisionChanged { scope } => {
+                    insert_task_intent_tx(tx, scope, TaskIntentKind::RevisionChanged, None, now)?;
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Unexpected Task edit intent",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(edited.state.rev)
+}
+
+fn supersede_unsent_task_commands(
+    tx: &Transaction<'_>,
+    attempt: &TaskAttempt,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET state='superseded',updated_at=?5
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND rev<?4
+           AND kind IN ('start','revision_changed') AND state='planned'",
+        params![
+            attempt.task,
+            attempt.r#gen,
+            attempt.id,
+            attempt.authorized_rev,
+            now
+        ],
+    ));
+    Ok(())
+}
+
+fn task_writer_scope_blockers_on(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    definition: &TaskDefinition,
+) -> Result<Vec<String>> {
+    let mut statement = tx.prepare_cached(
+        "SELECT DISTINCT t.id,p.definition FROM tasks t JOIN task_attempts a ON a.task_id=t.id
+         JOIN export_pending p ON p.task_id=t.id AND p.rev=a.authorized_rev
+         LEFT JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+         WHERE t.project_id=?1 AND t.id<>?2
+           AND (a.status IN ('starting','running','stopping','lost')
+                AND NOT (a.budget_charge='released' AND a.native_work='confirmed_absent')
+                OR c.workspace_state IN ('reserved','unknown'))
+         ORDER BY t.id",
+    ).map_err(sql_error)?;
+    let rows = statement
+        .query_map(params![definition.project_id, task_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql_error)?;
+    let mut blockers = Vec::new();
+    for row in rows {
+        let (other_id, raw) = row.map_err(sql_error)?;
+        let other: TaskDefinition = serde_json::from_str(&raw).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "stored active Task definition is invalid",
+            )
+        })?;
+        if definition.scope.iter().any(|left| {
+            other
+                .scope
+                .iter()
+                .any(|right| eliot_core::api::claim_globs_overlap(left, right).unwrap_or(true))
+        }) && blockers.last() != Some(&other_id)
+        {
+            blockers.push(other_id);
+        }
+    }
+    Ok(blockers)
 }
 
 pub(crate) fn task_account_blocker_on(
@@ -2369,6 +3134,7 @@ impl Store {
             };
             let state = load_task_execution_state_on(tx, &scope.task)?;
             if intent.dispatch_state != TaskDispatchState::Sending || intent.intent_kind != TaskIntentKind::Start
+                || state.rev != scope.rev || scope.validate_for(&intent.attempt).is_err()
                 || intent.native_scope.as_deref() != Some(native_scope) || intent.native_ref.as_deref() != Some(native_ref)
                 || intent.process_identity.is_none() || intent.turn_id.is_none()
                 || intent.initial_turn_state != Some(TaskDispatchState::Applied) || state.status != TaskStatus::Running
@@ -2383,6 +3149,40 @@ impl Store {
             ));
             Ok(Change { value: true, events })
         })
+    }
+
+    pub fn edit_task(
+        &mut self,
+        principal: &str,
+        request: &TaskEditRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        self.admit_task(
+            principal,
+            &request.id,
+            "task.edit",
+            request,
+            secrets,
+            now,
+            |tx| {
+                super::tasks::edit_task_definition_tx(
+                    tx,
+                    request,
+                    now,
+                    |definition, unmet_dependency| {
+                        edit_task_execution_tx(
+                            tx,
+                            &request.task_id,
+                            request.expected_rev,
+                            definition,
+                            unmet_dependency,
+                            now,
+                        )
+                    },
+                )
+            },
+        )
     }
 
     pub fn cancel_task(
@@ -2583,28 +3383,7 @@ impl Store {
                         "Task dependency must finish before this Task can start",None);
                 }
             }
-            let active_scopes: Vec<(String,String)> = {
-                let mut statement=tx.prepare(
-                    "SELECT t.id,p.definition FROM tasks t JOIN task_attempts a ON a.task_id=t.id
-                     JOIN export_pending p ON p.task_id=t.id AND p.rev=a.authorized_rev
-                     LEFT JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
-                     WHERE t.project_id=?1 AND t.id<>?2
-                       AND (a.status IN ('starting','running','stopping','lost')
-                            AND NOT (a.budget_charge='released' AND a.native_work='confirmed_absent')
-                            OR c.workspace_state IN ('reserved','unknown'))")
-                    .map_err(sql_error)?;
-                statement.query_map(params![definition.project_id,input.task_id],|row|Ok((row.get(0)?,row.get(1)?)))
-                    .map_err(sql_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_error)?
-            };
-            let mut scope_blockers=Vec::new();
-            for (other_id,raw) in active_scopes {
-                let other: TaskDefinition=serde_json::from_str(&raw).map_err(|_|Error::new(
-                    ErrorCode::SourceIntegrity,"stored active Task definition is invalid"))?;
-                if definition.scope.iter().any(|left|other.scope.iter().any(|right|
-                    eliot_core::api::claim_globs_overlap(left,right).unwrap_or(true))) {
-                    scope_blockers.push(other_id);
-                }
-            }
+            let scope_blockers = task_writer_scope_blockers_on(tx, &input.task_id, &definition)?;
             if !scope_blockers.is_empty() {
                 push_blocker(&mut blockers,ClaimBlockerReason::Scope,scope_blockers,
                     "Task scope overlaps active Task work",None);

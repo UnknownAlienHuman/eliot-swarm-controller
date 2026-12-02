@@ -239,7 +239,10 @@ impl TaskEditRequest {
         if reply.id != self.id
             || reply.task_id != self.task_id
             || self.expected_rev.checked_add(1) != Some(reply.rev)
-            || reply.status != TaskStatus::Ready
+            || !matches!(
+                reply.status,
+                TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running
+            )
             || reply.held_reason.is_some()
             || reply.plan_ready
             || validate_ulid(&reply.budget_root_id).is_err()
