@@ -65,7 +65,7 @@
 
 **Зависимости.** Этап 0. Эти контракты нужны последующим переходам Task.
 
-**На реальной машине.** Windows named pipe, владельцы/ACL и UI-перезапуск; Linux socket/lock; минимальная сборка платформенных целей. CLI: пустой вызов/help без доступного data-dir; одинаковое тело через argv/file/stdin; parse error в machine-режиме; раздельные stdout/stderr; pipe, закрытый после отправки мутации; потерянный ACK с readback того же id; Ctrl-C ожидания без отмены Task. Матрица shell и условия замера запуска — cli-mcp.md. Это приёмка реализации, не выполненные прогоны и не требование нового тестового framework.
+**На реальной машине.** Windows named pipe, владельцы/ACL и UI-перезапуск; Linux socket/lock; минимальная сборка платформенных целей. CLI: пустой вызов/help без доступного data-dir; одинаковое тело через argv/file/stdin с оговорённым BOM и без нормализации CRLF; parse error с префиксом `swarm --json`; экранирование внешних управляющих символов; раздельные stdout/stderr; отказ записи id до RPC и pipe, закрытый после отправки мутации; потерянный ACK с readback того же id; Ctrl-C ожидания без отмены Task. Матрица shell и условия замера запуска — cli-mcp.md. Это приёмка реализации, не выполненные прогоны и не требование нового тестового framework.
 
 ## Этап 2. Task и Attempt для брифа папки
 
@@ -300,7 +300,7 @@
 - [ ] Хранить usage provider/estimate/unknown; не считать unknown бесплатным. Соблюдать retention, лимиты журнала и блокировать claim при нехватке диска.
 - [ ] Обновлять через drain, backup и проверку совместимости; rollback сначала восстанавливает состояние/журналы и сверяет Git, потом открывает dispatch.
 - [ ] Добавить диагностику, crash-запись, атрибуцию трейлерами и упаковку с закреплёнными CLI; секреты не входят в образ.
-- [ ] Подключить внешние CLI-подкоманды отдельным срезом по [cli-mcp.md](implementation/cli-mcp.md#расширения-cli): имя → ProcessProfile в принятом config.toml, owner edit через существующий API, явный extension run и native argv; дополнительного handshake-протокола нет. Приёмка: отказ доступа/чужой ревизии, отсутствие executable, Windows batch без shell fallback, Linux exec и Windows wait/полный exit status, Ctrl-C без двойной доставки. Произвольный stdout не выдаётся за DTO Swarm; help/completion не исполняют расширения.
+- [ ] Подключить внешние CLI-подкоманды отдельным срезом по [cli-mcp.md](implementation/cli-mcp.md#расширения-cli): имя → ProcessProfile в принятом config.toml, owner edit через существующий API, явный extension run и native argv; дополнительного handshake-протокола нет. В первом срезе запуск доступен только локальному owner; проверка исходной identity предшествует очистке env, агентский контекст не превращается в owner. Приёмка: отказ доступа/чужой ревизии, отсутствие executable, Windows batch без shell fallback, Linux exec и Windows wait/полный exit status, Ctrl-C без двойной доставки. Произвольный stdout не выдаётся за DTO Swarm; help/completion не исполняют расширения.
 
 **Что удаляется.** Оставшиеся старые watcher/trigger, retirement, discovery и откат хода после подключения новой обязанности; неиспользуемые кодовые пути по карте. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 12`.
 
