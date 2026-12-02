@@ -56,6 +56,7 @@
 - [ ] Сохранить native auth в интерактивном сеансе владельца через typed sibling helper и generic prepared-console API по [cli-mcp.md](implementation/cli-mcp.md#проекция-возможностей-desktop-и-native-auth). Версия проверяется до эффекта; helper не auto-start-ит daemon. Existing poll/claim/report, точная attempt/revision binding и Prepared receipt-before-start сохраняются без plugin deps в client.
 - [ ] Объявлять операцию один раз: schema, mutates, principals, remote, deadline, handler. Генерировать диспетчер, проверку ролей и MCP; CLI-грамматику и UX оставить ручными. Держать query «является ли метод мутацией с caller-retained id» рядом с METHODS в core, производно от mutation flag и request schema `id`; все callers используют этот query, отдельного списка нет.
 - [ ] Сохранить строки ErrorCode на проводе и предметную валидацию; перенести общие Checked вместе с реализациями для общих DTO. Инвентаризировать динамические коды по источникам; именованные собственные варианты и decode-only Unrecognized определены в cli-mcp.md, старые ошибки не переименовываются.
+- [ ] При переносе CLI выполнить [контракт консоли и автоматизации](implementation/cli-mcp.md#cli-для-консоли-и-автоматизации): единый fallible renderer, прежние success DTO/exit codes, JSONL stderr с id до отправки, bounded argv/file/stdin, completion из clap и локальные help/version без data-dir/демона. Unknown эффект сверять по тому же id в общем deadline; закрытие pipe или клиентского ожидания не отменяет Task. Windows/Linux shell-пути и скорость запуска квалифицируются отдельно; внешний CLI extension не блокирует этот срез.
 - [ ] Создать store-owners.toml из живой схемы, DML и daemon callers; формат/начальная фиксация/сравнение точных исключений определены в tools/README.md. Подключить проверку к ratchet: после первой фиксации пары legacy-writer только сокращаются, новые таблицы имеют одного owner. Это инвентаризация и граница API, не переписывание Store на этапе 1. Ограничить порождение процессов разрешёнными портами и локальными expect с reason.
 
 **Что удаляется.** Дублирующиеся каталоги/проверки ролей и клиентский код внутри демона; прямые серверные зависимости desktop. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 1`.
@@ -64,7 +65,7 @@
 
 **Зависимости.** Этап 0. Эти контракты нужны последующим переходам Task.
 
-**На реальной машине.** Windows named pipe, владельцы/ACL и UI-перезапуск; Linux socket/lock; минимальная сборка платформенных целей.
+**На реальной машине.** Windows named pipe, владельцы/ACL и UI-перезапуск; Linux socket/lock; минимальная сборка платформенных целей. CLI: пустой вызов/help без доступного data-dir; одинаковое тело через argv/file/stdin; parse error в machine-режиме; раздельные stdout/stderr; pipe, закрытый после отправки мутации; потерянный ACK с readback того же id; Ctrl-C ожидания без отмены Task. Матрица shell и условия замера запуска — cli-mcp.md. Это приёмка реализации, не выполненные прогоны и не требование нового тестового framework.
 
 ## Этап 2. Task и Attempt для брифа папки
 
@@ -299,6 +300,7 @@
 - [ ] Хранить usage provider/estimate/unknown; не считать unknown бесплатным. Соблюдать retention, лимиты журнала и блокировать claim при нехватке диска.
 - [ ] Обновлять через drain, backup и проверку совместимости; rollback сначала восстанавливает состояние/журналы и сверяет Git, потом открывает dispatch.
 - [ ] Добавить диагностику, crash-запись, атрибуцию трейлерами и упаковку с закреплёнными CLI; секреты не входят в образ.
+- [ ] Подключить внешние CLI-подкоманды отдельным срезом по [cli-mcp.md](implementation/cli-mcp.md#расширения-cli): явная регистрация executable, отдельное пространство имён, совместимость протокола до вызова, native argv и обычные права API. Приёмка: конфликт со встроенным именем, отсутствие/несовместимость executable, непрозрачный stdout и завершение дочернего процесса не меняют смысл встроенного CLI; help/completion не исполняют расширения.
 
 **Что удаляется.** Оставшиеся старые watcher/trigger, retirement, discovery и откат хода после подключения новой обязанности; неиспользуемые кодовые пути по карте. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 12`.
 
