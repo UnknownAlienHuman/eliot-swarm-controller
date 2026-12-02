@@ -4,6 +4,7 @@
 
 #[cfg(windows)]
 mod update;
+use eliot_core::ErrorCode;
 #[cfg(windows)]
 pub(crate) use update::installed_channel;
 
@@ -160,7 +161,7 @@ fn candidate_paths_windows(launcher_dir: &Path) -> core::Result<Vec<PathBuf>> {
     // A sole regular payload can launch without a verified version.
     let refusal = |reason| {
         core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!(
                 "muse native executable {reason}; searched {}",
                 launcher_dir.display()
@@ -214,7 +215,7 @@ fn searched_locations() -> Vec<String> {
 
 fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {
     core::Error::new(
-        "profile_error",
+        ErrorCode::ProfileError,
         format!(
             "muse native executable was not found; searched {}",
             searched.join(", ")

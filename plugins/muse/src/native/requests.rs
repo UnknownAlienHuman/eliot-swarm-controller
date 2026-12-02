@@ -2,6 +2,7 @@ use crate::native::types::{
     NativeApprovalDecideParams, NativeApprovalRequestParams, NativeUserInputAnswer,
     NativeUserInputAnswerParams, NativeUserInputCancelParams, NativeUserInputRequestParams,
 };
+use eliot_core::ErrorCode;
 use eliot_core::requests::{
     AnswerArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest, Question, QuestionKind,
     QuestionOption, QuestionRequest,
@@ -39,7 +40,7 @@ pub(crate) fn describe_request(
         APPROVAL_REQUEST => describe_approval(params, expected_session, active_turn),
         USER_INPUT_REQUEST => describe_user_input(params, expected_session, active_turn),
         _ => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Muse server request method is unsupported",
         )),
     }
@@ -62,7 +63,7 @@ fn describe_approval(
     require_nonempty(&request.view_cursor, "approval view cursor")?;
     if request.available_choices.is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Muse approval offered no choices",
         ));
     }
@@ -75,7 +76,7 @@ fn describe_approval(
             require_nonempty(&choice.scope, "approval choice scope")?;
             if !seen.insert(choice.choice_id.as_str()) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Muse approval offered a duplicate choice id",
                 ));
             }
@@ -83,13 +84,13 @@ fn describe_approval(
     }
     if request.current_requirement_id.approval_id != request.approval_id {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Muse approval requirement does not belong to its approval",
         ));
     }
     if !request.subject.is_object() {
         return Err(Error::new(
-            "native_protocol",
+            ErrorCode::NativeProtocol,
             "Muse approval subject is not an object",
         ));
     }
@@ -184,7 +185,7 @@ fn describe_user_input(
     require_nonempty(&request.view_cursor, "user-input view cursor")?;
     if request.questions.is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Muse user-input request offered no questions",
         ));
     }
@@ -194,13 +195,13 @@ fn describe_user_input(
             require_nonempty(&question.id, "user-input question id")?;
             if !seen.insert(question.id.as_str()) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Muse user-input request has a duplicate question id",
                 ));
             }
             if !matches!(question.selection.mode.as_str(), "single" | "multiple") {
                 return Err(Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse user-input selection mode is not single or multiple",
                 ));
             }
@@ -214,7 +215,7 @@ fn describe_user_input(
                     .is_some_and(|bound| bound < 0)
             {
                 return Err(Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse user-input selection bound is negative",
                 ));
             }
@@ -272,7 +273,7 @@ fn describe_user_input(
 pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, Value)> {
     let details = request.details.as_object().ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request details are not an object",
         )
     })?;
@@ -280,7 +281,7 @@ pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, V
         "approval" => Ok(("approval".to_owned(), public_approval_details(details)?)),
         "user_input" => Ok(("question".to_owned(), public_question_details(details)?)),
         _ => Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request kind is neither approval nor user input",
         )),
     }
@@ -293,7 +294,7 @@ fn public_approval_details(details: &Map<String, Value>) -> Result<Value> {
         .and_then(|value| serde_json::from_value(value).ok())
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted its offered choices",
             )
         })?;
@@ -319,7 +320,12 @@ fn public_approval_details(details: &Map<String, Value>) -> Result<Value> {
         feedback_allowed,
         guard_refusal: None,
     })
-    .map_err(|_| Error::new("internal", "approval public details could not be encoded"))
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "approval public details could not be encoded",
+        )
+    })
 }
 
 fn public_decision(decision: &str) -> Option<ApprovalDecision> {
@@ -419,7 +425,7 @@ fn public_question_details(details: &Map<String, Value>) -> Result<Value> {
         .and_then(|value| serde_json::from_value(value).ok())
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted question offers",
             )
         })?;
@@ -445,7 +451,7 @@ fn public_question_details(details: &Map<String, Value>) -> Result<Value> {
                 "multiple" => QuestionKind::Multiple,
                 _ => {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "pending request carries an unknown selection mode",
                     ));
                 }
@@ -472,8 +478,12 @@ fn public_question_details(details: &Map<String, Value>) -> Result<Value> {
                 .and_then(|bound| u64::try_from(bound).ok()),
         });
     }
-    serde_json::to_value(QuestionRequest { questions })
-        .map_err(|_| Error::new("internal", "question public details could not be encoded"))
+    serde_json::to_value(QuestionRequest { questions }).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "question public details could not be encoded",
+        )
+    })
 }
 
 /// Build the one-shot native command for a previously described request.
@@ -492,7 +502,7 @@ pub(crate) fn reply_for(
         ("user_input", "answer") => reply_to_user_input(request, args, command_id, session_id),
         ("user_input", "deny") => reply_to_user_input_cancel(request, args, command_id, session_id),
         _ => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "reply verb is unsupported for this native request",
         )),
     }
@@ -513,7 +523,7 @@ fn reply_to_approval(
         .and_then(|value| serde_json::from_value(value).ok())
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted its offered choices",
             )
         })?;
@@ -526,7 +536,7 @@ fn reply_to_approval(
     )
     .map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request omitted its current requirement",
         )
     })?;
@@ -537,7 +547,10 @@ fn reply_to_approval(
                 .as_str()
                 .filter(|text| !text.is_empty())
                 .ok_or_else(|| {
-                    Error::new("invalid", "approval choice_id must be a non-empty string")
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "approval choice_id must be a non-empty string",
+                    )
                 })
         })
         .transpose()?;
@@ -547,14 +560,17 @@ fn reply_to_approval(
         Some(Value::String(text)) => {
             if !choice.accepts_feedback {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "approval feedback is only valid on a choice that accepts it",
                 ));
             }
             Some(text.clone())
         }
         Some(_) => {
-            return Err(Error::new("invalid", "approval feedback must be a string"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "approval feedback must be a string",
+            ));
         }
     };
     let approval_id = request
@@ -563,7 +579,7 @@ fn reply_to_approval(
         .and_then(Value::as_str)
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted its approval id",
             )
         })?;
@@ -578,8 +594,12 @@ fn reply_to_approval(
         session_id: session_id.to_owned(),
         feedback,
     };
-    let params = serde_json::to_value(params)
-        .map_err(|_| Error::new("internal", "approval decide params could not be encoded"))?;
+    let params = serde_json::to_value(params).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "approval decide params could not be encoded",
+        )
+    })?;
     Ok(NativeReply {
         method: "approval/decide",
         params,
@@ -625,13 +645,13 @@ fn resolve_choice<'a>(
             .find(|choice| choice.choice_id == wanted)
             .ok_or_else(|| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "approval choice was not among the offered choices",
                 )
             })?;
         if !compatible(choice.decision.as_str()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("approval choice {wanted} cannot be decided by {verb}"),
             ));
         }
@@ -641,11 +661,11 @@ fn resolve_choice<'a>(
     match (candidates.next(), candidates.next()) {
         (Some(only), None) => Ok(only),
         (None, _) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("no approval choice is currently offered for {verb}"),
         )),
         (Some(_), Some(_)) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("more than one approval choice is offered for {verb}; name choice_id"),
         )),
     }
@@ -666,7 +686,7 @@ fn reply_to_user_input(
         .and_then(|value| serde_json::from_value(value).ok())
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted question offers",
             )
         })?;
@@ -676,15 +696,18 @@ fn reply_to_user_input(
         .collect::<std::collections::BTreeMap<_, _>>();
     if answers.len() != offered.len() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "answer must answer every offered question exactly once",
         ));
     }
     let mut wire = Vec::with_capacity(answers.len());
     for (question_id, answer) in answers {
-        let question = offered
-            .get(question_id)
-            .ok_or_else(|| Error::new("invalid", "answer names a question that was not offered"))?;
+        let question = offered.get(question_id).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "answer names a question that was not offered",
+            )
+        })?;
         wire.push(answer_for_canonical(question, &answer.answers)?);
     }
     // Deterministic wire order: the offered question order, not the JSON map
@@ -705,7 +728,7 @@ fn reply_to_user_input(
         .and_then(Value::as_str)
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted its user-input id",
             )
         })?;
@@ -715,8 +738,12 @@ fn reply_to_user_input(
         session_id: session_id.to_owned(),
         user_input_id: user_input_id.to_owned(),
     };
-    let params = serde_json::to_value(params)
-        .map_err(|_| Error::new("internal", "user-input answer params could not be encoded"))?;
+    let params = serde_json::to_value(params).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "user-input answer params could not be encoded",
+        )
+    })?;
     Ok(NativeReply {
         method: "userInput/answer",
         params,
@@ -772,18 +799,21 @@ fn answer_for_canonical(
     if labels.is_empty() {
         let [text] = answers else {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "a text question takes exactly one answer",
             ));
         };
         if text.chars().count() > 500 {
-            return Err(Error::new("invalid", "answer text exceeds 500 chars"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "answer text exceeds 500 chars",
+            ));
         }
         wire.free_text = Some(text.clone());
     } else if question.selection.mode == "single" {
         let [label] = answers else {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "a single-mode question takes exactly one answer",
             ));
         };
@@ -793,7 +823,10 @@ fn answer_for_canonical(
             // Upstream-supported free-text alternative: a non-option
             // string answers with the user's own wording.
             if label.chars().count() > 500 || label.is_empty() {
-                return Err(Error::new("invalid", "answer text exceeds 500 chars"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "answer text exceeds 500 chars",
+                ));
             }
             wire.free_text = Some(label.clone());
         }
@@ -808,14 +841,17 @@ fn answer_for_canonical(
         if answers.len() == 1 && !labels.contains(&answers[0].as_str()) {
             let text = &answers[0];
             if text.is_empty() || text.chars().count() > 500 {
-                return Err(Error::new("invalid", "answer text exceeds 500 chars"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "answer text exceeds 500 chars",
+                ));
             }
             wire.free_text = Some(text.clone());
             return Ok(wire);
         }
         if answers.is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "a multiple-mode answer takes at least one answer",
             ));
         }
@@ -823,7 +859,7 @@ fn answer_for_canonical(
         for label in answers {
             if !labels.contains(&label.as_str()) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "answer names an option that was not offered",
                 ));
             }
@@ -833,7 +869,7 @@ fn answer_for_canonical(
             && (picked.len() as i64) < min
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "answer names fewer options than the offered minimum",
             ));
         }
@@ -841,14 +877,14 @@ fn answer_for_canonical(
             && (picked.len() as i64) > max
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "answer names more options than the offered maximum",
             ));
         }
         wire.selected_labels = Some(picked);
     } else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request carries an unknown selection mode",
         ));
     }
@@ -863,13 +899,13 @@ fn reply_to_user_input_cancel(
 ) -> Result<NativeReply> {
     let args = args.as_object().ok_or_else(|| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "cancel reply args must be an object with only reason",
         )
     })?;
     if args.keys().any(|key| key != "reason") {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "cancel reply args must be an object with only reason",
         ));
     }
@@ -878,7 +914,7 @@ fn reply_to_user_input_cancel(
         Some(Value::String(reason)) if !reason.is_empty() => Some(reason.clone()),
         Some(_) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "cancel reason must be a non-empty string",
             ));
         }
@@ -889,7 +925,7 @@ fn reply_to_user_input_cancel(
         .and_then(Value::as_str)
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted its user-input id",
             )
         })?;
@@ -899,8 +935,12 @@ fn reply_to_user_input_cancel(
         user_input_id: user_input_id.to_owned(),
         reason,
     };
-    let params = serde_json::to_value(params)
-        .map_err(|_| Error::new("internal", "user-input cancel params could not be encoded"))?;
+    let params = serde_json::to_value(params).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "user-input cancel params could not be encoded",
+        )
+    })?;
     Ok(NativeReply {
         method: "userInput/cancel",
         params,
@@ -917,14 +957,14 @@ fn reply_to_user_input_cancel(
 pub(crate) fn refresh_offer_from_raw(details: &mut Value, raw: &Value) -> Result<()> {
     let Some(fields) = details.as_object_mut() else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request details are not an object",
         ));
     };
     for key in ["availableChoices", "currentRequirementId", "viewCursor"] {
         let Some(value) = raw.get(key) else {
             return Err(Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Muse approval update omitted its refreshed offer",
             ));
         };
@@ -1006,16 +1046,20 @@ fn make_pending(
     let id = format!("muse-request:{expected_session}:{active_turn}:{native_id}");
     if id.len() > MAX_COMMAND_ID_BYTES {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native request identity exceeds the public id limit",
         ));
     }
     let details = Value::Object(details);
-    let encoded_details = serde_json::to_vec(&details)
-        .map_err(|_| Error::new("internal", "native request details could not be encoded"))?;
+    let encoded_details = serde_json::to_vec(&details).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "native request details could not be encoded",
+        )
+    })?;
     if encoded_details.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "native request details exceed the persisted-event limit",
         ));
     }
@@ -1030,7 +1074,7 @@ fn make_pending(
 fn validate_request_scope(expected_session: &str, active_turn: &str) -> Result<()> {
     if expected_session.trim().is_empty() || active_turn.trim().is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native request has no exact owned session and active turn",
         ));
     }
@@ -1045,7 +1089,7 @@ fn validate_session_turn(
 ) -> Result<()> {
     if actual_session != expected_session || actual_turn != active_turn {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native request does not match the owned session and active turn",
         ));
     }
@@ -1057,5 +1101,6 @@ fn require_nonempty(value: &str, what: &str) -> Result<()> {
 }
 
 fn decode_params<T: for<'de> Deserialize<'de>>(params: &Value, message: &str) -> Result<T> {
-    serde_json::from_value(params.clone()).map_err(|_| Error::new("native_protocol", message))
+    serde_json::from_value(params.clone())
+        .map_err(|_| Error::new(ErrorCode::NativeProtocol, message))
 }

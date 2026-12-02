@@ -18,6 +18,7 @@ use crate::{
         },
     },
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::session::ModelSelection;
 use eliot_plugin::{
@@ -50,7 +51,7 @@ pub(super) fn prepare_profile(
 ) -> Result<PreparedStart> {
     if params.initial.is_some() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Muse start does not accept input; send it as a separate command",
         ));
     }
@@ -68,7 +69,7 @@ pub(super) fn prepare_profile(
         })
         .transpose()
         .map_err(|mut error| {
-            if error.code == "unknown" {
+            if error.code == ErrorCode::Unknown {
                 error.code = "native_readback".to_owned();
             }
             error
@@ -78,22 +79,27 @@ pub(super) fn prepare_profile(
         &["session", "turn", "message", "tool", "request"],
         params.source_plan.as_ref(),
     )?;
-    let frozen_profile = params
-        .profile
-        .as_ref()
-        .ok_or_else(|| Error::new("profile_error", "Muse requires a frozen profile object"))?;
-    let profile = frozen_profile
-        .as_object()
-        .ok_or_else(|| Error::new("profile_error", "Muse requires a frozen profile object"))?;
+    let frozen_profile = params.profile.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "Muse requires a frozen profile object",
+        )
+    })?;
+    let profile = frozen_profile.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "Muse requires a frozen profile object",
+        )
+    })?;
     if profile.get("harness").and_then(Value::as_str) != Some("muse") {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Muse plugin received a profile for another harness",
         ));
     }
     if profile.get("native_subagents").and_then(Value::as_str) != Some("allow") {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Muse cannot disable native subagents; set native_subagents = \"allow\" explicitly to launch",
         ));
     }
@@ -116,7 +122,7 @@ pub(super) fn prepare_profile(
         && !is_reasoning_effort_tier(effort)
     {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Muse profile effort is not a supported reasoning tier",
         ));
     }
@@ -125,7 +131,7 @@ pub(super) fn prepare_profile(
         && !is_approval_mode(mode)
     {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Muse profile approval is not a supported approval mode",
         ));
     }
@@ -133,7 +139,7 @@ pub(super) fn prepare_profile(
         .unwrap_or_else(|| "workspace-write".to_owned());
     if requested_permissions != "workspace-write" && requested_permissions != "danger-full-access" {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Muse profile permissions must be workspace-write or danger-full-access",
         ));
     }
@@ -142,10 +148,15 @@ pub(super) fn prepare_profile(
         .as_deref()
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| Error::new("profile_error", "Muse requires an existing workspace"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                "Muse requires an existing workspace",
+            )
+        })?;
     if !workspace.is_dir() {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Muse workspace must be an existing directory",
         ));
     }
@@ -159,7 +170,7 @@ pub(super) fn prepare_profile(
         .map(OsString::from)
         .ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse profile requires an explicit cmd naming one executable path",
             )
         })?;
@@ -213,14 +224,14 @@ pub(super) fn skill_pointer(params: &AgentStartParams) -> Result<String> {
         .filter(|path| path.is_absolute() && path.is_dir())
         .ok_or_else(|| {
             Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Muse skill delivery requires the Agent-bound Eliot data root",
             )
         })?;
     let skill_path = skill::skill_body_path(&data_dir);
     skill::read_skill_file(&skill_path).map_err(|_| {
         Error::new(
-            "skill_unavailable",
+            ErrorCode::SkillUnavailable,
             "Muse skill source is unavailable; the daemon did not materialize it",
         )
     })?;
@@ -289,19 +300,19 @@ impl MusePlugin {
             .any(|cap| cap == "rawLog")
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Muse host does not expose rawLog for provider model verification",
             ));
         }
         if initialized.muse_home.trim().is_empty() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse session host did not identify its data scope",
             ));
         }
         if requested_model.is_none() && !host.has_default_catalogue() {
             return Err(host.catalogue_error(Error::new(
-                "native_model_unavailable",
+                ErrorCode::NativeModelUnavailable,
                 "Muse model/list reported no usable default; use an explicit model",
             )));
         }
@@ -324,7 +335,7 @@ impl MusePlugin {
             })
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse profile effort is not supported by the exact selected model",
             ));
         }
@@ -353,7 +364,7 @@ impl MusePlugin {
             };
             let effort_value = serde_json::to_value(effort_params).map_err(|_| {
                 Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "Muse session/setReasoningEffort params could not be encoded",
                 )
             })?;
@@ -366,7 +377,7 @@ impl MusePlugin {
                 )
                 .await
                 .map_err(|error| {
-                    if error.code == "native_rejected" {
+                    if error.code == ErrorCode::NativeRejected {
                         contextual_error(
                             error,
                             "profile_error",
@@ -379,13 +390,13 @@ impl MusePlugin {
             let effort_ack: NativeSessionSetReasoningEffortResult =
                 serde_json::from_value(effort_response).map_err(|_| {
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Muse session/setReasoningEffort ack did not match the 1.4 schema",
                     )
                 })?;
             if effort_ack.command_id != effort_command || effort_ack.status != "accepted" {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Muse session/setReasoningEffort did not acknowledge the exact submitted command",
                 ));
             }
@@ -418,7 +429,7 @@ impl MusePlugin {
             };
             let model_value = serde_json::to_value(model_params).map_err(|_| {
                 Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "Muse session/setModel params could not be encoded",
                 )
             })?;
@@ -431,7 +442,7 @@ impl MusePlugin {
                 )
                 .await
                 .map_err(|error| {
-                    if error.code == "native_rejected" {
+                    if error.code == ErrorCode::NativeRejected {
                         error.with_where("plugin.muse.start.set_model")
                     } else {
                         error
@@ -440,13 +451,13 @@ impl MusePlugin {
             let model_ack: NativeSessionSetModelResult = serde_json::from_value(model_response)
                 .map_err(|_| {
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Muse session/setModel ack did not match the 1.4 schema",
                     )
                 })?;
             if model_ack.command_id != model_command || model_ack.status != "accepted" {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Muse session/setModel did not acknowledge the exact submitted command",
                 ));
             }
@@ -478,7 +489,7 @@ impl MusePlugin {
             };
             let approval_value = serde_json::to_value(approval_params).map_err(|_| {
                 Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "Muse session/setApprovalMode params could not be encoded",
                 )
             })?;
@@ -491,7 +502,7 @@ impl MusePlugin {
                 )
                 .await
                 .map_err(|error| {
-                    if error.code == "native_rejected" {
+                    if error.code == ErrorCode::NativeRejected {
                         contextual_error(
                             error,
                             "profile_error",
@@ -504,7 +515,7 @@ impl MusePlugin {
             let approval_ack: NativeSessionSetApprovalModeResult =
                 serde_json::from_value(approval_response).map_err(|_| {
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Muse session/setApprovalMode ack did not match the 1.4 schema",
                     )
                 })?;
@@ -513,7 +524,7 @@ impl MusePlugin {
                 || approval_ack.effective_mode.mode != approval
             {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Muse session/setApprovalMode did not acknowledge the requested mode",
                 ));
             }

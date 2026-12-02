@@ -22,6 +22,7 @@
 //! / `message` history composites are unsupported — no fact is ever
 //! synthesized from them.
 
+use eliot_core::ErrorCode;
 use eliot_core::{ChildRegistration, Error, Result};
 use eliot_plugin::{
     CommitSink, PeerClient,
@@ -116,7 +117,7 @@ impl WorkflowChildKey {
         for part in [&self.parent_session, &self.workflow_run, &self.child_id] {
             if part.trim().is_empty() || part.chars().any(char::is_control) {
                 return Err(Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse workflow child omitted its exact child identity",
                 ));
             }
@@ -201,14 +202,14 @@ pub(crate) fn muse_child_key(
 pub(crate) fn child_event_id(key: &WorkflowChildKey, kind: &str) -> Result<String> {
     if !matches!(kind, "turn.started" | "turn.completed") {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Muse workflow child publishes turn facts only",
         ));
     }
     let native_id = format!("{}:{kind}", key.turn_id());
     if native_id.len() > MAX_COMMAND_ID_BYTES {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Muse workflow child event identity exceeded its bound",
         ));
     }
@@ -329,7 +330,7 @@ impl WorkflowChildState {
     ) -> Result<()> {
         let Some(binding) = self.binding.as_ref() else {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Muse workflow child published before its registration",
             ));
         };
