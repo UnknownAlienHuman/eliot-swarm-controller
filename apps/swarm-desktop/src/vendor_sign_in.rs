@@ -1,6 +1,7 @@
 //! Dispatch a daemon-claimed sign-in in the Owner's desktop session.
 
 use eliot_client::platform::windows::{LoginConsole, prepare_console};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     auth_login::{
         AuthConsoleIdentity, AuthDesktopClaimResponse, AuthDesktopReportRequest,
@@ -117,7 +118,7 @@ async fn run() {
             Ok(pending) => pending,
             // This daemon does not let this desktop run native sign-ins: a
             // definite refusal, never retried; quietly.
-            Err(error) if error.code == "not_allowed" => {
+            Err(error) if error.code == ErrorCode::NotAllowed => {
                 refused = Some(data_dir);
                 continue;
             }
@@ -196,7 +197,7 @@ async fn run() {
                         start_by_ms,
                     ),
                     Ok(_) => Err(eliot_core::Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "installed login command unavailable",
                     )),
                     Err(error) => Err(error),
@@ -216,7 +217,7 @@ async fn run() {
                         }
                         match prepared.start() {
                             Ok(console) => Some(console),
-                            Err(error) if error.code == "unknown" => continue,
+                            Err(error) if error.code == ErrorCode::Unknown => continue,
                             Err(_) => None,
                         }
                     }

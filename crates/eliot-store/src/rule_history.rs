@@ -1,6 +1,7 @@
 //! Bounded, explicit replay over retained rule history.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
 use std::collections::{HashMap, HashSet};
 
@@ -70,8 +71,11 @@ impl RuleCatchUpAction {
         Self {
             event_seq,
             outcome: RuleCatchUpActionOutcome::RejectedWithCapacity {
-                code: error.code.clone(),
-                message: super::bounded_rule_rejection_message(error.message.as_ref(), &error.code),
+                code: error.code.as_str().to_owned(),
+                message: super::bounded_rule_rejection_message(
+                    error.message.as_ref(),
+                    error.code.as_str(),
+                ),
                 failure_where: error
                     .failure_where
                     .as_deref()
@@ -184,15 +188,19 @@ impl Store {
             .is_some_and(|requested| requested != captured_through_seq)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "captured rule history boundary differs from the request",
             ));
         }
-        let encoded_actions = serde_json::to_vec(actions)
-            .map_err(|_| Error::new("invalid", "rule catch-up actions cannot be encoded"))?;
+        let encoded_actions = serde_json::to_vec(actions).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "rule catch-up actions cannot be encoded",
+            )
+        })?;
         if encoded_actions.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "rule catch-up actions exceed the bounded request size",
             ));
         }
@@ -202,44 +210,47 @@ impl Store {
             || state.project.as_deref() != request.project.as_deref()
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "rule catch-up project does not match its principal",
             ));
         }
         state.validate()?;
         let stored = load_rule_state(&tx, principal, &request.rule)?
-            .ok_or_else(|| Error::new("not_found", "rule state was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule state was not found"))?;
         if state.id != request.rule
             || state.project != stored.view.project
             || state.project.as_deref() != request.project.as_deref()
             || state.revision != stored.view.revision
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rule catch-up principal, project, or revision is stale",
             ));
         }
         if !stored.view.enabled || stored.view.paused_reason.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rule catch-up rule is disabled or paused",
             ));
         }
         if stored.view.retiring_revision.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rule catch-up is unavailable while a revision is retiring",
             ));
         }
         if captured_through_seq < request.after_seq || captured_through_seq > event_high_water(&tx)?
         {
-            return Err(Error::new("invalid", "rule catch-up boundary is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule catch-up boundary is invalid",
+            ));
         }
         // Catch-up is explicit work over history the current lane already passed.
         // It never races the live scanner for the same event or rewinds its cursor.
         if captured_through_seq > stored.view.current_cursor {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rule catch-up cannot pass the live event cursor",
             ));
         }
@@ -251,35 +262,44 @@ impl Store {
             )
             .optional()
             .map_err(sql_error)?
-            .ok_or_else(|| Error::new("source_integrity", "rule history coverage is absent"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "rule history coverage is absent",
+                )
+            })?;
         if request.after_seq < retained_through {
             return Err(Error::new(
-                "history_gap",
+                ErrorCode::HistoryGap,
                 "requested rule history is no longer fully retained",
             ));
         }
         if write_exists(&tx, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "rule catch-up ID is already used",
             ));
         }
         validate_id_age(&request.id, now)?;
         if !actions.is_empty() && has_open_rule_actions(&tx, principal, &request.rule)? {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "an open or unknown rule child blocks catch-up actions",
             ));
         }
 
         let limit = rule_action_limit(&stored)?;
         let definition_value: serde_json::Value =
-            serde_json::from_str(&stored.canonical_definition)
-                .map_err(|_| Error::new("source_integrity", "stored rule definition is invalid"))?;
+            serde_json::from_str(&stored.canonical_definition).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "stored rule definition is invalid",
+                )
+            })?;
         if limit.per == core::api::RuleLimitScope::Key || definition_value.get("once_per").is_some()
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "once_per and key-scoped limits do not support historical catch-up",
             ));
         }
@@ -292,7 +312,7 @@ impl Store {
             })
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Agent-scoped launch limits do not support historical catch-up",
             ));
         }
@@ -313,14 +333,17 @@ impl Store {
                 || !seen.insert(action.event_seq)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "rule catch-up actions must be unique and ordered within the requested range",
                 ));
             }
             previous_seq = action.event_seq;
             let trigger = load_rule_trigger(&tx, action.event_seq).map_err(|error| {
-                if error.code == "not_found" {
-                    Error::new("history_gap", "a matched rule event is no longer retained")
+                if error.code == ErrorCode::NotFound {
+                    Error::new(
+                        ErrorCode::HistoryGap,
+                        "a matched rule event is no longer retained",
+                    )
                 } else {
                     error
                 }
@@ -347,7 +370,7 @@ impl Store {
                 RuleCatchUpActionOutcome::Command(request) => request,
                 RuleCatchUpActionOutcome::SkippedCauseDepth => {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "catch-up action is not over the cause-depth limit",
                     ));
                 }
@@ -355,13 +378,16 @@ impl Store {
                     validate_rule_rejection_code(code)?;
                     if !core::is_deterministic_pre_admission_rejection(code) {
                         return Err(Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "rule catch-up rejection code is not deterministic",
                         ));
                     }
                     rejected.push((
                         action.event_seq,
-                        Error::new(code.clone(), bounded_rule_rejection_message(message, code)),
+                        Error::new(
+                            super::decode_rule_rejection_code(code)?,
+                            bounded_rule_rejection_message(message, code),
+                        ),
                     ));
                     continue;
                 }
@@ -374,14 +400,17 @@ impl Store {
                     if code != "capacity_unavailable" || failure_where != "store.admission.capacity"
                     {
                         return Err(Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "rule catch-up capacity rejection metadata is invalid",
                         ));
                     }
                     rejected.push((
                         action.event_seq,
-                        Error::new(code.clone(), bounded_rule_rejection_message(message, code))
-                            .with_where(failure_where.clone()),
+                        Error::new(
+                            super::decode_rule_rejection_code(code)?,
+                            bounded_rule_rejection_message(message, code),
+                        )
+                        .with_where(failure_where.clone()),
                     ));
                     continue;
                 }
@@ -399,7 +428,7 @@ impl Store {
                 rule_action_binding_error(&trigger, action.event_seq, action_request)
             };
             if let Some(code) = binding_error {
-                rejected.push((action.event_seq, Error::new(code, code)));
+                rejected.push((action.event_seq, Error::new(code.clone(), code.as_str())));
                 continue;
             }
             if should_suppress_own_event_send_or_run_tx(
@@ -422,7 +451,7 @@ impl Store {
                 continue;
             }
             if let Err(error) = validate_project_rule_action_tx(&tx, principal, action_request) {
-                if core::is_deterministic_pre_admission_rejection(&error.code) {
+                if core::is_deterministic_pre_admission_rejection(error.code.as_str()) {
                     rejected.push((action.event_seq, error));
                     continue;
                 }
@@ -450,7 +479,7 @@ impl Store {
             {
                 rejected.push((
                     action.event_seq,
-                    Error::new("rate_limited", "rule action rate limit reached"),
+                    Error::new(ErrorCode::RateLimited, "rule action rate limit reached"),
                 ));
                 continue;
             }
@@ -464,7 +493,7 @@ impl Store {
             )?;
             if load_command(&tx, &child_id)?.is_some() {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "a deterministic rule action for this event already exists",
                 ));
             }
@@ -497,11 +526,13 @@ impl Store {
                 Ok(admission) if admission.is_new => admission,
                 Ok(_) => {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "new rule catch-up child already exists",
                     ));
                 }
-                Err(error) if core::is_deterministic_pre_admission_rejection(&error.code) => {
+                Err(error)
+                    if core::is_deterministic_pre_admission_rejection(error.code.as_str()) =>
+                {
                     tx.execute_batch(
                         "ROLLBACK TO rule_catch_up_action; RELEASE rule_catch_up_action",
                     )
@@ -590,7 +621,7 @@ impl Store {
                 .map_err(sql_error)?;
             if linked != 1 {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "catch-up child could not be bound to its request parent",
                 ));
             }
@@ -616,7 +647,7 @@ impl Store {
             ));
         }
         for (event_seq, error) in rejected {
-            let is_capacity = error.code == "capacity_unavailable"
+            let is_capacity = error.code == ErrorCode::CapacityUnavailable
                 && error.failure_where.as_deref() == Some("store.admission.capacity");
             let mut data = json!({
                 "rule": request.rule,
@@ -625,7 +656,7 @@ impl Store {
                 "event_seq": event_seq,
                 "parent_command": parent.id,
                 "code": error.code,
-                "message": bounded_rule_rejection_message(&error.message, &error.code),
+                "message": bounded_rule_rejection_message(&error.message, error.code.as_str()),
             });
             if is_capacity {
                 data["where"] = json!("store.admission.capacity");
@@ -708,7 +739,7 @@ fn insert_catch_up_parent(
     } = input;
     if write_exists(tx, &request.id)? {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "rule catch-up ID is already used",
         ));
     }
@@ -725,7 +756,7 @@ fn insert_catch_up_parent(
     // catch-up Run output validates against this saved policy plus current
     // authority, without requiring the definition revision to remain retained.
     let rate_limit = serde_json::to_value(rate_limit)
-        .map_err(|_| Error::new("internal", "rule rate policy cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "rule rate policy cannot be encoded"))?;
     let outcome = json!({
         "children": children,
         "through_seq": through_seq,
@@ -796,12 +827,16 @@ fn replay_rule_catch_up_tx(
     };
     if old_principal != principal || old_method != COMMAND_METHOD || old_digest != digest {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "rule catch-up ID is already bound to another request",
         ));
     }
-    let parent = load_command(connection, &request.id)?
-        .ok_or_else(|| Error::new("internal", "rule catch-up binding has no command row"))?;
+    let parent = load_command(connection, &request.id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "rule catch-up binding has no command row",
+        )
+    })?;
     request.validate_response(&parent)?;
     let children = load_catch_up_children(connection, &parent.id)?;
     let expected = retained_rule_child_ids(
@@ -815,7 +850,7 @@ fn replay_rule_catch_up_tx(
         .eq(expected)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "catch-up parent child rows do not match its fixed child set",
         ));
     }
@@ -850,15 +885,19 @@ fn load_catch_up_children(connection: &Connection, parent_id: &str) -> Result<Ve
 fn ensure_full_catch_up_result<T: serde::Serialize>(items: &[T]) -> Result<()> {
     if items.len() > MAX_PAGE_ENTRIES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "rule catch-up result exceeds the bounded entry count",
         ));
     }
-    let encoded = serde_json::to_vec(items)
-        .map_err(|_| Error::new("internal", "rule catch-up result cannot be encoded"))?;
+    let encoded = serde_json::to_vec(items).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "rule catch-up result cannot be encoded",
+        )
+    })?;
     if encoded.len() > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "rule catch-up result exceeds the bounded response size",
         ));
     }
@@ -881,15 +920,24 @@ fn resume_workspace_stop_pending_tx(
     }
     let next_generation = old_generation
         .checked_add(1)
-        .ok_or_else(|| Error::new("source_integrity", "resume generation overflow"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "resume generation overflow"))?;
     let stop_id = workspace
         .outcome
         .as_ref()
         .and_then(|outcome| outcome.get("stop_command_id"))
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "workspace cancel marker has no Stop"))?;
-    let stop = load_command_record(tx, stop_id)?
-        .ok_or_else(|| Error::new("source_integrity", "workspace cancel Stop disappeared"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "workspace cancel marker has no Stop",
+            )
+        })?;
+    let stop = load_command_record(tx, stop_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "workspace cancel Stop disappeared",
+        )
+    })?;
     if workspace.target_generation != next_generation
         || !matches!(
             workspace.phase,
@@ -902,7 +950,7 @@ fn resume_workspace_stop_pending_tx(
         || !matches!(stop.state, CommandState::Dispatched | CommandState::Unknown)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "workspace cancel marker does not retain its exact pending Stop",
         ));
     }
@@ -927,7 +975,7 @@ pub(crate) fn gate_rule_action_dispatch_tx(
         .map_err(sql_error)?;
     let Some((parent_id, link_kind, ordinal)) = link else {
         return Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             "rule-action dispatch command was not found",
         ));
     };
@@ -936,30 +984,30 @@ pub(crate) fn gate_rule_action_dispatch_tx(
     }
     let (Some(parent_id), Some(ordinal)) = (parent_id, ordinal) else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule-action child has incomplete parent ordering metadata",
         ));
     };
     if ordinal < 0 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule-action ordinal is negative",
         ));
     }
     let parent = load_command_record(tx, &parent_id)?
-        .ok_or_else(|| Error::new("source_integrity", "rule-action parent is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "rule-action parent is missing"))?;
     if !matches!(
         parent.command.verb.as_str(),
         "rule" | "timer.run" | "rule.catch_up" | "run"
     ) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule-action parent has an unsupported verb",
         ));
     }
     if parent.command.verb == "run" && parent.command.state != CommandState::Applied {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script output children cannot dispatch before the Run child set is committed",
         ));
     }
@@ -999,12 +1047,12 @@ pub(crate) fn gate_rule_action_dispatch_tx(
         .eq(expected_children)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule-action child rows differ from the parent's fixed child set",
         ));
     }
     let current_index = usize::try_from(ordinal)
-        .map_err(|_| Error::new("source_integrity", "rule-action ordinal is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "rule-action ordinal is invalid"))?;
     if current_index >= sibling_rows.len()
         || sibling_rows[current_index].0 != command_id
         || sibling_rows.iter().enumerate().any(|(index, row)| {
@@ -1012,7 +1060,7 @@ pub(crate) fn gate_rule_action_dispatch_tx(
         })
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule-action sibling ordering is inconsistent",
         ));
     }
@@ -1036,7 +1084,10 @@ pub(crate) fn gate_rule_action_dispatch_tx(
         );
         if predecessor_state == CommandState::Applied {
             let predecessor = load_command_record(tx, &row.0)?.ok_or_else(|| {
-                Error::new("source_integrity", "rule-action predecessor disappeared")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "rule-action predecessor disappeared",
+                )
             })?;
             if is_start_verb(predecessor.command.verb.as_str()) {
                 let retained = retained_action_admission(tx, predecessor.command)?;
@@ -1059,8 +1110,9 @@ pub(crate) fn gate_rule_action_dispatch_tx(
             break;
         }
         if predecessor_pending {
-            let current = load_command_record(tx, command_id)?
-                .ok_or_else(|| Error::new("source_integrity", "rule-action child disappeared"))?;
+            let current = load_command_record(tx, command_id)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "rule-action child disappeared")
+            })?;
             if current.state == CommandState::Accepted {
                 let target = current.target;
                 let generation = current
@@ -1069,7 +1121,7 @@ pub(crate) fn gate_rule_action_dispatch_tx(
                     .or(current.command.expected_generation);
                 if target.is_some() != generation.is_some() {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "rule-action child has inconsistent target binding",
                     ));
                 }
@@ -1098,26 +1150,31 @@ pub(crate) fn gate_rule_action_dispatch_tx(
         if !matches!(sibling_state, CommandState::Accepted | CommandState::Queued) {
             continue;
         }
-        let sibling = load_command_record(tx, &row.0)?
-            .ok_or_else(|| Error::new("source_integrity", "rule-action sibling disappeared"))?;
+        let sibling = load_command_record(tx, &row.0)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "rule-action sibling disappeared",
+            )
+        })?;
         if sibling.command.verb != "resume" {
             continue;
         }
         let target = row.4.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "undispatched rule-action child has no target",
             )
         })?;
         let generation = row.5.or(row.6).ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "undispatched rule-action child has no generation",
             )
         })?;
         if resume_workspace_stop_pending_tx(tx, &row.0, target, generation)? {
-            let current = load_command_record(tx, command_id)?
-                .ok_or_else(|| Error::new("source_integrity", "rule-action child disappeared"))?;
+            let current = load_command_record(tx, command_id)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "rule-action child disappeared")
+            })?;
             if current.state == CommandState::Accepted {
                 let current_target = current.target;
                 let current_generation = current
@@ -1126,7 +1183,7 @@ pub(crate) fn gate_rule_action_dispatch_tx(
                     .or(current.command.expected_generation);
                 if current_target.is_some() != current_generation.is_some() {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "rule-action child has inconsistent target binding",
                     ));
                 }
@@ -1152,18 +1209,22 @@ pub(crate) fn gate_rule_action_dispatch_tx(
         if !matches!(sibling_state, CommandState::Accepted | CommandState::Queued) {
             continue;
         }
-        let sibling = load_command_record(tx, &row.0)?
-            .ok_or_else(|| Error::new("source_integrity", "rule-action sibling disappeared"))?;
+        let sibling = load_command_record(tx, &row.0)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "rule-action sibling disappeared",
+            )
+        })?;
         if sibling.target.is_some() {
             let target = row.4.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "undispatched rule-action child has no target",
                 )
             })?;
             let generation = row.5.or(row.6).ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "undispatched rule-action child has no generation",
                 )
             })?;
@@ -1194,7 +1255,7 @@ pub(crate) fn gate_rule_action_dispatch_tx(
         }
         if row.4.is_some() || row.5.is_some() || row.6.is_some() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "targetless rule-action child has an Agent binding",
             ));
         }

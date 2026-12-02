@@ -5,6 +5,7 @@
 //! (`tree:<agent-id>`, root first, then descendants in Agent-id order) and
 //! is snapshotted to concrete members once at admission.
 
+use crate::ErrorCode;
 use crate::{Error, Result, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -49,7 +50,7 @@ impl HierarchyLimits {
             || self.max_selector_targets <= 0
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "hierarchy limits must be positive integers",
             ));
         }
@@ -62,17 +63,21 @@ impl HierarchyLimits {
 /// tree selector is `invalid`.
 pub fn parse_tree_selector(selector: &str) -> Result<i64> {
     if selector.is_empty() {
-        return Err(Error::new("invalid", "selector must not be empty"));
+        return Err(Error::new(ErrorCode::Invalid, "selector must not be empty"));
     }
     match selector.strip_prefix("tree:") {
-        Some(root) if !root.is_empty() => parse_agent_id(root)
-            .map_err(|_| Error::new("invalid", "tree selector must name an Agent id after tree:")),
+        Some(root) if !root.is_empty() => parse_agent_id(root).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "tree selector must name an Agent id after tree:",
+            )
+        }),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "tree selector must name an Agent id after tree:",
         )),
         None => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("unsupported selector {selector}"),
         )),
     }
@@ -104,7 +109,7 @@ impl ReparentRequest {
         match (&self.agent, &self.children_of) {
             (Some(agent), None) | (None, Some(agent)) => Ok(agent),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "name exactly one of agent or children_of",
             )),
         }
@@ -112,12 +117,18 @@ impl ReparentRequest {
 
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() {
-            return Err(Error::new("invalid", "reparent id must be non-empty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "reparent id must be non-empty",
+            ));
         }
         parse_agent_id(self.source()?)?;
         parse_agent_id(&self.parent)?;
         if self.expected_generation < 0 || self.parent_generation < 0 {
-            return Err(Error::new("invalid", "generations must be nonnegative"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "generations must be nonnegative",
+            ));
         }
         Ok(())
     }

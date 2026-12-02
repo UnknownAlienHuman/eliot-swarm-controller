@@ -1,5 +1,6 @@
 use super::owner_inbox::OwnerInboxItemSink;
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::auth_login::{
     AuthConsoleIdentity, AuthDesktopClaimResponse, AuthDesktopReportRequest,
     AuthDesktopReportResponse, AuthDesktopState, AuthDesktopWork, AuthLoginStatus,
@@ -136,7 +137,7 @@ impl Store {
                         .is_none_or(|row| row.0 != revision || row.3)
                 {
                     return Err(Error::new(
-                        "stale_item",
+                        ErrorCode::StaleItem,
                         "harness sign-in item changed or cleared",
                     ));
                 }
@@ -391,7 +392,12 @@ impl Store {
                         params![report.harness, report.revision, attempt, phase],
                     )
                 }
-                _ => return Err(Error::new("invalid", "incomplete sign-in report binding")),
+                _ => {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "incomplete sign-in report binding",
+                    ));
+                }
             }
             .map_err(sql_error)?;
             let prepared_replay = if changed == 0

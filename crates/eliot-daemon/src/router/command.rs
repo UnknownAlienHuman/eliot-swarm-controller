@@ -11,6 +11,7 @@ use super::{
 };
 use crate::common::now_ms;
 use crate::router::plugin_host::PendingCommand;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, Command, CommandState, CompactionFailure, Error, Event, FailureOrigin,
     FrozenScriptRun, InjectPoint, Result, SecretPolicy, WorkspacePhase,
@@ -270,7 +271,7 @@ impl Router {
         let error = self.sanitized_failure(error, "router.dispatch.load_command");
         crate::logging::record(
             &SecretPolicy::new(self.daemon_secrets()),
-            &error.code,
+            error.code.as_str(),
             &[("command", id)],
             Some(&error),
         );
@@ -288,7 +289,7 @@ impl Router {
             self.reject_undispatched_error(
                 id,
                 &Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "run commands need owner or project authority",
                 )
                 .with_where("router.dispatch.script_gate")
@@ -306,12 +307,15 @@ impl Router {
                 Err(_) => {
                     self.reject_undispatched_error(
                         id,
-                        &Error::new("invalid", "run args are not a valid frozen script run")
-                            .with_where("router.dispatch.script_gate")
-                            .with_origin(
-                                FailureOrigin::Swarm,
-                                "script dispatch gate: frozen run args failed validation",
-                            ),
+                        &Error::new(
+                            ErrorCode::Invalid,
+                            "run args are not a valid frozen script run",
+                        )
+                        .with_where("router.dispatch.script_gate")
+                        .with_origin(
+                            FailureOrigin::Swarm,
+                            "script dispatch gate: frozen run args failed validation",
+                        ),
                     )
                     .await;
                     return false;
@@ -341,7 +345,7 @@ impl Router {
                     self.reject_undispatched_error(
                         id,
                         &Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "git.integrate args are not a valid frozen intent",
                         )
                         .with_where("router.dispatch.git_integrate_gate"),
@@ -366,7 +370,7 @@ impl Router {
                 self.reject_undispatched_error(
                     id,
                     &Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "git.integrate principal differs from frozen authority",
                     )
                     .with_where("router.dispatch.git_integrate_gate"),
@@ -390,8 +394,11 @@ impl Router {
                 Ok(_) => {
                     self.reject_undispatched_error(
                         id,
-                        &Error::new("not_allowed", "git.integrate project registration is stale")
-                            .with_where("router.dispatch.git_integrate_gate"),
+                        &Error::new(
+                            ErrorCode::NotAllowed,
+                            "git.integrate project registration is stale",
+                        )
+                        .with_where("router.dispatch.git_integrate_gate"),
                     )
                     .await;
                     return Err(());
@@ -411,8 +418,11 @@ impl Router {
                     Ok(None) => {
                         self.reject_undispatched_error(
                             id,
-                            &Error::new("stale_generation", "git.integrate manager disappeared")
-                                .with_where("router.dispatch.git_integrate_gate"),
+                            &Error::new(
+                                ErrorCode::StaleGeneration,
+                                "git.integrate manager disappeared",
+                            )
+                            .with_where("router.dispatch.git_integrate_gate"),
                         )
                         .await;
                         return Err(());
@@ -438,8 +448,11 @@ impl Router {
                 {
                     self.reject_undispatched_error(
                         id,
-                        &Error::new("not_allowed", "git.integrate manager authority changed")
-                            .with_where("router.dispatch.git_integrate_gate"),
+                        &Error::new(
+                            ErrorCode::NotAllowed,
+                            "git.integrate manager authority changed",
+                        )
+                        .with_where("router.dispatch.git_integrate_gate"),
                     )
                     .await;
                     return Err(());
@@ -459,7 +472,7 @@ impl Router {
                     self.reject_undispatched_error(
                         id,
                         &Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "git.integrate manager workspace no longer matches its registered repository",
                         )
                         .with_where("router.dispatch.git_integrate_gate"),
@@ -476,8 +489,11 @@ impl Router {
                 _ => {
                     self.reject_undispatched_error(
                         id,
-                        &Error::new("invalid", "git.publish args are not a valid frozen intent")
-                            .with_where("router.dispatch.git_publish_gate"),
+                        &Error::new(
+                            ErrorCode::Invalid,
+                            "git.publish args are not a valid frozen intent",
+                        )
+                        .with_where("router.dispatch.git_publish_gate"),
                     )
                     .await;
                     return Err(());
@@ -487,7 +503,7 @@ impl Router {
                 self.reject_undispatched_error(
                     id,
                     &Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "git.publish principal does not own the repository",
                     )
                     .with_where("router.dispatch.git_publish_gate"),
@@ -510,7 +526,7 @@ impl Router {
                     self.reject_undispatched_error(
                         id,
                         &Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "git.publish project registration is unavailable or stale",
                         )
                         .with_where("router.dispatch.git_publish_gate"),
@@ -532,12 +548,15 @@ impl Router {
             _ => {
                 self.reject_undispatched_error(
                     id,
-                    &Error::new("invalid", "git.fetch args are not a valid frozen fetch")
-                        .with_where("router.dispatch.git_fetch_gate")
-                        .with_origin(
-                            FailureOrigin::Swarm,
-                            "git.fetch admission gate: frozen fetch args failed validation",
-                        ),
+                    &Error::new(
+                        ErrorCode::Invalid,
+                        "git.fetch args are not a valid frozen fetch",
+                    )
+                    .with_where("router.dispatch.git_fetch_gate")
+                    .with_origin(
+                        FailureOrigin::Swarm,
+                        "git.fetch admission gate: frozen fetch args failed validation",
+                    ),
                 )
                 .await;
                 return Err(());
@@ -548,7 +567,7 @@ impl Router {
             self.reject_undispatched_error(
                 id,
                 &Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "git.fetch principal does not own the repository",
                 )
                 .with_where("router.dispatch.git_fetch_gate")
@@ -570,7 +589,7 @@ impl Router {
                 self.reject_undispatched_error(
                     id,
                     &Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "git.fetch project registration is unavailable",
                     )
                     .with_where("router.dispatch.git_fetch_gate")
@@ -609,7 +628,7 @@ impl Router {
             match git_fetch_registration {
                 Some(registration) => Ok(Some(registration.clone())),
                 None => Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "Git fetch registration is unavailable",
                 )),
             }
@@ -622,7 +641,7 @@ impl Router {
             Ok(None) => {
                 self.reject_undispatched_error(
                     id,
-                    &Error::new("not_allowed", "project registration is unavailable")
+                    &Error::new(ErrorCode::NotAllowed, "project registration is unavailable")
                         .with_where("router.dispatch.project_gate")
                         .with_origin(
                             FailureOrigin::Swarm,
@@ -672,7 +691,7 @@ impl Router {
                 self.reject_undispatched_error(
                     id,
                     &Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "targeted verbs need an exact target and generation",
                     )
                     .with_where("router.dispatch.project_gate")
@@ -746,7 +765,7 @@ impl Router {
             (|| {
                 let agent = store
                     .get_agent(agent_id)?
-                    .ok_or_else(|| Error::new("not_found", "launch Agent was not found"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch Agent was not found"))?;
                 let existing = store.get_agent_instruction_delivery(agent_id)?;
                 let linked = store.get_linked_send(id)?;
                 Ok::<_, Error>((agent, existing, linked))
@@ -809,7 +828,7 @@ impl Router {
                 })
         {
             let error = Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "launch input and frozen Owner rules exceed the persisted-text limit",
             );
             self.reject_undispatched_error(id, &error).await;
@@ -914,7 +933,7 @@ impl Router {
             }
             Ok(Some(_)) => {
                 let error = Error::new(
-                    "owner_rules_unavailable",
+                    ErrorCode::OwnerRulesUnavailable,
                     "launch retained a refusal to deliver owner rules",
                 );
                 self.reject_undispatched_error(id, &error).await;
@@ -932,7 +951,7 @@ impl Router {
                 .map(Some)
                 .map_err(|_| {
                     Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "launch owner rules receipt is malformed",
                     )
                 }),
@@ -967,7 +986,7 @@ impl Router {
             Ok(true) => true,
             Ok(false) => {
                 let error = Error::new(
-                    "owner_rules_unavailable",
+                    ErrorCode::OwnerRulesUnavailable,
                     "launch could not retain owner rules delivery; no native start was dispatched",
                 );
                 self.reject_undispatched_error(id, &error).await;
@@ -1005,10 +1024,9 @@ impl Router {
 
     async fn capture_resume_owner_rules_delivery(&self, id: &str, command: &Command) -> bool {
         let result = async {
-            let agent_id = command
-                .target
-                .as_deref()
-                .ok_or_else(|| Error::new("source_integrity", "resume has no Agent target"))?;
+            let agent_id = command.target.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "resume has no Agent target")
+            })?;
             let agent = {
                 let store = self.inner.store.lock().await;
                 if store.get_agent_owner_rules_delivery(agent_id)?.is_some() {
@@ -1016,7 +1034,7 @@ impl Router {
                 }
                 store
                     .get_agent(agent_id)?
-                    .ok_or_else(|| Error::new("not_found", "resume Agent was not found"))?
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume Agent was not found"))?
             };
             if let Some(view) = self.read_owner_rules_receipt(&agent.harness)? {
                 let mut store = self.inner.store.lock().await;
@@ -1024,7 +1042,7 @@ impl Router {
                     && store.get_agent_owner_rules_delivery(agent_id)?.is_none()
                 {
                     return Err(Error::new(
-                        "owner_rules_unavailable",
+                        ErrorCode::OwnerRulesUnavailable,
                         "resume could not retain owner rules delivery",
                     ));
                 }
@@ -1042,10 +1060,9 @@ impl Router {
     async fn capture_send_owner_rules_delivery(&self, id: &str, command: &Command) -> bool {
         use eliot_core::api::{OwnerRulesDeliveryMethod, OwnerRulesDeliveryStatus};
         let result = async {
-            let agent_id = command
-                .target
-                .as_deref()
-                .ok_or_else(|| Error::new("source_integrity", "send has no Agent target"))?;
+            let agent_id = command.target.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "send has no Agent target")
+            })?;
             let offer = self
                 .inner
                 .store
@@ -1066,7 +1083,10 @@ impl Router {
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    Error::new("invalid", "send requires text for owner rules delivery")
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "send requires text for owner rules delivery",
+                    )
                 })?;
             let already_prepared =
                 view.status == OwnerRulesDeliveryStatus::Offered && bound.as_deref() == Some(id);
@@ -1102,7 +1122,7 @@ impl Router {
                 return Ok(());
             }
             Err(Error::new(
-                "owner_rules_unavailable",
+                ErrorCode::OwnerRulesUnavailable,
                 "send could not bind the retained owner rules to this input",
             ))
         }
@@ -1118,7 +1138,10 @@ impl Router {
     async fn capture_launch_goal_baseline(&self, id: &str, command: &Command) -> bool {
         let result = async {
             let agent = command.target.as_deref().ok_or_else(|| {
-                Error::new("source_integrity", "scoped launch has no Agent target")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "scoped launch has no Agent target",
+                )
             })?;
             let (goal, workspace) = {
                 let store = self.inner.store.lock().await;
@@ -1129,7 +1152,10 @@ impl Router {
                     .get_agent(agent)?
                     .and_then(|agent| agent.workspace)
                     .ok_or_else(|| {
-                        Error::new("invalid", "a scoped launch Goal needs an Agent workspace")
+                        Error::new(
+                            ErrorCode::Invalid,
+                            "a scoped launch Goal needs an Agent workspace",
+                        )
                     })?;
                 (goal, workspace)
             };
@@ -1207,7 +1233,7 @@ impl Router {
                         self.reject_undispatched_error(
                             id,
                             &Error::new(
-                                "invalid",
+                                ErrorCode::Invalid,
                                 "this codex launch is missing its workspace binding",
                             )
                             .with_where("router.dispatch.profile_store")
@@ -1298,7 +1324,7 @@ impl Router {
                         && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
                         Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "force shutdown prevents script dispatch",
                         ))
                     }
@@ -1306,7 +1332,7 @@ impl Router {
                         && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
                         Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "force shutdown prevents Git fetch dispatch",
                         ))
                     }
@@ -1314,7 +1340,7 @@ impl Router {
                         && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
                         Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "force shutdown prevents Git integration dispatch",
                         ))
                     }
@@ -1322,7 +1348,7 @@ impl Router {
                         && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
                         Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "force shutdown prevents Git publication dispatch",
                         ))
                     }
@@ -1332,7 +1358,7 @@ impl Router {
                     ) && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
                         Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "force shutdown prevents local event dispatch",
                         ))
                     }
@@ -1340,7 +1366,7 @@ impl Router {
                         && self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE =>
                     {
                         Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "force shutdown prevents coordination dispatch",
                         ))
                     }
@@ -1416,7 +1442,7 @@ impl Router {
             Some(Ok(Some(agent))) => agent,
             _ => {
                 return Some(Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "the command's Agent was unavailable for plugin handoff",
                 )));
             }
@@ -1432,11 +1458,14 @@ impl Router {
         }
         if verb == eliot_core::CommandVerb::Inject {
             let Some(text) = command.args.get("text").and_then(Value::as_str) else {
-                return Some(Err(Error::new("invalid", "context delivery requires text")));
+                return Some(Err(Error::new(
+                    ErrorCode::Invalid,
+                    "context delivery requires text",
+                )));
             };
             if text.len() > eliot_core::limits::MAX_TEXT_BYTES {
                 return Some(Err(Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "inject text exceeds 512 KiB",
                 )));
             }
@@ -1492,7 +1521,7 @@ impl Router {
                     self.reject_undispatched_error(
                         id,
                         &Error::new(
-                            "event bus closed",
+                            ErrorCode::EventBusClosed,
                             "the daemon event bus closed before dispatch completed",
                         )
                         .with_where("router.dispatch.event_bus")
@@ -1557,7 +1586,7 @@ impl Router {
                                     .is_none_or(|receipt| receipt.trim().is_empty()))
                         {
                             return Err(Error::new(
-                                "unknown",
+                                ErrorCode::Unknown,
                                 "native compaction completion is unconfirmed",
                             )
                             .with_where("plugin.command.compact.receipt")
@@ -1664,7 +1693,7 @@ impl Router {
                 true
             }
             _ => {
-                let _ = Error::new("unsupported", "command verb is not implemented");
+                let _ = Error::new(ErrorCode::Unsupported, "command verb is not implemented");
                 true
             }
         };
@@ -1759,24 +1788,24 @@ impl Router {
             let store = self.inner.store.lock().await;
             let command = store
                 .get_command(command_id)?
-                .ok_or_else(|| Error::new("not_found", "launch command was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch command was not found"))?;
             if command.verb != "launch" || command.state != CommandState::Accepted {
                 return Ok(None);
             }
             let target = command
                 .target
                 .as_deref()
-                .ok_or_else(|| Error::new("bad_state", "launch target is missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "launch target is missing"))?;
             let agent = store
                 .get_agent(target)?
-                .ok_or_else(|| Error::new("not_found", "launch Agent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch Agent was not found"))?;
             if command.generation != Some(agent.generation)
                 || agent.generation != 0
                 || agent.state != AgentState::Created
                 || agent.observe_only
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "launch no longer targets its admitted Agent",
                 ));
             }
@@ -1793,16 +1822,16 @@ impl Router {
             let store = self.inner.store.lock().await;
             let command = store
                 .get_command(command_id)?
-                .ok_or_else(|| Error::new("not_found", "resume command was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume command was not found"))?;
             let agent_id = command
                 .target
                 .as_deref()
                 .filter(|target| eliot_core::parse_agent_id(target).is_ok())
-                .ok_or_else(|| Error::new("not_found", "resume target Agent is missing"))?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume target Agent is missing"))?
                 .to_owned();
             let agent = store
                 .get_agent(&agent_id)?
-                .ok_or_else(|| Error::new("not_found", "resume Agent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume Agent was not found"))?;
             validate_retained_resume_agent(&agent, &command)?;
             let source_state = retained_resume_source(&store, &agent)?;
             (agent.profile_snapshot, source_state)
@@ -2060,8 +2089,8 @@ impl Router {
         if result.is_err() {
             // The Store could not validate this proof. The original start
             // failure no longer establishes that no external effect occurred.
-            let error = if error.code == "native_not_dispatched" {
-                error.with_code("unknown")
+            let error = if error.code == ErrorCode::NativeNotDispatched {
+                error.with_code(ErrorCode::Unknown)
             } else {
                 error
             };
@@ -2100,7 +2129,7 @@ impl Router {
         let state = if current_state == Some(CommandState::Unknown) {
             CommandState::Unknown
         } else {
-            classify_dispatched_error(&error.code)
+            classify_dispatched_error(error.code.as_str())
         };
         let cause = if state == CommandState::Unknown {
             late_batch_cause.unwrap_or_else(|| unknown_cause(&error))
@@ -2193,7 +2222,7 @@ impl Router {
             let command = store.get_command(id).ok().flatten();
             // Older Ready rows can carry reuse evidence without the write
             // marker. Preserve the failure and fence that exact pending resume.
-            if (ready_resume || error.code == "unknown")
+            if (ready_resume || error.code == ErrorCode::Unknown)
                 && let Some(command) = &command
                 && is_start_verb(command.verb.as_str())
                 && matches!(command.state, CommandState::Accepted | CommandState::Queued)
@@ -2205,7 +2234,7 @@ impl Router {
                     target_generation,
                     eliot_core::WorkspaceCreationOutcome::Unknown {
                         code: if ready_resume {
-                            error.code.clone()
+                            error.code.as_str().to_owned()
                         } else {
                             "workspace_identity_unknown".to_owned()
                         },
@@ -2243,7 +2272,7 @@ impl Router {
         }
         crate::logging::record(
             &self.secret_policy_snapshot(),
-            &error.code,
+            error.code.as_str(),
             &ids,
             Some(error),
         );
@@ -2258,18 +2287,22 @@ pub(super) fn validate_observer_command_result(
 ) -> Result<Value> {
     let result: ObserverCommandResult = serde_json::from_value(value.clone()).map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "plugin returned an invalid observer command result",
         )
     })?;
-    let native_scope = agent
-        .native_scope
-        .as_deref()
-        .ok_or_else(|| Error::new("source_integrity", "observer Agent has no native scope"))?;
-    let native_ref = agent
-        .native_ref
-        .as_deref()
-        .ok_or_else(|| Error::new("source_integrity", "observer Agent has no native reference"))?;
+    let native_scope = agent.native_scope.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "observer Agent has no native scope",
+        )
+    })?;
+    let native_ref = agent.native_ref.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "observer Agent has no native reference",
+        )
+    })?;
     if result.agent_id != agent.id
         || result.generation != agent.generation
         || result.command_id != command.id
@@ -2283,7 +2316,7 @@ pub(super) fn validate_observer_command_result(
         || (expected_state == "failed" && result.reader_closed != Some(true))
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "observer result does not match its committed subject, command, or state",
         ));
     }
@@ -2292,7 +2325,7 @@ pub(super) fn validate_observer_command_result(
             || !result.coverage.as_ref().is_some_and(Value::is_object))
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "observer attach omitted bounded metadata or coverage",
         ));
     }
@@ -2303,7 +2336,7 @@ pub(super) fn validate_observer_command_result(
         )
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "observer failure omitted its safe startup reason",
         ));
     }
@@ -2317,15 +2350,15 @@ pub(super) fn validate_observer_command_result(
             .is_some_and(|coverage| !coverage.is_object())
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "observer metadata and coverage must be objects",
         ));
     }
     let encoded = serde_json::to_vec(&value)
-        .map_err(|_| Error::new("internal", "observer result could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "observer result could not be encoded"))?;
     if encoded.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "observer command result exceeds its byte bound",
         ));
     }

@@ -5,6 +5,7 @@ use crate::git_monitor::GitBinding;
 use crate::platform::script_file::CleanupTree;
 use crate::platform::script_file::{CleanupPath, Directory, directory_identity};
 use crate::workspace_git::containment::{BranchClassification, classify_branch};
+use eliot_core::ErrorCode;
 use eliot_core::FailureOrigin;
 use eliot_core::api::*;
 use std::path::{Component, Path, PathBuf};
@@ -72,8 +73,10 @@ async fn open_cleanup_tree(
             CleanupTree::open(parent, &path, deadline, cargo_links)
         })
         .await
-        .map_err(|_| Error::new("internal", "cleanup scan worker did not settle"))?;
-        if !result.as_ref().is_err_and(|error| error.code == "busy")
+        .map_err(|_| Error::new(ErrorCode::Internal, "cleanup scan worker did not settle"))?;
+        if !result
+            .as_ref()
+            .is_err_and(|error| error.code == ErrorCode::Busy)
             || Instant::now() >= retry_until
         {
             return result;
@@ -171,7 +174,7 @@ fn validate_cleanup_path(path: &Path) -> Result<()> {
         })
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "artifact path is not an absolute safe local directory",
         ));
     }
@@ -191,7 +194,7 @@ fn require_cleanup_outside_native_home(canonical: &Path) -> Result<()> {
                 || (protect_descendants && canonical.starts_with(home)))
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "user or native configuration root is protected",
             ));
         }
@@ -201,11 +204,12 @@ fn require_cleanup_outside_native_home(canonical: &Path) -> Result<()> {
 
 fn encoded(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value)
-        .map_err(|_| Error::new("internal", "cleanup response cannot encode"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "cleanup response cannot encode"))
 }
 
 fn cleanup_reply<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
-    RpcReply::encode(value).map_err(|_| Error::new("internal", "cleanup response cannot encode"))
+    RpcReply::encode(value)
+        .map_err(|_| Error::new(ErrorCode::Internal, "cleanup response cannot encode"))
 }
 
 fn check_worktree_binding<'a>(
@@ -215,7 +219,7 @@ fn check_worktree_binding<'a>(
     let git = artifact
         .git
         .as_ref()
-        .ok_or_else(|| Error::new("source_integrity", "worktree Git binding absent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "worktree Git binding absent"))?;
     // The workspace row passed in is the live binding loaded by agent, so
     // its paths and branch prove the current tree. Its target generation
     // advances past the artifact's creation-time fence on resume,
@@ -227,7 +231,10 @@ fn check_worktree_binding<'a>(
         || workspace.repo_common_dir != git.common
         || workspace.requested_branch != git.branch
     {
-        return Err(Error::new("identity_changed", "worktree binding changed"));
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "worktree binding changed",
+        ));
     }
     Ok(git)
 }
@@ -240,7 +247,10 @@ fn check_worktree_artifact(
     if directory_identity(Path::new(&artifact.path))? != artifact.identity
         || directory_identity(Path::new(&git.admin))? != git.admin_identity
     {
-        return Err(Error::new("identity_changed", "worktree binding changed"));
+        return Err(Error::new(
+            ErrorCode::IdentityChanged,
+            "worktree binding changed",
+        ));
     }
     Ok(())
 }
@@ -251,7 +261,7 @@ pub(super) fn private_chat_root(path: &Path) -> Result<PathBuf> {
     #[cfg(unix)]
     crate::platform::unix::ensure_private_root(path)?;
     std::fs::canonicalize(path)
-        .map_err(|_| Error::new("unavailable", "private chat root unavailable"))
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "private chat root unavailable"))
 }
 
 /// A failure of Swarm's own preparation before any native effect (the chat
@@ -289,7 +299,7 @@ impl Router {
                     AutomaticCleanupPolicy::Disabled,
                     false,
                     None,
-                    Some(error.code),
+                    Some(error.code.as_str().to_owned()),
                 ),
             };
         let state = self.inner.automatic_cleanup.lock_recover();
@@ -310,7 +320,7 @@ impl Router {
         self.inner.automatic_cleanup.lock_recover().last_sweep =
             Some(eliot_core::api::AutomaticCleanupSweep {
                 finished_at: now_ms(),
-                error_code: Some(error.code.clone()),
+                error_code: Some(error.code.as_str().to_owned()),
                 ..Default::default()
             });
     }
@@ -401,7 +411,7 @@ impl Router {
                 .transpose()
                 .map_err(|_| {
                     Error::new(
-                        "internal",
+                        ErrorCode::Internal,
                         "automatic cleanup observation could not be hashed",
                     )
                 })?;
@@ -561,7 +571,7 @@ impl Router {
                     Some(CommandState::Applied) => return Ok(()),
                     Some(state) if state.is_terminal() => {
                         return Err(Error::new(
-                            "cleanup_notice_failed",
+                            ErrorCode::CleanupNoticeFailed,
                             "Owner cleanup notice did not apply",
                         ));
                     }
@@ -569,14 +579,19 @@ impl Router {
                 }
                 progress.changed().await.map_err(|_| {
                     Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "Owner cleanup notice settlement is unavailable",
                     )
                 })?;
             }
         })
         .await
-        .map_err(|_| Error::new("unknown", "Owner cleanup notice settlement timed out"))?
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Owner cleanup notice settlement timed out",
+            )
+        })?
     }
 
     pub(super) async fn prepare_chat_directory(&self, command: &Command) -> Result<()> {
@@ -598,23 +613,26 @@ impl Router {
                 command
                     .target
                     .as_deref()
-                    .ok_or_else(|| Error::new("invalid", "chat Agent absent"))?,
+                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat Agent absent"))?,
             )?
-            .ok_or_else(|| Error::new("not_found", "chat Agent absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "chat Agent absent"))?;
         if !agent.chat {
-            return Err(Error::new("source_integrity", "chat binding absent"));
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "chat binding absent",
+            ));
         }
         let path = agent
             .workspace
             .as_deref()
-            .ok_or_else(|| Error::new("source_integrity", "chat workspace absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "chat workspace absent"))?;
         if let Some(known) = store.known_artifact_path(path)? {
             if known.agent != agent.id
                 || known.identity != directory_identity(Path::new(path))?
                 || known.purpose != "Swarm chat directory"
             {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "chat directory ownership changed",
                 ));
             }
@@ -624,11 +642,14 @@ impl Router {
         let path = Path::new(path);
         let parent = path
             .parent()
-            .ok_or_else(|| Error::new("invalid", "chat parent absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "chat parent absent"))?;
         let parent = crate::platform::script_file::Directory::open(parent)?;
         #[cfg(windows)]
         if !crate::platform::windows::create_private_directory(path)? {
-            return Err(Error::new("conflict", "chat directory already exists"));
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "chat directory already exists",
+            ));
         }
         #[cfg(unix)]
         {
@@ -638,7 +659,7 @@ impl Router {
                 .create(path)
                 .map_err(|_| {
                     Error::new(
-                        "conflict",
+                        ErrorCode::Conflict,
                         "chat directory could not be exclusively created",
                     )
                 })?;
@@ -672,7 +693,7 @@ impl Router {
         if let Some(root) = store.agent_artifact_root(&agent.id, agent.generation)? {
             if directory_identity(Path::new(&root.path))? != root.identity {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "Agent artifact root changed",
                 ));
             }
@@ -681,13 +702,15 @@ impl Router {
         let config = crate::config::load_daemon_config(&self.inner.data_root)?;
         let parent = match config.artifact_roots.first() {
             Some(root) => std::fs::canonicalize(root)
-                .map_err(|_| Error::new("unavailable", "artifact root unavailable"))?,
+                .map_err(|_| Error::new(ErrorCode::Unavailable, "artifact root unavailable"))?,
             None => {
                 let root = self.inner.data_root.join("artifacts");
-                std::fs::create_dir_all(&root)
-                    .map_err(|_| Error::new("unavailable", "artifact parent unavailable"))?;
-                std::fs::canonicalize(root)
-                    .map_err(|_| Error::new("unavailable", "artifact parent unavailable"))?
+                std::fs::create_dir_all(&root).map_err(|_| {
+                    Error::new(ErrorCode::Unavailable, "artifact parent unavailable")
+                })?;
+                std::fs::canonicalize(root).map_err(|_| {
+                    Error::new(ErrorCode::Unavailable, "artifact parent unavailable")
+                })?
             }
         };
         let parent = crate::platform::script_file::Directory::open(&parent)?;
@@ -716,7 +739,7 @@ impl Router {
             != Some((&root.path, &root.identity))
         {
             return Err(Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "artifact root custody could not be committed",
             ));
         }
@@ -725,7 +748,7 @@ impl Router {
 
     pub(super) async fn record_agent_artifacts(&self, agent: &Agent) -> Result<()> {
         match self.backfill_agent_artifacts(agent).await? {
-            Some((_, error)) if error.code != "already_absent" => Err(error),
+            Some((_, error)) if error.code != ErrorCode::AlreadyAbsent => Err(error),
             _ => Ok(()),
         }
     }
@@ -898,13 +921,13 @@ impl Router {
         match std::fs::symlink_metadata(&workspace.worktree_path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Error::new(
-                    "already_absent",
+                    ErrorCode::AlreadyAbsent,
                     "managed worktree directory is absent",
                 ));
             }
             Err(error) => {
                 return Err(Error::new(
-                    "platform_io",
+                    ErrorCode::PlatformIo,
                     format!("inspect managed worktree: {error}"),
                 ));
             }
@@ -920,20 +943,33 @@ impl Router {
             .await?;
         if admin.code != 0 {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "worktree administration path unavailable",
             ));
         }
         let admin = std::str::from_utf8(&admin.stdout)
-            .map_err(|_| Error::new("invalid", "worktree administration path is not Unicode"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "worktree administration path is not Unicode",
+                )
+            })?
             .trim_end_matches(['\r', '\n']);
-        let admin = std::fs::canonicalize(admin)
-            .map_err(|_| Error::new("unavailable", "worktree administration path unavailable"))?;
-        let common = std::fs::canonicalize(&workspace.repo_common_dir)
-            .map_err(|_| Error::new("unavailable", "worktree common directory unavailable"))?;
+        let admin = std::fs::canonicalize(admin).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "worktree administration path unavailable",
+            )
+        })?;
+        let common = std::fs::canonicalize(&workspace.repo_common_dir).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "worktree common directory unavailable",
+            )
+        })?;
         if admin.parent() != Some(common.join("worktrees").as_path()) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "worktree administration escaped common directory",
             ));
         }
@@ -996,21 +1032,26 @@ impl Router {
         validate_cleanup_path(path)?;
         directory_identity(path)?;
         let canonical = std::fs::canonicalize(path)
-            .map_err(|_| Error::new("not_allowed", "artifact directory unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "artifact directory unavailable"))?;
         let daemon_root = std::fs::canonicalize(&self.inner.data_root)
-            .map_err(|_| Error::new("unavailable", "daemon root unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "daemon root unavailable"))?;
         let owned = self
             .inner
             .store
             .lock()
             .await
             .agent_artifact_root(&agent.id, agent.generation)?
-            .ok_or_else(|| Error::new("not_allowed", "Agent has no Swarm-created artifact root"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Agent has no Swarm-created artifact root",
+                )
+            })?;
         let own_temp = std::fs::canonicalize(&owned.path)
-            .map_err(|_| Error::new("not_allowed", "Agent artifact root unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "Agent artifact root unavailable"))?;
         if directory_identity(&own_temp)? != owned.identity {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "Agent artifact root changed",
             ));
         }
@@ -1018,7 +1059,7 @@ impl Router {
             || (canonical.starts_with(&daemon_root) && !canonical.starts_with(&own_temp))
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "daemon data and configuration are protected",
             ));
         }
@@ -1049,7 +1090,7 @@ impl Router {
         };
         if !chat_directory && (canonical == own_temp || !canonical.starts_with(&own_temp)) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "artifact is outside the Agent generation's Swarm-created root",
             ));
         }
@@ -1064,15 +1105,15 @@ impl Router {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.inner.data_root.join("artifacts"));
         let parent = std::fs::canonicalize(parent)
-            .map_err(|_| Error::new("not_allowed", "selected artifact root unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "selected artifact root unavailable"))?;
         std::fs::canonicalize(parent.join(format!("{}-{}", agent.id, agent.generation)))
-            .map_err(|_| Error::new("not_allowed", "Agent artifact root unavailable"))
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "Agent artifact root unavailable"))
     }
 
     fn current_managed_worktree_path(&self, path: &str) -> Result<PathBuf> {
         crate::workspaces::require_managed_cleanup_path(&self.inner.data_root, Path::new(path))?;
         std::fs::canonicalize(path)
-            .map_err(|_| Error::new("not_allowed", "managed worktree unavailable"))
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "managed worktree unavailable"))
     }
 
     async fn checked_cleanup_artifact_path(
@@ -1114,14 +1155,14 @@ impl Router {
             || artifact.generation != agent.generation
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "owned artifact root binding changed",
             ));
         }
         let store = self.inner.store.lock().await;
-        let current = store
-            .known_artifact_path(&artifact.path)?
-            .ok_or_else(|| Error::new("not_allowed", "Agent artifact root is not retained"))?;
+        let current = store.known_artifact_path(&artifact.path)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotAllowed, "Agent artifact root is not retained")
+        })?;
         if current.id != artifact.id
             || current.agent != artifact.agent
             || current.generation != artifact.generation
@@ -1133,26 +1174,28 @@ impl Router {
                 || (allow_fenced_unknown && current.state == "unknown"))
         {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "owned artifact root readback changed",
             ));
         }
         if current.state == "ownership_root" {
             let owned = store
                 .agent_artifact_root(&agent.id, agent.generation)?
-                .ok_or_else(|| Error::new("not_allowed", "Agent artifact root is not owned"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotAllowed, "Agent artifact root is not owned")
+                })?;
             if owned.id != artifact.id
                 || owned.path != artifact.path
                 || owned.identity != artifact.identity
             {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "owned artifact root binding changed",
                 ));
             }
         } else if !allow_fenced_unknown {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "unknown artifact root is not eligible for cleanup",
             ));
         }
@@ -1161,12 +1204,12 @@ impl Router {
         validate_cleanup_path(source)?;
         directory_identity(source)?;
         let path = std::fs::canonicalize(source)
-            .map_err(|_| Error::new("not_allowed", "Agent artifact root unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "Agent artifact root unavailable"))?;
         if path != self.selected_agent_artifact_root(agent)?
             || crate::platform::script_file::directory_identity(&path)? != artifact.identity
         {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "owned artifact root is outside the selected current root",
             ));
         }
@@ -1181,45 +1224,53 @@ impl Router {
     ) -> Result<PathBuf> {
         if artifact.agent != agent.id || artifact.generation != agent.generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "plugin artifact generation changed",
             ));
         }
         let data_root = std::fs::canonicalize(&self.inner.data_root)
-            .map_err(|_| Error::new("unavailable", "daemon root unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "daemon root unavailable"))?;
         let plugin_root = std::fs::canonicalize(data_root.join("plugins"))
-            .map_err(|_| Error::new("not_allowed", "plugin instance root unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "plugin instance root unavailable"))?;
         if plugin_root.parent() != Some(data_root.as_path())
             || plugin_root.file_name().and_then(|name| name.to_str()) != Some("plugins")
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "plugin instance root is outside this daemon data directory",
             ));
         }
-        let path = std::fs::canonicalize(&artifact.path)
-            .map_err(|_| Error::new("not_allowed", "plugin instance directory unavailable"))?;
+        let path = std::fs::canonicalize(&artifact.path).map_err(|_| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "plugin instance directory unavailable",
+            )
+        })?;
         if path.parent() != Some(plugin_root.as_path()) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "plugin instance is outside this daemon's plugin root",
             ));
         }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::new("not_allowed", "plugin instance name is invalid"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "plugin instance name is invalid"))?;
         let prefix = format!("{}-g{}-", agent.id, agent.generation);
-        let suffix = name
-            .strip_prefix(&prefix)
-            .ok_or_else(|| Error::new("not_allowed", "plugin instance generation is invalid"))?;
-        let instance_id = ulid::Ulid::from_string(suffix)
-            .map_err(|_| Error::new("not_allowed", "plugin instance identity is invalid"))?;
+        let suffix = name.strip_prefix(&prefix).ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "plugin instance generation is invalid",
+            )
+        })?;
+        let instance_id = ulid::Ulid::from_string(suffix).map_err(|_| {
+            Error::new(ErrorCode::NotAllowed, "plugin instance identity is invalid")
+        })?;
         if instance_id.to_string() != suffix
             || crate::platform::script_file::directory_identity(&path)? != artifact.identity
         {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "plugin instance directory binding changed",
             ));
         }
@@ -1276,8 +1327,9 @@ impl Router {
                 let Some(owned) = owned else {
                     return Ok(false);
                 };
-                let owned_path = std::fs::canonicalize(&owned.path)
-                    .map_err(|_| Error::new("not_allowed", "Agent artifact root unavailable"))?;
+                let owned_path = std::fs::canonicalize(&owned.path).map_err(|_| {
+                    Error::new(ErrorCode::NotAllowed, "Agent artifact root unavailable")
+                })?;
                 if owned_path != selected_root
                     || crate::platform::script_file::directory_identity(&owned_path)?
                         != owned.identity
@@ -1299,26 +1351,26 @@ impl Router {
         retention_ms: i64,
         now: i64,
         allow_fenced_root: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<ErrorCode>> {
         if artifact.state == "unknown" {
-            return Ok(Some("owner_review_required".to_owned()));
+            return Ok(Some(ErrorCode::OwnerReviewRequired));
         }
         let cargo_cache = is_cargo_target_artifact(artifact);
         let (agent, ended_at) = {
             let store = self.inner.store.lock().await;
             let Some(agent) = store.get_agent(&artifact.agent)? else {
-                return Ok(Some("agent_missing".to_owned()));
+                return Ok(Some(ErrorCode::AgentMissing));
             };
             if agent.generation != artifact.generation && !artifact.is_owned_cleanup_child() {
-                return Ok(Some("stale_generation".to_owned()));
+                return Ok(Some(ErrorCode::StaleGeneration));
             }
             if !(agent.state.is_terminal()
                 || (cargo_cache && agent.archived && agent.state == AgentState::Idle))
             {
-                return Ok(Some("agent_not_terminal".to_owned()));
+                return Ok(Some(ErrorCode::AgentNotTerminal));
             }
             if artifact.kind == ArtifactKind::Worktree && agent.parent.is_some() {
-                return Ok(Some("child_completion_only".to_owned()));
+                return Ok(Some(ErrorCode::ChildCompletionOnly));
             }
             let ended_at = if cargo_cache {
                 None
@@ -1331,24 +1383,21 @@ impl Router {
         if let Some(expires_at) = artifact.expires_at
             && now < expires_at
         {
-            return Ok(Some(
-                if is_stand_artifact(artifact) {
-                    "stand_not_expired"
-                } else {
-                    "not_expired"
-                }
-                .to_owned(),
-            ));
+            return Ok(Some(if is_stand_artifact(artifact) {
+                ErrorCode::StandNotExpired
+            } else {
+                ErrorCode::NotExpired
+            }));
         }
         let cutoff = now.saturating_sub(retention_ms);
         if ended_at.is_some_and(|ended_at| artifact.created_at >= cutoff || ended_at >= cutoff) {
-            return Ok(Some("retention_age".to_owned()));
+            return Ok(Some(ErrorCode::RetentionAge));
         }
         if artifact.state == "ownership_root" {
             if artifact.kind != ArtifactKind::Other
                 || artifact.purpose != SWARM_ARTIFACT_ROOT_PURPOSE
             {
-                return Ok(Some("ownership_root_unverified".to_owned()));
+                return Ok(Some(ErrorCode::OwnershipRootUnverified));
             }
             if self
                 .inner
@@ -1357,21 +1406,21 @@ impl Router {
                 .await
                 .cleanup_root_has_descendants(artifact)?
             {
-                return Ok(Some("artifact_root_has_descendants".to_owned()));
+                return Ok(Some(ErrorCode::ArtifactRootHasDescendants));
             }
         }
         if matches!(
             artifact.kind,
             ArtifactKind::Branch | ArtifactKind::NativeSession
         ) {
-            return Ok(Some("manual_only".to_owned()));
+            return Ok(Some(ErrorCode::ManualOnly));
         }
         match self
             .automatic_cleanup_path_is_managed(&agent, artifact, allow_fenced_root)
             .await
         {
             Ok(true) => Ok(None),
-            Ok(false) => Ok(Some("outside_managed_root".to_owned())),
+            Ok(false) => Ok(Some(ErrorCode::OutsideManagedRoot)),
             Err(error) => Ok(Some(error.code)),
         }
     }
@@ -1401,13 +1450,19 @@ impl Router {
             return cleanup_reply(value);
         }
         let Principal::Agent { id, generation } = principal else {
-            return Err(Error::new("not_allowed", "only Agents register artifacts"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "only Agents register artifacts",
+            ));
         };
         let agent = store
             .get_agent(id)?
-            .ok_or_else(|| Error::new("not_found", "Agent absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
         if agent.generation != *generation {
-            return Err(Error::new("stale_generation", "Agent generation changed"));
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "Agent generation changed",
+            ));
         }
         drop(store);
         let path = self.checked_artifact_path(&agent, &request.path).await?;
@@ -1418,8 +1473,9 @@ impl Router {
             store.register_artifact(
                 &name,
                 &request,
-                path.to_str()
-                    .ok_or_else(|| Error::new("invalid", "artifact path is not Unicode"))?,
+                path.to_str().ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "artifact path is not Unicode")
+                })?,
                 &identity,
                 now_ms(),
             )?,
@@ -1521,7 +1577,10 @@ impl Router {
             .as_deref()
             .is_some_and(|saved| saved != binding.as_str())
         {
-            return Err(Error::new("invalid", "cleanup continuation is stale"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "cleanup continuation is stale",
+            ));
         }
         if page.snapshot_seq.is_none()
             && (page.owned_backfill_after != Some(0) || page.owned_root_scan.is_some())
@@ -1576,7 +1635,10 @@ impl Router {
                     || page.safe_ids.is_some()
                     || page.kept_ids.is_some()
                 {
-                    return Err(Error::new("invalid", "cleanup continuation is stale"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "cleanup continuation is stale",
+                    ));
                 }
                 (Vec::new(), Vec::new(), None)
             } else if matches!(principal, Principal::Owner) {
@@ -1594,7 +1656,10 @@ impl Router {
                     // settings revision restarts the whole listing instead
                     // of skipping into a different set.
                     if page.regs_revision != revision {
-                        return Err(Error::new("invalid", "cleanup continuation is stale"));
+                        return Err(Error::new(
+                            ErrorCode::Invalid,
+                            "cleanup continuation is stale",
+                        ));
                     }
                     // Verdicts move without touching the settings revision:
                     // a checkout appearing or disappearing reclassifies its
@@ -1602,7 +1667,10 @@ impl Router {
                     // then skip or repeat a registration, so the ordered ids
                     // and verdict bands must still match exactly.
                     if !continuation_order_valid(&page, &revision, &safe, &kept) {
-                        return Err(Error::new("invalid", "cleanup continuation is stale"));
+                        return Err(Error::new(
+                            ErrorCode::Invalid,
+                            "cleanup continuation is stale",
+                        ));
                     }
                 }
                 (safe, kept, revision)
@@ -1615,7 +1683,10 @@ impl Router {
                     || page.safe_ids.is_some()
                     || page.kept_ids.is_some()
                 {
-                    return Err(Error::new("invalid", "cleanup continuation is stale"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "cleanup continuation is stale",
+                    ));
                 }
                 (Vec::new(), Vec::new(), None)
             };
@@ -1702,19 +1773,19 @@ impl Router {
                     Ok(Some(reason)) => {
                         if auto_cleanup
                             && candidate.artifact.kind == ArtifactKind::Worktree
-                            && reason == "retention_age"
+                            && reason == ErrorCode::RetentionAge
                         {
                             // Classify age-ineligible worktrees too, so dirty
                             // and unmerged work remains visible with its size.
                             retention_reason = Some(reason);
                         } else {
-                            candidate.reason = reason;
+                            candidate.reason = reason.as_str().to_owned();
                             middle.push(candidate);
                             continue;
                         }
                     }
                     Err(error) => {
-                        candidate.reason = error.code;
+                        candidate.reason = error.code.as_str().to_owned();
                         middle.push(candidate);
                         continue;
                     }
@@ -1751,7 +1822,7 @@ impl Router {
                     && let Some(reason) = retention_reason
                 {
                     candidate.verdict = "keep".to_owned();
-                    candidate.reason = reason;
+                    candidate.reason = reason.as_str().to_owned();
                     candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                 }
             } else if candidate.artifact.kind == ArtifactKind::Branch {
@@ -1911,7 +1982,7 @@ impl Router {
         match eligible {
             Err(error) if bulk && !store.is_write_faulted() => {
                 candidate.verdict = "failed".to_owned();
-                candidate.reason = error.code;
+                candidate.reason = error.code.as_str().to_owned();
                 Ok(false)
             }
             result => result,
@@ -1965,14 +2036,17 @@ impl Router {
                     Ok(Err(error)) => (agent.workspace.clone(), error),
                     Err(_) => (
                         agent.workspace.clone(),
-                        Error::new("inventory_timeout", "artifact inventory probe timed out"),
+                        Error::new(
+                            ErrorCode::InventoryTimeout,
+                            "artifact inventory probe timed out",
+                        ),
                     ),
                 };
                 issues.push(CleanupInventoryIssue {
                     agent: agent.id.clone(),
                     generation: agent.generation,
                     path: path.map(|path| secrets.redact_bounded(&path, 4096)),
-                    reason: error.code,
+                    reason: error.code.as_str().to_owned(),
                     detail: secrets.redact_bounded(&error.message, 512),
                 });
             }
@@ -2016,7 +2090,7 @@ impl Router {
                         .automatic_cleanup_worktree_merged(&candidate.artifact, &tip)
                         .await
                 {
-                    candidate.reason = error.code;
+                    candidate.reason = error.code.as_str().to_owned();
                     candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                     return;
                 }
@@ -2028,13 +2102,13 @@ impl Router {
             }
             Err(error) => {
                 candidate.reason = if require_merged
-                    && error.code == "not_allowed"
+                    && error.code == ErrorCode::NotAllowed
                     && error.message.as_ref()
                         == "untracked or ignored file lies outside allowed scratch"
                 {
                     "untracked_or_ignored".to_owned()
                 } else {
-                    error.code
+                    error.code.as_str().to_owned()
                 };
                 candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
             }
@@ -2085,7 +2159,7 @@ impl Router {
         self.require_cleanup_ownership(artifact).await?;
         if !cfg!(windows) {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "worktree write guard is unavailable",
             ));
         }
@@ -2094,10 +2168,10 @@ impl Router {
             let preparation = store.workspace_removal_eligibility(&artifact.agent, now_ms())?;
             let owner = store
                 .get_agent(&artifact.agent)?
-                .ok_or_else(|| Error::new("not_found", "workspace owner was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
             if !store.cleanup_agent_quiescent(artifact)? {
                 return Err(Error::new(
-                    "agent_not_quiescent",
+                    ErrorCode::AgentNotQuiescent,
                     "workspace owner is not quiescent",
                 ));
             }
@@ -2140,7 +2214,7 @@ impl Router {
             );
         }
         if let Err(error) = self.sweep_automatic_cleanup(after).await {
-            if error.code == "invalid" {
+            if error.code == ErrorCode::Invalid {
                 *after = None;
                 self.inner.automatic_cleanup.lock_recover().active_sweep = None;
             }
@@ -2424,7 +2498,7 @@ impl Router {
             .await?;
         serde_json::from_value(value).map(Some).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "automatic cleanup outcome readback failed",
             )
         })
@@ -2434,7 +2508,7 @@ impl Router {
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
         if config.auto_cleanup != Some(true) {
             return Err(Error::new(
-                "cleanup_disabled",
+                ErrorCode::CleanupDisabled,
                 "automatic cleanup apply requires explicit enablement",
             ));
         }
@@ -2445,7 +2519,7 @@ impl Router {
             .first_sweep_complete
         {
             return Err(Error::new(
-                "cleanup_startup_sweep_pending",
+                ErrorCode::CleanupStartupSweepPending,
                 "the first complete daemon-startup cleanup sweep must be plan-only",
             ));
         }
@@ -2462,7 +2536,10 @@ impl Router {
                 .as_ref()
                 .and_then(|git| git.planned_tip.as_deref())
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "automatic worktree plan has no tip")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "automatic worktree plan has no tip",
+                    )
                 })?;
             self.automatic_cleanup_worktree_merged(artifact, expected_tip)
                 .await?;
@@ -2488,7 +2565,7 @@ impl Router {
                 }
                 Err(error) => {
                     return Err(Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("inspect cleanup directory: {error}"),
                     ));
                 }
@@ -2502,10 +2579,10 @@ impl Router {
             .inner
             .data_root
             .canonicalize()
-            .map_err(|_| Error::new("unavailable", "daemon root unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "daemon root unavailable"))?;
         if data_root.starts_with(&canonical) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "daemon data and configuration are protected",
             ));
         }
@@ -2533,7 +2610,7 @@ impl Router {
             let git = artifact
                 .git
                 .as_ref()
-                .ok_or_else(|| Error::new("invalid", "branch Git binding absent"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "branch Git binding absent"))?;
             self.cleanup_branch_tip(artifact, git, Instant::now() + Duration::from_secs(30))
                 .await?;
             return Ok((0, false));
@@ -2543,9 +2620,9 @@ impl Router {
         {
             return Err(Error::new(
                 if is_stand_artifact(artifact) {
-                    "stand_not_expired"
+                    ErrorCode::StandNotExpired
                 } else {
-                    "not_expired"
+                    ErrorCode::NotExpired
                 },
                 "artifact has not expired",
             ));
@@ -2562,7 +2639,7 @@ impl Router {
             .lock()
             .await
             .get_agent(&artifact.agent)?
-            .ok_or_else(|| Error::new("not_found", "Agent absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
         let path = self
             .checked_cleanup_artifact_path(&agent, artifact, false)
             .await?;
@@ -2572,7 +2649,7 @@ impl Router {
         if is_stand_artifact(artifact) {
             if !cfg!(windows) {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "handle deletion is unavailable on this platform",
                 ));
             }
@@ -2593,14 +2670,14 @@ impl Router {
             // the reopened directory against the retained artifact identity.
             if tree.identity != artifact.identity {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "artifact directory was substituted",
                 ));
             }
             if artifact.state == "ownership_root" || artifact.is_owned_cleanup_child() {
                 if tree.contains_daemon_lock {
                     return Err(Error::new(
-                        "nested_daemon_lock",
+                        ErrorCode::NestedDaemonLock,
                         "owned artifact root contains a private daemon.lock marker",
                     ));
                 }
@@ -2612,7 +2689,7 @@ impl Router {
                     .cleanup_root_has_descendants(artifact)?
                 {
                     return Err(Error::new(
-                        "artifact_root_has_descendants",
+                        ErrorCode::ArtifactRootHasDescendants,
                         "owned artifact root still has retained descendants",
                     ));
                 }
@@ -2623,7 +2700,7 @@ impl Router {
         {
             let _ = (owned_path, scan_budget);
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "handle deletion is unavailable on this platform",
             ))
         }
@@ -2703,7 +2780,7 @@ impl Router {
                 && matches!(mode, CleanupApplyMode::Manual | CleanupApplyMode::Bulk(_))
             {
                 return Err(Error::new(
-                    "interrupted",
+                    ErrorCode::Interrupted,
                     "forced shutdown interrupted cleanup",
                 ));
             }
@@ -2737,7 +2814,7 @@ impl Router {
             );
             let removal = if blocked_workspace {
                 Err(Error::new(
-                    "native_session_kept",
+                    ErrorCode::NativeSessionKept,
                     "The tree's native session cleanup did not complete",
                 ))
             } else if automatic {
@@ -2756,7 +2833,7 @@ impl Router {
             };
             if removal
                 .as_ref()
-                .is_err_and(|error| error.code == "interrupted")
+                .is_err_and(|error| error.code == ErrorCode::Interrupted)
             {
                 return removal.map(|_| ());
             }
@@ -2789,13 +2866,13 @@ impl Router {
                         // local branch is already gone: the item is partial,
                         // never a clean skip, and never replayed.
                         "unknown"
-                    } else if cleanup_operation_failed(&error.code) {
+                    } else if cleanup_operation_failed(error.code.as_str()) {
                         "failed"
                     } else {
                         "skipped"
                     }
                     .to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     bytes_reclaimed: 0,
                 },
             };
@@ -2829,14 +2906,14 @@ impl Router {
             let git = artifact
                 .git
                 .as_ref()
-                .ok_or_else(|| Error::new("source_integrity", "branch binding absent"))?;
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "branch binding absent"))?;
             {
                 let store = self.inner.store.lock().await;
                 if !store.cleanup_authorized(principal, artifact)?
                     || !store.cleanup_agent_quiescent(artifact)?
                 {
                     return Err(Error::new(
-                        "agent_not_quiescent",
+                        ErrorCode::AgentNotQuiescent,
                         "branch authority changed",
                     ));
                 }
@@ -2856,7 +2933,7 @@ impl Router {
             };
             if tip != artifact.identity {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "branch tip moved since the plan was retained",
                 ));
             }
@@ -2870,7 +2947,9 @@ impl Router {
                     &classification.url,
                 )
                 .await
-                .map_err(|error| Error::new("remote_delete_failed", (*error.message).clone()))?;
+                .map_err(|error| {
+                    Error::new(ErrorCode::RemoteDeleteFailed, (*error.message).clone())
+                })?;
             }
             return Ok(CleanupRemoval::Removed(0));
         }
@@ -2888,11 +2967,11 @@ impl Router {
                 .lock()
                 .await
                 .get_agent(&artifact.agent)?
-                .ok_or_else(|| Error::new("not_found", "Agent absent"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
             if !swarm_created_session_agent(&agent) || !native_archive_supported(&artifact.purpose)
             {
                 return Err(Error::new(
-                    "no_native_archive",
+                    ErrorCode::NoNativeArchive,
                     "harness has no native archive method",
                 ));
             }
@@ -2902,7 +2981,7 @@ impl Router {
                     || !store.cleanup_agent_quiescent(artifact)?
                 {
                     return Err(Error::new(
-                        "agent_not_quiescent",
+                        ErrorCode::AgentNotQuiescent,
                         "native session authority changed",
                     ));
                 }
@@ -2927,7 +3006,7 @@ impl Router {
                     ) {
                         // Transport, timeout or shutdown: the archive may or
                         // may not have happened. Never claim a skip.
-                        Error::new("unknown", (*error.message).clone())
+                        Error::new(ErrorCode::Unknown, (*error.message).clone())
                     } else {
                         error
                     }
@@ -2951,9 +3030,9 @@ impl Router {
         {
             return Err(Error::new(
                 if is_stand_artifact(artifact) {
-                    "stand_not_expired"
+                    ErrorCode::StandNotExpired
                 } else {
-                    "not_expired"
+                    ErrorCode::NotExpired
                 },
                 "artifact has not expired",
             ));
@@ -2961,7 +3040,7 @@ impl Router {
         if let Some((missing, parent)) = self.observe_cleanup_directory_absence(artifact)? {
             if item.reason != "already_absent" && missing != Path::new(&artifact.path) {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "artifact ancestor disappeared after planning",
                 ));
             }
@@ -2973,7 +3052,7 @@ impl Router {
                     || !store.cleanup_agent_quiescent(artifact)?
                 {
                     return Err(Error::new(
-                        "agent_not_quiescent",
+                        ErrorCode::AgentNotQuiescent,
                         "cleanup authority or generation changed",
                     ));
                 }
@@ -2984,14 +3063,14 @@ impl Router {
                 || !store.cleanup_agent_quiescent(artifact)?
             {
                 return Err(Error::new(
-                    "agent_not_quiescent",
+                    ErrorCode::AgentNotQuiescent,
                     "cleanup authority or generation changed",
                 ));
             }
             crate::workspace_git::confirm_worktree_absence(&missing, &parent).map_err(|error| {
-                if error.code == "worktree_present" {
+                if error.code == ErrorCode::WorktreePresent {
                     Error::new(
-                        "identity_changed",
+                        ErrorCode::IdentityChanged,
                         "artifact reappeared during absence verification",
                     )
                 } else {
@@ -3002,20 +3081,25 @@ impl Router {
         }
         if item.reason == "already_absent" {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "artifact directory reappeared after planning",
             ));
         }
         if is_stand_artifact(artifact) {
             if !cfg!(windows) {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "handle deletion is unavailable on this platform",
                 ));
             }
             owned_path
                 .as_ref()
-                .ok_or_else(|| Error::new("identity_changed", "stand directory is no longer held"))?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::IdentityChanged,
+                        "stand directory is no longer held",
+                    )
+                })?
                 .require_identity(&artifact.identity)?;
         }
         let agent = self
@@ -3024,7 +3108,7 @@ impl Router {
             .lock()
             .await
             .get_agent(&artifact.agent)?
-            .ok_or_else(|| Error::new("not_found", "Agent absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent absent"))?;
         let path = self
             .checked_cleanup_artifact_path(&agent, artifact, true)
             .await?;
@@ -3040,7 +3124,7 @@ impl Router {
                     || !store.cleanup_agent_quiescent(artifact)?
                 {
                     return Err(Error::new(
-                        "agent_not_quiescent",
+                        ErrorCode::AgentNotQuiescent,
                         "cleanup authority or generation changed",
                     ));
                 }
@@ -3063,7 +3147,7 @@ impl Router {
             .await?;
             if tree.identity != artifact.identity {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "artifact directory was substituted",
                 ));
             }
@@ -3079,13 +3163,13 @@ impl Router {
                 artifact.state == "ownership_root" || artifact.is_owned_cleanup_child();
             if owned_tree && tree.contains_daemon_lock {
                 return Err(Error::new(
-                    "nested_daemon_lock",
+                    ErrorCode::NestedDaemonLock,
                     "owned artifact root contains a private daemon.lock marker",
                 ));
             }
             if owned_tree && store.cleanup_root_has_descendants(artifact)? {
                 return Err(Error::new(
-                    "artifact_root_has_descendants",
+                    ErrorCode::ArtifactRootHasDescendants,
                     "owned artifact root still has retained descendants",
                 ));
             }
@@ -3093,7 +3177,7 @@ impl Router {
                 || !store.cleanup_agent_quiescent(artifact)?
             {
                 return Err(Error::new(
-                    "agent_not_quiescent",
+                    ErrorCode::AgentNotQuiescent,
                     "cleanup authority or generation changed",
                 ));
             }
@@ -3106,14 +3190,16 @@ impl Router {
             drop(store);
             delete
                 .await
-                .map_err(|_| Error::new("unknown", "cleanup deletion worker did not settle"))?
+                .map_err(|_| {
+                    Error::new(ErrorCode::Unknown, "cleanup deletion worker did not settle")
+                })?
                 .map(CleanupRemoval::Removed)
         }
         #[cfg(not(windows))]
         {
             let _ = owned_path;
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "handle deletion is unavailable on this platform",
             ))
         }
@@ -3121,15 +3207,14 @@ impl Router {
 
     async fn cleanup_check_git(&self, agent: &Agent, path: &Path, independent: bool) -> Result<()> {
         let canonical = std::fs::canonicalize(path)
-            .map_err(|_| Error::new("unavailable", "artifact directory unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "artifact directory unavailable"))?;
         let path = canonical.as_path();
         let workspace = if independent {
             None
         } else {
-            let workspace = agent
-                .workspace
-                .as_deref()
-                .ok_or_else(|| Error::new("unavailable", "artifact Agent has no workspace"))?;
+            let workspace = agent.workspace.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::Unavailable, "artifact Agent has no workspace")
+            })?;
             let retained = self.inner.store.lock().await.get_workspace(&agent.id)?;
             let root = if Path::new(workspace).is_dir() {
                 workspace.to_owned()
@@ -3137,7 +3222,9 @@ impl Router {
                 retained
                     .as_ref()
                     .map(|w| w.repo_path.as_str())
-                    .ok_or_else(|| Error::new("unavailable", "artifact Git workspace unavailable"))?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::Unavailable, "artifact Git workspace unavailable")
+                    })?
                     .to_owned()
             };
             Some(root)
@@ -3178,18 +3265,18 @@ impl Router {
                     continue;
                 }
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "artifact Git identity unavailable",
                 ));
             }
             let top = std::str::from_utf8(&top.stdout)
-                .map_err(|_| Error::new("unavailable", "Git path unavailable"))?
+                .map_err(|_| Error::new(ErrorCode::Unavailable, "Git path unavailable"))?
                 .trim_end_matches(['\r', '\n']);
             let top = std::fs::canonicalize(top)
-                .map_err(|_| Error::new("unavailable", "Git root unavailable"))?;
+                .map_err(|_| Error::new(ErrorCode::Unavailable, "Git root unavailable"))?;
             if path == top || top.starts_with(path) {
                 return Err(Error::new(
-                    "tracked_content",
+                    ErrorCode::TrackedContent,
                     "repository root is protected",
                 ));
             }
@@ -3206,13 +3293,13 @@ impl Router {
                 };
                 if code != 0 {
                     return Err(Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "tracked content check unavailable",
                     ));
                 }
                 if !stdout.is_empty() {
                     return Err(Error::new(
-                        "tracked_content",
+                        ErrorCode::TrackedContent,
                         "artifact contains tracked source",
                     ));
                 }
@@ -3236,7 +3323,7 @@ impl Router {
                 || !store.cleanup_agent_quiescent(artifact)?
             {
                 return Err(Error::new(
-                    "agent_not_quiescent",
+                    ErrorCode::AgentNotQuiescent,
                     "worktree authority changed",
                 ));
             }
@@ -3254,13 +3341,13 @@ impl Router {
                 match std::fs::symlink_metadata(&git.admin) {
                     Ok(_) if directory_identity(Path::new(&git.admin))? != git.admin_identity => {
                         return Err(Error::new(
-                            "identity_changed",
+                            ErrorCode::IdentityChanged,
                             "worktree administration identity changed",
                         ));
                     }
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                         return Err(Error::new(
-                            "platform_io",
+                            ErrorCode::PlatformIo,
                             format!("inspect worktree administration: {error}"),
                         ));
                     }
@@ -3274,7 +3361,10 @@ impl Router {
                     .as_ref()
                     .and_then(|git| git.planned_tip.as_ref())
                     .ok_or_else(|| {
-                        Error::new("source_integrity", "worktree cleanup plan has no tip")
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "worktree cleanup plan has no tip",
+                        )
                     })?;
                 if automatic {
                     json!({"expected_tip": tip, "cleanup_mode": "automatic"})
@@ -3309,7 +3399,7 @@ impl Router {
         self.signal_progress();
         let unknown = || {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "worktree removal {} has no exact settlement",
                     admission.command.id
@@ -3346,6 +3436,9 @@ impl Router {
                             .and_then(|outcome| outcome.get("code"))
                             .and_then(Value::as_str)
                             .unwrap_or("worktree_remove_refused");
+                        let code = ErrorCode::decode_wire(code).ok_or_else(|| {
+                            Error::new(ErrorCode::InvalidReply, "stored error code exceeds limit")
+                        })?;
                         let message = refusal
                             .and_then(|outcome| outcome.get("message"))
                             .and_then(Value::as_str)
@@ -3384,7 +3477,7 @@ impl Router {
                 && workspace.repo_common_dir == git.common
         }) {
             return Err(Error::new(
-                "worktree_attached",
+                ErrorCode::WorktreeAttached,
                 "the retained worktree still uses this branch",
             ));
         }
@@ -3416,7 +3509,7 @@ impl Router {
                 && workspace.repo_common_dir == git.common
         }) {
             return Err(Error::new(
-                "worktree_attached",
+                ErrorCode::WorktreeAttached,
                 "the retained worktree still uses this branch",
             ));
         }
@@ -3433,7 +3526,7 @@ impl Router {
     ) -> Result<String> {
         if !crate::git_actions::valid_cleanup_branch(branch) {
             return Err(Error::new(
-                "invalid_branch",
+                ErrorCode::InvalidBranch,
                 "branch name is not admissible",
             ));
         }
@@ -3446,10 +3539,11 @@ impl Router {
             Self::cleanup_ref_oid(&probe, repo, common, &branch_ref, deadline),
             Self::cleanup_ref_oid(&probe, repo, common, &archive_ref, deadline)
         );
-        let tip = branch?.ok_or_else(|| Error::new("branch_absent", "local branch is absent"))?;
+        let tip =
+            branch?.ok_or_else(|| Error::new(ErrorCode::BranchAbsent, "local branch is absent"))?;
         if archive?.is_some_and(|archived| archived != tip) {
             return Err(Error::new(
-                "archive_collision",
+                ErrorCode::ArchiveCollision,
                 "local branch archive ref already names a different tip",
             ));
         }
@@ -3465,12 +3559,15 @@ impl Router {
     ) -> Result<()> {
         if !crate::git_actions::valid_cleanup_branch(&git.branch) {
             return Err(Error::new(
-                "invalid_branch",
+                ErrorCode::InvalidBranch,
                 "branch name is not admissible",
             ));
         }
         if !eliot_core::api::is_git_oid(expected_tip) {
-            return Err(Error::new("invalid_branch", "branch tip is invalid"));
+            return Err(Error::new(
+                ErrorCode::InvalidBranch,
+                "branch tip is invalid",
+            ));
         }
         let repo = git.repo.as_str();
         let common = Path::new(&git.common);
@@ -3486,19 +3583,24 @@ impl Router {
             .is_some_and(|archived| archived != expected_tip)
         {
             return Err(Error::new(
-                "archive_collision",
+                ErrorCode::ArchiveCollision,
                 "local branch archive ref already names a different tip",
             ));
         }
         match branch_tip.as_deref() {
             Some(tip) if tip != expected_tip => {
                 return Err(Error::new(
-                    "identity_changed",
+                    ErrorCode::IdentityChanged,
                     "branch tip moved since planning",
                 ));
             }
             None if archive_tip.as_deref() == Some(expected_tip) => return Ok(()),
-            None => return Err(Error::new("branch_absent", "local branch is absent")),
+            None => {
+                return Err(Error::new(
+                    ErrorCode::BranchAbsent,
+                    "local branch is absent",
+                ));
+            }
             Some(_) => {}
         }
         Self::ensure_branch_detached(&probe, repo, common, &git.branch, deadline).await?;
@@ -3513,7 +3615,7 @@ impl Router {
             Self::run_branch_ref_transaction(&probe, repo, common, &transaction, deadline).await?;
         let unknown = || {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "exact local branch retirement could not be confirmed",
             )
         };
@@ -3537,13 +3639,13 @@ impl Router {
                 && let Some((_, blocking_ref)) = before.rsplit_once(": '")
             {
                 return Err(Error::new(
-                    "archive_collision",
+                    ErrorCode::ArchiveCollision,
                     format!(
                         "Git could not create the archive because {blocking_ref} already exists"
                     ),
                 ));
             }
-            return Err(Error::new("branch_delete_refused", refusal));
+            return Err(Error::new(ErrorCode::BranchDeleteRefused, refusal));
         }
         Err(unknown())
     }
@@ -3567,10 +3669,15 @@ impl Router {
                 deadline,
             )
             .await
-            .map_err(|_| Error::new("branch_read_failed", "worktree attachments are unreadable"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::BranchReadFailed,
+                    "worktree attachments are unreadable",
+                )
+            })?;
         if worktrees.code != 0 {
             return Err(Error::new(
-                "branch_read_failed",
+                ErrorCode::BranchReadFailed,
                 "worktree attachments are unreadable",
             ));
         }
@@ -3581,7 +3688,7 @@ impl Router {
             .any(|field| field == attached.as_bytes())
         {
             return Err(Error::new(
-                "branch_checked_out",
+                ErrorCode::BranchCheckedOut,
                 "branch is checked out in a live worktree",
             ));
         }
@@ -3612,10 +3719,10 @@ impl Router {
                 deadline,
             )
             .await
-            .map_err(|_| Error::new("branch_read_failed", "Git ref could not be read"))?;
+            .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "Git ref could not be read"))?;
         if output.code != 0 {
             return Err(Error::new(
-                "branch_read_failed",
+                ErrorCode::BranchReadFailed,
                 "Git ref could not be read",
             ));
         }
@@ -3631,10 +3738,12 @@ impl Router {
                 .next()
                 .and_then(|field| std::str::from_utf8(field).ok())
                 .filter(|oid| eliot_core::api::is_git_oid(oid))
-                .ok_or_else(|| Error::new("branch_read_failed", "Git ref object id is invalid"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::BranchReadFailed, "Git ref object id is invalid")
+                })?;
             if fields.next() != Some(b"") {
                 return Err(Error::new(
-                    "branch_read_failed",
+                    ErrorCode::BranchReadFailed,
                     "branch retirement requires direct Git refs",
                 ));
             }
@@ -3668,7 +3777,7 @@ impl Router {
         let timeout = deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "branch retirement deadline elapsed",
             ));
         }
@@ -3709,7 +3818,7 @@ impl Router {
             ProcessOutcome::Unknown {
                 quiescent: false, ..
             } => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "local branch retirement process custody is uncertain",
             )),
             _ => Ok(None),
@@ -3728,7 +3837,7 @@ impl Router {
         use crate::git_actions::{CleanupTransportOp, run_cleanup_transport};
         if !crate::git_actions::valid_cleanup_branch(&git.branch) {
             return Err(Error::new(
-                "invalid_branch",
+                ErrorCode::InvalidBranch,
                 "branch name is not admissible",
             ));
         }
@@ -3746,20 +3855,20 @@ impl Router {
             .await
             .map_err(|error| {
                 Error::new(
-                    "remote_delete_failed",
+                    ErrorCode::RemoteDeleteFailed,
                     format!("remote branch deletion is unavailable: {}", error.message),
                 )
             })?;
             if push.interrupted || !push.quiescent || push.exit_code != Some(0) {
                 return Err(Error::new(
-                    "remote_delete_failed",
+                    ErrorCode::RemoteDeleteFailed,
                     "remote branch deletion did not complete",
                 ));
             }
         }
         if Self::remote_branch_present(data_root, git, remote, url, deadline).await? {
             return Err(Error::new(
-                "remote_delete_failed",
+                ErrorCode::RemoteDeleteFailed,
                 "remote branch is still present after deletion",
             ));
         }
@@ -3784,10 +3893,15 @@ impl Router {
             deadline,
         )
         .await
-        .map_err(|_| Error::new("remote_check_failed", "branch remote check is unavailable"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::RemoteCheckFailed,
+                "branch remote check is unavailable",
+            )
+        })?;
         if heads.interrupted || !heads.quiescent || heads.exit_code != Some(0) {
             return Err(Error::new(
-                "remote_check_failed",
+                ErrorCode::RemoteCheckFailed,
                 "branch remote check did not complete",
             ));
         }
@@ -3825,9 +3939,18 @@ fn cleanup_plan_request_binding(
         older_than: request.older_than,
         bulk,
     })
-    .map_err(|_| Error::new("internal", "cleanup request binding could not encode"))?;
-    let digest = eliot_core::canonical_json_sha256(&value)
-        .map_err(|_| Error::new("internal", "cleanup request binding could not encode"))?;
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "cleanup request binding could not encode",
+        )
+    })?;
+    let digest = eliot_core::canonical_json_sha256(&value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "cleanup request binding could not encode",
+        )
+    })?;
     let mut binding = String::with_capacity(64);
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for byte in digest {
@@ -3885,18 +4008,25 @@ fn merge_cleanup_page(
 /// The scope is cross-checked against the retained native identity so a
 /// substituted path can never archive a different thread.
 fn native_session_reference(artifact: &ArtifactView) -> Result<String> {
-    let path = artifact
-        .path
-        .strip_prefix("native:")
-        .ok_or_else(|| Error::new("source_integrity", "native session path is malformed"))?;
+    let path = artifact.path.strip_prefix("native:").ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "native session path is malformed",
+        )
+    })?;
     let scope = artifact.identity.as_str();
     let reference = path
         .strip_prefix(scope)
         .and_then(|rest| rest.strip_prefix(':'))
-        .ok_or_else(|| Error::new("source_integrity", "native session path is malformed"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "native session path is malformed",
+            )
+        })?;
     if reference.is_empty() || reference.len() > 512 || reference.chars().any(char::is_control) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native session reference is malformed",
         ));
     }
@@ -3916,7 +4046,7 @@ fn frozen_archive_profile(agent: &Agent, artifact: &ArtifactView) -> Result<(Val
         || profile["harness"] != agent.harness.as_str()
     {
         return Err(Error::new(
-            "native_scope_unverified",
+            ErrorCode::NativeScopeUnverified,
             "archive identity differs from the frozen native store",
         ));
     }
@@ -3928,21 +4058,21 @@ fn frozen_archive_profile(agent: &Agent, artifact: &ArtifactView) -> Result<(Val
             .cloned()
             .ok_or_else(|| {
                 Error::new(
-                    "native_scope_unverified",
+                    ErrorCode::NativeScopeUnverified,
                     "archive requires the frozen native store",
                 )
             })
             .and_then(|value| {
                 serde_json::from_value(value).map_err(|_| {
                     Error::new(
-                        "native_scope_unverified",
+                        ErrorCode::NativeScopeUnverified,
                         "frozen archive store is malformed",
                     )
                 })
             })?;
         if binding.native_scope != artifact.identity {
             return Err(Error::new(
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "archive identity differs from the frozen native store",
             ));
         }
@@ -4009,14 +4139,14 @@ impl Router {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => {
                 return Err(Error::new(
-                    "daemon_lock_held",
+                    ErrorCode::DaemonLockHeld,
                     "private daemon lock is unreadable; directory is kept",
                 ));
             }
             Ok(metadata) => {
                 if metadata.file_type().is_symlink() {
                     return Err(Error::new(
-                        "identity_changed",
+                        ErrorCode::IdentityChanged,
                         "private daemon lock is not a regular file",
                     ));
                 }
@@ -4027,7 +4157,7 @@ impl Router {
         }
         if daemon_lock_owner_alive(dir) {
             return Err(Error::new(
-                "daemon_lock_held",
+                ErrorCode::DaemonLockHeld,
                 "a live private daemon holds this data directory",
             ));
         }
@@ -4047,7 +4177,7 @@ impl Router {
             reason: "retirement_preflight".to_owned(),
         };
         if let Err(error) = self.require_cleanup_ownership(&candidate.artifact).await {
-            candidate.reason = error.code;
+            candidate.reason = error.code.as_str().to_owned();
             return candidate;
         }
         if candidate.artifact.kind == ArtifactKind::Worktree {
@@ -4076,10 +4206,10 @@ impl Router {
                     .to_owned();
                     candidate.bytes = Some(bytes);
                 }
-                Err(error) => candidate.reason = error.code,
+                Err(error) => candidate.reason = error.code.as_str().to_owned(),
             },
-            Ok(Some(reason)) => candidate.reason = reason.to_owned(),
-            Err(error) => candidate.reason = error.code,
+            Ok(Some(reason)) => candidate.reason = reason.as_str().to_owned(),
+            Err(error) => candidate.reason = error.code.as_str().to_owned(),
         }
         candidate
     }
@@ -4188,13 +4318,13 @@ impl Router {
                 Err(error) => CleanupItemOutcome {
                     artifact_id: item.artifact.id.clone(),
                     detail: None,
-                    outcome: if error.code == "unknown" {
+                    outcome: if error.code == ErrorCode::Unknown {
                         "unknown"
                     } else {
                         "skipped"
                     }
                     .to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     bytes_reclaimed: 0,
                 },
             };
@@ -4221,17 +4351,17 @@ fn cleanup_operation_failed(code: &str) -> bool {
 fn require_same_cleanup_path(owned: Option<CleanupPath>, checked: &Path) -> Result<CleanupPath> {
     owned.filter(|path| path.path() == checked).ok_or_else(|| {
         Error::new(
-            "identity_changed",
+            ErrorCode::IdentityChanged,
             "cleanup path changed after custody verification",
         )
     })
 }
 
 fn cleanup_plan_refusal(candidate: &mut CleanupCandidate, bulk: bool, error: Error) {
-    if bulk && cleanup_operation_failed(&error.code) {
+    if bulk && cleanup_operation_failed(error.code.as_str()) {
         candidate.verdict = "failed".to_owned();
     }
-    candidate.reason = error.code;
+    candidate.reason = error.code.as_str().to_owned();
 }
 
 /// Whether the `daemon.json` beside a present `daemon.lock` names a process

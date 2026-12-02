@@ -3,6 +3,7 @@
 mod facts;
 pub(super) mod notes;
 
+use eliot_core::ErrorCode;
 use facts::{edit_note_text, new_note_paths, stored_edit_path_keys};
 
 use super::*;
@@ -171,7 +172,10 @@ impl Store {
             let mut events = Vec::with_capacity(due.len());
             for (id, target, generation) in due {
                 let record = load_command_record(&tx, &id)?.ok_or_else(|| {
-                    Error::new("source_integrity", "expired next-input command disappeared")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "expired next-input command disappeared",
+                    )
                 })?;
                 settle_pending_context_refusal(
                     &tx,
@@ -407,7 +411,10 @@ impl Store {
                 .map_err(sql_error)?;
             if let Some(id) = previous {
                 let command = load_command_record(&tx, &id)?.ok_or_else(|| {
-                    Error::new("source_integrity", "project check context disappeared")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "project check context disappeared",
+                    )
                 })?;
                 settle_pending_context_refusal(
                     &tx,
@@ -432,7 +439,10 @@ impl Store {
                         .map(|_| now.saturating_add(600_000)),
                 })
                 .map_err(|_| {
-                    Error::new("internal", "project check context could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "project check context could not be encoded",
+                    )
                 })?;
                 let digest = canonical::digest(&admission::command_semantic_payload(
                     &request,
@@ -686,7 +696,7 @@ pub(super) fn validate_turn_safe_point_steer_admission(
 ) -> Result<()> {
     if !context_points(agent)?.contains(&InjectPoint::TurnSafePoint) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "this Agent has no turn safe point to receive a steer",
         ));
     }
@@ -708,7 +718,7 @@ pub(super) fn validate_turn_safe_point_steer_admission(
         hook_frame_limit(agent),
     )? {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "framed steer exceeds the 1 MiB hook response bound",
         ));
     }
@@ -729,15 +739,15 @@ pub(super) fn admit_tx(
         || request.probe
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "inject requires an Agent target and has no request, selector, or probe binding",
         ));
     }
     let mut args = serde_json::from_value::<InjectArgs>(request.args.clone())
-        .map_err(|_| Error::new("invalid", "inject args are malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "inject args are malformed"))?;
     if args.point == InjectPoint::NextInput && request.expected_turn_id.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "next_input inject binds its turn only when a send claims it",
         ));
     }
@@ -745,22 +755,22 @@ pub(super) fn admit_tx(
     let target = request
         .target
         .as_deref()
-        .ok_or_else(|| Error::new("invalid", "inject requires an Agent target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "inject requires an Agent target"))?;
     let agent_num = parse_agent_id(target)?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {target} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
     if request
         .expected_generation
         .is_some_and(|expected| expected != agent.generation)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "inject generation does not match the current Agent generation",
         ));
     }
     if agent.generation == 0 || agent.state == AgentState::Created || agent.is_terminal() {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "inject requires a live Agent generation",
         ));
     }
@@ -780,7 +790,10 @@ pub(super) fn admit_tx(
             && agent.active_turn.as_deref() != Some(expected)
             && !captured_turn_exists(tx, agent_num, agent.generation, expected)?
         {
-            return Err(Error::new("stale_generation", "inject turn is unknown"));
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "inject turn is unknown",
+            ));
         }
         let active = active_context_turn.is_some()
             && request
@@ -794,7 +807,7 @@ pub(super) fn admit_tx(
     }
     if !points.contains(&args.point) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Agent has no consumer for this context application point",
         ));
     }
@@ -809,7 +822,7 @@ pub(super) fn admit_tx(
             };
             let turn_id = active_context_turn.ok_or_else(|| {
                 Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     format!("{point_name} inject requires an exact active turn"),
                 )
             })?;
@@ -819,7 +832,7 @@ pub(super) fn admit_tx(
                 .is_some_and(|expected| expected != turn_id)
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "inject turn does not match the current Agent turn",
                 ));
             }
@@ -832,8 +845,12 @@ pub(super) fn admit_tx(
         resolved["_fallback_to_next_input"] = json!(fallback_to_next_input);
     }
     if let Some(labels) = &request.trusted_review_labels {
-        resolved["_trusted_review_labels"] = serde_json::to_value(labels)
-            .map_err(|_| Error::new("internal", "trusted review labels could not be encoded"))?;
+        resolved["_trusted_review_labels"] = serde_json::to_value(labels).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "trusted review labels could not be encoded",
+            )
+        })?;
     }
     let initial_outcome = (args.point == InjectPoint::NextInput).then(|| {
         let delivery = if request.expected_turn_id.is_some() {
@@ -881,17 +898,17 @@ pub(super) fn send_args(args: &Value, items: &[ContextItem]) -> Result<Value> {
     let mut args = args.clone();
     let object = args
         .as_object_mut()
-        .ok_or_else(|| Error::new("source_integrity", "send args are not an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "send args are not an object"))?;
     if object.contains_key(CONTEXT_ITEMS_ARG) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "send args contain the reserved context_items member",
         ));
     }
     object.insert(
         CONTEXT_ITEMS_ARG.to_owned(),
         serde_json::to_value(items)
-            .map_err(|_| Error::new("internal", "context items could not be encoded"))?,
+            .map_err(|_| Error::new(ErrorCode::Internal, "context items could not be encoded"))?,
     );
     Ok(args)
 }
@@ -909,7 +926,7 @@ pub(super) fn claim_next_input_tx(
     let mut selected_outcomes: Vec<ContextOutcome> = Vec::new();
     let original_text = core::CommandText::read(&send.args)
         .map(|input| input.text)
-        .ok_or_else(|| Error::new("source_integrity", "send command has no text"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "send command has no text"))?;
     let mut cursor = None;
     // The mandatory `turn.started` receipt, budgeted in the exact shape the
     // adapters persist (one outcome per claimed item). Fields fixed only at
@@ -929,7 +946,7 @@ pub(super) fn claim_next_input_tx(
             Some(&max_effort),
             outcomes,
         ))
-        .map_err(|_| Error::new("internal", "context receipt could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "context receipt could not be encoded"))
         .map(|bytes| bytes.len())
     };
     // Intrinsic fitness uses a canonical minimal send: an item that still
@@ -961,8 +978,9 @@ pub(super) fn claim_next_input_tx(
             "dispatch_seq": i64::MAX,
         });
         if !context.is_empty() {
-            params["context"] = serde_json::to_value(context)
-                .map_err(|_| Error::new("internal", "context items could not be encoded"))?;
+            params["context"] = serde_json::to_value(context).map_err(|_| {
+                Error::new(ErrorCode::Internal, "context items could not be encoded")
+            })?;
         }
         params["model_override"] = Value::String(max_model.clone());
         params["effort_override"] = Value::String(max_effort.clone());
@@ -979,7 +997,7 @@ pub(super) fn claim_next_input_tx(
         native_args["text"] = Value::String(text);
         match check_rpc_frame("agent.command", &plugin_frame(&native_args, &[])?) {
             Ok(()) => Ok(true),
-            Err(error) if error.code == "frame_too_large" => Ok(false),
+            Err(error) if error.code == ErrorCode::FrameTooLarge => Ok(false),
             Err(error) => Err(error),
         }
     })?;
@@ -1042,7 +1060,7 @@ pub(super) fn claim_next_input_tx(
             let lone_frame = plugin_frame(&minimal_send, &lone)?;
             match check_rpc_frame("agent.command", &lone_frame) {
                 Ok(()) => {}
-                Err(error) if error.code == "frame_too_large" => {
+                Err(error) if error.code == ErrorCode::FrameTooLarge => {
                     settle_pending_context_refusal(
                         tx,
                         &record,
@@ -1082,7 +1100,7 @@ pub(super) fn claim_next_input_tx(
                     payload_bytes = candidate_bytes;
                     selected_ids.push(record.command.id.clone());
                 }
-                Err(error) if error.code == "frame_too_large" => break 'scan,
+                Err(error) if error.code == ErrorCode::FrameTooLarge => break 'scan,
                 Err(error) => return Err(error),
             }
         }
@@ -1125,7 +1143,10 @@ impl Store {
         require_nonempty(consumer_id, "consumer_id")?;
         require_nonempty(turn_id, "turn_id")?;
         if !matches!(callback.0, "before_tool" | "after_tool" | "before_model") {
-            return Err(Error::new("invalid", "context hook is not supported"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "context hook is not supported",
+            ));
         }
         let result = self.claim_turn_safe_point_context_inner(
             agent_id,
@@ -1154,14 +1175,14 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let agent = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "context target Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "context target Agent was not found"))?;
         observer::require_controlled(&agent)?;
         if agent.generation != generation
             || agent.active_turn.as_deref() != Some(turn_id)
             || !matches!(agent.state, AgentState::Busy | AgentState::Waiting)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "context callback does not match the exact current Agent turn",
             ));
         }
@@ -1181,7 +1202,7 @@ impl Store {
         let payload_digest = canonical::digest(&payload)?;
         if command_binding(&tx, consumer_id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "hook consumer id is already bound to a command",
             ));
         }
@@ -1198,15 +1219,14 @@ impl Store {
                 || old_digest != payload_digest
             {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "hook consumer id is already bound to another callback",
                 ));
             }
             let marker = decode_json(&old_result)?;
-            let count = marker
-                .get("count")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| Error::new("source_integrity", "hook claim marker is malformed"))?;
+            let count = marker.get("count").and_then(Value::as_u64).ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "hook claim marker is malformed")
+            })?;
             if count == 0 {
                 commit_transaction(tx, &self.write_faulted)?;
                 return Ok(Change {
@@ -1215,7 +1235,7 @@ impl Store {
                 });
             }
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "hook context was already claimed for this consumer; it will not be redelivered",
             ));
         }
@@ -1402,7 +1422,7 @@ pub(super) fn apply_next_input_claims_tx(
     if claims.is_empty() {
         if receipts.is_some_and(|receipts| !receipts.is_empty()) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "turn.started reports context without a matching Store claim",
             ));
         }
@@ -1410,13 +1430,13 @@ pub(super) fn apply_next_input_claims_tx(
     }
     let receipts = receipts.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "turn.started omitted outcomes for its claimed context",
         )
     })?;
     if receipts.len() != claims.len() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "turn.started context outcome count does not match the FIFO claim",
         ));
     }
@@ -1425,7 +1445,7 @@ pub(super) fn apply_next_input_claims_tx(
     for (record, value) in claims.iter().zip(receipts) {
         let outcome = serde_json::from_value::<ContextOutcome>(value.clone()).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "turn.started context outcome is malformed",
             )
         })?;
@@ -1461,7 +1481,7 @@ pub(super) fn settle_turn_safe_point_claims_tx(
     if claims.is_empty() {
         if encoded_outcome.is_some() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!("hook.{hook} reports context without a matching Store claim"),
             ));
         }
@@ -1479,18 +1499,22 @@ pub(super) fn settle_turn_safe_point_claims_tx(
         .cloned()
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!("hook.{hook} omitted the claimed context outcome"),
             )
         })
         .and_then(|value| {
-            serde_json::from_value::<ContextOutcome>(value)
-                .map_err(|_| Error::new("source_integrity", "hook context outcome is malformed"))
+            serde_json::from_value::<ContextOutcome>(value).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "hook context outcome is malformed",
+                )
+            })
         })?;
     if outcome.application_point != InjectPoint::TurnSafePoint || outcome.consumer_id != consumer_id
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "hook context outcome does not match its exact callback",
         ));
     }
@@ -1499,14 +1523,14 @@ pub(super) fn settle_turn_safe_point_claims_tx(
         let claim = require_context_claim(record)?;
         if record.turn_id.as_deref() != Some(turn_id.as_str()) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "hook context claim does not match the reported turn",
             ));
         }
         validate_context_receipt(record, generation, &turn_id, &claim, &outcome)?;
         if !receipt_turn_reconciles(tx, agent_num, generation, &turn_id)? {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "hook context receipt does not match the exact captured turn",
             ));
         }
@@ -1523,7 +1547,7 @@ fn hook_kind_for_event(kind: &str) -> Result<&'static str> {
         "hook.after_tool" => Ok("after_tool"),
         "hook.before_model" => Ok("before_model"),
         other => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("unsupported hook event kind: {other}"),
         )),
     }
@@ -1538,10 +1562,10 @@ fn require_recorded_empty_safe_point_selection(
     hook: &str,
 ) -> Result<()> {
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "context target Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "context target Agent was not found"))?;
     if agent.generation != generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "empty context callback does not match the current generation",
         ));
     }
@@ -1549,7 +1573,7 @@ fn require_recorded_empty_safe_point_selection(
         && matches!(agent.state, AgentState::Busy | AgentState::Waiting);
     if !active_matches && !captured_turn_exists(tx, agent_num, generation, turn_id)? {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "empty context callback does not match the exact captured turn",
         ));
     }
@@ -1567,7 +1591,7 @@ fn require_recorded_empty_safe_point_selection(
         write_binding(tx, consumer_id)?
     else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("hook.{hook} has no recorded empty context selection"),
         ));
     };
@@ -1576,7 +1600,7 @@ fn require_recorded_empty_safe_point_selection(
         || stored_digest != payload_digest
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "empty context selection does not match its exact callback binding",
         ));
     }
@@ -1587,7 +1611,7 @@ fn require_recorded_empty_safe_point_selection(
     });
     if marker != empty_marker {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("hook.{hook} omitted the receipt for a nonempty context selection"),
         ));
     }
@@ -1623,7 +1647,7 @@ fn receipt_turn_reconciles(
     turn_id: &str,
 ) -> Result<bool> {
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "context target Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "context target Agent was not found"))?;
     if agent.generation != generation {
         return Ok(false);
     }
@@ -1705,7 +1729,7 @@ pub(super) fn settle_ended_turn_context_tx(
         pending_turn_command_ids(tx, PENDING_TURN_CONTEXT, agent_num, generation, turn_id)?
     {
         let record = load_command_record(tx, &command_id)?
-            .ok_or_else(|| Error::new("source_integrity", "turn context disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "turn context disappeared"))?;
         let args = decode_inject_args(&record.command.args)?;
         let expired = args.expires_at_ms.is_some_and(|expires| expires <= now);
         if can_move && !expired && allows_next_input_fallback(tx, &record, &args)? {
@@ -1972,13 +1996,13 @@ fn pending_context_batch_page(
         };
         let args_bytes = usize::try_from(args_bytes).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending context has an invalid stored argument length",
             )
         })?;
         if args_bytes > MAX_CONTEXT_QUERY_BYTES {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending context exceeds the maximum command frame size",
             ));
         }
@@ -1987,7 +2011,7 @@ fn pending_context_batch_page(
         }
         materialized_bytes += args_bytes;
         let record = load_command_record(tx, &id)?
-            .ok_or_else(|| Error::new("source_integrity", "context command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "context command disappeared"))?;
         records.push((created_at, rowid, record));
         visited += 1;
         cursor = Some((created_at, rowid));
@@ -2026,13 +2050,13 @@ fn pending_turn_steers(
     {
         let args_bytes = usize::try_from(args_bytes).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending steer has an invalid stored argument length",
             )
         })?;
         if args_bytes > MAX_CONTEXT_QUERY_BYTES {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending steer exceeds the maximum command frame size",
             ));
         }
@@ -2041,7 +2065,7 @@ fn pending_turn_steers(
         }
         materialized_bytes += args_bytes;
         let record = load_command_record(tx, &id)?
-            .ok_or_else(|| Error::new("source_integrity", "steer command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "steer command disappeared"))?;
         records.push((created_at, rowid, record));
     }
     Ok(records)
@@ -2098,7 +2122,10 @@ fn claimed_context_commands(
 ) -> Result<Vec<ClaimedContextRecord>> {
     let (sql, required_turn_id) = match point {
         InjectPoint::Soonest => {
-            return Err(Error::new("source_integrity", "unresolved context point"));
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "unresolved context point",
+            ));
         }
         InjectPoint::NextInput => (
             "SELECT c.id, c.verb, c.turn_id, c.state, c.outcome
@@ -2138,7 +2165,7 @@ fn claimed_context_commands(
     };
     if required_turn_id && turn_id.is_none() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "turn-safe-point claim lookup has no exact turn",
         ));
     }
@@ -2165,23 +2192,27 @@ fn claimed_context_commands(
             "unknown" => CommandState::Unknown,
             _ => {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "context claim query returned an invalid state",
                 ));
             }
         };
-        let encoded_outcome = encoded_outcome
-            .ok_or_else(|| Error::new("source_integrity", "context claim has no stored outcome"))?;
+        let encoded_outcome = encoded_outcome.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "context claim has no stored outcome",
+            )
+        })?;
         let outcome = decode_json(&encoded_outcome)?;
         let claim = context_claim(Some(&outcome))?.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "context claim has no durable claim marker",
             )
         })?;
         if claim.consumer_id != consumer_id || claim.application_point != point {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "context claim metadata differs from its indexed selection",
             ));
         }
@@ -2225,20 +2256,20 @@ fn dispatched_turn_safe_point_claims(
         let (id, encoded_outcome) = row.map_err(sql_error)?;
         let encoded_outcome = encoded_outcome.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "dispatched context claim has no outcome",
             )
         })?;
         let outcome = decode_json(&encoded_outcome)?;
         let claim = context_claim(Some(&outcome))?.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "dispatched context claim has no claim marker",
             )
         })?;
         if claim.application_point != InjectPoint::TurnSafePoint {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "captured-turn context claim has the wrong application point",
             ));
         }
@@ -2253,7 +2284,12 @@ fn context_claim(outcome: Option<&Value>) -> Result<Option<ContextClaim>> {
     };
     serde_json::from_value::<ContextClaim>(claim.clone())
         .map(Some)
-        .map_err(|_| Error::new("source_integrity", "persisted context claim is malformed"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "persisted context claim is malformed",
+            )
+        })
 }
 
 fn require_context_claim(record: &ClaimedContextRecord) -> Result<ContextClaim> {
@@ -2262,7 +2298,7 @@ fn require_context_claim(record: &ClaimedContextRecord) -> Result<ContextClaim> 
         CommandState::Dispatched | CommandState::Unknown
     ) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "context command is not an unsettled consumer claim",
         ));
     }
@@ -2287,7 +2323,7 @@ fn validate_context_receipt(
         || outcome.consumer_id.trim().is_empty()
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "context receipt does not match its exact claim, generation, and turn",
         ));
     }
@@ -2303,19 +2339,19 @@ pub(super) fn validate_active_turn_applied_outcome(
 ) -> Result<()> {
     let Some(outcome) = outcome else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "active_turn inject cannot be applied without its exact native result",
         ));
     };
     let receipt = outcome.get("context_outcome").cloned().ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "active_turn inject result has no context outcome",
         )
     })?;
     let receipt: ContextOutcome = serde_json::from_value(receipt).map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "active_turn context outcome is malformed",
         )
     })?;
@@ -2326,7 +2362,7 @@ pub(super) fn validate_active_turn_applied_outcome(
         || outcome.get("turn_id").and_then(Value::as_str) != record.command.turn_id.as_deref()
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "active_turn result does not match its exact command, turn, and consumer binding",
         ));
     }
@@ -2343,7 +2379,10 @@ fn validate_context_consumer_tx(
     let target = record.target;
     match claim.application_point {
         InjectPoint::Soonest => {
-            return Err(Error::new("source_integrity", "unresolved context receipt"));
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "unresolved context receipt",
+            ));
         }
         InjectPoint::NextInput => {
             let send_matches = tx
@@ -2359,7 +2398,7 @@ fn validate_context_consumer_tx(
                 .map_err(sql_error)?;
             if !send_matches {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "context receipt is not bound to its exact applied send turn",
                 ));
             }
@@ -2371,7 +2410,7 @@ fn validate_context_consumer_tx(
             // Selection never uses this allowance.
             if !receipt_turn_reconciles(tx, target, generation, turn_id)? {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "context receipt does not match the exact captured turn",
                 ));
             }
@@ -2380,14 +2419,15 @@ fn validate_context_consumer_tx(
             // Immediate native dispatch keeps its strict armor: only the
             // exact active turn of a live Agent may validate, with no late
             // or historical allowance.
-            let agent = load_agent_by_num(tx, target)?
-                .ok_or_else(|| Error::new("not_found", "context target Agent was not found"))?;
+            let agent = load_agent_by_num(tx, target)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "context target Agent was not found")
+            })?;
             if agent.generation != generation
                 || agent.active_turn.as_deref() != Some(turn_id)
                 || !matches!(agent.state, AgentState::Busy | AgentState::Waiting)
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "context receipt does not match the exact captured turn",
                 ));
             }
@@ -2404,7 +2444,7 @@ fn apply_context_receipt_tx(
     now: i64,
 ) -> Result<super::native_events::PendingCommandEvent> {
     let mut serialized = serde_json::to_value(outcome)
-        .map_err(|_| Error::new("internal", "context outcome could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "context outcome could not be encoded"))?;
     serialized["delivery"] = json!(if outcome.application_point == InjectPoint::NextInput {
         "delivered_next_input"
     } else {
@@ -2449,8 +2489,12 @@ pub(super) fn claim_context_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
-    let record = load_command_record(tx, command_id)?
-        .ok_or_else(|| Error::new("source_integrity", "pending context command disappeared"))?;
+    let record = load_command_record(tx, command_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "pending context command disappeared",
+        )
+    })?;
     let point_matches = match record.command.verb.as_str() {
         "inject" => decode_inject_args(&record.command.args)?.point == consumer.point,
         "steer" => consumer.point == InjectPoint::TurnSafePoint && record.command.turn_id.is_some(),
@@ -2462,7 +2506,7 @@ pub(super) fn claim_context_tx(
         || !point_matches
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "context command changed before its consumer claim",
         ));
     }
@@ -2517,7 +2561,7 @@ fn steer_deliverable_tx(
 ) -> Result<bool> {
     let refusal = match rules::gate_rule_action_dispatch_tx(tx, &record.command.id, now, events) {
         Ok(rules::RuleActionDispatchGate::Ready) if in_flight_stop => Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "steer cannot be delivered while a stop is in flight",
         )),
         Ok(rules::RuleActionDispatchGate::Ready) => {
@@ -2536,7 +2580,7 @@ fn steer_deliverable_tx(
         record,
         agent_num,
         agent.generation,
-        &error.code,
+        error.code.as_str(),
         &error.message,
         now,
         events,
@@ -2566,7 +2610,7 @@ fn render_pending_steer_tx(
                 record,
                 agent_num,
                 generation,
-                &error.code,
+                error.code.as_str(),
                 &error.message,
                 now,
                 events,
@@ -2646,7 +2690,7 @@ fn reject_unauthorized_context(
     events: &mut Vec<Event>,
 ) -> Result<bool> {
     let authority = check_context_authority(tx, record, agent).or_else(|error| {
-        if error.code == "internal" && !tx.is_autocommit() {
+        if error.code == ErrorCode::Internal && !tx.is_autocommit() {
             check_context_authority(tx, record, agent)
         } else {
             Err(error)
@@ -2654,14 +2698,14 @@ fn reject_unauthorized_context(
     });
     match authority {
         Ok(()) => Ok(false),
-        Err(error) if error.code == "busy" || tx.is_autocommit() => Err(error),
+        Err(error) if error.code == ErrorCode::Busy || tx.is_autocommit() => Err(error),
         Err(error) => {
             settle_pending_context_refusal(
                 tx,
                 record,
                 agent_num,
                 agent.generation,
-                (&error.code, Some(&error.message)),
+                (error.code.as_str(), Some(&error.message)),
                 now,
                 events,
             )?;
@@ -2716,13 +2760,13 @@ pub(super) fn context_points(agent: &Agent) -> Result<Vec<InjectPoint>> {
         .and_then(|effective| effective.get("context_points"))
     else {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Agent has no consumer for this context application point",
         ));
     };
     serde_json::from_value(context_points.clone()).map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Agent effective context points are malformed",
         )
     })
@@ -2738,6 +2782,10 @@ fn inject_point_name(point: InjectPoint) -> &'static str {
 }
 
 pub(super) fn decode_inject_args(value: &Value) -> Result<eliot_core::RetainedInjectArgs> {
-    eliot_core::decode_retained_inject_args(value)
-        .map_err(|_| Error::new("source_integrity", "persisted inject args are malformed"))
+    eliot_core::decode_retained_inject_args(value).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "persisted inject args are malformed",
+        )
+    })
 }

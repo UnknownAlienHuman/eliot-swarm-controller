@@ -1,5 +1,6 @@
 //! Publication of normalized Codex rollout facts and verified file boundaries.
 
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, NativeEvent, OBSERVED_ROLLOUT_FAMILIES, Result, SecretPolicy, SourceBatch, SourceGap,
     SourceGapAck, SourceHandoff, SourceHandoffAck, SourceHandoffGap, SourceHealthUpdate,
@@ -46,13 +47,13 @@ impl RecoveryPublisher {
         parse_agent_id(&attach.agent_id)?;
         if attach.generation < 0 || attach.mode != "observe" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex live publisher requires a bounded observe attachment",
             ));
         }
         if credential.is_empty() || credential.len() > MAX_CREDENTIAL_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex live publisher credential is outside its size limit",
             ));
         }
@@ -66,7 +67,7 @@ impl RecoveryPublisher {
             .and_then(Value::as_object)
             .ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Codex observer attachment omitted its captured source plan",
                 )
             })?;
@@ -78,7 +79,7 @@ impl RecoveryPublisher {
         families.sort_unstable();
         if families.is_empty() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Codex observer attachment grants no normalized live families",
             ));
         }
@@ -118,7 +119,7 @@ impl RecoveryPublisher {
         self.require_state_scope(&state, OBSERVER_SOURCE)?;
         if state.get("state").and_then(Value::as_str) != Some("open") {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "Codex observer source is no longer open",
             ));
         }
@@ -220,7 +221,7 @@ impl RecoveryPublisher {
             .map_err(|error| self.safe_error(error, "source health validation"))?;
         if source != OBSERVER_SOURCE && source != TRANSCRIPT_SOURCE {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Codex live health source is outside the captured observer grant",
             ));
         }
@@ -276,7 +277,10 @@ impl RecoveryPublisher {
             to,
         };
         if gap.reason.trim().is_empty() {
-            return Err(Error::new("invalid", "Codex live gap reason is empty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Codex live gap reason is empty",
+            ));
         }
         // Redaction is limited to the mutable reason. Immutable bindings are
         // rejected instead of being rewritten before digesting the operation.
@@ -308,7 +312,10 @@ impl RecoveryPublisher {
             return Err(secret_error());
         }
         if events.is_empty() {
-            return Err(Error::new("invalid", "Codex live batch contains no events"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Codex live batch contains no events",
+            ));
         }
         for event in events {
             if self.policy.contains_text(&event.kind) || self.policy.contains_text(&event.native_id)
@@ -317,19 +324,19 @@ impl RecoveryPublisher {
             }
             let family = family_for_kind(&event.kind).ok_or_else(|| {
                 Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "Codex live event family is outside its grant",
                 )
             })?;
             if !self.families.iter().any(|allowed| allowed == family) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "Codex live event family is outside its captured grant",
                 ));
             }
             if event.ts.is_none() || !event.data.is_object() {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Codex live event omitted its normalized timestamp or object data",
                 ));
             }
@@ -345,7 +352,7 @@ impl RecoveryPublisher {
                 .any(|field| event.data.get(*field).is_some())
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "Codex live facts cannot settle commands or requests",
                 ));
             }
@@ -355,7 +362,10 @@ impl RecoveryPublisher {
 
     fn validate_edge(&self, edge: &str) -> Result<()> {
         if edge.trim().is_empty() || edge.len() > MAX_OBSERVATION_CURSOR_BYTES {
-            return Err(Error::new("invalid", "Codex live file edge is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Codex live file edge is invalid",
+            ));
         }
         if self.policy.contains_text(edge) {
             return Err(secret_error());
@@ -366,7 +376,7 @@ impl RecoveryPublisher {
     fn ensure_ready(&self) -> Result<()> {
         if !self.observer_ready {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Codex live publication requires settled observer readiness",
             ));
         }
@@ -379,7 +389,7 @@ impl RecoveryPublisher {
             || state.get("source").and_then(Value::as_str) != Some(source)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "Codex source-state proof has a different captured binding",
             ));
         }
@@ -394,13 +404,13 @@ impl RecoveryPublisher {
     ) -> Result<Value> {
         if self.credential.len() > MAX_CREDENTIAL_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex source credential is too large",
             ));
         }
         let Some(object) = params.as_object_mut() else {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "Codex source request was not an object",
             ));
         };
@@ -415,19 +425,20 @@ impl RecoveryPublisher {
     }
 
     fn safe_error(&self, error: Error, operation: &str) -> Error {
-        let safe_code = !error.code.is_empty()
-            && error.code.len() <= 128
-            && error.code.is_ascii()
+        let safe_code = !error.code.as_str().is_empty()
+            && error.code.as_str().len() <= 128
+            && error.code.as_str().is_ascii()
             && error
                 .code
+                .as_str()
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"_-/.:".contains(&byte))
-            && !self.policy.contains_text(&error.code);
+            && !self.policy.contains_text(error.code.as_str());
         Error::new(
             if safe_code {
                 error.code
             } else {
-                "unknown".to_owned()
+                ErrorCode::Unknown
             },
             format!("Codex {operation} failed"),
         )
@@ -446,11 +457,14 @@ fn family_for_kind(kind: &str) -> Option<&'static str> {
 
 fn secret_error() -> Error {
     Error::new(
-        "secret_in_payload",
+        ErrorCode::SecretInPayload,
         "Codex live source metadata contains a known secret",
     )
 }
 
 fn unknown_error() -> Error {
-    Error::new("unknown", "Codex live source acknowledgement was invalid")
+    Error::new(
+        ErrorCode::Unknown,
+        "Codex live source acknowledgement was invalid",
+    )
 }

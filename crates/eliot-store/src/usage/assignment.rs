@@ -1,6 +1,7 @@
 //! Turn usage by the assignment that owned a command at dispatch.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     MAX_ASSIGNMENT_USAGE_PAGE, ProjectAssignmentUsageRequest, ProjectAssignmentUsageResponse,
     ProjectManagerIdentity,
@@ -92,11 +93,16 @@ fn assignment_usage_page(
     for (seq, state, usage, harness, identity) in page.iter().take(MAX_ASSIGNMENT_USAGE_PAGE) {
         last = Some(*seq);
         if let Some(identity) = identity {
-            let identity: ProjectManagerIdentity = serde_json::from_str(identity)
-                .map_err(|_| Error::new("source_integrity", "invalid retained usage assignment"))?;
+            let identity: ProjectManagerIdentity =
+                serde_json::from_str(identity).map_err(|_| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "invalid retained usage assignment",
+                    )
+                })?;
             if manager.as_ref().is_some_and(|stored| stored != &identity) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "assignment epoch has conflicting managers",
                 ));
             }

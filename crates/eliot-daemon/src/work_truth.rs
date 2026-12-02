@@ -10,6 +10,7 @@ use crate::{
     },
     git_monitor::{GitProbe, PathContent, canonical_root, read_path_content},
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{GitCheckpointState, GitCheckpointView, GitCheckpointWithheld},
@@ -194,7 +195,10 @@ async fn capture(request: CheckpointRequest<'_>) -> Result<GitCheckpointInput> {
         )
         .await?;
     if status.code != 0 {
-        return Err(Error::new("unavailable", "checkpoint status failed"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "checkpoint status failed",
+        ));
     }
     let dirty = dirty_paths(&status.stdout)?;
     let common_dir = read_line(
@@ -218,7 +222,7 @@ async fn capture(request: CheckpointRequest<'_>) -> Result<GitCheckpointInput> {
             scan_worktree(&scan_root, &scan_head, dirty, &policy, limits)
         })
         .await
-        .map_err(|_| Error::new("internal", "checkpoint scan failed"))?
+        .map_err(|_| Error::new(ErrorCode::Internal, "checkpoint scan failed"))?
     };
     let staged = scan_index(&git, &root, &head, &dirty, &request.policy, request.limits).await?;
     let withheld = merge_withheld(worktree.withheld, staged.withheld);
@@ -373,7 +377,10 @@ async fn scan_index(
         )
         .await?;
     if raw.code != 0 {
-        return Err(Error::new("unavailable", "checkpoint index scan failed"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "checkpoint index scan failed",
+        ));
     }
     let staged = parse_staged_paths(&raw.stdout)?;
     let dirty_by_path: HashMap<_, _> = dirty
@@ -398,7 +405,12 @@ async fn scan_index(
             )
             .await?
             .parse::<u64>()
-            .map_err(|_| Error::new("unavailable", "staged checkpoint size is unreadable"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "staged checkpoint size is unreadable",
+                )
+            })?
         } else {
             0
         };
@@ -433,7 +445,10 @@ async fn scan_index(
             (None, None) => None,
             (None, Some(oid)) => {
                 let blob_size = usize::try_from(size).map_err(|_| {
-                    Error::new("unavailable", "staged checkpoint blob size is out of range")
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "staged checkpoint blob size is out of range",
+                    )
                 })?;
                 let bytes = git
                     .workspace_blob(root, oid, blob_size, Instant::now() + GIT_TIME)
@@ -481,11 +496,20 @@ fn parse_staged_paths(raw: &[u8]) -> Result<Vec<StagedPath>> {
     let mut fields = raw.split(|byte| *byte == 0);
     let mut staged = Vec::new();
     while let Some(metadata) = fields.next().filter(|field| !field.is_empty()) {
-        let metadata = std::str::from_utf8(metadata)
-            .map_err(|_| Error::new("unavailable", "checkpoint index metadata is unreadable"))?;
+        let metadata = std::str::from_utf8(metadata).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "checkpoint index metadata is unreadable",
+            )
+        })?;
         let mut parts = metadata
             .strip_prefix(':')
-            .ok_or_else(|| Error::new("unavailable", "checkpoint index metadata is unreadable"))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "checkpoint index metadata is unreadable",
+                )
+            })?
             .split_ascii_whitespace();
         let (Some(_old_mode), Some(new_mode), Some(_old_oid), Some(new_oid), Some(_status)) = (
             parts.next(),
@@ -495,19 +519,24 @@ fn parse_staged_paths(raw: &[u8]) -> Result<Vec<StagedPath>> {
             parts.next(),
         ) else {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "checkpoint index metadata is unreadable",
             ));
         };
-        let path = fields
-            .next()
-            .ok_or_else(|| Error::new("unavailable", "checkpoint index path is missing"))?;
+        let path = fields.next().ok_or_else(|| {
+            Error::new(ErrorCode::Unavailable, "checkpoint index path is missing")
+        })?;
         let path = std::str::from_utf8(path)
-            .map_err(|_| Error::new("unavailable", "checkpoint index path is unreadable"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "checkpoint index path is unreadable",
+                )
+            })?
             .to_owned();
         if !valid_relative_git_path(&path) {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "checkpoint index path is invalid",
             ));
         }
@@ -670,7 +699,10 @@ async fn hash_blob(
         )
         .await?;
     if result.code != 0 {
-        return Err(Error::new("unavailable", "checkpoint blob scan failed"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "checkpoint blob scan failed",
+        ));
     }
     first_line(&result.stdout)
 }
@@ -820,7 +852,10 @@ async fn write_checkpoint(
             )
             .await?;
         if written.code != 0 || first_line(&written.stdout)? != oid {
-            return Err(Error::new("unavailable", "checkpoint blob readback failed"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "checkpoint blob readback failed",
+            ));
         }
     }
     // A checkpoint owns every object referenced by its manifest, including
@@ -851,7 +886,7 @@ async fn write_checkpoint(
         worktree,
     };
     let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|_| Error::new("internal", "checkpoint manifest cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "checkpoint manifest cannot be encoded"))?;
     let manifest_oid =
         write_blob(git, repository, &manifest_bytes, Instant::now() + GIT_TIME).await?;
     let tree = write_tree(
@@ -918,7 +953,7 @@ pub(crate) async fn publish_checkpoint(root: &Path, reference: &str, oid: &str) 
         .await?;
     if result.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "checkpoint ref publication failed",
         ));
     }
@@ -945,7 +980,10 @@ pub(crate) async fn checkpoint_reference(root: &Path, reference: &str) -> Result
         .await
         .map(Some),
         1 => Ok(None),
-        _ => Err(Error::new("unavailable", "checkpoint ref readback failed")),
+        _ => Err(Error::new(
+            ErrorCode::Unavailable,
+            "checkpoint ref readback failed",
+        )),
     }
 }
 
@@ -964,7 +1002,7 @@ pub(crate) async fn prune_checkpoints(
     let git = GitProbe::new()?;
     let Some((prefix, _)) = current.rsplit_once('/') else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "checkpoint ref has no parent",
         ));
     };
@@ -977,7 +1015,10 @@ pub(crate) async fn prune_checkpoints(
         )
         .await?;
     if listed.code != 0 {
-        return Err(Error::new("unavailable", "checkpoint ref listing failed"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "checkpoint ref listing failed",
+        ));
     }
     let text = String::from_utf8_lossy(&listed.stdout);
     let mut references: Vec<&str> = text
@@ -995,7 +1036,10 @@ pub(crate) async fn prune_checkpoints(
             .workspace_input_command(root, &["update-ref", "-d", reference], &[], deadline)
             .await?;
         if result.code != 0 {
-            return Err(Error::new("unavailable", "checkpoint ref pruning failed"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "checkpoint ref pruning failed",
+            ));
         }
     }
     Ok(())
@@ -1161,7 +1205,7 @@ fn file_mode(git_mode: Option<&str>, _meta: Option<&std::fs::Metadata>) -> Strin
 
 /// Parse `git status --porcelain=v2 -z --no-renames`.
 fn dirty_paths(status: &[u8]) -> Result<Vec<DirtyPath>> {
-    let unreadable = || Error::new("unavailable", "checkpoint status is unreadable");
+    let unreadable = || Error::new(ErrorCode::Unavailable, "checkpoint status is unreadable");
     let mut paths = Vec::new();
     for record in status.split(|byte| *byte == 0) {
         if record.is_empty() {
@@ -1206,7 +1250,7 @@ fn first_line(output: &[u8]) -> Result<String> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| Error::new("unavailable", "Git returned no value"))
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "Git returned no value"))
 }
 
 async fn read_line(
@@ -1217,7 +1261,7 @@ async fn read_line(
 ) -> Result<String> {
     let output = git.workspace_command(root, args, deadline).await?;
     if output.code != 0 {
-        return Err(Error::new("unavailable", "Git readback failed"));
+        return Err(Error::new(ErrorCode::Unavailable, "Git readback failed"));
     }
     first_line(&output.stdout)
 }
@@ -1248,7 +1292,10 @@ async fn input_line(
         .workspace_input_command(root, args, input, deadline)
         .await?;
     if output.code != 0 {
-        return Err(Error::new("unavailable", "Git task record step failed"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "Git task record step failed",
+        ));
     }
     first_line(&output.stdout)
 }
@@ -1306,7 +1353,7 @@ async fn publish_task(
         .workspace_input_command(root, &["update-ref", task_ref, &commit, old], &[], deadline)
         .await?;
     if updated.code != 0 {
-        return Err(Error::new("unavailable", "task record ref moved"));
+        return Err(Error::new(ErrorCode::Unavailable, "task record ref moved"));
     }
     Ok(())
 }
@@ -1348,7 +1395,7 @@ pub(crate) async fn ensure_task(
         (mode.to_owned(), "blob".to_owned(), oid, name.to_owned())
     };
     let card = serde_json::to_vec_pretty(&record.card)
-        .map_err(|_| Error::new("internal", "task card cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "task card cannot be encoded"))?;
     let inputs = encode_task_inputs(&record.inputs)?;
     let mut entries = vec![
         blob(
@@ -1392,7 +1439,7 @@ pub(crate) async fn ensure_task(
 
 fn encode_task_inputs(inputs: &TaskInputs) -> Result<Vec<u8>> {
     serde_json::to_vec(inputs)
-        .map_err(|_| Error::new("internal", "task instructions cannot be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "task instructions cannot be encoded"))
 }
 
 /// Whether this profile runs in a sandbox that needs Git roots to commit.
@@ -1783,7 +1830,10 @@ pub(crate) async fn append_journal(
         .workspace_command(&root, &["ls-tree", "-z", &parent], deadline)
         .await?;
     if listed.code != 0 {
-        return Err(Error::new("unavailable", "task record tree is unreadable"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "task record tree is unreadable",
+        ));
     }
     let journal_path = format!("{parent}:journal.md");
     let current = git
@@ -1806,14 +1856,17 @@ pub(crate) async fn append_journal(
             continue;
         }
         let text = std::str::from_utf8(entry)
-            .map_err(|_| Error::new("unavailable", "task record tree is unreadable"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "task record tree is unreadable"))?;
         let (meta, name) = text
             .split_once('\t')
-            .ok_or_else(|| Error::new("unavailable", "task record tree is unreadable"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "task record tree is unreadable"))?;
         let mut fields = meta.split(' ');
         let (Some(mode), Some(kind), Some(oid)) = (fields.next(), fields.next(), fields.next())
         else {
-            return Err(Error::new("unavailable", "task record tree is unreadable"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "task record tree is unreadable",
+            ));
         };
         let oid = if name == "journal.md" { &blob } else { oid };
         tree_entries.push((

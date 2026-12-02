@@ -10,6 +10,7 @@ use eliot_client::data_dir::{
     chats_root_error, path_comparison_key, resolve_chat_directory, resolve_existing_prefix,
 };
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     ProjectPolicyConfig, normalize_project_command_argv, normalize_project_policy,
 };
@@ -67,7 +68,10 @@ fn fallback_home() -> Option<std::path::PathBuf> {
 
 fn owner_chats_root() -> core::Result<std::path::PathBuf> {
     let home = user_home().ok_or_else(|| {
-        core::Error::new("profile_error", "user home is unavailable for chats_root")
+        core::Error::new(
+            ErrorCode::ProfileError,
+            "user home is unavailable for chats_root",
+        )
     })?;
     Ok(home.join("Eliot").join("chats"))
 }
@@ -77,7 +81,7 @@ fn owner_chats_root() -> core::Result<std::path::PathBuf> {
 fn home_namespaced_chats_root(data_root: &Path) -> core::Result<std::path::PathBuf> {
     let home = user_home().ok_or_else(|| {
         core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "data dir needs an explicit disjoint daemon.chats_root",
         )
     })?;
@@ -142,7 +146,7 @@ pub(crate) fn validate_chats_location(
 ) -> core::Result<PathBuf> {
     let data_root = resolve_existing_prefix(data_root).map_err(|error| {
         core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("cannot resolve the daemon data root: {error}"),
         )
     })?;
@@ -298,7 +302,7 @@ pub(super) fn project_registrations_in(
     }
     if config.profiles.len() > MAX_PROFILES {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "config.toml: profiles: profile count exceeds 256 entries",
         ));
     }
@@ -315,7 +319,7 @@ pub(super) fn project_registrations_in(
                 offset,
                 &format!("projects.{id}"),
                 "invalid project id",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
 
@@ -326,7 +330,7 @@ pub(super) fn project_registrations_in(
                 offset,
                 &format!("projects.{id}.path"),
                 reason,
-                "profile_error",
+                ErrorCode::ProfileError,
             )
         })?;
 
@@ -418,7 +422,7 @@ fn validate_project_command_guards(
             offset,
             &field,
             "exceeds 64 entries",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     for entry in entries {
@@ -432,7 +436,7 @@ fn validate_project_command_guards(
                 offset,
                 &field,
                 "patterns must be valid nonempty globs of at most 1024 bytes",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         if entry.refusal.trim().is_empty()
@@ -444,7 +448,7 @@ fn validate_project_command_guards(
                 offset,
                 &field,
                 "refusal text must be a nonempty single line of at most 512 bytes",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -473,7 +477,7 @@ fn normalize_project_allowlist(
                 } else {
                     "must name an existing global profile"
                 },
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         if !seen.insert(value.to_owned()) {
@@ -482,7 +486,7 @@ fn normalize_project_allowlist(
                 offset,
                 &format!("projects.{project_id}.{field}"),
                 "contains a duplicate entry",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         normalized.push(value.to_owned());
@@ -503,7 +507,7 @@ fn validate_project_git_config(
             offset,
             &format!("projects.{project_id}.git"),
             "contains an invalid Git fetch approval",
-            "profile_error",
+            ErrorCode::ProfileError,
         )
     })?;
     for (remote, endpoint) in &git.fetch_remotes {
@@ -513,7 +517,7 @@ fn validate_project_git_config(
                 offset,
                 &format!("projects.{project_id}.git.fetch_remotes.{remote}"),
                 "must be an absolute local path or direct HTTP, HTTPS, Git, or file URL without credentials or helper schemes; SSH is unsupported",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -525,7 +529,7 @@ fn validate_project_git_config(
                     offset,
                     &format!("projects.{project_id}.git.publication.remotes.{remote}"),
                     "must be an absolute local path or direct HTTP, HTTPS, Git, or file URL without credentials or helper schemes; SSH is unsupported",
-                    "profile_error",
+                    ErrorCode::ProfileError,
                 ));
             }
         }

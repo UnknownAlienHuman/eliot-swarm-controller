@@ -2,6 +2,7 @@
 //! command/generation/turn bindings and authoritative outcomes before committing.
 
 use crate::CommandState;
+use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -151,7 +152,7 @@ impl<'a> CommandText<'a> {
     pub fn required(args: &'a Value) -> crate::Result<Self> {
         Self::read(args)
             .filter(|input| !input.text.trim().is_empty())
-            .ok_or_else(|| crate::Error::new("invalid", "text must be a non-empty string"))
+            .ok_or_else(|| crate::Error::new(ErrorCode::Invalid, "text must be a non-empty string"))
     }
 }
 
@@ -173,7 +174,8 @@ pub struct ConfigureCommandArgs {
 
 impl<'a> ResumeCommandArgs<'a> {
     pub fn read(args: &'a Value) -> crate::Result<Self> {
-        Self::deserialize(args).map_err(|_| crate::Error::new("invalid", "text must be a string"))
+        Self::deserialize(args)
+            .map_err(|_| crate::Error::new(ErrorCode::Invalid, "text must be a string"))
     }
 }
 
@@ -189,7 +191,7 @@ impl<'a> ResumeContinuationArgs<'a> {
             .and_then(|_| Self::deserialize(args).ok())
             .ok_or_else(|| {
                 crate::Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "continuation Resume requires an exact Stop command ID",
                 )
             })
@@ -219,7 +221,10 @@ impl StopCommandArgs {
     pub fn read(args: &Value) -> crate::Result<Self> {
         let stop = Self::retained(args);
         if args.get("force").is_some() && stop.force.is_none() {
-            return Err(crate::Error::new("invalid", "stop force must be a boolean"));
+            return Err(crate::Error::new(
+                ErrorCode::Invalid,
+                "stop force must be a boolean",
+            ));
         }
         Ok(stop)
     }
@@ -231,7 +236,7 @@ impl StopCommandArgs {
 pub fn validate_command_id(id: &str) -> crate::Result<()> {
     if id.trim().is_empty() || id.len() > crate::limits::MAX_COMMAND_ID_BYTES {
         return Err(crate::Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "command ID must be nonblank and at most 256 bytes",
         ));
     }

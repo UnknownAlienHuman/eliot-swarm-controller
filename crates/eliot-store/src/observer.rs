@@ -1,5 +1,6 @@
 //! Observe-only command lifecycle. Native history stays private to the reader.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::SecretPolicy;
 
 const SOURCE: &str = "observe";
@@ -8,7 +9,7 @@ fn observed_families(harness: &str) -> Result<&'static [&'static str]> {
     let families = eliot_core::api::HarnessCapabilities::of(harness).observed_families;
     if families.is_empty() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "harness has no implemented observer reader",
         ));
     }
@@ -18,7 +19,7 @@ fn observed_families(harness: &str) -> Result<&'static [&'static str]> {
 pub(super) fn require_controlled(agent: &Agent) -> Result<()> {
     if agent.observe_only || agent.state == AgentState::Unknown {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "observe-only Agents have no native control authority",
         ));
     }
@@ -28,13 +29,13 @@ pub(super) fn require_controlled(agent: &Agent) -> Result<()> {
 fn require_observer(agent: &Agent, generation: i64) -> Result<()> {
     if !agent.observe_only || agent.origin != core::AgentOrigin::External || agent.own_identity {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "operation requires an external observe-only Agent",
         ));
     }
     if agent.generation != generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "observer generation does not match",
         ));
     }
@@ -44,9 +45,9 @@ fn require_observer(agent: &Agent, generation: i64) -> Result<()> {
 fn check_keys(value: &Value, allowed: &[&str]) -> Result<()> {
     let object = value
         .as_object()
-        .ok_or_else(|| Error::new("invalid", "observer payload must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "observer payload must be an object"))?;
     if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(Error::new("invalid", "unsupported observer field"));
+        return Err(Error::new(ErrorCode::Invalid, "unsupported observer field"));
     }
     Ok(())
 }
@@ -86,7 +87,7 @@ pub(super) fn check_nonsecret(connection: &Connection, value: &Value) -> Result<
         || SecretPolicy::new(secrets).contains_value(value)
     {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "observer metadata must not contain credentials or auth environment",
         ));
     }
@@ -130,7 +131,7 @@ pub(super) fn require_reader_source(
     let id = parse_agent_id(&agent.id)?;
     if !source_open(connection, id, generation)? || detach_fenced(connection, id, generation)? {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "reader custody requires a committed active observation source",
         ));
     }
@@ -141,7 +142,7 @@ pub(super) fn live_families(harness: &str) -> Result<&'static [&'static str]> {
     let families = eliot_core::api::HarnessCapabilities::of(harness).observed_live_families;
     if families.is_empty() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "harness has no observed live-fact grant",
         ));
     }
@@ -186,13 +187,13 @@ pub(super) fn require_live_subject(
         || agent.native_ref.as_deref() != Some(subject.1)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "observed live subject does not match its captured binding",
         ));
     }
     if !live_ready(connection, agent, generation)? {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "observer attachment has not settled",
         ));
     }
@@ -210,20 +211,20 @@ pub(super) fn admit(
 ) -> Result<()> {
     if request.request_id.is_some() || request.expected_turn_id.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "observation does not take turn/request control bindings",
         ));
     }
     if encode_json(request)?.len() > MAX_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "observer command exceeds frame bound",
         ));
     }
     let agent = if request.verb == "attach" {
         if request.target.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observe attach selects an exact native subject, not an Agent target",
             ));
         }
@@ -241,7 +242,7 @@ pub(super) fn admit(
         )?;
         if required_string(&request.args, "mode")? != "observe" {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "only observe attachment is implemented",
             ));
         }
@@ -252,7 +253,7 @@ pub(super) fn admit(
         let native_ref = required_string(&request.args, "native_ref")?;
         if scope.chars().any(char::is_control) || native_ref.chars().any(char::is_control) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "native subject contains control characters",
             ));
         }
@@ -261,11 +262,14 @@ pub(super) fn admit(
             .get("profile_snapshot")
             .filter(|value| value.is_object())
             .ok_or_else(|| {
-                Error::new("invalid", "observe attach requires a frozen reader profile")
+                Error::new(
+                    ErrorCode::Invalid,
+                    "observe attach requires a frozen reader profile",
+                )
             })?;
         if encode_json(snapshot)?.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "observer profile exceeds its bound",
             ));
         }
@@ -282,18 +286,19 @@ pub(super) fn admit(
             .optional()
             .map_err(sql_error)?;
         if let Some(id) = existing {
-            let agent = load_agent_by_num(tx, id)?
-                .ok_or_else(|| Error::new("internal", "canonical native subject disappeared"))?;
+            let agent = load_agent_by_num(tx, id)?.ok_or_else(|| {
+                Error::new(ErrorCode::Internal, "canonical native subject disappeared")
+            })?;
             if !agent.observe_only {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "native subject already belongs to a controlled Agent",
                 ));
             }
             require_observer(&agent, agent.generation)?;
             if agent.harness != harness {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "canonical subject belongs to another harness",
                 ));
             }
@@ -307,7 +312,7 @@ pub(super) fn admit(
                 .map_err(sql_error)?;
             if pending || any_source_open(tx, id)? || pending_detach(tx, id, agent.generation)? {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "observer or observation transition is still active",
                 ));
             }
@@ -316,7 +321,7 @@ pub(super) fn admit(
                 .is_some_and(|expected| expected != agent.generation)
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "observer attach generation changed",
                 ));
             }
@@ -327,7 +332,7 @@ pub(super) fn admit(
                 .is_some_and(|expected| expected != 0)
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "new observer starts from generation zero",
                 ));
             }
@@ -341,7 +346,7 @@ pub(super) fn admit(
             events.push(insert_daemon_event(tx, now, "agent.created", "agent", Some(id), Some(0),
                 json!({"agent_id": format_agent_id(id), "origin": "external", "observe_only": true, "own_identity": false}))?);
             load_agent_by_num(tx, id)?
-                .ok_or_else(|| Error::new("internal", "new observer disappeared"))?
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "new observer disappeared"))?
         }
     } else {
         check_keys(&request.args, &["mode"])?;
@@ -351,29 +356,32 @@ pub(super) fn admit(
             .is_some_and(|mode| mode.as_str() != Some("observe"))
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "detach only closes an observer reader",
             ));
         }
         let target = request
             .target
             .as_deref()
-            .ok_or_else(|| Error::new("invalid", "detach requires an Agent target"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "detach requires an Agent target"))?;
         let id = parse_agent_id(target)?;
         let agent = load_agent_by_num(tx, id)?
-            .ok_or_else(|| Error::new("not_found", "observer was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
         require_observer(&agent, agent.generation)?;
         if request
             .expected_generation
             .is_some_and(|expected| expected != agent.generation)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "observer detach generation changed",
             ));
         }
         if pending_detach(tx, id, agent.generation)? {
-            return Err(Error::new("busy", "an observation detach is unresolved"));
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "an observation detach is unresolved",
+            ));
         }
         agent
     };
@@ -408,7 +416,7 @@ pub(super) fn dispatch(
         command
             .command
             .generation
-            .ok_or_else(|| Error::new("invalid", "observer command has no generation"))?,
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "observer command has no generation"))?,
     )?;
     if command
         .command
@@ -416,7 +424,7 @@ pub(super) fn dispatch(
         .is_some_and(|expected| expected != agent.generation)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "observation expectation changed",
         ));
     }
@@ -424,7 +432,7 @@ pub(super) fn dispatch(
     let generation = if command.command.verb == "attach" {
         if any_source_open(tx, id)? || pending_detach(tx, id, agent.generation)? {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "observer source or detach fence is active",
             ));
         }
@@ -442,20 +450,20 @@ pub(super) fn dispatch(
                     .and_then(Value::as_str)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "claimed native subject changed",
             ));
         }
         let next = agent
             .generation
             .checked_add(1)
-            .ok_or_else(|| Error::new("bad_state", "observer generation overflow"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "observer generation overflow"))?;
         let profile = required_string(&command.command.args, "profile")?;
         let snapshot = command
             .command
             .args
             .get("profile_snapshot")
-            .ok_or_else(|| Error::new("invalid", "frozen observer profile is missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "frozen observer profile is missing"))?;
         db!(tx.execute(
             "UPDATE agents SET generation = ?1, profile = ?2, profile_snapshot = ?3, state = 'unknown',
              token = NULL, active_turn = NULL, pending = '[]', archived = 0, updated_at = ?4
@@ -522,7 +530,7 @@ pub(super) fn dispatch(
         let next = agent
             .generation
             .checked_add(1)
-            .ok_or_else(|| Error::new("bad_state", "observer generation overflow"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "observer generation overflow"))?;
         db!(tx.execute(
             "UPDATE agents SET generation = ?1, state = 'unknown', token = NULL, updated_at = ?2
             WHERE id = ?3 AND generation = ?4 AND observe_only = 1",
@@ -569,7 +577,7 @@ fn check_result(
 ) -> Result<()> {
     if encode_json(result)?.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "observer result exceeds 64 KiB",
         ));
     }
@@ -596,7 +604,7 @@ fn check_result(
         || result.get("observation_state").and_then(Value::as_str) != Some("unknown")
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "observer result does not match its exact command/subject/generation",
         ));
     }
@@ -605,7 +613,7 @@ fn check_result(
             && result.get(field).is_none_or(|value| !value.is_object())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observer metadata and coverage must be objects",
             ));
         }
@@ -659,13 +667,13 @@ pub(super) fn settle_failure(
     let id = command
         .target
         .as_deref()
-        .ok_or_else(|| Error::new("invalid", "observer command has no target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "observer command has no target"))?;
     let generation = command
         .generation
-        .ok_or_else(|| Error::new("invalid", "observer command has no generation"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "observer command has no generation"))?;
     let id = parse_agent_id(id)?;
     let agent = load_agent_by_num(tx, id)?
-        .ok_or_else(|| Error::new("not_found", "observer was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
     if agent.generation != generation {
         return Ok(());
     }
@@ -694,7 +702,7 @@ impl Store {
     ) -> Result<bool> {
         let id = parse_agent_id(agent)?;
         let current = load_agent_by_num(&self.connection, id)?
-            .ok_or_else(|| Error::new("not_found", "observer was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
         if current.native_scope.as_deref() != Some(expected_subject.0)
             || current.native_ref.as_deref() != Some(expected_subject.1)
         {
@@ -706,7 +714,7 @@ impl Store {
     pub fn observer_active(&self, agent: &str, generation: i64) -> Result<bool> {
         let id = parse_agent_id(agent)?;
         let current = load_agent_by_num(&self.connection, id)?
-            .ok_or_else(|| Error::new("not_found", "Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent was not found"))?;
         Ok(current.observe_only
             && current.generation == generation
             && source_open(&self.connection, id, generation)?
@@ -724,7 +732,7 @@ impl Store {
     pub fn retained_observe_subject(&self, agent: &str, generation: i64) -> Result<Option<Value>> {
         let id = parse_agent_id(agent)?;
         let current = load_agent_by_num(&self.connection, id)?
-            .ok_or_else(|| Error::new("not_found", "Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent was not found"))?;
         if !current.observe_only
             || current.origin != core::AgentOrigin::External
             || current.own_identity
@@ -794,21 +802,23 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let record = load_command_record(&tx, command_id)?
-                .ok_or_else(|| Error::new("not_found", "observer command was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer command was not found"))?;
             if record.command.verb != if attaching { "attach" } else { "detach" } {
-                return Err(Error::new("invalid", "wrong observer settlement API"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "wrong observer settlement API",
+                ));
             }
             let id = record
                 .target
-                .ok_or_else(|| Error::new("invalid", "observer command has no Agent"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "observer command has no Agent"))?;
             let agent = load_agent_by_num(&tx, id)?
-                .ok_or_else(|| Error::new("not_found", "observer was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
             require_observer(
                 &agent,
-                record
-                    .command
-                    .generation
-                    .ok_or_else(|| Error::new("invalid", "observer generation is missing"))?,
+                record.command.generation.ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "observer generation is missing")
+                })?,
             )?;
             check_result(
                 &tx,
@@ -820,7 +830,7 @@ impl Store {
             if record.state == CommandState::Applied {
                 if record.command.outcome.as_ref() != Some(&result) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "observer result changed after acknowledgement",
                     ));
                 }
@@ -835,7 +845,7 @@ impl Store {
                 CommandState::Dispatched | CommandState::Unknown
             ) {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "observer command was not dispatched",
                 ));
             }
@@ -843,7 +853,10 @@ impl Store {
                 && (!source_open(&tx, id, agent.generation)?
                     || detach_fenced(&tx, id, agent.generation)?)
             {
-                return Err(Error::new("bad_state", "observer is closed or detaching"));
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "observer is closed or detaching",
+                ));
             }
             let mut events = Vec::new();
             if attaching {
@@ -912,7 +925,7 @@ impl Store {
                 json!({"command_id": command_id, "outcome": result}),
             )?);
             let value = load_command(&tx, command_id)?
-                .ok_or_else(|| Error::new("internal", "observer command disappeared"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "observer command disappeared"))?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change { value, events })
         })();
@@ -937,14 +950,14 @@ impl Store {
                 .map_err(sql_error)?;
             let id = parse_agent_id(agent)?;
             let current = load_agent_by_num(&tx, id)?
-                .ok_or_else(|| Error::new("not_found", "observer was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "observer was not found"))?;
             require_observer(&current, current.generation)?;
             if generation <= 0
                 || generation > current.generation
                 || load_source_state(&tx, id, generation, SOURCE)?.is_none()
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "unavailable reader has no retained observation binding",
                 ));
             }

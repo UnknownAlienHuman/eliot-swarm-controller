@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 pub(super) const CURRENT_SCHEMA_VERSION: i64 = EVENT_PRUNE_COVERAGE_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
@@ -86,7 +87,7 @@ impl Store {
             .map_err(sql_error)?;
         if current > CURRENT_SCHEMA_VERSION {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("Store schema version {current} is newer than this binary"),
             ));
         }

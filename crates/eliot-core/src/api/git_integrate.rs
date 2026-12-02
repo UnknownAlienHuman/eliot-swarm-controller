@@ -4,6 +4,7 @@
 //! module owns wire syntax only; Git, Store, Router and process custody remain
 //! in their existing layers.
 
+use crate::ErrorCode;
 use crate::{AgentControl, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -384,5 +385,5 @@ fn valid_agent(value: &str) -> bool {
 }
 
 fn invalid(message: impl Into<String>) -> Error {
-    Error::new("invalid", message)
+    Error::new(ErrorCode::Invalid, message)
 }

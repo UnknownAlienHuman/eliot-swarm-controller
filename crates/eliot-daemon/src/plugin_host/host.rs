@@ -1,4 +1,5 @@
 use super::{PluginClient, PluginConnection};
+use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
 mod actor;
 mod discovery;
@@ -130,14 +131,17 @@ async fn wait_for_stop_exit_proof(
     agent: &Agent,
     until: Instant,
 ) -> Result<OwnedExitProof> {
-    let state = state
-        .upgrade()
-        .ok_or_else(|| Error::new("unknown", "plugin host is unavailable for stop proof"))?;
+    let state = state.upgrade().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unknown,
+            "plugin host is unavailable for stop proof",
+        )
+    })?;
     let last = loop {
         let proof = if Instant::now() >= until {
             let store = state.store.try_lock().map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "stop proof deadline elapsed while Store was busy",
                 )
             })?;
@@ -145,12 +149,12 @@ async fn wait_for_stop_exit_proof(
         } else {
             timeout_at(until, state.store.lock())
                 .await
-                .map_err(|_| Error::new("unknown", "stop proof Store readback timed out"))?
+                .map_err(|_| Error::new(ErrorCode::Unknown, "stop proof Store readback timed out"))?
                 .owned_exit_proof(&agent.id, agent.generation)
         }
         .map_err(|error| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("stop proof readback failed: {}", error.message),
             )
         })?;
@@ -168,7 +172,7 @@ async fn wait_for_stop_exit_proof(
         tokio::time::sleep_until((Instant::now() + Duration::from_millis(50)).min(until)).await;
     };
     Err(Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         format!(
             "stop proof deadline elapsed: {}",
             last.missing_reason()
@@ -238,7 +242,10 @@ impl ForceStopGuard {
         let deferred_loss = Arc::new(Mutex::new(None));
         let mut planned = state.planned_stops.lock_recover();
         if planned.contains_key(&key) {
-            return Err(Error::new("unknown", "force-stop is already settling"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "force-stop is already settling",
+            ));
         }
         planned.insert(key.clone(), Arc::clone(&deferred_loss));
         Ok(Self {
@@ -337,7 +344,7 @@ impl PendingCommand {
                 Ok(result) => result,
                 Err(_) => {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Agent plugin command exceeded its absolute deadline",
                     ));
                 }
@@ -348,7 +355,7 @@ impl PendingCommand {
         result
             .unwrap_or_else(|_| {
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Agent plugin ended before the command outcome was returned",
                 ))
             })
@@ -448,24 +455,30 @@ pub(crate) struct PluginHost {
 }
 
 fn resume_source_generation(command: &Command) -> Result<i64> {
-    let dispatched_generation = command
-        .generation
-        .ok_or_else(|| Error::new("stale_generation", "resume has no dispatched generation"))?;
+    let dispatched_generation = command.generation.ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleGeneration,
+            "resume has no dispatched generation",
+        )
+    })?;
     if dispatched_generation <= 1 {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "resume requires a positive retained generation",
         ));
     }
-    let previous_generation = dispatched_generation
-        .checked_sub(1)
-        .ok_or_else(|| Error::new("stale_generation", "resume has no previous generation"))?;
+    let previous_generation = dispatched_generation.checked_sub(1).ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleGeneration,
+            "resume has no previous generation",
+        )
+    })?;
     if command
         .expected_generation
         .is_some_and(|expected| expected != previous_generation)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "resume expected generation differs from the dispatched target",
         ));
     }
@@ -578,7 +591,7 @@ impl PluginHost {
         let launch_started = Instant::now();
         if agent.observe_only {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "an observed Agent cannot enter controlled startup",
             ));
         }
@@ -587,29 +600,29 @@ impl PluginHost {
             || command.generation != Some(agent.generation)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "start command does not match its Agent generation",
             ));
         }
         let workspace = agent
             .workspace
             .as_deref()
-            .ok_or_else(|| Error::new("invalid", "Agent launch requires a workspace"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Agent launch requires a workspace"))?;
         if !Path::new(workspace).is_dir() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Agent launch workspace must be an existing directory",
             ));
         }
         if HarnessCapabilities::for_harness(&agent.harness).is_none() || agent.generation <= 0 {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("unsupported Agent harness {}", agent.harness),
             ));
         }
         if !agent.profile_snapshot.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Agent profile snapshot must be a JSON object",
             ));
         }
@@ -627,7 +640,7 @@ impl PluginHost {
                 || agent.native_ref.is_some()
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "fresh restart has a conflicting native subject",
                 ));
             }
@@ -641,7 +654,7 @@ impl PluginHost {
             let resume_generation = resume_source_generation(&command)?;
             if retained_generation != Some(resume_generation) {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "resume readback does not match the retained Agent generation",
                 ));
             }
@@ -649,7 +662,7 @@ impl PluginHost {
                 (agent.native_scope.as_ref(), agent.native_ref.as_ref())
             else {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "resume requires the Agent's retained native subject",
                 ));
             };
@@ -676,7 +689,7 @@ impl PluginHost {
             if running.contains_key(&key) {
                 *may_have_spawned = true;
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "an owned plugin already exists for this Agent generation",
                 ));
             }
@@ -690,7 +703,7 @@ impl PluginHost {
                 .get_agent_token(&agent.id, agent.generation)?
                 .ok_or_else(|| {
                     Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "Store did not commit the generation credential before plugin start",
                     )
                 })?;
@@ -737,7 +750,9 @@ impl PluginHost {
         if let Some(root) = &artifact_root {
             target_environment
                 .as_object_mut()
-                .ok_or_else(|| Error::new("invalid", "target environment is not an object"))?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "target environment is not an object")
+                })?
                 .insert(
                     "ELIOT_ARTIFACT_ROOT".to_owned(),
                     Value::String(root.path.clone()),
@@ -751,7 +766,7 @@ impl PluginHost {
         let gate_acquired_at = Instant::now();
         if self.state.startup_closed.load(Ordering::SeqCst) {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "controlled startup is closed",
             ));
         }
@@ -759,7 +774,7 @@ impl PluginHost {
         if self.state.running.lock_recover().contains_key(&key) {
             *may_have_spawned = true;
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "an owned plugin already exists for this Agent generation",
             ));
         }
@@ -796,7 +811,7 @@ impl PluginHost {
                     Ok(config) => config,
                     Err(error) => {
                         remove_empty_instance_dir(&instance_dir);
-                        return Err(error.with_code("native_not_dispatched"));
+                        return Err(error.with_code(ErrorCode::NativeNotDispatched));
                     }
                 }
             } else {
@@ -897,7 +912,7 @@ impl PluginHost {
                     &agent,
                     &key,
                     Error::new(
-                        "process_pipes",
+                        ErrorCode::ProcessPipes,
                         "Agent plugin did not expose all three owned pipes",
                     ),
                     "swarm.start.process_pipes",
@@ -1033,11 +1048,11 @@ impl PluginHost {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => Err(error),
             Ok(Err(_)) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin ended before start readiness was established",
             )),
             Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin start exceeded its absolute deadline",
             )),
         };
@@ -1077,14 +1092,14 @@ impl PluginHost {
             || command.generation != Some(agent.generation)
         {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "command does not match the owned Agent generation",
             ));
         }
         match command.verb.as_str() {
             "steer" | "interrupt" if command.turn_id.is_none() && !command.is_owner_interrupt() => {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "turn control requires the captured active turn",
                 ));
             }
@@ -1092,7 +1107,7 @@ impl PluginHost {
                 if command.request_id.is_none() || command.turn_id.is_none() =>
             {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "request reply requires its captured request and turn ids",
                 ));
             }
@@ -1120,7 +1135,7 @@ impl PluginHost {
                     mpsc::error::TrySendError::Full(_) => "Agent plugin command queue is full",
                     mpsc::error::TrySendError::Closed(_) => "Agent plugin command queue is closed",
                 };
-                Error::new("native_not_dispatched", message)
+                Error::new(ErrorCode::NativeNotDispatched, message)
             })?;
         Ok(PendingCommand {
             response,
@@ -1142,7 +1157,7 @@ impl PluginHost {
             || command.generation != Some(agent.generation)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "stop does not match the owned Agent generation",
             ));
         }
@@ -1154,7 +1169,12 @@ impl PluginHost {
                 self.force_stop_generation(agent, &command),
             )
             .await
-            .map_err(|_| Error::new("unknown", "force-stop custody settlement timed out"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "force-stop custody settlement timed out",
+                )
+            })?;
         }
         let key = AgentKey {
             id: agent.id.clone(),
@@ -1191,11 +1211,11 @@ impl PluginHost {
         let result = match timeout_at(deadlines.reply_until, response).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin ended before stop custody was settled",
             )),
             Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin stop exceeded its absolute deadline",
             )),
         };
@@ -1258,7 +1278,7 @@ impl PluginHost {
                 let message = format!("{}; {}", native_error.message, proof_error.message);
                 let error = native_error.with_message(message);
                 if runtime_gone || !self.controls_generation(&agent.id, agent.generation) {
-                    Err(error.with_code("unknown"))
+                    Err(error.with_code(ErrorCode::Unknown))
                 } else {
                     Err(error)
                 }
@@ -1292,16 +1312,21 @@ impl PluginHost {
             }),
         )
         .await
-        .map_err(|_| Error::new("busy", "Agent plugin command queue is full"))?
-        .map_err(|_| Error::new("unknown", "owned Agent plugin is no longer available"))?;
+        .map_err(|_| Error::new(ErrorCode::Busy, "Agent plugin command queue is full"))?
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "owned Agent plugin is no longer available",
+            )
+        })?;
         let result = match timeout_at(Instant::now() + RPC_DEADLINE + RPC_GRACE, response).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin ended before the turn snapshot was returned",
             )),
             Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin snapshot exceeded its absolute deadline",
             )),
         };
@@ -1336,7 +1361,7 @@ impl PluginHost {
             let running = self.state.running.lock_recover();
             let entry = running.get(&key).ok_or_else(|| {
                 Error::new(
-                    "not_found",
+                    ErrorCode::NotFound,
                     format!(
                         "no owned plugin exists for {} generation {}",
                         key.id, key.generation
@@ -1362,20 +1387,21 @@ impl PluginHost {
             })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Full(_) => {
-                    Error::new("busy", "Agent plugin command queue is full")
+                    Error::new(ErrorCode::Busy, "Agent plugin command queue is full")
                 }
-                mpsc::error::TrySendError::Closed(_) => {
-                    Error::new("unknown", "owned Agent plugin is no longer available")
-                }
+                mpsc::error::TrySendError::Closed(_) => Error::new(
+                    ErrorCode::Unknown,
+                    "owned Agent plugin is no longer available",
+                ),
             })?;
         let result = match timeout_at(Instant::now() + RPC_DEADLINE + RPC_GRACE, response).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin ended before the status snapshot was returned",
             )),
             Err(_) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin status snapshot exceeded its absolute deadline",
             )),
         };
@@ -1498,7 +1524,7 @@ impl PluginHost {
                 }
                 if self.controls_generation(&request.agent, request.generation) {
                     return Err(Error::new(
-                        "busy",
+                        ErrorCode::Busy,
                         "the daemon still controls this generation; stop it first",
                     ));
                 }
@@ -1515,7 +1541,10 @@ impl PluginHost {
             })
             .await
             .map_err(|_| {
-                Error::new("unavailable", "failed custody observation did not return")
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "failed custody observation did not return",
+                )
             })??;
             let result = self.state.store.lock().await.resolve_failed_custody(
                 request,
@@ -1527,7 +1556,7 @@ impl PluginHost {
             if retry
                 && result
                     .as_ref()
-                    .is_err_and(|error| error.code == "process_custody_changed")
+                    .is_err_and(|error| error.code == ErrorCode::ProcessCustodyChanged)
             {
                 retry = false;
                 continue;
@@ -1541,7 +1570,7 @@ impl PluginHost {
         let _startup = self.state.startup_gate.lock().await;
         if self.controls_generation(&agent.id, agent.generation) {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "the daemon still controls this generation",
             ));
         }
@@ -1552,7 +1581,7 @@ impl PluginHost {
                 != Some(store.custody_namespace()?.as_str())
             {
                 return Err(Error::new(
-                    "process_custody_foreign",
+                    ErrorCode::ProcessCustodyForeign,
                     "no local named Job binding for failed generation",
                 ));
             }
@@ -1562,13 +1591,13 @@ impl PluginHost {
             let generation = &snapshot.retained;
             if generation.processes_truncated {
                 return Err(Error::new(
-                    "process_custody_unproven",
+                    ErrorCode::ProcessCustodyUnproven,
                     "retained process identities exceed the readback bound",
                 ));
             }
             let namespace = generation.custody_namespace.as_deref().ok_or_else(|| {
                 Error::new(
-                    "process_custody_unproven",
+                    ErrorCode::ProcessCustodyUnproven,
                     "failed generation has no named Job",
                 )
             })?;
@@ -1586,7 +1615,7 @@ impl PluginHost {
                     ..
                 } => Ok(snapshot),
                 _ => Err(Error::new(
-                    "process_custody_unproven",
+                    ErrorCode::ProcessCustodyUnproven,
                     "failed generation Job or retained process is still live",
                 )),
             }
@@ -1594,7 +1623,7 @@ impl PluginHost {
         .await
         .map_err(|_| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "failed generation Job verification did not return",
             )
         })??;
@@ -1635,13 +1664,13 @@ impl PluginHost {
             let running = self.state.running.lock_recover();
             let entry = running.get(&key).ok_or_else(|| {
                 Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "OpenCode Agent has no live plugin for this generation",
                 )
             })?;
             if !entry.verbs.contains("models") {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "owned plugin has not advertised model reads",
                 ));
             }
@@ -1652,7 +1681,7 @@ impl PluginHost {
             generation,
         };
         let params = serde_json::to_value(&binding)
-            .map_err(|_| Error::new("internal", "agent.models params encoding failed"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "agent.models params encoding failed"))?;
         let result = client
             .call(
                 "agent.models",
@@ -1663,13 +1692,13 @@ impl PluginHost {
             .map_err(|error| redact_native_error(error, &credentials))?;
         if !self.state.running.lock_recover().contains_key(&key) {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "OpenCode Agent stopped during its model read",
             ));
         }
         if SecretPolicy::new(credentials.iter()).contains_value(&result) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "agent.models returned reserved credentials",
             ));
         }
@@ -1687,13 +1716,13 @@ impl PluginHost {
         let running = self.state.running.lock_recover();
         let Some(entry) = running.get(&key) else {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Agent has no live runtime to receive steer",
             ));
         };
         if !entry.verbs.contains("steer") {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("{} Agent does not support steer", agent.harness),
             ));
         }
@@ -1711,7 +1740,7 @@ impl PluginHost {
             .get(key)
             .ok_or_else(|| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     format!(
                         "no owned plugin exists for {} generation {}",
                         key.id, key.generation
@@ -1727,7 +1756,7 @@ impl PluginHost {
                     ))
                 } else {
                     Err(Error::new(
-                        "native_not_dispatched",
+                        ErrorCode::NativeNotDispatched,
                         format!("Agent plugin does not advertise {verb}"),
                     ))
                 }
@@ -1753,7 +1782,7 @@ impl PluginHost {
             })
             .ok_or_else(|| {
                 Error::new(
-                    "not_found",
+                    ErrorCode::NotFound,
                     format!(
                         "no owned plugin exists for {} generation {}",
                         key.id, key.generation
@@ -1767,13 +1796,16 @@ impl PluginHost {
         key: &AgentKey,
         verbs: HashSet<String>,
     ) -> Result<()> {
-        let state = state
-            .upgrade()
-            .ok_or_else(|| Error::new("unknown", "plugin host stopped during initialization"))?;
+        let state = state.upgrade().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "plugin host stopped during initialization",
+            )
+        })?;
         let mut running = state.running.lock_recover();
         let entry = running.get_mut(key).ok_or_else(|| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent plugin ownership changed during initialization",
             )
         })?;
@@ -1800,12 +1832,12 @@ impl PluginHost {
         let path_text = path.to_string_lossy().into_owned();
         let identity = crate::platform::script_file::directory_identity(&path)?;
         let mut store = self.state.store.lock().await;
-        let current = store
-            .get_agent(&agent.id)?
-            .ok_or_else(|| Error::new("stale_generation", "plugin Agent generation absent"))?;
+        let current = store.get_agent(&agent.id)?.ok_or_else(|| {
+            Error::new(ErrorCode::StaleGeneration, "plugin Agent generation absent")
+        })?;
         if current.generation != agent.generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "plugin Agent generation changed before instance registration",
             ));
         }
@@ -1828,7 +1860,7 @@ impl PluginHost {
         store.record_known_artifact(artifact)?;
         let Some(readback) = store.known_artifact_path(&path_text)? else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "plugin instance ownership was not retained",
             ));
         };
@@ -1839,7 +1871,7 @@ impl PluginHost {
             || readback.identity != identity
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "plugin instance ownership readback changed",
             ));
         }
@@ -1854,7 +1886,7 @@ impl PluginHost {
             let store = self.state.store.lock().await;
             let Some(readback) = store.known_artifact_path(&path_text)? else {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "plugin instance ownership is absent before ACL repair",
                 ));
             };
@@ -1865,7 +1897,7 @@ impl PluginHost {
                 || readback.identity != identity
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "plugin instance ownership changed before ACL repair",
                 ));
             }
@@ -1886,15 +1918,19 @@ impl PluginHost {
 
     fn plugin_instance_root(&self) -> Result<PathBuf> {
         let data_root = std::fs::canonicalize(&self.state.data_root)
-            .map_err(|_| Error::new("unavailable", "daemon data root is unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "daemon data root is unavailable"))?;
         let path = self.state.data_root.join("plugins");
         crate::git_monitor::reject_links(&path)?;
-        let plugins = std::fs::canonicalize(&path)
-            .map_err(|_| Error::new("unavailable", "plugin instance root is unavailable"))?;
+        let plugins = std::fs::canonicalize(&path).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "plugin instance root is unavailable",
+            )
+        })?;
         crate::git_monitor::reject_links(&plugins)?;
         if plugins.parent() != Some(data_root.as_path()) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "plugin instance root is outside the daemon data directory",
             ));
         }
@@ -1904,12 +1940,16 @@ impl PluginHost {
     fn canonical_plugin_instance_dir(&self, path: &Path) -> Result<PathBuf> {
         crate::git_monitor::reject_links(path)?;
         let plugins = self.plugin_instance_root()?;
-        let path = std::fs::canonicalize(path)
-            .map_err(|_| Error::new("unavailable", "plugin instance directory unavailable"))?;
+        let path = std::fs::canonicalize(path).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "plugin instance directory unavailable",
+            )
+        })?;
         crate::git_monitor::reject_links(&path)?;
         if path.parent() != Some(plugins.as_path()) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "plugin instance directory is outside the daemon-managed plugin root",
             ));
         }
@@ -1931,7 +1971,7 @@ impl PluginHost {
                 .create(&parent)
                 .map_err(|error| {
                     Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("create plugin instance root: {error}"),
                     )
                 })?;
@@ -1940,7 +1980,7 @@ impl PluginHost {
                 std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).map_err(
                     |error| {
                         Error::new(
-                            "platform_io",
+                            ErrorCode::PlatformIo,
                             format!("restrict plugin instance root: {error}"),
                         )
                     },
@@ -1958,7 +1998,7 @@ impl PluginHost {
                     crate::platform::windows::create_private_directory(&parent).map_err(
                         |error| {
                             Error::new(
-                                "platform_io",
+                                ErrorCode::PlatformIo,
                                 format!("create plugin instance root: {error}"),
                             )
                         },
@@ -1966,7 +2006,7 @@ impl PluginHost {
                 }
                 Err(error) => {
                     return Err(Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("inspect plugin instance root: {error}"),
                     ));
                 }
@@ -1982,7 +2022,7 @@ impl PluginHost {
                 .create(&instance_dir)
                 .map_err(|error| {
                     Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("create plugin instance directory: {error}"),
                     )
                 })?;
@@ -1995,13 +2035,13 @@ impl PluginHost {
             if !crate::platform::windows::create_private_directory(&instance_dir).map_err(
                 |error| {
                     Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("create plugin instance directory: {error}"),
                     )
                 },
             )? {
                 return Err(Error::new(
-                    "platform_io",
+                    ErrorCode::PlatformIo,
                     "plugin instance directory already exists",
                 ));
             }
@@ -2009,7 +2049,7 @@ impl PluginHost {
         if let Err(error) = restrict(&instance_dir) {
             remove_empty_instance_dir(&instance_dir);
             return Err(Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 format!("restrict plugin instance directory: {error}"),
             ));
         }
@@ -2023,7 +2063,10 @@ impl PluginHost {
         _instance_dir: &Path,
     ) -> std::result::Result<OwnedChild, AgentSpawnError> {
         let workspace = agent.workspace.as_deref().ok_or_else(|| {
-            AgentSpawnError::NotSpawned(Error::new("invalid", "Agent launch requires a workspace"))
+            AgentSpawnError::NotSpawned(Error::new(
+                ErrorCode::Invalid,
+                "Agent launch requires a workspace",
+            ))
         })?;
         let namespace = self
             .state
@@ -2034,7 +2077,7 @@ impl PluginHost {
             .map_err(AgentSpawnError::NotSpawned)?
             .ok_or_else(|| {
                 AgentSpawnError::NotSpawned(Error::new(
-                    "process_custody_unrecorded",
+                    ErrorCode::ProcessCustodyUnrecorded,
                     "Agent generation has no recorded custody namespace",
                 ))
             })?;
@@ -2089,7 +2132,10 @@ impl PluginHost {
         crash_nonce_stdin: bool,
     ) -> Result<ProcessCommand> {
         let executable = std::env::current_exe().map_err(|error| {
-            Error::new("platform_io", format!("locate Eliot executable: {error}"))
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("locate Eliot executable: {error}"),
+            )
         })?;
         #[expect(
             clippy::disallowed_methods,
@@ -2201,10 +2247,10 @@ impl PluginHost {
             let store = self.state.store.lock().await;
             let current = store
                 .get_agent(&agent.id)?
-                .ok_or_else(|| Error::new("not_found", "force-stop Agent was not found"))?;
-            let retained = store
-                .get_command(&command.id)?
-                .ok_or_else(|| Error::new("not_found", "force-stop command was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "force-stop Agent was not found"))?;
+            let retained = store.get_command(&command.id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "force-stop command was not found")
+            })?;
             if current.generation != agent.generation
                 || current.observe_only
                 || retained.verb != "stop"
@@ -2217,7 +2263,7 @@ impl PluginHost {
                 )
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "force-stop binding is no longer current",
                 ));
             }
@@ -2228,13 +2274,13 @@ impl PluginHost {
                 .generation_custody_namespace(&agent.id, agent.generation)?
                 .ok_or_else(|| {
                     Error::new(
-                        "native_not_dispatched",
+                        ErrorCode::NativeNotDispatched,
                         "generation custody namespace was not recorded",
                     )
                 })?;
             if namespace != store.custody_namespace()? {
                 return Err(Error::new(
-                    "process_custody_foreign",
+                    ErrorCode::ProcessCustodyForeign,
                     "generation custody belongs to another data-directory binding; its Job was left untouched",
                 ));
             }
@@ -2251,10 +2297,10 @@ impl PluginHost {
             crate::platform::windows::terminate_named_generation_job(&name)
         })
         .await
-        .map_err(|_| Error::new("unknown", "force-stop Job termination task failed"))?
+        .map_err(|_| Error::new(ErrorCode::Unknown, "force-stop Job termination task failed"))?
         .map_err(|_| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "force-stop could not verify an empty generation Job",
             )
         })?;
@@ -2266,7 +2312,12 @@ impl PluginHost {
                 .monitoring
                 .sample_generation(agent)
                 .await
-                .map_err(|_| Error::new("unknown", "force-stop process readback is unconfirmed"))?;
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "force-stop process readback is unconfirmed",
+                    )
+                })?;
             if self
                 .state
                 .store
@@ -2454,7 +2505,7 @@ async fn remove_empty_instance_dir_after_generation_end(
                     .is_some_and(|mut entries| entries.next().is_some());
                 if !nonempty {
                     let error = Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("remove empty plugin instance directory: {error}"),
                     );
                     record_plugin_instance_cleanup_error(&host_state, key, &error);
@@ -2560,8 +2611,12 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         )
         .await
         .map_err(|error| redact_native_error(error, &actor.source_credentials))?;
-    let manifest: PluginManifest = serde_json::from_value(init)
-        .map_err(|_| Error::new("unsupported", "Agent plugin returned a malformed manifest"))?;
+    let manifest: PluginManifest = serde_json::from_value(init).map_err(|_| {
+        Error::new(
+            ErrorCode::Unsupported,
+            "Agent plugin returned a malformed manifest",
+        )
+    })?;
     require_proxy_capability(&actor.agent.profile_snapshot, &manifest)?;
     let source_plan = manifest_source_plan(&manifest, &actor.agent.harness)?;
     if !manifest
@@ -2570,7 +2625,7 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         .any(|verb| verb == &actor.start_command.verb)
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!(
                 "Agent plugin does not advertise {}",
                 actor.start_command.verb
@@ -2582,12 +2637,19 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
         &actor.key,
         manifest.verbs.into_iter().collect(),
     )?;
-    let plan: BTreeMap<String, String> = serde_json::from_value(source_plan.clone())
-        .map_err(|_| Error::new("internal", "validated source plan could not be decoded"))?;
-    let state = actor
-        .state
-        .upgrade()
-        .ok_or_else(|| Error::new("unknown", "plugin host stopped during initialization"))?;
+    let plan: BTreeMap<String, String> =
+        serde_json::from_value(source_plan.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "validated source plan could not be decoded",
+            )
+        })?;
+    let state = actor.state.upgrade().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unknown,
+            "plugin host stopped during initialization",
+        )
+    })?;
     {
         let mut store = state.store.lock().await;
         store.install_plugin_sources(
@@ -2604,7 +2666,7 @@ async fn initialize_agent(actor: &AgentActorConfig, client: &PluginClient) -> Re
 fn require_proxy_capability(profile: &Value, manifest: &PluginManifest) -> Result<()> {
     if profile.get("route_binding").is_some() && manifest.proxy != "responses" {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "plugin does not advertise Responses-compatible proxy routing",
         ));
     }
@@ -2761,7 +2823,10 @@ fn late_batch_error(
             cause.to_owned(),
         );
     }
-    Error::new("unknown", format!("events.put outcome unknown: {cause}"))
+    Error::new(
+        ErrorCode::Unknown,
+        format!("events.put outcome unknown: {cause}"),
+    )
 }
 
 fn record_store_batch_rejection(
@@ -2787,7 +2852,7 @@ fn record_store_batch_rejection(
         (error.failure_where.as_deref() == Some("store.writer_fence")).then_some(error);
     crate::logging::record(
         &policy,
-        &code,
+        code.as_str(),
         &[
             ("agent_id", &key.id),
             ("generation", &generation),
@@ -2802,7 +2867,7 @@ fn record_store_batch_rejection(
 }
 
 fn safe_store_validation_reason(error: &Error) -> String {
-    if error.code != "invalid" {
+    if error.code != ErrorCode::Invalid {
         return "store_error".to_owned();
     }
     let message = error.message.as_str();
@@ -2856,12 +2921,17 @@ async fn record_source_gap(
         .cloned()
         .map(serde_json::from_value)
         .transpose()
-        .map_err(|_| Error::new("invalid", "source.gap compaction boundary is malformed"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "source.gap compaction boundary is malformed",
+            )
+        })?;
     let mut gap: SourceGap = serde_json::from_value(params)
-        .map_err(|_| Error::new("invalid", "source.gap params are malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "source.gap params are malformed"))?;
     if gap.agent_id != binding.agent_id || gap.generation != binding.generation {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "source.gap binding does not match this Agent generation",
         ));
     }
@@ -2869,9 +2939,12 @@ async fn record_source_gap(
     redact_source_gap(&mut gap, credentials)?;
     let subject = binding.expected_subject()?;
     let (result, write_faulted, can_continue) = {
-        let mut store = timeout_at(until, store.lock())
-            .await
-            .map_err(|_| Error::new("busy", "Store lock deadline elapsed for source.gap"))?;
+        let mut store = timeout_at(until, store.lock()).await.map_err(|_| {
+            Error::new(
+                ErrorCode::Busy,
+                "Store lock deadline elapsed for source.gap",
+            )
+        })?;
         let can_continue = subject.is_none()
             && match &boundary {
                 Some(boundary) => allow_compaction_gap(&store, &gap, boundary)?,
@@ -2891,7 +2964,7 @@ async fn record_source_gap(
             let ack: SourceGapAck = change.value;
             let mut encoded = serde_json::to_value(ack).map_err(|_| {
                 Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "source.gap acknowledgement could not be encoded",
                 )
             })?;
@@ -2900,7 +2973,10 @@ async fn record_source_gap(
             }
             Ok(encoded)
         }
-        Err(_) if write_faulted => Err(Error::new("unknown", "source.gap outcome is unknown")),
+        Err(_) if write_faulted => Err(Error::new(
+            ErrorCode::Unknown,
+            "source.gap outcome is unknown",
+        )),
         Err(error) => Err(redact_native_error(error, credentials)),
     }
 }
@@ -2977,7 +3053,7 @@ fn redact_source_gap(gap: &mut SourceGap, credentials: &[String]) -> Result<()> 
             .any(|value| policy.contains_native_secret(value))
     {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "native source payload contains a credential in immutable metadata",
         ));
     }
@@ -2992,33 +3068,33 @@ fn source_state_binding(
 ) -> Result<String> {
     let object = params
         .as_object()
-        .ok_or_else(|| Error::new("invalid", "source.state params must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "source.state params must be an object"))?;
     if object
         .keys()
         .any(|key| !["agent_id", "generation", "source"].contains(&key.as_str()))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "source.state contains an unsupported field",
         ));
     }
     let agent = object
         .get("agent_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("invalid", "source.state requires agent_id"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "source.state requires agent_id"))?;
     if agent != expected_agent {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "source.state is outside this plugin's Agent binding",
         ));
     }
     let generation = object
         .get("generation")
         .and_then(Value::as_i64)
-        .ok_or_else(|| Error::new("invalid", "source.state requires generation"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "source.state requires generation"))?;
     if generation != expected_generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "source.state generation does not match this plugin instance",
         ));
     }
@@ -3027,7 +3103,7 @@ fn source_state_binding(
         .and_then(Value::as_str)
         .filter(|source| !source.trim().is_empty())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| Error::new("invalid", "source.state requires source"))
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "source.state requires source"))
 }
 
 fn redact_native_error(error: Error, credentials: &[String]) -> Error {
@@ -3099,7 +3175,7 @@ fn record_plugin_error(
     let generation = generation.to_string();
     crate::logging::record(
         &SecretPolicy::new(credentials),
-        &error.code,
+        error.code.as_str(),
         &[
             ("agent", agent),
             ("generation", &generation),
@@ -3110,11 +3186,10 @@ fn record_plugin_error(
 }
 
 fn plugin_command_args(command: &Command, verb: &AgentCommandVerb) -> Result<Value> {
-    let mut args = command
-        .args
-        .as_object()
-        .cloned()
-        .ok_or_else(|| Error::new("invalid", "plugin command args must be an object"))?;
+    let mut args =
+        command.args.as_object().cloned().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "plugin command args must be an object")
+        })?;
     match verb {
         AgentCommandVerb::Send => {
             args.remove("notice_kind");
@@ -3129,7 +3204,7 @@ fn plugin_command_args(command: &Command, verb: &AgentCommandVerb) -> Result<Val
         AgentCommandVerb::Compact => {
             if !args.is_empty() || command.turn_id.is_some() || command.request_id.is_some() {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "compact requires an idle session binding",
                 ));
             }
@@ -3137,7 +3212,7 @@ fn plugin_command_args(command: &Command, verb: &AgentCommandVerb) -> Result<Val
         AgentCommandVerb::Steer | AgentCommandVerb::Interrupt => {
             if !command.is_owner_interrupt() && command.turn_id.is_none() {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "turn control has no captured turn id",
                 ));
             }
@@ -3149,33 +3224,36 @@ fn plugin_command_args(command: &Command, verb: &AgentCommandVerb) -> Result<Val
             // captured turn. Any builder failure here is known before plugin
             // I/O, so it classifies native_not_dispatched (Rejected), never
             // a generic unsupported Unknown.
-            let typed = eliot_core::decode_retained_inject_args(&command.args)
-                .map_err(|_| Error::new("native_not_dispatched", "inject args are malformed"))?;
+            let typed = eliot_core::decode_retained_inject_args(&command.args).map_err(|_| {
+                Error::new(ErrorCode::NativeNotDispatched, "inject args are malformed")
+            })?;
             if typed.point != InjectPoint::ActiveTurn {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "inject point is not a direct active_turn command",
                 ));
             }
             command.turn_id.as_ref().ok_or_else(|| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "active_turn inject has no captured turn id",
                 )
             })?;
         }
         AgentCommandVerb::Approve | AgentCommandVerb::Deny | AgentCommandVerb::Answer => {
-            command
-                .turn_id
-                .as_ref()
-                .ok_or_else(|| Error::new("bad_state", "request reply has no captured turn id"))?;
+            command.turn_id.as_ref().ok_or_else(|| {
+                Error::new(ErrorCode::BadState, "request reply has no captured turn id")
+            })?;
             command.request_id.as_ref().ok_or_else(|| {
-                Error::new("bad_state", "request reply has no captured request id")
+                Error::new(
+                    ErrorCode::BadState,
+                    "request reply has no captured request id",
+                )
             })?;
         }
         _ => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("plugin command verb {} is not implemented", command.verb),
             ));
         }
@@ -3197,7 +3275,7 @@ async fn resolve_send_config(
     }
     let Some(state) = state.upgrade() else {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "plugin host stopped before command resolution",
         ));
     };
@@ -3249,7 +3327,7 @@ async fn resolve_resume_config(
     }
     let Some(state) = actor.state.upgrade() else {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "plugin host stopped before command resolution",
         ));
     };
@@ -3299,7 +3377,7 @@ fn agent_command_params(
     })
     .map_err(|_| {
         Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "plugin command could not be encoded",
         )
     })
@@ -3318,7 +3396,7 @@ fn validate_agent_command_result(value: Value, harness: &str, command: &Command)
                 Ok(value)
             } else {
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Native configure reply did not prove acceptance of the requested selector",
                 ))
             }
@@ -3326,7 +3404,7 @@ fn validate_agent_command_result(value: Value, harness: &str, command: &Command)
         Some("applied") if verb == "configure" => validate_configure_result(value),
         Some("applied" | "rejected" | "failed" | "unknown") => Ok(value),
         _ => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "plugin command response omitted its command outcome",
         )),
     }
@@ -3357,7 +3435,7 @@ fn validate_configure_result(value: Value) -> Result<Value> {
         Ok(value)
     } else {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "plugin configure response omitted its verified native proof",
         ))
     }
@@ -3385,7 +3463,9 @@ fn complete_plugin_command(
     let command_id = command.id;
 
     match result {
-        Err(error) if error.code == "unknown" && reader_closed && pending_failure.is_none() => {
+        Err(error)
+            if error.code == ErrorCode::Unknown && reader_closed && pending_failure.is_none() =>
+        {
             // Retain one exact caller until actor cleanup finishes stderr.
             *pending_failure = Some(PendingFailure {
                 reply: Some(reply),
@@ -3417,7 +3497,7 @@ fn validate_send_result(value: Value) -> Result<Value> {
             .is_none_or(str::is_empty)
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "plugin send response did not include its exact turn association",
         ));
     }
@@ -3453,7 +3533,7 @@ fn validate_start_result(value: &Value, agent: &Agent, command: &Command) -> Res
         Ok(())
     } else {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "plugin start response did not prove readiness for the requested generation",
         ))
     }
@@ -3464,7 +3544,7 @@ fn validate_applied(value: Value) -> Result<Value> {
         Ok(value)
     } else {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "plugin stop response did not prove the session ended",
         ))
     }
@@ -3475,7 +3555,7 @@ fn validate_shutdown(value: Value) -> Result<Value> {
         Ok(value)
     } else {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "plugin shutdown response did not confirm shutdown",
         ))
     }
@@ -3577,7 +3657,7 @@ fn manifest_source_plan(manifest: &PluginManifest, harness: &str) -> Result<Valu
 
 fn unsupported_manifest() -> Error {
     Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         "plugin manifest does not match the implemented per-Agent capabilities",
     )
 }
@@ -3727,7 +3807,12 @@ fn prepare_process_environment(
             value
                 .as_object()
                 .filter(|values| captured_store_inputs_valid(values))
-                .ok_or_else(|| Error::new("invalid", "frozen native store inputs are malformed"))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "frozen native store inputs are malformed",
+                    )
+                })
         })
         .transpose()?;
     if captured.is_none()
@@ -3736,7 +3821,7 @@ fn prepare_process_environment(
             .is_some()
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "frozen native store inputs are missing",
         ));
     }
@@ -3745,7 +3830,7 @@ fn prepare_process_environment(
         if let Some(value) = lookup(name) {
             let value = value.into_string().map_err(|_| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("base environment variable {name} is not valid Unicode"),
                 )
             })?;
@@ -3758,7 +3843,7 @@ fn prepare_process_environment(
         None => None,
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "frozen profile pass_env must be an array of names",
             ));
         }
@@ -3770,13 +3855,13 @@ fn prepare_process_environment(
                 .filter(|name| valid_environment_name(name))
                 .ok_or_else(|| {
                     Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "frozen profile pass_env entries must be environment variable names",
                     )
                 })?;
             if crate::config::reserved_eliot_environment_name(name) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "frozen profile pass_env cannot include reserved ELIOT_* names",
                 ));
             }
@@ -3803,7 +3888,7 @@ fn prepare_process_environment(
             if let Some(value) = lookup(name) {
                 let value = value.into_string().map_err(|_| {
                     Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         format!("pass_env variable {name} is not valid Unicode"),
                     )
                 })?;
@@ -3817,14 +3902,17 @@ fn prepare_process_environment(
     let frozen_home = profile.get("native_route_home");
     if let Some(home) = frozen_home {
         let home = home.as_object().ok_or_else(|| {
-            Error::new("invalid", "frozen native route home inputs are malformed")
+            Error::new(
+                ErrorCode::Invalid,
+                "frozen native route home inputs are malformed",
+            )
         })?;
         for (name, value) in home {
             if !crate::config::ROUTE_HOME_SELECTORS.contains(&name.as_str())
                 || !crate::config::is_native_route_home_value(value)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "frozen native route home inputs are malformed",
                 ));
             }
@@ -3880,9 +3968,9 @@ fn prepare_process_environment(
                 };
                 return Err(Error::new(
                     if frozen_home.is_some() {
-                        "profile_error"
+                        ErrorCode::ProfileError
                     } else {
-                        "unavailable"
+                        ErrorCode::Unavailable
                     },
                     format!("frozen native route changed: {change}"),
                 ));
@@ -3900,7 +3988,7 @@ fn data_root_only_mcp_environment(environment: &Value) -> Result<Value> {
         .and_then(|values| values.get("ELIOT_HOME"))
         .and_then(Value::as_str)
         .filter(|path| Path::new(path).is_absolute() && Path::new(path).is_dir())
-        .ok_or_else(|| Error::new("invalid", "managed MCP data root is unavailable"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "managed MCP data root is unavailable"))?;
     let mut scoped = Map::new();
     insert_environment(&mut scoped, "ELIOT_HOME", root.to_owned());
     Ok(Value::Object(scoped))
@@ -3917,7 +4005,7 @@ fn start_wire_profile(agent: &Agent) -> Value {
 
 fn validate_managed_start_profile(agent: &Agent) -> Result<Map<String, Value>> {
     let refusal = |message: String| {
-        Error::new("profile_error", message)
+        Error::new(ErrorCode::ProfileError, message)
             .with_where("plugin_host.start.profile")
             .with_origin(
                 eliot_core::FailureOrigin::Swarm,
@@ -3945,7 +4033,7 @@ fn validate_managed_start_profile(agent: &Agent) -> Result<Map<String, Value>> {
         ));
     }
     build_process_environment(&agent.profile_snapshot).map_err(|error| {
-        if error.code == "invalid" {
+        if error.code == ErrorCode::Invalid {
             refusal(*error.message)
         } else {
             error
@@ -3963,12 +4051,12 @@ fn build_target_environment(
     let mut mcp_environment = Map::new();
     let home = data_root
         .to_str()
-        .ok_or_else(|| Error::new("invalid", "data directory path is not UTF-8"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "data directory path is not UTF-8"))?;
     insert_environment(&mut mcp_environment, "ELIOT_HOME", home.to_owned());
     let scope_dir = eliot_client::normalize_identity_data_dir(data_root);
     let scope_dir = scope_dir
         .to_str()
-        .ok_or_else(|| Error::new("invalid", "data directory path is not UTF-8"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "data directory path is not UTF-8"))?;
     insert_environment(
         &mut mcp_environment,
         eliot_client::AGENT_DATA_DIR_ENV,
@@ -4020,11 +4108,18 @@ fn build_target_environment(
             "1".to_owned(),
         );
     }
-    let executable = std::env::current_exe()
-        .map_err(|error| Error::new("platform_io", format!("locate Eliot executable: {error}")))?;
-    let controller_dir = executable
-        .parent()
-        .ok_or_else(|| Error::new("platform_io", "Eliot executable has no parent directory"))?;
+    let executable = std::env::current_exe().map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("locate Eliot executable: {error}"),
+        )
+    })?;
+    let controller_dir = executable.parent().ok_or_else(|| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            "Eliot executable has no parent directory",
+        )
+    })?;
     // Native shells split PATH without quote awareness (Windows PowerShell
     // ignores the quotes join_paths emits), so a separator in the controller
     // directory can never resolve bare `swarm`. Reject before native spawn
@@ -4044,7 +4139,7 @@ fn build_target_environment(
         // Pre-effect gate (before instance/monitoring/spawn): native I/O
         // provably did not start, so the existing classifier settles Rejected.
         return Err(Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "controller directory path cannot be represented in native PATH",
         ));
     }
@@ -4062,12 +4157,17 @@ fn build_target_environment(
     let path_value = std::env::join_paths(entries)
         .map_err(|_| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "controller directory path cannot be represented in PATH",
             )
         })?
         .into_string()
-        .map_err(|_| Error::new("invalid", "managed target PATH is not valid Unicode"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "managed target PATH is not valid Unicode",
+            )
+        })?;
     insert_environment(&mut environment, "PATH", path_value);
     crate::config::verify_stand_native_route(
         stand_store_root,
@@ -4110,13 +4210,13 @@ async fn enqueue_stop(
         .await
         .map_err(|_| {
             Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "stop was not enqueued before its queue deadline",
             )
         })?
         .map_err(|_| {
             Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "stop queue closed before admission",
             )
         })
@@ -4129,7 +4229,7 @@ fn prepare_queued_stop_call(
 ) -> Result<impl std::future::Future<Output = Result<Value>> + '_> {
     if Instant::now() >= deadlines.queued_until {
         return Err(Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "stop queue deadline elapsed before native dispatch",
         ));
     }
@@ -4328,7 +4428,7 @@ async fn shutdown_and_wait_child(
             .and_then(validate_shutdown)
     } else {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "stop RPC deadline elapsed before shutdown",
         ))
     };
@@ -4403,10 +4503,15 @@ async fn settle_drained_source_exit(
             record_root_exit_gap(state, key, reason).await?;
             let state = state
                 .upgrade()
-                .ok_or_else(|| Error::new("unavailable", "plugin host is unavailable"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
             let mut store = timeout_at(deadline(), state.store.lock())
                 .await
-                .map_err(|_| Error::new("unknown", "native reader drain persistence timed out"))?;
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "native reader drain persistence timed out",
+                    )
+                })?;
             // The reader fact can arrive before the OS observer proves custody
             // exit. Store releases capacity only once both are committed.
             let events = store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
@@ -4427,13 +4532,13 @@ async fn settle_drained_source_exit(
         }
         let state = state
             .upgrade()
-            .ok_or_else(|| Error::new("unavailable", "plugin host is unavailable"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
         let events = {
             let mut store = timeout_at(deadline(), state.store.lock())
                 .await
                 .map_err(|_| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "native reader availability persistence timed out",
                     )
                 })?;
@@ -4461,7 +4566,7 @@ async fn settle_drained_source_exit(
     }
     .await;
     settlement.map_err(|mut error: Error| {
-        error.code = "unknown".to_owned();
+        error.code = ErrorCode::Unknown;
         error.message = "owned exit native source settlement is unconfirmed"
             .to_owned()
             .into();
@@ -4469,12 +4574,15 @@ async fn settle_drained_source_exit(
     })?;
     if !reader_closed {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "owned source task cleanup is unconfirmed",
         ));
     }
     if !exited {
-        return Err(Error::new("unknown", "owned custody exit is unconfirmed"));
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "owned custody exit is unconfirmed",
+        ));
     }
     Ok(())
 }
@@ -4484,16 +4592,21 @@ async fn settle_drained_source_exit(
 async fn record_root_exit_gap(state: &Weak<HostState>, key: &AgentKey, reason: &str) -> Result<()> {
     let state = state
         .upgrade()
-        .ok_or_else(|| Error::new("unavailable", "plugin host is unavailable"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
     let mut store = timeout_at(deadline(), state.store.lock())
         .await
-        .map_err(|_| Error::new("unknown", "native source exit persistence timed out"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "native source exit persistence timed out",
+            )
+        })?;
     let agent = store
         .get_agent(&key.id)?
-        .ok_or_else(|| Error::new("not_found", "exited plugin Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "exited plugin Agent was not found"))?;
     if agent.generation < key.generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "exited plugin generation is no longer current",
         ));
     }

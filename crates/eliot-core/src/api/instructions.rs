@@ -3,6 +3,7 @@
 //! Adapter modules own the native paths and evidence rules. These types keep
 //! the capability and wire shapes harness-neutral.
 
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -20,7 +21,7 @@ impl InstructionInventoryPath {
     pub fn validate(&self) -> Result<()> {
         if !safe_relative_path(self.path) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "instruction inventory path is not a safe relative path",
             ));
         }
@@ -34,7 +35,7 @@ pub(super) fn normalize_instruction_inventory(
 ) -> Result<Vec<InstructionInventoryPath>> {
     if inventory.is_empty() || inventory.len() > u8::MAX as usize {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "instruction inventory has an invalid number of paths",
         ));
     }
@@ -50,7 +51,7 @@ pub(super) fn normalize_instruction_inventory(
                 .any(|prior| prior.path == path.path)
     }) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "instruction inventory paths or catalog ranks are duplicated or incomplete",
         ));
     }
@@ -62,7 +63,7 @@ pub(super) fn normalize_instruction_inventory(
         .any(|(index, rank)| *rank as usize != index)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "instruction inventory primary ranks are duplicated or incomplete",
         ));
     }
@@ -160,7 +161,7 @@ impl InstructionDeliveryView {
                 .is_some_and(|path| path.trim().is_empty() || path.chars().any(char::is_control))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "instruction delivery view is malformed",
             ));
         }
@@ -182,7 +183,10 @@ impl InstructionDeliveryView {
                 || (file.status == InstructionFileStatus::Missing
                     && (file.size_bytes.is_some() || file.sha256.is_some()))
             {
-                return Err(Error::new("invalid", "instruction file fact is malformed"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "instruction file fact is malformed",
+                ));
             }
         }
         Ok(())

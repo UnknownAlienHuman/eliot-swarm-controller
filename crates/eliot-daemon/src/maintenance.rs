@@ -4,7 +4,7 @@
 //! never replays an effect; row and space-reclaim outcomes are logged.
 
 use crate::{common::now_ms, config, daemon::workers::WorkerReporter, logging};
-use eliot_core::{Error, Result, SecretPolicy};
+use eliot_core::{Error, ErrorCode, Result, SecretPolicy};
 use eliot_store::{RetentionReport, Store};
 use std::{
     path::{Path, PathBuf},
@@ -25,9 +25,9 @@ const AUTOMATIC_HANDOFF_INTERVAL: Duration = Duration::from_secs(5);
 
 fn maintenance_join_error(task: &str, error: &tokio::task::JoinError) -> Error {
     let (code, reason) = if error.is_cancelled() {
-        ("task_cancelled", "was cancelled")
+        (ErrorCode::TaskCancelled, "was cancelled")
     } else {
-        ("task_panicked", "panicked")
+        (ErrorCode::TaskPanicked, "panicked")
     };
     Error::new(code, format!("{task} task {reason}"))
 }

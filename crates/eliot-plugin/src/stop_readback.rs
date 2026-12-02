@@ -1,5 +1,6 @@
 //! Settle a native Stop only after its ordered readback fence.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -87,15 +88,15 @@ impl<T> OrderedStop<T> {
     ) -> Result<(StopTarget, T)> {
         if self.barrier.as_deref() != Some(request_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!("{harness} Stop barrier did not match its exact request"),
             ));
         }
         self.barrier = None;
-        barrier.map_err(|error| error.with_code("unknown"))?;
+        barrier.map_err(|error| error.with_code(ErrorCode::Unknown))?;
         let (target, fact) = self.observed.take().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!("{harness} Stop fact disappeared"),
             )
         })?;
@@ -106,7 +107,10 @@ impl<T> OrderedStop<T> {
             }
         };
         if bound != Some(target.turn_id.as_str()) {
-            return Err(Error::new("stale_turn", format!("{harness} {reason}")));
+            return Err(Error::new(
+                ErrorCode::StaleTurn,
+                format!("{harness} {reason}"),
+            ));
         }
         Ok((target, fact))
     }

@@ -10,6 +10,7 @@
 //! a project's `policy` block is the canonical `[projects.ID.policy]` shape
 //! of `docs/spec/configuration.md`.
 
+use eliot_core::ErrorCode;
 use eliot_core::api::{SettingsHistoryEntry, SettingsHistoryStatus, SettingsSaveResponse};
 use eliot_core::{RouteQuotaStatus, RouteSkipReason, RoutingDecision};
 use serde_json::{Map, Value, json};
@@ -875,7 +876,7 @@ pub fn save_note(
         // The next read decides: the change goes again on the new revision
         // only if the sections it edits are unchanged there (see
         // `SettingsState::take`).
-        Err(error) if error.code == "conflict" => {
+        Err(error) if error.code == ErrorCode::Conflict => {
             "Not saved yet: the settings changed elsewhere. Your change is kept and checked against them.".to_owned()
         }
         // Never "Saved": the read that follows shows whether it landed.
@@ -1007,7 +1008,7 @@ pub fn launch_error(error: &eliot_core::Error) -> String {
         .cloned()
         .or_else(|| serde_json::from_str::<RoutingDecision>(&error.message).ok());
     match decision {
-        Some(decision) if error.code == "routing_unavailable" => {
+        Some(decision) if error.code == ErrorCode::RoutingUnavailable => {
             let (headline, skipped) = decision_lines(&decision);
             let mut text = headline;
             if !skipped.is_empty() {

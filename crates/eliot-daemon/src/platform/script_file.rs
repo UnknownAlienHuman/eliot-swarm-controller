@@ -6,6 +6,7 @@
     reason = "Platform file identity and cleanup require this isolated native API boundary."
 )]
 
+use eliot_core::ErrorCode;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 #[cfg(unix)]
@@ -19,13 +20,13 @@ mod hard_links;
 
 fn refused() -> Error {
     Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         "script entry is unavailable, linked, busy or unsafe",
     )
 }
 
 fn io(error: std::io::Error) -> Error {
-    Error::new("unavailable", format!("script file I/O: {error}"))
+    Error::new(ErrorCode::Unavailable, format!("script file I/O: {error}"))
 }
 
 pub(crate) struct Directory {
@@ -102,7 +103,10 @@ impl CleanupPath {
 
     pub(crate) fn require_identity(&self, expected: &str) -> Result<()> {
         if self.directory.path != self.path || self.directory.identity()? != expected {
-            return Err(Error::new("identity_changed", "artifact directory changed"));
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "artifact directory changed",
+            ));
         }
         Ok(())
     }
@@ -136,7 +140,7 @@ fn open_cleanup_root(root: &Path) -> Result<Option<Directory>> {
 
 fn unsafe_cleanup_root() -> Error {
     Error::new(
-        "unsafe_cleanup_root",
+        ErrorCode::UnsafeCleanupRoot,
         "cleanup root must be a plain directory at its canonical location",
     )
 }
@@ -173,13 +177,17 @@ impl Directory {
         check(&file, true)?;
         if eliot_plugin::file_identity(&file).map_err(io)? != expected {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "directory changed before removal",
             ));
         }
         // Directory disposition fails if any entry is still present.
-        native::delete_handle(&file)
-            .map_err(|error| Error::new("unknown", format!("remove empty directory: {error}")))
+        native::delete_handle(&file).map_err(|error| {
+            Error::new(
+                ErrorCode::Unknown,
+                format!("remove empty directory: {error}"),
+            )
+        })
     }
 
     #[cfg(windows)]
@@ -393,23 +401,31 @@ impl Directory {
         let file = match native::open_hint(self.handle(), relative.as_os_str()) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Error::new("unavailable", "hint path cannot be inspected")),
+            Err(_) => {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "hint path cannot be inspected",
+                ));
+            }
         };
         if crate::platform::is_reparse_point(&file.metadata().map_err(io)?) {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "workspace path contains a symlink or reparse point",
             ));
         }
         let resolved = eliot_plugin::file_final_path(&file).map_err(io)?;
         // Both the handle's final path and the canonical worktree root use
         // verbatim DOS paths. Case-sensitive component matching fails closed.
-        let relative = resolved
-            .strip_prefix(&self.path)
-            .map_err(|_| Error::new("unavailable", "file-change hint escapes its worktree"))?;
+        let relative = resolved.strip_prefix(&self.path).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "file-change hint escapes its worktree",
+            )
+        })?;
         let text = relative
             .to_str()
-            .ok_or_else(|| Error::new("unavailable", "hint path is not UTF-8"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Unavailable, "hint path is not UTF-8"))?;
         Ok(Some(text.replace('\\', "/")))
     }
 
@@ -517,7 +533,7 @@ impl Directory {
                 let staged = stage.file.metadata().map_err(io)?;
                 if (staged.uid(), staged.gid()) != original_owner {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "script save would change the original owner or group",
                     ));
                 }
@@ -530,11 +546,13 @@ impl Directory {
             // The staging directory lives in the same parent, so the rename
             // stays on one filesystem.
             #[cfg(unix)]
-            native::replace_staged(self.handle(), &stage.directory, STAGED_FILE, name)
-                .map_err(|error| Error::new("unavailable", format!("script rename: {error}")))?;
+            native::replace_staged(self.handle(), &stage.directory, STAGED_FILE, name).map_err(
+                |error| Error::new(ErrorCode::Unavailable, format!("script rename: {error}")),
+            )?;
             #[cfg(not(unix))]
-            native::replace(self.handle(), &stage.file, &stage.name, name)
-                .map_err(|error| Error::new("unavailable", format!("script rename: {error}")))?;
+            native::replace(self.handle(), &stage.file, &stage.name, name).map_err(|error| {
+                Error::new(ErrorCode::Unavailable, format!("script rename: {error}"))
+            })?;
             replaced = true;
             #[cfg(unix)]
             {
@@ -557,13 +575,17 @@ impl Directory {
                 };
                 verify().map_err(|_| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "script replacement identity, bytes, ownership or mode could not be verified",
                     )
                 })?;
             }
-            native::sync(self.handle())
-                .map_err(|_| Error::new("unknown", "script replaced but directory sync failed"))
+            native::sync(self.handle()).map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "script replaced but directory sync failed",
+                )
+            })
         })();
         self.clean_stage(&stage, result.is_err() && !replaced);
         result
@@ -587,7 +609,7 @@ impl Directory {
                     }) {
                         published = true;
                         return Err(Error::new(
-                            "unknown",
+                            ErrorCode::Unknown,
                             "rule file published but staging cleanup failed",
                         ));
                     }
@@ -622,13 +644,17 @@ impl Directory {
                 };
                 verify().map_err(|_| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "new rule file identity or bytes could not be verified",
                     )
                 })?;
             }
-            native::sync(self.handle())
-                .map_err(|_| Error::new("unknown", "rule file published but directory sync failed"))
+            native::sync(self.handle()).map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "rule file published but directory sync failed",
+                )
+            })
         })();
 
         self.clean_stage(&stage, result.is_err() && !published);
@@ -652,8 +678,12 @@ impl Directory {
             if native::links(&current).map_err(io)? != 1 || read(&mut current)? != expected {
                 return Err(conflict());
             }
-            native::delete_handle(&current)
-                .map_err(|_| Error::new("unknown", "rule file deletion could not be confirmed"))?;
+            native::delete_handle(&current).map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "rule file deletion could not be confirmed",
+                )
+            })?;
             drop(current);
         }
         #[cfg(unix)]
@@ -662,12 +692,17 @@ impl Directory {
             if native::links(&current).map_err(io)? != 1 || read(&mut current)? != expected {
                 return Err(conflict());
             }
-            native::unlink_file(self.handle(), name)
-                .map_err(|_| Error::new("conflict", "rule file changed before deletion"))?;
+            native::unlink_file(self.handle(), name).map_err(|_| {
+                Error::new(ErrorCode::Conflict, "rule file changed before deletion")
+            })?;
             drop(current);
         }
-        native::sync(self.handle())
-            .map_err(|_| Error::new("unknown", "rule file deleted but directory sync failed"))?;
+        native::sync(self.handle()).map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "rule file deleted but directory sync failed",
+            )
+        })?;
         Ok(())
     }
 
@@ -690,7 +725,7 @@ impl Directory {
         let mut file = self.file(name)?;
         if native::links(&file).map_err(io)? != 1 {
             return Err(Error::new(
-                "external_hard_link",
+                ErrorCode::ExternalHardLink,
                 "staged image has another link",
             ));
         }
@@ -721,7 +756,7 @@ impl Directory {
 
 fn conflict() -> Error {
     Error::new(
-        "conflict",
+        ErrorCode::Conflict,
         "script changed before replacement; read it again",
     )
 }
@@ -876,7 +911,7 @@ impl CleanupTree {
         mut stand: Option<&mut StandTreeScan<'_>>,
     ) -> Result<()> {
         if depth >= 64 {
-            return Err(Error::new("unavailable", "cleanup depth bound"));
+            return Err(Error::new(ErrorCode::Unavailable, "cleanup depth bound"));
         }
         let children = native::children(directory, deadline).map_err(io)?;
         let has = |expected: &str| {
@@ -890,7 +925,7 @@ impl CleanupTree {
                 || (has("owner.token") && has("daemon.lock")))
         {
             return Err(Error::new(
-                "nested_daemon_lock",
+                ErrorCode::NestedDaemonLock,
                 "stand contains another daemon data directory",
             ));
         }
@@ -898,14 +933,17 @@ impl CleanupTree {
         // data. Ordinary artifacts cannot remove repository or configuration entries.
         if stand.is_none() && ["HEAD", "objects", "refs"].into_iter().all(has) {
             return Err(Error::new(
-                "protected_content",
+                ErrorCode::ProtectedContent,
                 "repository root is protected",
             ));
         }
         for (name, is_dir) in children {
             self.scanned += 1;
             if self.scanned > MAX_CLEANUP_TREE_ENTRIES || std::time::Instant::now() >= deadline {
-                return Err(Error::new("unavailable", "cleanup tree exceeds scan bound"));
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "cleanup tree exceeds scan bound",
+                ));
             }
             let text = name.to_str().ok_or_else(refused)?;
             plain(text)?;
@@ -1019,11 +1057,14 @@ impl CleanupTree {
             if cancelled() {
                 return Err(if index == 0 {
                     Error::new(
-                        "interrupted",
+                        ErrorCode::Interrupted,
                         "forced shutdown interrupted cleanup before deletion",
                     )
                 } else {
-                    Error::new("unknown", "forced shutdown interrupted a partial cleanup")
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "forced shutdown interrupted a partial cleanup",
+                    )
                 });
             }
             let file = match entry {
@@ -1035,7 +1076,7 @@ impl CleanupTree {
             };
             let unknown = |_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "cleanup validation failed after reservation; no replay",
                 )
             };
@@ -1043,12 +1084,12 @@ impl CleanupTree {
                 && native::links(&file).map_err(unknown)? != 1
             {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "link count changed after preflight; no replay",
                 ));
             }
             native::delete_cleanup_entry(&file)
-                .map_err(|_| Error::new("unknown", "partial cleanup; no replay"))?;
+                .map_err(|_| Error::new(ErrorCode::Unknown, "partial cleanup; no replay"))?;
             drop(file);
         }
         Ok(self.bytes)
@@ -1058,7 +1099,7 @@ impl CleanupTree {
 #[cfg(windows)]
 fn stand_identity_changed() -> Error {
     Error::new(
-        "identity_changed",
+        ErrorCode::IdentityChanged,
         "stand directory or ownership entry changed",
     )
 }
@@ -1067,7 +1108,7 @@ fn stand_identity_changed() -> Error {
 pub(crate) fn remove_cleanup_file(file: File) -> Result<()> {
     require_single_cleanup_link(&file)?;
     native::delete_cleanup_entry(&file)
-        .map_err(|error| Error::new("unknown", format!("remove pinned file: {error}")))
+        .map_err(|error| Error::new(ErrorCode::Unknown, format!("remove pinned file: {error}")))
 }
 
 #[cfg(windows)]
@@ -1084,7 +1125,12 @@ pub(crate) fn remove_guarded_cleanup_file(file: File) -> Result<()> {
             | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
             | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     )
-    .map_err(|error| Error::new("unknown", format!("remove guarded scratch file: {error}")))
+    .map_err(|error| {
+        Error::new(
+            ErrorCode::Unknown,
+            format!("remove guarded scratch file: {error}"),
+        )
+    })
 }
 
 #[cfg(windows)]
@@ -1093,7 +1139,10 @@ fn cleanup_open_error(error: std::io::Error) -> Error {
     if error.raw_os_error().is_some_and(|code| {
         code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_LOCK_VIOLATION as i32
     }) {
-        Error::new("busy", "artifact tree has a conflicting Windows handle")
+        Error::new(
+            ErrorCode::Busy,
+            "artifact tree has a conflicting Windows handle",
+        )
     } else {
         refused()
     }
@@ -1134,7 +1183,7 @@ fn check(file: &File, directory: bool) -> Result<()> {
 fn cleanup_name(name: &str) -> Result<()> {
     if protected_cleanup_name(name) {
         return Err(Error::new(
-            "protected_content",
+            ErrorCode::ProtectedContent,
             "repository or configuration entry is protected",
         ));
     }
@@ -1160,7 +1209,10 @@ fn check_cleanup_file(file: &File) -> Result<u64> {
         .permissions()
         .readonly()
     {
-        return Err(Error::new("not_allowed", "cleanup refuses read-only files"));
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "cleanup refuses read-only files",
+        ));
     }
     require_single_cleanup_link(file)?;
     Ok(len)
@@ -1196,7 +1248,7 @@ pub(crate) fn read(file: &mut File) -> Result<Vec<u8>> {
     check(file, false)?;
     if bytes.len() > MAX_SCRIPT_EDIT_BYTES {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "script exceeds 256 KiB editor bound",
         ));
     }

@@ -4,6 +4,7 @@ use super::{
     decode_json, digest_id_bound, encode_json, insert_write_tx, sql_error, validate_id_age,
     write_binding,
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     CommandWithoutDispatcherStatus, OwnerAction, OwnerDecideRequest, OwnerInboxItem,
     OwnerInboxItemRef, OwnerInboxKind, SwarmLiveness,
@@ -246,7 +247,7 @@ fn inbox_snoozes(connection: &Connection) -> Result<Vec<OwnerInboxItemRef>> {
         let kind = OwnerInboxKind::ALL
             .into_iter()
             .find(|value| value.as_str() == kind)
-            .ok_or_else(|| Error::new("corrupt", "invalid inbox snooze kind"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Corrupt, "invalid inbox snooze kind"))?;
         Ok(OwnerInboxItemRef {
             kind,
             subject,
@@ -378,7 +379,9 @@ impl Store {
                 let id = subject
                     .strip_prefix("command:")
                     .filter(|id| !id.is_empty())
-                    .ok_or_else(|| Error::new("corrupt", "invalid command liveness subject"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::Corrupt, "invalid command liveness subject")
+                    })?;
                 CommandWithoutDispatcherStatus {
                     count: sink.command_without_dispatcher_count,
                     oldest_id: Some(id.to_owned()),
@@ -536,7 +539,7 @@ impl Store {
                 return Err(decision_id_conflict());
             }
             return serde_json::from_value(decode_json(&result)?)
-                .map_err(|_| Error::new("internal", "stored owner decision is invalid"));
+                .map_err(|_| Error::new(ErrorCode::Internal, "stored owner decision is invalid"));
         }
         if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
             return Err(decision_id_conflict());
@@ -548,11 +551,14 @@ impl Store {
         }
         let admission = if request.choice == "snooze" {
             if request.args.is_some() {
-                return Err(Error::new("invalid", "snooze accepts no arguments"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "snooze accepts no arguments",
+                ));
             }
             if item.has_unknown_outcome() {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "an unknown outcome remains visible until resolved",
                 ));
             }
@@ -571,7 +577,7 @@ impl Store {
                     .into_iter()
                     .find(|action| action.choice == request.choice)
             }
-            .ok_or_else(|| Error::new("invalid", "choice is unavailable for this item"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "choice is unavailable for this item"))?;
             complete_action(
                 &mut action,
                 request.args.as_ref().and_then(Value::as_object),
@@ -583,7 +589,10 @@ impl Store {
         };
         let result = encode_json(&admission)?;
         if result.len() > super::MAX_EVENT_BYTES {
-            return Err(Error::new("frame_too_large", "owner choice exceeds 64 KiB"));
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "owner choice exceeds 64 KiB",
+            ));
         }
         insert_write_tx(&tx, &request.id, "owner", METHOD, &digest, &result, now)
             .map_err(sql_error)?;
@@ -635,14 +644,14 @@ fn current_item(
 
 fn stale_item() -> Error {
     Error::new(
-        "stale_item",
+        ErrorCode::StaleItem,
         "owner inbox item changed; read the inbox again",
     )
 }
 
 fn decision_id_conflict() -> Error {
     Error::new(
-        "id_conflict",
+        ErrorCode::IdConflict,
         "decision id is already bound to another mutation",
     )
 }
@@ -695,7 +704,7 @@ fn complete_action(action: &mut OwnerAction, supplied: Option<&Map<String, Value
         .any(|key| target.get(key).is_some_and(Value::is_null))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "choice requires arguments shown in the inbox",
         ));
     }
@@ -704,7 +713,7 @@ fn complete_action(action: &mut OwnerAction, supplied: Option<&Map<String, Value
 
 fn invalid_args() -> Error {
     Error::new(
-        "invalid",
+        ErrorCode::Invalid,
         "decision arguments may only fill the choice's input fields",
     )
 }

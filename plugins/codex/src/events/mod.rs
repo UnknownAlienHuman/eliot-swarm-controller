@@ -6,6 +6,7 @@ use self::children::{
 use crate::native_child::{
     ChildBinding, binding_from_ack, build_registration, is_admission_rejection, register_child,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     ChildRegistration, ContextItem, ContextWindowTracker, Error, NATIVE_WARNING_EVENT,
     PendingRequest, ProviderRestriction, Result, SecretPolicy, SessionTokenTotals, SessionUsage,
@@ -349,16 +350,21 @@ impl EventHandle {
             }
             if snapshot.source_unknown || snapshot.failure.is_some() {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Codex event source became uncertain during compaction",
                 ));
             }
             timeout_at(deadline, status.changed())
                 .await
-                .map_err(|_| Error::new("unknown", "Codex compaction lifecycle deadline elapsed"))?
                 .map_err(|_| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
+                        "Codex compaction lifecycle deadline elapsed",
+                    )
+                })?
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
                         "Codex event status stream closed during compaction",
                     )
                 })?;
@@ -523,7 +529,7 @@ impl EventProcessor {
             Control::EndStop { reply } => {
                 if let StopRequest::Ready(receipt) = self.stop_drain.request(
                     reply,
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Codex stop is already waiting for native output drain",
                 ) {
                     receipt.finish(self.finish_stop().await);
@@ -783,7 +789,7 @@ impl EventProcessor {
     ) -> Result<()> {
         if self.status.ready || thread_id.trim().is_empty() || !effective.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex readiness requires one exact thread and effective settings",
             ));
         }
@@ -796,13 +802,13 @@ impl EventProcessor {
             self.record_gap("Codex thread/start response disagreed with thread/started")
                 .await?;
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex thread identity did not match its start notification",
             ));
         }
         if self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex event source acknowledgement is unresolved",
             ));
         }
@@ -823,14 +829,14 @@ impl EventProcessor {
         self.status.ready = true;
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex event source is incomplete before readiness",
             ));
         }
         self.flush_buffer().await?;
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex event stream has an unresolved gap",
             ));
         }
@@ -851,26 +857,26 @@ impl EventProcessor {
             || turn_id.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex turn association requires a ready exact thread and turn",
             ));
         }
         if self.status.active_turn_id.is_some() {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "Codex already has an associated active turn",
             ));
         }
         if self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex event source acknowledgement is unresolved",
             ));
         }
         if !self.open_tools.is_empty() {
             let previous = self.status.last_turn.as_ref().ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Codex open tools have no previous turn binding",
                 )
             })?;
@@ -920,7 +926,7 @@ impl EventProcessor {
                 .is_some_and(|progress| progress.terminal_status.is_none())
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Codex compact requires a ready idle thread and resolved event source",
             ));
         }
@@ -938,10 +944,12 @@ impl EventProcessor {
             .compaction
             .as_mut()
             .filter(|progress| progress.command_id == command_id)
-            .ok_or_else(|| Error::new("bad_state", "Codex compact reservation is missing"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::BadState, "Codex compact reservation is missing")
+            })?;
         if progress.accepted {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Codex compact was already accepted",
             ));
         }
@@ -954,11 +962,14 @@ impl EventProcessor {
             return Ok(());
         };
         if progress.command_id != command_id {
-            return Err(Error::new("bad_state", "Codex compact reservation changed"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Codex compact reservation changed",
+            ));
         }
         if progress.turn_id.is_some() || progress.terminal_status.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex compact already has native lifecycle evidence",
             ));
         }
@@ -1014,7 +1025,7 @@ impl EventProcessor {
                 let notification: NativeTurnStartedNotification =
                     serde_json::from_value(params.clone()).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Codex compact turn/started did not match the installed schema",
                         )
                     })?;
@@ -1039,7 +1050,7 @@ impl EventProcessor {
                 let notification: NativeItemStarted = serde_json::from_value(params.clone())
                     .map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Codex compact item/started did not match the installed schema",
                         )
                     })?;
@@ -1056,7 +1067,7 @@ impl EventProcessor {
                         .filter(|id| !id.trim().is_empty())
                         .ok_or_else(|| {
                             Error::new(
-                                "native_protocol",
+                                ErrorCode::NativeProtocol,
                                 "Codex contextCompaction start omitted its item id",
                             )
                         })?;
@@ -1073,7 +1084,7 @@ impl EventProcessor {
                 let notification: NativeItemCompletedNotification =
                     serde_json::from_value(params.clone()).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Codex compact item/completed did not match the installed schema",
                         )
                     })?;
@@ -1109,7 +1120,7 @@ impl EventProcessor {
                 let notification: NativeTurnCompletedNotification =
                     serde_json::from_value(params.clone()).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Codex compact turn/completed did not match the installed schema",
                         )
                     })?;
@@ -1247,16 +1258,13 @@ impl EventProcessor {
 
     async fn process_request(&mut self, id: Value, method: String, params: Value) -> Result<()> {
         self.turn_has_work_or_uncertain_effects = true;
-        let thread_id = self
-            .status
-            .thread_id
-            .as_deref()
-            .ok_or_else(|| Error::new("unknown", "Codex request has no owned thread"))?;
-        let turn_id = self
-            .status
-            .active_turn_id
-            .as_deref()
-            .ok_or_else(|| Error::new("unknown", "Codex request has no associated turn"))?;
+        let thread_id =
+            self.status.thread_id.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::Unknown, "Codex request has no owned thread")
+            })?;
+        let turn_id = self.status.active_turn_id.as_deref().ok_or_else(|| {
+            Error::new(ErrorCode::Unknown, "Codex request has no associated turn")
+        })?;
         let mut request =
             match requests::describe_request(&method, &params, &id, thread_id, turn_id) {
                 Ok(request) => request,
@@ -1270,8 +1278,8 @@ impl EventProcessor {
                             Instant::now() + EVENT_DEADLINE,
                         )
                         .await;
-                    if error.code != "unsupported" || rejected.is_err() {
-                        self.defer_gap(if error.code == "unsupported" {
+                    if error.code != ErrorCode::Unsupported || rejected.is_err() {
+                        self.defer_gap(if error.code == ErrorCode::Unsupported {
                             "Codex unsupported native request could not be rejected"
                         } else {
                             "Codex native request did not match its exact thread/turn schema"
@@ -1284,11 +1292,16 @@ impl EventProcessor {
             .details
             .get("transport_id")
             .cloned()
-            .ok_or_else(|| Error::new("source_integrity", "Codex request omitted transport id"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Codex request omitted transport id",
+                )
+            })?;
         let transport_key = transport_key(&transport_id)?;
         let request_details = request.details.as_object_mut().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex request details are not an object",
             )
         })?;
@@ -1305,7 +1318,7 @@ impl EventProcessor {
                 return Ok(());
             }
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex reused a pending request id with different native facts",
             ));
         }
@@ -1319,16 +1332,17 @@ impl EventProcessor {
         }
         if self.transport_requests.contains_key(&transport_key) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex reused a native transport id for another pending request",
             ));
         }
 
-        let command_id = self
-            .status
-            .active_command_id
-            .clone()
-            .ok_or_else(|| Error::new("unknown", "Codex request has no Eliot send command"))?;
+        let command_id = self.status.active_command_id.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Codex request has no Eliot send command",
+            )
+        })?;
         let Ok((public_kind, public_details)) = requests::public_request_view(&request) else {
             self.defer_gap("Codex public request view could not be normalized");
             return Ok(());
@@ -1395,7 +1409,7 @@ impl EventProcessor {
         if command_id.trim().is_empty() || request_id.trim().is_empty() || turn_id.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex request reply requires exact command, request, and turn ids",
             ));
         }
@@ -1454,7 +1468,7 @@ impl EventProcessor {
                     &request.turn_id,
                 ))
             }
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 if let Some(entry) = self.pending_requests.get_mut(request_id) {
                     entry.reply_state = NativeReplyState::Available;
                     entry.reply_command_id = None;
@@ -1477,21 +1491,27 @@ impl EventProcessor {
         let notification: NativeServerRequestResolvedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Codex serverRequest/resolved did not match the native schema",
                 )
             })?;
-        let thread_id =
-            self.status.thread_id.as_deref().ok_or_else(|| {
-                Error::new("unknown", "Codex request resolution has no owned thread")
-            })?;
+        let thread_id = self.status.thread_id.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Codex request resolution has no owned thread",
+            )
+        })?;
         if notification.thread_id != thread_id {
             return self
                 .record_gap("Codex request resolution named another native thread")
                 .await;
         }
-        let transport_id = serde_json::to_value(notification.request_id)
-            .map_err(|_| Error::new("native_protocol", "Codex request id could not be encoded"))?;
+        let transport_id = serde_json::to_value(notification.request_id).map_err(|_| {
+            Error::new(
+                ErrorCode::NativeProtocol,
+                "Codex request id could not be encoded",
+            )
+        })?;
         let key = transport_key(&transport_id)?;
         if self.resolved_transport_ids.contains(&key) {
             return Ok(());
@@ -1568,10 +1588,9 @@ impl EventProcessor {
         // An explicit refusal is known even when the transport retries it.
         self.turn_has_work_or_uncertain_effects |= error.provider_restriction().is_none();
 
-        self.notice_seq = self
-            .notice_seq
-            .checked_add(1)
-            .ok_or_else(|| Error::new("source_integrity", "Codex notice sequence overflow"))?;
+        self.notice_seq = self.notice_seq.checked_add(1).ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "Codex notice sequence overflow")
+        })?;
         let kind = native_error_notice_kind(error, notification.will_retry == Some(true));
         let secrets = SecretPolicy::new(self.secrets.iter().cloned());
         let data = native_notice_data(turn_id, kind, error, &secrets)?;
@@ -1591,7 +1610,7 @@ impl EventProcessor {
     ) -> Result<()> {
         let thread_id = self.status.thread_id.as_deref().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex unclassified notification has no owned native thread",
             )
         })?;
@@ -1661,7 +1680,7 @@ impl EventProcessor {
                 let notification: NativeTurnStartedNotification = serde_json::from_value(params)
                     .map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Codex turn/started notification was malformed",
                         )
                     })?;
@@ -1688,7 +1707,7 @@ impl EventProcessor {
                 let notification: NativeItemStarted =
                     serde_json::from_value(params).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Codex item/started did not match the native schema",
                         )
                     })?;
@@ -1728,7 +1747,10 @@ impl EventProcessor {
                             .await;
                     };
                     let command_id = self.status.active_command_id.clone().ok_or_else(|| {
-                        Error::new("unknown", "Codex tool start has no exact Eliot command")
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "Codex tool start has no exact Eliot command",
+                        )
                     })?;
                     let native_id = event_id(
                         self.status.thread_id.as_deref().unwrap_or_default(),
@@ -1766,7 +1788,7 @@ impl EventProcessor {
                 let notification: NativeItemCompletedNotification =
                     serde_json::from_value(params.clone()).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Codex item/completed did not match the native schema",
                         )
                     })?;
@@ -1883,12 +1905,17 @@ impl EventProcessor {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| {
-                Error::new("native_protocol", "Codex agentMessage omitted its item id")
+                Error::new(
+                    ErrorCode::NativeProtocol,
+                    "Codex agentMessage omitted its item id",
+                )
             })?;
-        let text = item
-            .get("text")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::new("native_protocol", "Codex agentMessage omitted its text"))?;
+        let text = item.get("text").and_then(Value::as_str).ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeProtocol,
+                "Codex agentMessage omitted its text",
+            )
+        })?;
         let text = SecretPolicy::new(self.secrets.iter().cloned()).redact_text(text);
         let mut data = json!({
             "command_id": self.status.active_command_id.as_deref().unwrap_or_default(),
@@ -1928,10 +1955,12 @@ impl EventProcessor {
                 .record_gap("Codex tool completion omitted its exact item id")
                 .await;
         };
-        let command_id =
-            self.status.active_command_id.clone().ok_or_else(|| {
-                Error::new("unknown", "Codex tool completion has no Eliot command")
-            })?;
+        let command_id = self.status.active_command_id.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Codex tool completion has no Eliot command",
+            )
+        })?;
         let native_id = event_id(
             self.status.thread_id.as_deref().unwrap_or_default(),
             turn_id,
@@ -1989,7 +2018,7 @@ impl EventProcessor {
             let file_change: NativeFileChangeItem =
                 serde_json::from_value(item.clone()).map_err(|_| {
                     Error::new(
-                        "native_protocol",
+                        ErrorCode::NativeProtocol,
                         "Codex completed fileChange did not match the native schema",
                     )
                 })?;
@@ -1999,7 +2028,10 @@ impl EventProcessor {
             // shorter than `false`, so marking truncation cannot exceed this budget.
             let mut metadata_bytes = serde_json::to_vec(&data)
                 .map_err(|_| {
-                    Error::new("internal", "Codex fileChange metadata could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Codex fileChange metadata could not be encoded",
+                    )
                 })?
                 .len();
             let mut changed_paths = Vec::new();
@@ -2016,7 +2048,10 @@ impl EventProcessor {
                 for path in std::iter::once(change.path).chain(move_path) {
                     let path_bytes = serde_json::to_vec(&path)
                         .map_err(|_| {
-                            Error::new("internal", "Codex fileChange path could not be encoded")
+                            Error::new(
+                                ErrorCode::Internal,
+                                "Codex fileChange path could not be encoded",
+                            )
                         })?
                         .len()
                         + usize::from(!changed_paths.is_empty());
@@ -2080,7 +2115,7 @@ impl EventProcessor {
         let notification: NativeThreadTokenUsageUpdatedNotification =
             serde_json::from_value(params.clone()).map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Codex thread/tokenUsage/updated did not match the 0.167 schema",
                 )
             })?;
@@ -2143,7 +2178,7 @@ impl EventProcessor {
         let notification: NativeTurnCompletedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Codex turn/completed notification was malformed",
                 )
             })?;
@@ -2165,11 +2200,12 @@ impl EventProcessor {
                 .await;
         }
         let status_text = turn_status(&notification.turn.status);
-        let command_id = self
-            .status
-            .active_command_id
-            .clone()
-            .ok_or_else(|| Error::new("unknown", "Codex terminal turn has no Eliot command"))?;
+        let command_id = self.status.active_command_id.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Codex terminal turn has no Eliot command",
+            )
+        })?;
         let withheld_fact = if notification.turn.status == NativeTurnStatus::Failed {
             notification
                 .turn
@@ -2326,7 +2362,7 @@ impl EventProcessor {
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Codex thread/started omitted its exact thread id",
                 )
             })?;
@@ -2629,7 +2665,12 @@ fn native_notice_data(
             .map(str::to_owned),
         truncated: native_error["truncated"].as_bool().unwrap_or(false),
     })
-    .map_err(|_| Error::new("internal", "Codex native notice could not be encoded"))
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Codex native notice could not be encoded",
+        )
+    })
 }
 
 /// Turn-start baseline from the first observed update: cumulative `total`
@@ -2758,7 +2799,7 @@ fn session_usage_from_token_usage(
 fn validate_thread_and_turn(status: &EventStatus, thread_id: &str, turn_id: &str) -> Result<()> {
     if status.thread_id.as_deref() != Some(thread_id) || turn_id.trim().is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Codex notification did not belong to the owned native thread",
         ));
     }
@@ -2778,7 +2819,7 @@ fn request_event_id(request_id: &str, kind: &str) -> Result<String> {
         "request.closed" => "codex-c:",
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex request event kind is unsupported",
             ));
         }
@@ -2788,14 +2829,14 @@ fn request_event_id(request_id: &str, kind: &str) -> Result<String> {
         .filter(|identity| !identity.trim().is_empty())
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex native request id omitted its normalized prefix",
             )
         })?;
     let native_id = format!("{prefix}{identity}");
     if native_id.len() > MAX_COMMAND_ID_BYTES {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Codex native request event identity exceeded its bound",
         ));
     }
@@ -2803,8 +2844,12 @@ fn request_event_id(request_id: &str, kind: &str) -> Result<String> {
 }
 
 fn transport_key(id: &Value) -> Result<String> {
-    serde_json::to_string(id)
-        .map_err(|_| Error::new("native_protocol", "Codex transport request id is invalid"))
+    serde_json::to_string(id).map_err(|_| {
+        Error::new(
+            ErrorCode::NativeProtocol,
+            "Codex transport request id is invalid",
+        )
+    })
 }
 
 fn tool_item(item: &Value) -> Option<(String, String, Option<String>)> {

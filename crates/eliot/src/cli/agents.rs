@@ -14,6 +14,7 @@ use super::support::{
     wait_for_turn,
 };
 use super::waits::{WaitClient, unsettled};
+use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaUsageOrigin, RECOMMENDED_QUOTA_RESERVE_PERCENT};
 use eliot_core::api::{
     AgentDiscoverRequest, AgentGetRequest, AgentGetResponse, CommandGetRequest, DiscoverPage,
@@ -725,7 +726,7 @@ pub(crate) async fn run_compact(
                 .await
                 {
                     Ok(command) => command.expected_generation,
-                    Err(error) if error.code == "not_found" => None,
+                    Err(error) if error.code == ErrorCode::NotFound => None,
                     Err(error) => return Err(Failure::for_read(error)),
                 }
             } else {

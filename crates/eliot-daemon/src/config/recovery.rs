@@ -1,4 +1,5 @@
 //! Settings access when a bad config prevents normal daemon startup.
+use eliot_core::ErrorCode;
 use std::path::Path;
 
 use eliot_core::api::{
@@ -34,7 +35,7 @@ pub async fn save_settings_for_repair(
     let (reply, _) = settings::save(root.path(), &mut store, request, &policy, projects.as_ref())?;
     request.validate_response(&reply).map_err(|_| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "settings save response could not be validated; reread the settings",
         )
     })?;
@@ -44,7 +45,7 @@ pub async fn save_settings_for_repair(
 fn open_offline(path: &Path) -> Result<(DataDir, DaemonLock, SecretPolicy)> {
     if !eliot_client::client_is_owner(path)? {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "settings repair requires the local Owner",
         ));
     }

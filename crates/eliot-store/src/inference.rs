@@ -2,10 +2,14 @@
 mod continuity;
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::inference::*;
 
 fn json_error(_: serde_json::Error) -> Error {
-    Error::new("source_integrity", "invalid inference metadata encoding")
+    Error::new(
+        ErrorCode::SourceIntegrity,
+        "invalid inference metadata encoding",
+    )
 }
 
 fn owner(client: &str) -> String {
@@ -21,13 +25,16 @@ fn replay(
 ) -> Result<Option<Value>> {
     validate_ulid(id)?;
     if command_binding(tx, id)?.is_some() {
-        return Err(Error::new("id_conflict", "id is bound to a command"));
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "id is bound to a command",
+        ));
     }
     crate::ensure_no_digest_id(tx, id, "id is already used by a completion digest")?;
     if let Some((p, m, digest, result)) = write_binding(tx, id)? {
         if p != principal || m != method || digest != canonical::digest(payload)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "id is bound to a different mutation",
             ));
         }
@@ -56,7 +63,7 @@ fn write(
             .map_err(sql_error)?;
         let next = last
             .checked_add(1)
-            .ok_or_else(|| Error::new("capacity", "inference write sequence exhausted"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Capacity, "inference write sequence exhausted"))?;
         db!(tx.execute(
             "UPDATE inference_clients SET last_write_seq=?2 WHERE client_id=?1",
             params![client, next]
@@ -79,7 +86,7 @@ fn auxiliary_unbound(tx: &Connection, call: &str, cancel: bool) -> Result<()> {
     let bound: Option<String> = tx.query_row(sql, [call], |r| r.get(0)).map_err(sql_error)?;
     if bound.is_some() {
         return Err(Error::new(
-            "already_bound",
+            ErrorCode::AlreadyBound,
             "call already has this auxiliary mutation; reconcile its original write id",
         ));
     }
@@ -90,7 +97,7 @@ fn current(tx: &Connection, client: &str, version: i64) -> Result<()> {
     let ok: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients WHERE client_id=?1 AND current_version=?2)", params![client,version], |r| r.get(0)).map_err(sql_error)?;
     if !ok {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "new mutations require the current credential",
         ));
     }
@@ -108,7 +115,7 @@ fn validate_inference_id_age(tx: &Connection, client: &str, id: &str, now: i64) 
         .map_err(sql_error)?;
     if ulid_timestamp_ms(id).is_some_and(|timestamp| timestamp <= expired_through) {
         return Err(Error::new(
-            "id_expired",
+            ErrorCode::IdExpired,
             "mutation id is at or below the client's durable expiry watermark",
         ));
     }
@@ -143,7 +150,7 @@ impl Store {
         if method == "inference.client.install" {
             if request.expected_version != 0 {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "install requires expected version zero",
                 ));
             }
@@ -161,18 +168,21 @@ impl Store {
                 .map_err(sql_error)?;
             if exists {
                 return Err(Error::new(
-                    "version_conflict",
+                    ErrorCode::VersionConflict,
                     "client is already installed",
                 ));
             }
             if count >= MAX_INFERENCE_CLIENTS {
-                return Err(Error::new("capacity", "inference client capacity reached"));
+                return Err(Error::new(
+                    ErrorCode::Capacity,
+                    "inference client capacity reached",
+                ));
             }
         } else if method == "inference.client.rotate" {
             let allowed:bool=self.connection.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients c WHERE c.client_id=?1 AND c.current_version=?2 AND c.pending_version IS NULL AND c.previous_version IS NULL AND c.last_admission_seq>0 AND EXISTS(SELECT 1 FROM inference_calls i WHERE i.client_id=c.client_id))",params![request.client_id,request.expected_version],|r|r.get(0)).map_err(sql_error)?;
             if !allowed {
                 return Err(Error::new(
-                    "version_conflict",
+                    ErrorCode::VersionConflict,
                     "rotation needs an existing call and no pending/previous credential",
                 ));
             }
@@ -184,7 +194,7 @@ impl Store {
             ).map_err(sql_error)?;
             if !allowed {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "previous credential retirement proof is incomplete",
                 ));
             }
@@ -202,14 +212,14 @@ impl Store {
         inference_id(id)?;
         if command_binding(&self.connection, id)?.is_some() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "mutation belongs to another scope",
             ));
         }
         if let Some((p, m, digest, result)) = write_binding(&self.connection, id)? {
             if p != owner(client) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "mutation belongs to another scope",
                 ));
             }
@@ -223,7 +233,7 @@ impl Store {
         }
         let status = match validate_inference_id_age(&self.connection, client, id, now) {
             Ok(()) => InferenceWriteStatus::Absent,
-            Err(e) if e.code == "id_expired" => InferenceWriteStatus::HistoryGap,
+            Err(e) if e.code == ErrorCode::IdExpired => InferenceWriteStatus::HistoryGap,
             Err(e) => return Err(e),
         };
         Ok(InferenceWriteResponse {
@@ -269,22 +279,22 @@ impl Store {
             if let Some(value)=replay(tx,&request.id,"owner",method,&payload)? { return Ok(value); }
             validate_id_age(&request.id,now)?;
             if method == "inference.client.install" {
-                if request.expected_version != 0 { return Err(Error::new("invalid", "install starts at version zero")); }
+                if request.expected_version != 0 { return Err(Error::new(ErrorCode::Invalid, "install starts at version zero")); }
                 let count:i64=tx.query_row("SELECT COUNT(*) FROM inference_clients",[],|r|r.get(0)).map_err(sql_error)?;
-                if count >= MAX_INFERENCE_CLIENTS {return Err(Error::new("capacity", "inference client capacity reached"));}
+                if count >= MAX_INFERENCE_CLIENTS {return Err(Error::new(ErrorCode::Capacity, "inference client capacity reached"));}
                 let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM inference_clients WHERE client_id=?1)",[&request.client_id],|r|r.get(0)).map_err(sql_error)?;
-                if exists {return Err(Error::new("version_conflict", "client is already installed"));}
+                if exists {return Err(Error::new(ErrorCode::VersionConflict, "client is already installed"));}
                 db!(tx.execute("INSERT INTO inference_clients(client_id,current_version,current_hash,current_file) VALUES (?1,1,?2,?3)",params![request.client_id,hash,result["credential_file"].as_str()]));
             } else if method == "inference.client.rotate" {
                 let changed=db!(tx.execute("UPDATE inference_clients SET pending_version=current_version+1,pending_hash=?3,pending_file=?4,rotation_seq=last_admission_seq,pending_proven=0 WHERE client_id=?1 AND current_version=?2 AND pending_version IS NULL AND previous_version IS NULL AND last_admission_seq>0 AND EXISTS(SELECT 1 FROM inference_calls WHERE inference_calls.client_id=inference_clients.client_id)",params![request.client_id,request.expected_version,hash,result["credential_file"].as_str()]));
-                if changed != 1 {return Err(Error::new("version_conflict", "rotation is pending or a previous credential remains"));}
+                if changed != 1 {return Err(Error::new(ErrorCode::VersionConflict, "rotation is pending or a previous credential remains"));}
             } else if method == "inference.client.promote" {
                 let changed=db!(tx.execute("UPDATE inference_clients SET previous_version=current_version,previous_hash=current_hash,previous_file=current_file,current_version=pending_version,current_hash=pending_hash,current_file=pending_file,pending_version=NULL,pending_hash=NULL,pending_file=NULL,previous_retirement_id=NULL,previous_retirement_complete=0,previous_read_call_id=NULL,previous_release_proven=0,previous_restarted=0 WHERE client_id=?1 AND current_version=?2 AND pending_version IS NOT NULL AND pending_proven=1",params![request.client_id,request.expected_version]));
-                if changed != 1 {return Err(Error::new("not_allowed", "pending credential must read a pre-rotation call before promotion"));}
+                if changed != 1 {return Err(Error::new(ErrorCode::NotAllowed, "pending credential must read a pre-rotation call before promotion"));}
             } else if method == "inference.client.retire" {
                 let changed = db!(tx.execute("UPDATE inference_clients SET previous_hash=NULL,previous_retirement_id=?3,previous_retirement_complete=0 WHERE client_id=?1 AND current_version=?2 AND previous_version IS NOT NULL AND previous_hash IS NOT NULL AND previous_file IS NOT NULL AND previous_retirement_id IS NULL AND previous_restarted=1 AND previous_read_call_id IS NOT NULL AND previous_release_proven=1 AND EXISTS(SELECT 1 FROM inference_calls i WHERE i.id=inference_clients.previous_read_call_id AND i.client_id=inference_clients.client_id AND i.state='released' AND i.cleanup_complete=1)", params![request.client_id, request.expected_version, request.id]));
-                if changed != 1 { return Err(Error::new("not_allowed", "previous credential retirement proof is incomplete")); }
-            } else {return Err(Error::new("unsupported", "credential operation is unsupported"));}
+                if changed != 1 { return Err(Error::new(ErrorCode::NotAllowed, "previous credential retirement proof is incomplete")); }
+            } else {return Err(Error::new(ErrorCode::Unsupported, "credential operation is unsupported"));}
             write(tx,&request.id,"owner",method,&payload,&result,now)?;
             Ok(result)
         })
@@ -354,9 +364,9 @@ impl Store {
             current(tx,client,version)?;
             validate_inference_id_age(tx,client,&request.id,now)?;
             let count:i64=tx.query_row("SELECT COUNT(*) FROM inference_calls",[],|r|r.get(0)).map_err(sql_error)?;
-            if count>=MAX_INFERENCE_CALLS {return Err(Error::new("capacity", "inference call capacity reached; reconcile release and retention"));}
+            if count>=MAX_INFERENCE_CALLS {return Err(Error::new(ErrorCode::Capacity, "inference call capacity reached; reconcile release and retention"));}
             let seq:i64=tx.query_row("SELECT last_admission_seq FROM inference_clients WHERE client_id=?1",[client],|r|r.get(0)).map_err(sql_error)?;
-            let seq=seq.checked_add(1).ok_or_else(||Error::new("capacity","inference sequence exhausted"))?;
+            let seq=seq.checked_add(1).ok_or_else(||Error::new(ErrorCode::Capacity,"inference sequence exhausted"))?;
             let receipt=InferenceReceipt{call_id:request.id.clone(),admission_seq:seq};
             write(tx,&request.id,&owner(client),"inference.text",&metadata,&serde_json::to_value(&receipt).map_err(json_error)?,now)?;
             db!(tx.execute("UPDATE inference_clients SET last_admission_seq=?2 WHERE client_id=?1",params![client,seq]));
@@ -493,7 +503,7 @@ impl Store {
             }
             current(tx,client,version)?; validate_inference_id_age(tx,client,&request.id,now)?;
             if request.dependency()? == InferenceBackupDependency::ControllerDependent {
-                return Err(Error::new("dependency_protected", "Memory backup or unresolved fence still depends on this call"));
+                return Err(Error::new(ErrorCode::DependencyProtected, "Memory backup or unresolved fence still depends on this call"));
             }
             let call=call(tx,client,&request.call_id)?;
             auxiliary_unbound(tx,&request.call_id,false)?;
@@ -502,7 +512,7 @@ impl Store {
                 InferenceDisposition::MemoryCopyVerified => call.state==InferenceState::Succeeded && request.result_sha256.is_some() && request.result_sha256==call.result_sha256,
                 InferenceDisposition::TerminalWithoutResult => matches!(call.state,InferenceState::Failed|InferenceState::Cancelled) && request.result_sha256.is_none(),
             };
-            if !allowed {return Err(Error::new("not_allowed", "release disposition does not match exact call state/result"));}
+            if !allowed {return Err(Error::new(ErrorCode::NotAllowed, "release disposition does not match exact call state/result"));}
             db!(tx.execute("UPDATE inference_calls SET state='released',result_sha256=NULL,result_bytes=NULL WHERE id=?1",[&request.call_id]));
             let result=json!({"call_id":request.call_id,"outcome":"publication_fenced"});
             write(tx,&request.id,&owner(client),"inference.release",&payload,&result,now)?;
@@ -539,11 +549,11 @@ fn call(connection: &Connection, client: &str, id: &str) -> Result<InferenceCall
     inference_id(id)?;
     let row:Option<CallRow>=connection.query_row("SELECT client_id,admission_seq,state,attempts,result_sha256,result_bytes,cleanup_complete,native_session_id,native_turns FROM inference_calls WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional().map_err(sql_error)?;
     let Some((actual, seq, state, attempts, digest, bytes, cleanup, session, turns)) = row else {
-        return Err(Error::new("not_found", "inference call is absent"));
+        return Err(Error::new(ErrorCode::NotFound, "inference call is absent"));
     };
     if actual != client {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "inference call belongs to another principal",
         ));
     }

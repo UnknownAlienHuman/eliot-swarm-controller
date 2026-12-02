@@ -1,5 +1,6 @@
 use super::native_events::{persist_effects, verified_native_event_cause_tx};
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::limits::{
     MAX_TOOL_BATCHES_PER_GROUP, MAX_TOOL_EVENTS_PER_BATCH, MAX_TOOL_GROUP_BYTES,
 };
@@ -39,7 +40,7 @@ pub(super) fn stream_input_refusal(
         .map_err(sql_error)?;
     Ok(reason.map(|reason| {
         Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             stream_input_message(agent, &reason),
         )
     }))
@@ -59,7 +60,12 @@ pub(super) fn stream_input_notice(
     now: i64,
 ) -> Result<Event> {
     let message = stream_input_refusal(tx, agent, generation)?
-        .ok_or_else(|| Error::new("source_integrity", "input closed without a source error"))?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "input closed without a source error",
+            )
+        })?
         .message;
     insert_daemon_event(
         tx,
@@ -158,7 +164,7 @@ impl PreparedSourceBatch {
                     && warning_batch_id(&event.native_id, &batch.batch_id))
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "native warning identity requires its exact singleton stream batch",
                 ));
             }
@@ -181,9 +187,12 @@ impl PreparedSourceBatch {
 
 fn redact_event_data(policy: &core::SecretPolicy, value: &mut Value) -> Result<()> {
     if policy.redact_values(value) {
-        let data = value
-            .as_object_mut()
-            .ok_or_else(|| Error::new("invalid", "redacted native event data must be an object"))?;
+        let data = value.as_object_mut().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "redacted native event data must be an object",
+            )
+        })?;
         data.insert("redacted".to_owned(), Value::Bool(true));
     }
     Ok(())
@@ -191,7 +200,7 @@ fn redact_event_data(policy: &core::SecretPolicy, value: &mut Value) -> Result<(
 
 fn secret_in_batch_binding() -> Error {
     Error::new(
-        "secret_in_payload",
+        ErrorCode::SecretInPayload,
         "native source payload contains a credential in immutable metadata",
     )
 }
@@ -262,7 +271,7 @@ impl CompletionWorktreeCapture {
     fn validate(&self) -> Result<()> {
         if !is_git_oid(&self.base) || !core::is_lowercase_hex(&self.fingerprint, 64) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "completion worktree capture is invalid",
             ));
         }
@@ -414,7 +423,7 @@ impl Store {
         self.ensure_committed_reads()?;
         if generation < 1 || now < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid session usage sample binding",
             ));
         }
@@ -423,16 +432,16 @@ impl Store {
         usage.observed_at.get_or_insert(now);
         let agent_num = parse_agent_id(agent)?;
         let previous = load_agent_by_num(&self.connection, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "session usage Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "session usage Agent was not found"))?;
         if previous.generation != generation || previous.is_terminal() {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "session usage generation is not live",
             ));
         }
         if previous.active_turn.as_deref() != turn_id {
             return Err(Error::new(
-                "stale_turn",
+                ErrorCode::StaleTurn,
                 "session usage sample does not match the active turn",
             ));
         }
@@ -451,7 +460,7 @@ impl Store {
             .map_err(sql_error)?;
         if !stream_owns_session {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "session usage sample has no open stream binding",
             ));
         }
@@ -499,7 +508,7 @@ impl Store {
         let agent_num = parse_agent_id(agent)?;
         let current = self
             .load_snapshot_agent(agent_num)?
-            .ok_or_else(|| Error::new("not_found", "source-state Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "source-state Agent was not found"))?;
         let pending = generation > current.generation;
         if generation < 0
             || pending
@@ -507,7 +516,7 @@ impl Store {
                     .is_none_or(|workspace| workspace.target_generation != generation)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "source-state generation is neither retained nor the exact preparation target",
             ));
         }
@@ -529,7 +538,7 @@ impl Store {
             .map_err(sql_error)?;
         if names.len() > MAX_PAGE_ENTRIES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "source-state view exceeds row bound",
             ));
         }
@@ -541,7 +550,9 @@ impl Store {
         };
         for source in names {
             let state = load_source_state(&self.connection, agent_num, generation, &source)?
-                .ok_or_else(|| Error::new("source_integrity", "source state disappeared"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "source state disappeared")
+                })?;
             let mut owners = self
                 .connection
                 .prepare_cached(
@@ -560,7 +571,7 @@ impl Store {
                 .map_err(sql_error)?;
             if owners.len() > MAX_PAGE_ENTRIES {
                 return Err(Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "source owner view exceeds row bound",
                 ));
             }
@@ -581,7 +592,7 @@ impl Store {
         }
         if encode_json(&views)?.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "source-state view exceeds byte bound",
             ));
         }
@@ -604,15 +615,19 @@ impl Store {
             .query_row([agent_num], |row| row.get(0))
             .optional()
             .map_err(sql_error)?
-            .ok_or_else(|| Error::new("not_found", format!("Agent {agent} was not found")))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+            })?;
         if current_generation != generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 format!("Agent {agent} is at generation {current_generation}"),
             ));
         }
         let state = load_source_state(&self.connection, agent_num, generation, source)?
-            .ok_or_else(|| Error::new("source_integrity", "source has no committed state"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
+            })?;
         let (observer_ready, diagnostic_counts) = match self.load_snapshot_agent(agent_num)? {
             Some(agent) => (
                 observer::live_ready(&self.connection, &agent, generation)?,
@@ -664,7 +679,7 @@ impl Store {
         });
         if encode_json(&state)?.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "source state exceeds 900 KiB",
             ));
         }
@@ -744,7 +759,7 @@ impl Store {
             (producer != (gap.agent_id.as_str(), gap.generation)).then_some(producer);
         if native_producer.is_some() && expected_subject.is_some() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "observer cannot record native child gaps",
             ));
         }
@@ -768,17 +783,20 @@ impl Store {
         require_nonempty(&gap.source, "source")?;
         require_nonempty(&gap.reason, "reason")?;
         if gap.families.is_empty() && !mark_stale {
-            return Err(Error::new("invalid", "source gap must name a family"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "source gap must name a family",
+            ));
         }
         if gap.families.len() > MAX_PAGE_ENTRIES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "source gap names more than 1,000 families",
             ));
         }
         if encode_json(&gap)?.len() > MAX_FRAME_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "source gap request exceeds 1 MiB",
             ));
         }
@@ -790,7 +808,10 @@ impl Store {
         }
         families.sort_unstable();
         if families.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(Error::new("invalid", "source gap families must be unique"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "source gap families must be unique",
+            ));
         }
         let tx = self
             .connection
@@ -805,7 +826,10 @@ impl Store {
             families.retain(|family| owned.contains(family));
             if families.is_empty() {
                 if owned.is_empty() {
-                    return Err(Error::new("source_integrity", "source owns no families"));
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "source owns no families",
+                    ));
                 }
                 families = owned;
             }
@@ -822,14 +846,14 @@ impl Store {
         });
         if encode_json(&gap_data)?.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "source gap event data exceeds 64 KiB",
             ));
         }
         let gap_digest = canonical::digest(&gap_data)?;
 
         let agent = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "source gap Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "source gap Agent was not found"))?;
         if let Some((producer, generation)) = native_producer {
             native_children::require_grant(
                 &tx,
@@ -857,7 +881,7 @@ impl Store {
                 .all(|family| matches!(family.as_str(), "git" | "file"));
         if agent.generation != gap.generation && !historical_git {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 format!(
                     "source gap generation {} does not match Agent generation {}",
                     gap.generation, agent.generation
@@ -876,18 +900,20 @@ impl Store {
                 .map_err(sql_error)?;
             if owner.as_deref() != Some(gap.source.as_str()) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     format!("source {} does not own family {family}", gap.source),
                 ));
             }
         }
         let source_state = load_source_state(&tx, agent_num, gap.generation, &gap.source)?
-            .ok_or_else(|| Error::new("source_integrity", "source has no committed state"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
+            })?;
         if source_state.gap_id.as_deref() == Some(gap.gap_id.as_str()) {
             if source_state.gap_digest.as_deref() == Some(gap_digest.as_slice()) {
                 let seq = source_state.gap_seq.ok_or_else(|| {
                     Error::new(
-                        "internal",
+                        ErrorCode::Internal,
                         "source gap acknowledgement is missing its sequence",
                     )
                 })?;
@@ -901,12 +927,12 @@ impl Store {
                 });
             }
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "the latest gap id was reused with different content",
             ));
         }
         if source_state.state != "open" {
-            return Err(Error::new("source_integrity", "source is closed"));
+            return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed"));
         }
 
         let stream_gate = gap.source == "stream"
@@ -942,7 +968,7 @@ impl Store {
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "source state changed before the gap was stored",
             ));
         }
@@ -1014,7 +1040,10 @@ impl Store {
                         || !keys.insert((batch.agent_id.as_str(), batch.generation))
                 })
             {
-                return Err(Error::new("invalid", "invalid ready tool batch group"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "invalid ready tool batch group",
+                ));
             }
             drop(keys);
             let tx = self
@@ -1146,7 +1175,7 @@ impl Store {
             && (observed || batch.source != "stream")
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "completion worktree capture requires the native stream source",
             ));
         }
@@ -1166,17 +1195,20 @@ impl Store {
             object.insert("last_batch_id".to_owned(), json!(batch.batch_id.as_str()));
         }
         if batch.events.is_empty() {
-            return Err(Error::new("invalid", "native batch must contain an event"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "native batch must contain an event",
+            ));
         }
         if batch.events.len() > MAX_PAGE_ENTRIES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "native batch exceeds 1,000 events",
             ));
         }
         if encode_json(&batch)?.len() > core::limits::MAX_SOURCE_BATCH_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "native batch exceeds 900 KiB",
             ));
         }
@@ -1216,7 +1248,7 @@ impl Store {
             }
             if !native_ids.insert(event.native_id.as_str()) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     format!(
                         "native id {} occurs more than once in the batch",
                         event.native_id
@@ -1235,7 +1267,7 @@ impl Store {
                     || encode_json(&published.data)?.len() > MAX_EVENT_BYTES
                 {
                     return Err(Error::new(
-                        "frame_too_large",
+                        ErrorCode::FrameTooLarge,
                         format!("event {} data exceeds 64 KiB", event.native_id),
                     ));
                 }
@@ -1245,7 +1277,7 @@ impl Store {
 
         let mut projection = load_agent_by_num(tx, agent_num)?.ok_or_else(|| {
             Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("Agent {} was not found", batch.agent_id),
             )
         })?;
@@ -1274,7 +1306,7 @@ impl Store {
                             != projection.native_ref.as_deref())
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "native child readiness named another subject",
                     ));
                 }
@@ -1290,7 +1322,7 @@ impl Store {
                     let family = family_for_kind(&event.kind)?;
                     if family == "session" && event.kind != core::UNCLASSIFIED_NATIVE_EVENT {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "observer session facts are limited to unclassified diagnostics",
                         ));
                     }
@@ -1316,7 +1348,7 @@ impl Store {
                         .any(|field| event.data.get(*field).is_some())
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "observed facts cannot carry local command or request settlement",
                     ));
                 }
@@ -1324,7 +1356,7 @@ impl Store {
         }
         if projection.generation != batch.generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 format!(
                     "batch generation {} does not match Agent generation {}",
                     batch.generation, projection.generation
@@ -1332,7 +1364,9 @@ impl Store {
             ));
         }
         let source = load_source_state(tx, agent_num, batch.generation, &batch.source)?
-            .ok_or_else(|| Error::new("source_integrity", "source has no committed state"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "source has no committed state")
+            })?;
 
         if !observed
             && batch.source == "stream"
@@ -1354,7 +1388,7 @@ impl Store {
                 .map_err(sql_error)?;
             if owner.as_deref() != Some(batch.source.as_str()) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "warning source does not own its family",
                 ));
             }
@@ -1376,16 +1410,20 @@ impl Store {
             // event retention prunes the record with it.
             if let Some((seq, data)) = retained {
                 let retained: core::NativeWarning = serde_json::from_value(decode_json(&data)?)
-                    .map_err(|_| Error::new("source_integrity", "retained warning is invalid"))?;
+                    .map_err(|_| {
+                        Error::new(ErrorCode::SourceIntegrity, "retained warning is invalid")
+                    })?;
                 let incoming: core::NativeWarning = serde_json::from_value(event.data.clone())
-                    .map_err(|_| Error::new("source_integrity", "warning data is invalid"))?;
+                    .map_err(|_| {
+                        Error::new(ErrorCode::SourceIntegrity, "warning data is invalid")
+                    })?;
                 if retained
                     .validate_for_thread(projection.native_ref.as_deref())
                     .is_err()
                     || !retained.matches_retained_diagnostic(&incoming)
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "warning identity collides with different retained content",
                     ));
                 }
@@ -1463,10 +1501,16 @@ impl Store {
                 }
                 let ack = BatchAck {
                     first_seq: source.last_batch_first_seq.ok_or_else(|| {
-                        Error::new("internal", "source batch ack is missing its first sequence")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "source batch ack is missing its first sequence",
+                        )
                     })?,
                     last_seq: source.last_batch_last_seq.ok_or_else(|| {
-                        Error::new("internal", "source batch ack is missing its last sequence")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "source batch ack is missing its last sequence",
+                        )
                     })?,
                     cursor: source.cursor,
                     dropped_unclassified: source.last_batch_dropped,
@@ -1481,16 +1525,16 @@ impl Store {
                 });
             }
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "the last batch id was reused with different content or cursor",
             ));
         }
         if source.state != "open" {
-            return Err(Error::new("source_integrity", "source is closed"));
+            return Err(Error::new(ErrorCode::SourceIntegrity, "source is closed"));
         }
         if projection.is_terminal() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "native events target a terminal Agent",
             ));
         }
@@ -1516,7 +1560,7 @@ impl Store {
                 }
                 if event.data.get("native_wake_cancel").is_some() {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "native wake cancellation is assigned by Store",
                     ));
                 }
@@ -1529,7 +1573,7 @@ impl Store {
                     .map_err(sql_error)?;
                 if owner.as_deref() != Some(batch.source.as_str()) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         format!("source {} does not own family {family}", batch.source),
                     ));
                 }
@@ -1541,7 +1585,7 @@ impl Store {
                     .map_err(sql_error)?;
                 if exists {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "batch mixes previously committed native ids with new events",
                     ));
                 }
@@ -1908,7 +1952,12 @@ fn replay_matches(
         return Ok(false);
     };
     let mut stored = decode_json(&stored)?;
-    let invalid_receipt = || Error::new("source_integrity", "native replay receipt is invalid");
+    let invalid_receipt = || {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "native replay receipt is invalid",
+        )
+    };
     let events = stored.as_array_mut().ok_or_else(invalid_receipt)?;
     for event in events {
         let data = event.get_mut("data").ok_or_else(invalid_receipt)?;
@@ -1938,7 +1987,7 @@ fn read_native_wake_cancellation(
     .map(|raw| {
         serde_json::from_str(&raw).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "retained native wake cancellation is invalid",
             )
         })
@@ -2007,7 +2056,7 @@ fn commit_source_batch(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Resul
     }
     write_faulted.set(true);
     Err(Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "native batch commit could not be settled",
     ))
 }
@@ -2030,7 +2079,7 @@ impl Store {
     ) -> Result<Option<(String, String, u8)>> {
         if generation < 1 || turn_id.trim().is_empty() || turn_id.len() > 256 || event_seq < 1 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid repeated-command failure binding",
             ));
         }
@@ -2106,7 +2155,7 @@ impl Store {
             )
             .map_err(sql_error)?;
         let count = u8::try_from(count)
-            .map_err(|_| Error::new("internal", "failure count exceeded its bound"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "failure count exceeded its bound"))?;
         Ok(Some((command, output, count)))
     }
 }
@@ -2123,7 +2172,10 @@ impl Store {
     ) -> Result<Vec<Event>> {
         validate_limit(limit)?;
         if after < 0 || through < after {
-            return Err(Error::new("invalid", "invalid tool event sequence bounds"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid tool event sequence bounds",
+            ));
         }
         self.require_retained(after)?;
         let mut statement = self

@@ -1,5 +1,6 @@
 //! Project overview routing and its principal boundary.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::ProjectOverviewRequest;
 
 impl Router {
@@ -12,7 +13,7 @@ impl Router {
         request.validate()?;
         if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project overview requires Owner or Agent authority",
             ));
         }
@@ -23,6 +24,6 @@ impl Router {
             store.project_overview(&limits, &request, &principal, now_ms())?
         };
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "project overview could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "project overview could not be encoded"))
     }
 }

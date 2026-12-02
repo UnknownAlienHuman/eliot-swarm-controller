@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 /// Gate, dispatch and append `command.dispatched` for a targetless command
 /// whose verb-specific validation has already passed, then reload it. `what`
@@ -15,7 +16,7 @@ fn dispatch_targetless_tx(
         rules::RuleActionDispatchGate::Ready => {}
         rules::RuleActionDispatchGate::Held | rules::RuleActionDispatchGate::Cancelled => {
             let command = load_command(tx, id)?
-                .ok_or_else(|| Error::new("internal", "gated command disappeared"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "gated command disappeared"))?;
             return Ok(Some(command));
         }
     }
@@ -29,8 +30,12 @@ fn dispatch_targetless_tx(
         id,
         json!({"command_id": id, "verb": command.command.verb}),
     )?);
-    let command = load_command(tx, id)?
-        .ok_or_else(|| Error::new("internal", format!("dispatched {what} disappeared")))?;
+    let command = load_command(tx, id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("dispatched {what} disappeared"),
+        )
+    })?;
     Ok(Some(command))
 }
 
@@ -50,7 +55,7 @@ pub(super) fn dispatch_tx(
             || command.command.request_id.is_some()
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stored run command has an Agent binding",
             ));
         }
@@ -69,7 +74,7 @@ pub(super) fn dispatch_tx(
             || command.command.request_id.is_some()
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stored targetless action has an Agent binding",
             ));
         }
@@ -80,7 +85,7 @@ pub(super) fn dispatch_tx(
     if matches!(verb, "git.fetch" | "git.publish" | "git.integrate") {
         if command.command.selector.is_some() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stored Git command has a selector",
             ));
         }
@@ -93,7 +98,7 @@ pub(super) fn dispatch_tx(
             || command.command.probe
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stored Git command has an Agent binding",
             ));
         }
@@ -123,14 +128,14 @@ pub(super) fn dispatch_tx(
             rules::RuleActionDispatchGate::Ready => {}
             rules::RuleActionDispatchGate::Held | rules::RuleActionDispatchGate::Cancelled => {
                 let command = load_command(tx, id)?
-                    .ok_or_else(|| Error::new("internal", "gated command disappeared"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::Internal, "gated command disappeared"))?;
                 return Ok(Some(command));
             }
         }
         if repo_git_write_blocked_tx(tx, id, &common_dir)? {
             super::queue_repository_write_tx(tx, command, now, events)?;
             let command = load_command(tx, id)?
-                .ok_or_else(|| Error::new("internal", "queued Git command disappeared"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "queued Git command disappeared"))?;
             return Ok(Some(command));
         }
         update_command_state(tx, id, CommandState::Dispatched, None, None, now)?;
@@ -144,7 +149,7 @@ pub(super) fn dispatch_tx(
             json!({"command_id": id, "verb": verb}),
         )?);
         let command = load_command(tx, id)?
-            .ok_or_else(|| Error::new("internal", "dispatched Git command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "dispatched Git command disappeared"))?;
         return Ok(Some(command));
     }
     Ok(None)

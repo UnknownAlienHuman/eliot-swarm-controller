@@ -1,5 +1,6 @@
 use super::{Principal, Router, SubmissionContext, require_owner};
 use super::{RpcParams, RpcReply};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{
@@ -53,7 +54,7 @@ impl Router {
             })
         })
         .await
-        .map_err(|_| Error::new("internal", "owner projection reader failed"))?
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner projection reader failed"))?
     }
 
     pub(super) async fn read_owner_inbox_counts(
@@ -70,7 +71,7 @@ impl Router {
                 .read(|store| store.owner_inbox_counts_from_snapshot(super::now_ms(), &confirmed))
         })
         .await
-        .map_err(|_| Error::new("internal", "owner inbox count reader failed"))?
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner inbox count reader failed"))?
     }
 
     pub(super) async fn owner_inbox(
@@ -115,7 +116,7 @@ impl Router {
             next,
             waiting_over_24h: Some(waiting_over_24h),
         })
-        .map_err(|_| Error::new("internal", "owner inbox could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner inbox could not be encoded"))
     }
 
     pub(super) async fn owner_decide(
@@ -127,7 +128,7 @@ impl Router {
         require_owner(principal)?;
         if super::contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "owner decision contains a known credential",
             ));
         }
@@ -144,7 +145,7 @@ impl Router {
                 snoozed: true,
                 result: None,
             })
-            .map_err(|_| Error::new("internal", "owner decision could not be encoded"));
+            .map_err(|_| Error::new(ErrorCode::Internal, "owner decision could not be encoded"));
         };
         let inspect_allowlisted = matches!(
             action.method.as_str(),
@@ -190,7 +191,7 @@ impl Router {
                                     .is_none()
                             {
                                 return Err(Error::new(
-                                    "not_allowed",
+                                    ErrorCode::NotAllowed,
                                     "vendor sign-in requires a local Owner connection",
                                 ));
                             }
@@ -227,8 +228,9 @@ impl Router {
                             self.stop_checkpoint_restore(&action.args, principal).await
                         }
                         "workspace.verify_work_commit" => {
-                            let request = serde_json::from_value(action.args)
-                                .map_err(|_| Error::new("invalid", "invalid work commit choice"))?;
+                            let request = serde_json::from_value(action.args).map_err(|_| {
+                                Error::new(ErrorCode::Invalid, "invalid work commit choice")
+                            })?;
                             self.verify_work_commit(request).await
                         }
                         "command.cancel" => self
@@ -264,7 +266,7 @@ impl Router {
                             .await
                             .map(RpcReply::into_value),
                         _ => Err(Error::new(
-                            "internal",
+                            ErrorCode::Internal,
                             "owner inbox produced an unsupported action",
                         )),
                     }
@@ -275,7 +277,7 @@ impl Router {
             snoozed: false,
             result: Some(result),
         })
-        .map_err(|_| Error::new("internal", "owner decision could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner decision could not be encoded"))
     }
 
     async fn verify_work_commit(&self, request: WorkCommitRequest) -> Result<Value> {
@@ -349,7 +351,7 @@ impl Router {
                 .await
                 .map(RpcReply::into_value),
             _ => Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "owner inbox produced an unsupported read",
             )),
         }
@@ -361,7 +363,7 @@ impl Router {
             Store::read_owner_inbox_sweep(&path, super::now_ms())
         })
         .await
-        .map_err(|_| Error::new("internal", "owner inbox sweep reader failed"))??;
+        .map_err(|_| Error::new(ErrorCode::Internal, "owner inbox sweep reader failed"))??;
         if !sweep.retired_snoozes.is_empty() {
             self.inner
                 .store

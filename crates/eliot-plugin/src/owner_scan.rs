@@ -14,6 +14,7 @@
 //! matches the same owner identity over the natively enumerated effective
 //! `mcp_servers` tables, so there is no third file spelling to share.
 
+use eliot_core::ErrorCode;
 use std::path::Path;
 
 use eliot_core::{Error, Result};
@@ -48,23 +49,27 @@ pub fn read_jsonc_document(path: &Path, label: &str, max_bytes: usize) -> Result
         }
         Err(BoundedFileError::Io(_)) => {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("{label} could not be read"),
             ));
         }
         Err(BoundedFileError::TooLarge) => {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("{label} exceeds its bound"),
             ));
         }
     };
     let text = String::from_utf8(bytes)
-        .map_err(|_| Error::new("profile_error", format!("{label} is not UTF-8")))?;
+        .map_err(|_| Error::new(ErrorCode::ProfileError, format!("{label} is not UTF-8")))?;
     let stripped =
         eliot_core::strip_jsonc_trailing_commas(&eliot_core::strip_jsonc_comments(&text));
-    let document: Value = serde_json::from_str(&stripped)
-        .map_err(|_| Error::new("profile_error", format!("{label} could not be parsed")))?;
+    let document: Value = serde_json::from_str(&stripped).map_err(|_| {
+        Error::new(
+            ErrorCode::ProfileError,
+            format!("{label} could not be parsed"),
+        )
+    })?;
     Ok(Some(document))
 }
 
@@ -84,14 +89,14 @@ pub fn table_object<'a>(
     table
         .as_object()
         .map(Some)
-        .ok_or_else(|| Error::new("profile_error", format!("{label} is not an object")))
+        .ok_or_else(|| Error::new(ErrorCode::ProfileError, format!("{label} is not an object")))
 }
 
 /// Fail closed when one owner layer exceeds its entry bound instead of
 /// truncating the scan.
 pub fn ensure_total_entries(count: usize, max: usize, overflow: &str) -> Result<()> {
     if count > max {
-        return Err(Error::new("profile_error", overflow.to_owned()));
+        return Err(Error::new(ErrorCode::ProfileError, overflow.to_owned()));
     }
     Ok(())
 }
@@ -188,5 +193,8 @@ pub fn is_owner_transport(
 /// origin. `prefix` carries the plugin wording, for example
 /// `"Claude inherit MCP keeps the owner Swarm MCP server"`.
 pub fn refusal_error(prefix: &str, name: &str, origin: &str) -> Error {
-    Error::new("profile_error", format!("{prefix} {name:?} from {origin}"))
+    Error::new(
+        ErrorCode::ProfileError,
+        format!("{prefix} {name:?} from {origin}"),
+    )
 }

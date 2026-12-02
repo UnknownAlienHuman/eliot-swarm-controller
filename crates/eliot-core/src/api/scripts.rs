@@ -6,6 +6,7 @@
 use super::{
     EmitDefinitionArgs, TimerSchedule, mutations::CommandSubmitRequest, reads::CommandGetRequest,
 };
+use crate::ErrorCode;
 use crate::{
     Error, Event, EventSubject, FrozenSetupFile, Result, StderrDiagnostic, StderrSnapshot,
     StderrSource, SubmitCommand, bound_stderr_diagnostics, limits::MAX_EVENT_BYTES, parse_agent_id,
@@ -645,5 +646,5 @@ pub fn bound_script_outcome_stderr(outcome: &mut Value, max_encoded_bytes: usize
 }
 
 fn invalid(message: &'static str) -> Error {
-    Error::new("invalid", message)
+    Error::new(ErrorCode::Invalid, message)
 }

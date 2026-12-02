@@ -5,6 +5,7 @@ use super::{
     with_job_breakaway,
 };
 use crate::io_error;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, api::auth_login::AuthConsoleIdentity};
 use std::ffi::OsString;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -60,7 +61,7 @@ impl PreparedConsole {
         // The preparation Job contains only the primary process. Its children,
         // including a browser opened for login, inherit outside that Job.
         set_console_guard(&self.guard, false)
-            .map_err(|error| Error::new("unknown", *error.message))?;
+            .map_err(|error| Error::new(ErrorCode::Unknown, *error.message))?;
         Ok(LoginConsole(self.process))
     }
 }
@@ -157,13 +158,13 @@ pub fn prepare_console(
 ) -> Result<PreparedConsole> {
     if !interactive_session(std::process::id()) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "console requires an active desktop session",
         ));
     }
     if !executable.is_absolute() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "console executable path must be absolute",
         ));
     }
@@ -173,13 +174,18 @@ pub fn prepare_console(
     let command_line = windows_command_line(&argv)?;
     let application = wide_path(executable);
     let revision = ulid::Ulid::from_string(revision)
-        .map_err(|_| Error::new("invalid", "invalid console preparation revision"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid console preparation revision"))?;
     // A reissued grant for this incident cannot concurrently create a second
     // suspended console while an earlier desktop is still in preparation.
     let preparation_fence = try_acquire_global_event(&format!(
         r"Global\EliotAuthPrepare.{revision}"
     ))?
-    .ok_or_else(|| Error::new("busy", "another desktop is preparing this console revision"))?;
+    .ok_or_else(|| {
+        Error::new(
+            ErrorCode::Busy,
+            "another desktop is preparing this console revision",
+        )
+    })?;
     // SAFETY: null attributes and name create one private noninheritable Job.
     let job = unsafe { CreateJobObjectW(null(), null()) };
     if job.is_null() {
@@ -201,7 +207,7 @@ pub fn prepare_console(
     };
     if crate::startup::daemon_now_ms() >= u128::try_from(start_by_ms).unwrap_or_default() {
         return Err(Error::new(
-            "stale_item",
+            ErrorCode::StaleItem,
             "console preparation deadline elapsed",
         ));
     }
@@ -262,7 +268,7 @@ pub fn prepare_console(
     let identity = AuthConsoleIdentity {
         pid: process.dwProcessId,
         start_time: i64::try_from(filetime_ticks(creation))
-            .map_err(|_| Error::new("process_identity", "invalid console creation time"))?,
+            .map_err(|_| Error::new(ErrorCode::ProcessIdentity, "invalid console creation time"))?,
     };
     Ok(PreparedConsole {
         process: process_handle,

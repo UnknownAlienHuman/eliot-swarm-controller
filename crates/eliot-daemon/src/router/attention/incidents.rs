@@ -7,6 +7,7 @@ use super::{
     observe::{build_report, child_capture_is_current, process_observation, source_is_unhealthy},
 };
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::api::{HarnessCapabilities, agent_state_name, is_read_only_or_audit_profile};
 use eliot_core::{Agent, AgentState, Error, Result};
 use sha2::{Digest, Sha256};
@@ -118,7 +119,7 @@ async fn retire_obsolete_incident(
         } else {
             "obsolete incident delivery was not confirmed; recovery was not dispatched"
         };
-        record_obsolete_delivery(&key, "recovery", &Error::new("unknown", message));
+        record_obsolete_delivery(&key, "recovery", &Error::new(ErrorCode::Unknown, message));
     }
     let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
     if state
@@ -276,7 +277,10 @@ pub(super) async fn report_cleared_incidents(
             Some(delivery) => delivery,
             None => {
                 let process_observation = process_observation.as_ref().ok_or_else(|| {
-                    Error::new("internal", "recovery process observation is unavailable")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "recovery process observation is unavailable",
+                    )
                 })?;
                 let report =
                     build_report(

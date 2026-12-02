@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     MAX_SWARM_MCP_TURNS, SwarmMcpToolEventData, SwarmMcpToolStatus, SwarmMcpTurnUsage,
 };
@@ -11,7 +12,10 @@ fn call_native_id(call_id: &str, phase: &str) -> String {
 
 fn validate_call_id(call_id: &str) -> Result<()> {
     if ulid::Ulid::from_string(call_id).is_err() {
-        return Err(Error::new("invalid", "Swarm MCP call id is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Swarm MCP call id is invalid",
+        ));
     }
     Ok(())
 }
@@ -35,10 +39,18 @@ fn read_swarm_mcp_event(
         return Ok(None);
     };
     let value = decode_json(&raw)?;
-    let data: SwarmMcpToolEventData = serde_json::from_value(value)
-        .map_err(|_| Error::new("source_integrity", "retained Swarm MCP event is invalid"))?;
-    data.validate_for_kind(&kind)
-        .map_err(|_| Error::new("source_integrity", "retained Swarm MCP event is invalid"))?;
+    let data: SwarmMcpToolEventData = serde_json::from_value(value).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "retained Swarm MCP event is invalid",
+        )
+    })?;
+    data.validate_for_kind(&kind).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "retained Swarm MCP event is invalid",
+        )
+    })?;
     Ok(Some((kind, data)))
 }
 
@@ -54,7 +66,12 @@ fn insert_swarm_mcp_event(
     let phase = match kind {
         "tool.started" => "started",
         "tool.completed" => "completed",
-        _ => return Err(Error::new("invalid", "Swarm MCP event kind is invalid")),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Swarm MCP event kind is invalid",
+            ));
+        }
     };
     let native_id = call_native_id(&data.call_id, phase);
     let subject = match (agent, generation) {
@@ -62,13 +79,13 @@ fn insert_swarm_mcp_event(
         (None, None) => None,
         _ => {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Swarm MCP event binding is incomplete",
             ));
         }
     };
     let data = serde_json::to_value(data)
-        .map_err(|_| Error::new("internal", "Swarm MCP event could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "Swarm MCP event could not be encoded"))?;
     insert_event(
         tx,
         EventInsert {
@@ -103,7 +120,10 @@ impl Store {
         let result = (|| {
             let (agent_num, generation) = if let Some((agent, generation)) = agent {
                 if generation <= 0 {
-                    return Err(Error::new("invalid", "Agent generation must be positive"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "Agent generation must be positive",
+                    ));
                 }
                 (Some(parse_agent_id(agent)?), Some(generation))
             } else {
@@ -114,11 +134,12 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
-                let current = load_agent_by_num(&tx, agent_num)?
-                    .ok_or_else(|| Error::new("not_found", "Swarm MCP Agent was not found"))?;
+                let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Swarm MCP Agent was not found")
+                })?;
                 if current.generation != generation || current.is_terminal() {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "Swarm MCP call does not match a live Agent generation",
                     ));
                 }
@@ -134,7 +155,7 @@ impl Store {
                     || existing.turn_id.is_none() != agent.is_none()
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Swarm MCP call id was reused with different binding",
                     ));
                 }
@@ -142,8 +163,9 @@ impl Store {
             }
 
             let turn_id = if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
-                let current = load_agent_by_num(&tx, agent_num)?
-                    .ok_or_else(|| Error::new("not_found", "Swarm MCP Agent was not found"))?;
+                let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Swarm MCP Agent was not found")
+                })?;
                 let Some(turn_id) = current.active_turn else {
                     return Ok((false, None, Vec::new()));
                 };
@@ -189,7 +211,10 @@ impl Store {
         let result = (|| {
             let (agent_num, generation) = if let Some((agent, generation)) = agent {
                 if generation <= 0 {
-                    return Err(Error::new("invalid", "Agent generation must be positive"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "Agent generation must be positive",
+                    ));
                 }
                 (Some(parse_agent_id(agent)?), Some(generation))
             } else {
@@ -200,11 +225,12 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             if let (Some(agent_num), Some(generation)) = (agent_num, generation) {
-                let current = load_agent_by_num(&tx, agent_num)?
-                    .ok_or_else(|| Error::new("not_found", "Swarm MCP Agent was not found"))?;
+                let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Swarm MCP Agent was not found")
+                })?;
                 if current.generation != generation || current.is_terminal() {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "Swarm MCP completion does not match a live Agent generation",
                     ));
                 }
@@ -221,14 +247,17 @@ impl Store {
                 || started.turn_id.is_none() != agent.is_none()
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Swarm MCP completion has no matching start binding",
                 ));
             }
             let completed = started.clone().completed(status);
-            completed
-                .validate_for_kind("tool.completed")
-                .map_err(|_| Error::new("source_integrity", "Swarm MCP start event is invalid"))?;
+            completed.validate_for_kind("tool.completed").map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Swarm MCP start event is invalid",
+                )
+            })?;
             let completed_id = call_native_id(call_id, "completed");
             if let Some((kind, existing)) =
                 read_swarm_mcp_event(&tx, agent_num, generation, &completed_id)?
@@ -237,7 +266,7 @@ impl Store {
                     return Ok(Vec::new());
                 }
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Swarm MCP completion id was reused with different content",
                 ));
             }
@@ -283,7 +312,7 @@ impl Store {
             return Ok((Vec::new(), false));
         }
         let pair_json = serde_json::to_string(pairs)
-            .map_err(|_| Error::new("internal", "usage scope could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "usage scope could not be encoded"))?;
         let sql = format!("
             WITH wanted AS (
                 SELECT CAST(json_extract(value, '$[0]') AS INTEGER) AS agent,
@@ -342,14 +371,21 @@ impl Store {
                 truncated = true;
                 break;
             }
-            let calls = usize::try_from(calls)
-                .map_err(|_| Error::new("source_integrity", "Swarm MCP call count is invalid"))?;
+            let calls = usize::try_from(calls).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Swarm MCP call count is invalid",
+                )
+            })?;
             let refusals = usize::try_from(refusals).map_err(|_| {
-                Error::new("source_integrity", "Swarm MCP refusal count is invalid")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Swarm MCP refusal count is invalid",
+                )
             })?;
             if calls == 0 || refusals > calls {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Swarm MCP usage counts are inconsistent",
                 ));
             }

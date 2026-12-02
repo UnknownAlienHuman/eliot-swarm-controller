@@ -2,6 +2,7 @@ use super::{
     Principal, Router, RpcParams, RpcReply, SubmissionContext,
     contains_known_secret_including_keys, require_owner,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, Error, Result,
     api::{
@@ -25,7 +26,7 @@ impl Router {
         require_owner(principal)?;
         if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "owner decision batch contains a known credential",
             ));
         }
@@ -54,8 +55,9 @@ impl Router {
                 choice: "recommended".to_owned(),
                 args: None,
             };
-            let decision_params = serde_json::to_value(decision)
-                .map_err(|_| Error::new("internal", "owner decision could not be encoded"))?;
+            let decision_params = serde_json::to_value(decision).map_err(|_| {
+                Error::new(ErrorCode::Internal, "owner decision could not be encoded")
+            })?;
             match self
                 .owner_decide(RpcParams::new(&decision_params), principal, context)
                 .await
@@ -135,7 +137,7 @@ impl Router {
                         }),
                     }
                 }
-                Err(error) if error.code == "stale_item" => {
+                Err(error) if error.code == ErrorCode::StaleItem => {
                     result.skipped.push(OwnerBulkDecisionSkipped {
                         item,
                         mutation_id,
@@ -143,7 +145,7 @@ impl Router {
                     });
                 }
                 Err(error)
-                    if error.code == "invalid"
+                    if error.code == ErrorCode::Invalid
                         && error.message.as_str() == "choice is unavailable for this item" =>
                 {
                     result.skipped.push(OwnerBulkDecisionSkipped {
@@ -155,8 +157,12 @@ impl Router {
                 Err(error) => result.failed.push(failed_error(item, mutation_id, error)),
             }
         }
-        RpcReply::encode(result)
-            .map_err(|_| Error::new("internal", "owner decision batch could not be encoded"))
+        RpcReply::encode(result).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "owner decision batch could not be encoded",
+            )
+        })
     }
 }
 
@@ -187,11 +193,11 @@ fn failed_error(
     mutation_id: String,
     error: Error,
 ) -> OwnerBulkDecisionFailed {
-    let uncertain = classify_dispatched_error(&error.code) == CommandState::Unknown;
+    let uncertain = classify_dispatched_error(error.code.as_str()) == CommandState::Unknown;
     OwnerBulkDecisionFailed {
         item,
         mutation_id,
-        code: bounded_text(&error.code, 64),
+        code: bounded_text(error.code.as_str(), 64),
         message: bounded_text(&error.message, 256),
         uncertain,
     }

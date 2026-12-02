@@ -11,6 +11,7 @@
 //! tag `v2.2.7`, verified against a locally started server with a live model
 //! call. No I/O: the event processor owns the stream and the HTTP writes.
 
+use eliot_core::ErrorCode;
 use eliot_core::requests::{
     AnswerArgs, ApprovalChoice, ApprovalDecision, ApprovalRequest, Question, QuestionKind,
     QuestionOption, QuestionRequest,
@@ -28,7 +29,7 @@ use crate::native::types::{FormInfo, PermissionRequest};
 pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, Value)> {
     let details = request.details.as_object().ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request details are not an object",
         )
     })?;
@@ -36,7 +37,7 @@ pub(crate) fn public_request_view(request: &PendingRequest) -> Result<(String, V
         "approval" => Ok(("approval".to_owned(), public_approval_details(details)?)),
         "question" => Ok(("question".to_owned(), public_question_details(details)?)),
         _ => Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request kind is neither approval nor question",
         )),
     }
@@ -90,13 +91,18 @@ fn public_approval_details(details: &Map<String, Value>) -> Result<Value> {
         feedback_allowed: true,
         guard_refusal: None,
     })
-    .map_err(|_| Error::new("internal", "approval public details could not be encoded"))
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "approval public details could not be encoded",
+        )
+    })
 }
 
 fn public_question_details(details: &Map<String, Value>) -> Result<Value> {
     let form: FormInfo = serde_json::from_value(Value::Object(details.clone())).map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request omitted its offered form",
         )
     })?;
@@ -133,8 +139,12 @@ fn public_question_details(details: &Map<String, Value>) -> Result<Value> {
             })
         })
         .collect::<Result<Vec<Question>>>()?;
-    serde_json::to_value(QuestionRequest { questions })
-        .map_err(|_| Error::new("internal", "question public details could not be encoded"))
+    serde_json::to_value(QuestionRequest { questions }).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "question public details could not be encoded",
+        )
+    })
 }
 
 /// One validated native reply: which route to write and its exact payload.
@@ -170,7 +180,7 @@ pub(crate) fn describe_permission(
 ) -> Result<PendingRequest> {
     if asked.session_id != expected_session {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "OpenCode permission request named another native session",
         ));
     }
@@ -204,7 +214,7 @@ pub(crate) fn describe_form(
 ) -> Result<PendingRequest> {
     if form.session_id != expected_session {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "OpenCode form named another native session",
         ));
     }
@@ -212,7 +222,7 @@ pub(crate) fn describe_form(
     require_nonempty(&form.title, "form title")?;
     if form.fields.is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "OpenCode form offered no fields",
         ));
     }
@@ -222,7 +232,7 @@ pub(crate) fn describe_form(
         require_nonempty(&field.field_type, "form field type")?;
         if !seen.insert(field.key.as_str()) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "OpenCode form offered a duplicate field key",
             ));
         }
@@ -231,8 +241,12 @@ pub(crate) fn describe_form(
             require_nonempty(&option.label, "form option label")?;
         }
     }
-    let details = serde_json::to_value(form)
-        .map_err(|_| Error::new("internal", "OpenCode form details could not be encoded"))?;
+    let details = serde_json::to_value(form).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "OpenCode form details could not be encoded",
+        )
+    })?;
     Ok(PendingRequest {
         id: form.id.clone(),
         turn_id: active_turn.to_owned(),
@@ -251,7 +265,7 @@ pub(crate) fn reply_for(request: &PendingRequest, verb: &str, args: &Value) -> R
         ("question", "answer") => reply_to_form(request, args),
         ("question", "deny") => reply_to_form_cancel(request, args),
         _ => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "reply verb is unsupported for this native request",
         )),
     }
@@ -270,7 +284,7 @@ fn reply_to_approval(request: &PendingRequest, approve: bool, args: &Value) -> R
         Some(Value::String(choice)) if !choice.is_empty() => Some(choice.as_str()),
         Some(_) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "approval choice_id must be a non-empty string",
             ));
         }
@@ -279,7 +293,7 @@ fn reply_to_approval(request: &PendingRequest, approve: bool, args: &Value) -> R
         && !offered.contains(&wanted)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "approval choice was not among the offered choices",
         ));
     }
@@ -287,7 +301,7 @@ fn reply_to_approval(request: &PendingRequest, approve: bool, args: &Value) -> R
     let decision = match (approve, wanted) {
         (true, None) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "approve must name its choice_id: the offer has two approving decisions (once, always)",
             ));
         }
@@ -296,7 +310,7 @@ fn reply_to_approval(request: &PendingRequest, approve: bool, args: &Value) -> R
         (false, Some("reject")) => "reject",
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!(
                     "approval choice {} cannot be decided by {verb}",
                     wanted.unwrap_or_default()
@@ -308,7 +322,10 @@ fn reply_to_approval(request: &PendingRequest, approve: bool, args: &Value) -> R
         None | Some(Value::Null) => None,
         Some(Value::String(feedback)) => Some(feedback.clone()),
         Some(_) => {
-            return Err(Error::new("invalid", "approval feedback must be a string"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "approval feedback must be a string",
+            ));
         }
     };
     let native_id = request
@@ -317,7 +334,7 @@ fn reply_to_approval(request: &PendingRequest, approve: bool, args: &Value) -> R
         .and_then(Value::as_str)
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "pending request omitted its permission id",
             )
         })?;
@@ -338,7 +355,7 @@ fn reply_to_form(request: &PendingRequest, args: &Value) -> Result<StagedReply> 
     let parsed = AnswerArgs::parse(args)?;
     let form: FormInfo = serde_json::from_value(request.details.clone()).map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "pending request omitted its offered form",
         )
     })?;
@@ -349,9 +366,12 @@ fn reply_to_form(request: &PendingRequest, args: &Value) -> Result<StagedReply> 
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut answer = Map::new();
     for (key, entry) in &parsed.answers {
-        let field = offered
-            .get(key.as_str())
-            .ok_or_else(|| Error::new("invalid", "answer names a field that was not offered"))?;
+        let field = offered.get(key.as_str()).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "answer names a field that was not offered",
+            )
+        })?;
         let value = native_value(field, &entry.answers)?;
         answer.insert(key.clone(), value);
     }
@@ -359,7 +379,12 @@ fn reply_to_form(request: &PendingRequest, args: &Value) -> Result<StagedReply> 
         .details
         .get("id")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "pending request omitted its form id"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "pending request omitted its form id",
+            )
+        })?;
     Ok(StagedReply {
         route: ReplyRoute::Form { answer },
         native_id: native_id.to_owned(),
@@ -371,7 +396,7 @@ fn native_value(field: &crate::native::types::FormField, answers: &[String]) -> 
         match answers {
             [one] => Ok(one.as_str()),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "answer must contain exactly one value for this field type",
             )),
         }
@@ -383,7 +408,7 @@ fn native_value(field: &crate::native::types::FormField, answers: &[String]) -> 
         for value in values {
             if !field.options.iter().any(|option| option.value == *value) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "answer was not among the offered choices",
                 ));
             }
@@ -394,9 +419,12 @@ fn native_value(field: &crate::native::types::FormField, answers: &[String]) -> 
         "number" | "integer" => {
             let one = single(answers)?;
             let value = serde_json::from_str::<serde_json::Number>(one)
-                .map_err(|_| Error::new("invalid", "answer must be a number"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "answer must be a number"))?;
             if value.as_f64().is_none_or(|n| !n.is_finite()) {
-                return Err(Error::new("invalid", "answer must be a finite number"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "answer must be a finite number",
+                ));
             }
             Ok(Value::Number(value))
         }
@@ -405,7 +433,7 @@ fn native_value(field: &crate::native::types::FormField, answers: &[String]) -> 
             match one {
                 "true" => Ok(Value::Bool(true)),
                 "false" => Ok(Value::Bool(false)),
-                _ => Err(Error::new("invalid", "answer must be a boolean")),
+                _ => Err(Error::new(ErrorCode::Invalid, "answer must be a boolean")),
             }
         }
         "multiselect" => {
@@ -415,7 +443,7 @@ fn native_value(field: &crate::native::types::FormField, answers: &[String]) -> 
                 && (values.len() as u64) < min
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "answer has fewer selections than the offered minimum",
                 ));
             }
@@ -423,7 +451,7 @@ fn native_value(field: &crate::native::types::FormField, answers: &[String]) -> 
                 && (values.len() as u64) > max
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "answer has more selections than the offered maximum",
                 ));
             }
@@ -436,7 +464,7 @@ fn native_value(field: &crate::native::types::FormField, answers: &[String]) -> 
             ))
         }
         "external" => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "external form field has no verified value submission; the form can still be denied or partially answered without it",
         )),
         _ => {
@@ -451,7 +479,7 @@ fn native_value(field: &crate::native::types::FormField, answers: &[String]) -> 
 fn reply_to_form_cancel(request: &PendingRequest, args: &Value) -> Result<StagedReply> {
     if args.as_object().is_none_or(|args| !args.is_empty()) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "form cancel args must be an empty object",
         ));
     }
@@ -459,7 +487,12 @@ fn reply_to_form_cancel(request: &PendingRequest, args: &Value) -> Result<Staged
         .details
         .get("id")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "pending request omitted its form id"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "pending request omitted its form id",
+            )
+        })?;
     Ok(StagedReply {
         route: ReplyRoute::FormCancel,
         native_id: native_id.to_owned(),

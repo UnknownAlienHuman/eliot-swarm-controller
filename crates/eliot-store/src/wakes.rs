@@ -6,6 +6,7 @@ use super::{
     load_turn, parse_agent_id, process_record_from_row, sql_error, validate_id_age, validate_limit,
     validate_ulid, workspace, write_binding, write_exists,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, CommandState, ProcessIdentity, ProcessRecord, ScriptDirectExit, ScriptProcessResult,
     StderrSnapshot, TurnState, WorkspacePhase,
@@ -93,7 +94,7 @@ impl Store {
             || digest_id_bound(&self.connection, &request.id)?
         {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "wake id is already used by another retained operation",
             ));
         }
@@ -119,14 +120,16 @@ impl Store {
     ) -> Result<AgentWakeResponse> {
         let (agent_num, agent_id, generation) = caller;
         let condition = serde_json::to_string(&request.condition)
-            .map_err(|_| Error::new("internal", "wake condition could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "wake condition could not be encoded"))?;
         let expires_at = now
             .checked_add(
                 i64::try_from(request.timeout_secs)
                     .unwrap_or(i64::MAX)
                     .saturating_mul(1_000),
             )
-            .ok_or_else(|| Error::new("invalid", "wake expiry overflows the Store clock"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "wake expiry overflows the Store clock")
+            })?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -149,26 +152,29 @@ impl Store {
             || digest_id_bound(&tx, &request.id)?
         {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "wake id is already used by another retained operation",
             ));
         }
         let agent = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "calling Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "calling Agent was not found"))?;
         if agent.id != agent_id || agent.generation != generation || agent.is_terminal() {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "wake caller is not the current live Agent generation",
             ));
         }
         let turn_id = agent.active_turn.clone().ok_or_else(|| {
-            Error::new("bad_state", "agent.wake requires the caller's active turn")
+            Error::new(
+                ErrorCode::BadState,
+                "agent.wake requires the caller's active turn",
+            )
         })?;
         let turn = load_turn(&tx, agent_num, generation, &turn_id)?
-            .ok_or_else(|| Error::new("bad_state", "Agent active turn is not retained"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Agent active turn is not retained"))?;
         if turn.state != TurnState::Running {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "agent.wake requires the caller's exact running turn",
             ));
         }
@@ -183,7 +189,7 @@ impl Store {
             .map_err(sql_error)?;
         if active >= MAX_ACTIVE_AGENT_WAKES {
             return Err(Error::new(
-                "capacity",
+                ErrorCode::Capacity,
                 "active Agent wake limit has been reached",
             ));
         }
@@ -199,7 +205,7 @@ impl Store {
             .map_err(sql_error)?;
         if open_for_agent {
             return Err(Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "Agent already has an active wake for this generation",
             ));
         }
@@ -260,7 +266,7 @@ impl Store {
     ) -> Result<Vec<AgentWakeRecord>> {
         if limit == 0 || limit > MAX_AGENT_WAKE_PAGE {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Agent wake page limit is out of range",
             ));
         }
@@ -330,12 +336,12 @@ impl Store {
     ) -> Result<Option<ProcessRecord>> {
         if generation <= 0 {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "process generation is invalid",
             ));
         }
         let start_time = i64::try_from(identity.start_time)
-            .map_err(|_| Error::new("invalid", "process start time is out of range"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "process start time is out of range"))?;
         let direct_owner = format!("agent:{agent}#{generation}");
         let workspace_owner = format!("workspace:{agent}#{generation}");
         self.connection
@@ -361,13 +367,13 @@ impl Store {
     pub fn agent_wake_run_receipt(&self, run_id: &str) -> Result<AgentWakeRunReceipt> {
         let Some(run) = load_command_record(&self.connection, run_id)? else {
             return Err(Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 "authorized Run receipt was not found",
             ));
         };
         if run.command.verb != "run" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "argv exit-zero wake requires an existing Run command",
             ));
         }
@@ -404,7 +410,10 @@ impl Store {
         allow_equal_seconds_deadline: bool,
     ) -> Result<bool> {
         if fact.trim().is_empty() || fact.len() > 1_024 || fact.contains('\0') {
-            return Err(Error::new("invalid", "wake fact exceeds its text bound"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "wake fact exceeds its text bound",
+            ));
         }
         self.ensure_writer_healthy()?;
         let tx = self
@@ -478,7 +487,10 @@ impl Store {
                 return Ok(false);
             };
             let attempts = u32::try_from(attempts).map_err(|_| {
-                Error::new("source_integrity", "wake delivery attempt count is invalid")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "wake delivery attempt count is invalid",
+                )
             })?;
             let next_attempt = attempts.saturating_add(1);
             let changed = if next_attempt >= MAX_AGENT_WAKE_PRE_ADMISSION_ATTEMPTS {
@@ -521,7 +533,7 @@ impl Store {
             "delivered" | "not_matched" | "failed" | "unknown" | "stale" | "expired"
         ) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Agent wake terminal state is invalid",
             ));
         }
@@ -592,7 +604,7 @@ impl Store {
     ) -> Result<bool> {
         if state != "delivery_pending" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Agent wake state transition is invalid",
             ));
         }
@@ -621,15 +633,18 @@ fn retained_wake(
     if old_principal != principal || old_method != AGENT_WAKE_METHOD || old_digest != payload_digest
     {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "wake id is bound to another principal, method, or payload",
         ));
     }
     let response: AgentWakeResponse = serde_json::from_str(&old_result)
-        .map_err(|_| Error::new("internal", "retained Agent wake result is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "retained Agent wake result is invalid"))?;
     response.validate()?;
     if response.id != request.id {
-        return Err(Error::new("source_integrity", "retained wake id changed"));
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "retained wake id changed",
+        ));
     }
     Ok(response)
 }
@@ -637,19 +652,19 @@ fn retained_wake(
 fn parse_agent_principal(principal: &str) -> Result<(i64, String, i64)> {
     let rest = principal
         .strip_prefix("agent:")
-        .ok_or_else(|| Error::new("not_allowed", "agent.wake is Agent-only"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "agent.wake is Agent-only"))?;
     let (agent_id, generation) = rest
         .rsplit_once(':')
-        .ok_or_else(|| Error::new("not_allowed", "Agent principal is malformed"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "Agent principal is malformed"))?;
     let agent_num = parse_agent_id(agent_id)?;
     let generation = generation
         .parse::<i64>()
         .ok()
         .filter(|generation| *generation > 0)
-        .ok_or_else(|| Error::new("not_allowed", "Agent generation is malformed"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "Agent generation is malformed"))?;
     if principal != format!("agent:{agent_id}:{generation}") {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Agent principal is not canonical",
         ));
     }
@@ -694,7 +709,7 @@ fn validate_condition_scope(
                 .map_err(sql_error)?;
             if !found {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "process identity is not owned by this Agent generation",
                 ));
             }
@@ -702,11 +717,12 @@ fn validate_condition_scope(
         }
         AgentWakeCondition::ArgvExit0 { run_id } => {
             validate_ulid(run_id)?;
-            let run = load_command_record(tx, run_id)?
-                .ok_or_else(|| Error::new("not_found", "authorized Run command was not found"))?;
+            let run = load_command_record(tx, run_id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "authorized Run command was not found")
+            })?;
             if run.command.verb != "run" {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "argv exit-zero wake requires an existing Run command",
                 ));
             }
@@ -716,13 +732,13 @@ fn validate_condition_scope(
                 &frozen.context
             else {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "argv exit-zero wake requires an Agent-bound event Run",
                 ));
             };
             let workspace = agent.workspace.as_deref().ok_or_else(|| {
                 Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "argv exit-zero Run has no exact Agent workspace binding",
                 )
             })?;
@@ -741,7 +757,7 @@ fn validate_condition_scope(
                     .is_some_and(|target| target != agent.id.as_str())
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "Run receipt is not scoped to this exact Agent generation and workspace",
                 ));
             }
@@ -750,21 +766,24 @@ fn validate_condition_scope(
         AgentWakeCondition::ChildCompletion { turn } => {
             let child_num = parse_agent_id(&turn.agent)?;
             let child = load_agent_by_num(tx, child_num)?
-                .ok_or_else(|| Error::new("not_found", "child Agent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "child Agent was not found"))?;
             if child.parent.as_deref() != Some(agent.id.as_str()) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "child completion must name a direct child of the caller",
                 ));
             }
             if child.generation != turn.generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "child completion turn is not in the child's current generation",
                 ));
             }
             if load_turn(tx, child_num, turn.generation, &turn.turn_id)?.is_none() {
-                return Err(Error::new("not_found", "exact child turn was not retained"));
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    "exact child turn was not retained",
+                ));
             }
             Ok(())
         }
@@ -777,8 +796,13 @@ fn require_agent_wake_workspace(
     agent: &Agent,
     generation: i64,
 ) -> Result<eliot_core::WorkspacePreparation> {
-    let preparation = workspace::load_workspace(tx, parse_agent_id(&agent.id)?)?
-        .ok_or_else(|| Error::new("not_allowed", "wake requires a managed Agent worktree"))?;
+    let preparation =
+        workspace::load_workspace(tx, parse_agent_id(&agent.id)?)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "wake requires a managed Agent worktree",
+            )
+        })?;
     if preparation.agent != agent.id
         || preparation.target_generation != generation
         || preparation.phase != WorkspacePhase::Ready
@@ -786,7 +810,7 @@ fn require_agent_wake_workspace(
         || agent.workspace_phase != Some(WorkspacePhase::Ready)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "wake worktree does not match the current Agent generation",
         ));
     }
@@ -900,8 +924,12 @@ struct RawWake {
 }
 
 fn decode_wake_row(row: RawWake) -> Result<AgentWakeRecord> {
-    let condition = serde_json::from_str::<AgentWakeCondition>(&row.condition)
-        .map_err(|_| Error::new("source_integrity", "retained wake condition is invalid"))?;
+    let condition = serde_json::from_str::<AgentWakeCondition>(&row.condition).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "retained wake condition is invalid",
+        )
+    })?;
     Ok(AgentWakeRecord {
         id: row.id,
         agent: format_agent_id(row.agent),
@@ -954,7 +982,7 @@ pub(super) fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Res
         }
     }
     Err(Error::new(
-        "capacity",
+        ErrorCode::Capacity,
         "could not reserve a unique wake delivery command id",
     ))
 }

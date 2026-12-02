@@ -9,6 +9,7 @@
 //! offers none, through a pointer in the first turn. No skill
 //! file is ever written into a user checkout or a global directory.
 
+use eliot_core::ErrorCode;
 use std::path::{Path, PathBuf};
 
 use eliot_core::{Error, Result};
@@ -54,14 +55,18 @@ pub fn skill_body_path(data_dir: &Path) -> PathBuf {
 pub fn read_skill_file(path: &Path) -> Result<String> {
     let bytes = read_regular_file(path, MAX_SKILL_FILE_BYTES).map_err(|error| match error {
         BoundedFileError::Io(_) => Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "daemon-materialized skill file is unavailable",
         ),
         BoundedFileError::TooLarge => Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "daemon-materialized skill file exceeds its bound",
         ),
     })?;
-    String::from_utf8(bytes)
-        .map_err(|_| Error::new("invalid", "daemon-materialized skill file is not UTF-8"))
+    String::from_utf8(bytes).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "daemon-materialized skill file is not UTF-8",
+        )
+    })
 }

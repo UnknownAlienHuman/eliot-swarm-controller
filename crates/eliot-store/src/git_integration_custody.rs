@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 pub struct IntegrationCustody {
     pub command_id: String,
@@ -80,7 +81,7 @@ impl Store {
                     .transpose()
                     .map_err(|_| {
                         Error::new(
-                            "source_integrity",
+                            ErrorCode::SourceIntegrity,
                             "integration process identity is invalid",
                         )
                     })?,
@@ -143,7 +144,10 @@ impl Store {
             if count == 1 {
                 Ok(())
             } else {
-                Err(Error::new("bad_state", "integration custody changed"))
+                Err(Error::new(
+                    ErrorCode::BadState,
+                    "integration custody changed",
+                ))
             }
         });
         self.fault_on_persistence_error(&result);

@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{FailedCustodyResolveRequest, FailedCustodyResolveResponse};
 
 const RESOLVE_METHOD: &str = "agent.custody.resolve";
@@ -86,7 +87,7 @@ impl Store {
             .map_err(sql_error)?;
         if generation.custody_namespace.as_deref() != Some(namespace.as_str()) {
             return Err(Error::new(
-                "process_custody_foreign",
+                ErrorCode::ProcessCustodyForeign,
                 "failed generation custody does not belong to this daemon",
             ));
         }
@@ -110,7 +111,7 @@ impl Store {
     ) -> Result<Option<FailedCustodyResolveResponse>> {
         self.ensure_committed_reads()?;
         let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new("invalid", "invalid custody resolution"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid custody resolution"))?;
         self.cleanup_replay("owner", &request.id, RESOLVE_METHOD, &payload)
     }
 
@@ -131,7 +132,7 @@ impl Store {
         }
         validate_id_age(&request.id, now)?;
         let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new("invalid", "invalid custody resolution"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid custody resolution"))?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -151,7 +152,7 @@ impl Store {
         let basis =
             failed_generation_exit_basis_tx(&tx, agent, request.generation)?.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "failed custody resolution was not retained",
                 )
             })?;
@@ -168,7 +169,7 @@ impl Store {
             RESOLVE_METHOD,
             &canonical::digest(&payload)?,
             &serde_json::to_value(&value)
-                .map_err(|_| Error::new("internal", "invalid custody receipt"))?,
+                .map_err(|_| Error::new(ErrorCode::Internal, "invalid custody receipt"))?,
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -192,7 +193,7 @@ fn require_current_exit_snapshot(
         )? != *observed
     {
         return Err(Error::new(
-            "process_custody_changed",
+            ErrorCode::ProcessCustodyChanged,
             "failed generation custody changed during verification",
         ));
     }
@@ -202,11 +203,11 @@ fn require_current_exit_snapshot(
 fn require_failed_generation(connection: &Connection, agent: &str, generation: i64) -> Result<i64> {
     let num = parse_agent_id(agent)?;
     let current = load_agent_by_num(connection, num)?
-        .ok_or_else(|| Error::new("not_found", "failed custody Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "failed custody Agent was not found"))?;
     observer::require_controlled(&current)?;
     if generation != current.generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "failed custody generation moved",
         ));
     }
@@ -217,7 +218,7 @@ fn require_failed_generation(connection: &Connection, agent: &str, generation: i
     ).map_err(sql_error)?;
     if current.state != AgentState::Failed || current.active_turn.is_some() || open_native {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "custody resolution requires a Failed generation with closed native sources",
         ));
     }

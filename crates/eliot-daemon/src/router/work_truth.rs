@@ -3,6 +3,7 @@
 use super::routing::HandoffRoute;
 use super::*;
 use crate::work_truth::{self, CheckpointRequest, TaskRecord, TaskSource};
+use eliot_core::ErrorCode;
 use eliot_core::api::{GitCheckpointState, HandoffReason};
 use eliot_store::{
     AutomaticHandoff, BriefFacts, GitCheckpointInput, GitCheckpointIntent,
@@ -24,7 +25,6 @@ const HANDOFF_BATCH: usize = 16;
 const DEFERRED_CHECKPOINT_BATCH: usize = 256;
 /// A turn this old with uncommitted files gets a reminder while it still runs.
 const UNCOMMITTED_REMINDER_MS: i64 = 10 * 60 * 1_000;
-const CHECKPOINT_OUTCOME_UNRECORDED: &str = "checkpoint_outcome_unrecorded";
 
 pub(crate) async fn run_work_truth(
     router: Router,
@@ -57,7 +57,7 @@ pub(crate) async fn run_work_truth(
                     return Ok(());
                 }
                 if let Err(error) = router.record_work_fact(&event).await {
-                    if error.code == CHECKPOINT_OUTCOME_UNRECORDED {
+                    if error.code == ErrorCode::CheckpointOutcomeUnrecorded {
                         // Keep the already handled prefix without crossing
                         // the turn whose checkpoint outcome could not commit.
                         router
@@ -91,7 +91,7 @@ pub(crate) async fn run_work_truth(
             }
             event = events.recv() => {
                 if matches!(event, Err(broadcast::error::RecvError::Closed)) {
-                    return Err(Error::new("unavailable", "work truth event bus is closed"));
+                    return Err(Error::new(ErrorCode::Unavailable, "work truth event bus is closed"));
                 }
             }
         }
@@ -413,7 +413,7 @@ impl Router {
             let store = self.inner.store.lock().await;
             let row = store.get_agent(agent).map_err(|error| {
                 if completion.is_some() {
-                    error.with_code(CHECKPOINT_OUTCOME_UNRECORDED)
+                    error.with_code(ErrorCode::CheckpointOutcomeUnrecorded)
                 } else {
                     error
                 }
@@ -425,7 +425,7 @@ impl Router {
             let basis = completion
                 .map(|_| store.git_checkpoint_basis(agent, generation))
                 .transpose()
-                .map_err(|error| error.with_code(CHECKPOINT_OUTCOME_UNRECORDED))?;
+                .map_err(|error| error.with_code(ErrorCode::CheckpointOutcomeUnrecorded))?;
             (row, basis)
         };
         let workspace = row.workspace.clone().unwrap_or_default();
@@ -475,14 +475,17 @@ impl Router {
                         }
                     }
                     progress.changed().await.map_err(|_| {
-                        Error::new("unavailable", "checkpoint repository write lane closed")
+                        Error::new(
+                            ErrorCode::Unavailable,
+                            "checkpoint repository write lane closed",
+                        )
                     })?;
                 }
             })
             .await
             .map_err(|_| {
                 Error::new(
-                    "repository_busy",
+                    ErrorCode::RepositoryBusy,
                     "checkpoint repository write lane is busy",
                 )
             })??;
@@ -507,7 +510,7 @@ impl Router {
                         &failure,
                         now_ms(),
                     )
-                    .map_err(|error| error.with_code(CHECKPOINT_OUTCOME_UNRECORDED))?;
+                    .map_err(|error| error.with_code(ErrorCode::CheckpointOutcomeUnrecorded))?;
                 self.publish_locked(&events);
                 return Ok(None);
             }
@@ -584,7 +587,7 @@ impl Router {
         }
         let (Some(reference), Some(expected)) = (&input.checkpoint_ref, &input.oid) else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "checkpoint intent has no ref or OID",
             ));
         };
@@ -605,7 +608,7 @@ impl Router {
             }
             Some(_) => {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "checkpoint ref differs from its intent",
                 ));
             }
@@ -725,7 +728,7 @@ impl Router {
             let (owned, reader) = (raw.to_owned(), Arc::clone(&policy));
             tokio::task::spawn_blocking(move || read_task_files(&owned, &reader))
                 .await
-                .map_err(|_| Error::new("internal", "task file reader failed"))?
+                .map_err(|_| Error::new(ErrorCode::Internal, "task file reader failed"))?
         } else {
             (Vec::new(), Vec::new())
         };
@@ -944,7 +947,12 @@ impl Router {
             .await
             .get_agent(agent)?
             .filter(|source| source.generation == generation)
-            .ok_or_else(|| Error::new("stale_generation", "restart source generation changed"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "restart source generation changed",
+                )
+            })?;
         let facts = self.prepare_handoff_facts(&source, None).await?;
         self.inner.store.lock().await.prepare_restart_brief(
             &source,

@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{ProjectOverviewRequest, ProjectOverviewResponse};
 
 // Keep room for the RPC envelope and for MCP's JSON string representation.
@@ -101,7 +102,7 @@ impl Store {
             && list_overview_projects(&tx, Some(project), None)?.is_empty()
         {
             return Err(Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("project {project} was not found"),
             ));
         }
@@ -120,7 +121,7 @@ impl Store {
             .checked_sub(encode_json(&response)?.len())
             .ok_or_else(|| {
                 Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "fleet totals exceed the overview page budget",
                 )
             })?;
@@ -228,7 +229,7 @@ fn page_team(
     if !budget.take(&team)? {
         return if page.is_empty() {
             Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "project overview team header exceeds the page budget",
             ))
         } else {
@@ -251,7 +252,7 @@ fn page_team(
         )?;
         if page.is_empty() && team.workers.is_empty() && team.workspaces.is_empty() {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "project overview detail exceeds the page budget",
             ));
         }

@@ -5,6 +5,7 @@
 //! Delivery proves the text reached the input, not that it was understood.
 
 use super::Router;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy, SubmitCommand,
     api::{InstructionFileStatus, InstructionSourceStatus, inference::sha256_hex},
@@ -93,12 +94,16 @@ struct SnapshotFile {
 impl SourceSnapshot {
     pub(super) fn to_value(&self) -> Result<Value> {
         serde_json::to_value(self)
-            .map_err(|_| Error::new("internal", "source snapshot could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "source snapshot could not be encoded"))
     }
 
     pub(super) fn from_value(value: &Value) -> Result<Self> {
-        let snapshot: Self = serde_json::from_value(value.clone())
-            .map_err(|_| Error::new("source_integrity", "queued source snapshot is invalid"))?;
+        let snapshot: Self = serde_json::from_value(value.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "queued source snapshot is invalid",
+            )
+        })?;
         if snapshot.files.is_empty()
             || snapshot.files.len() > MAX_SOURCES
             || snapshot.files.iter().any(|file| {
@@ -116,7 +121,7 @@ impl SourceSnapshot {
             })
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "queued source snapshot is outside its retained bounds",
             ));
         }
@@ -138,14 +143,16 @@ impl Router {
             .get("workspace")
             .and_then(Value::as_str)
             .map(PathBuf::from)
-            .ok_or_else(|| Error::new("invalid", "sources need a workspace to read from"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "sources need a workspace to read from")
+            })?;
         let root = std::fs::canonicalize(&root)
-            .map_err(|_| Error::new("unavailable", "source workspace is unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "source workspace is unavailable"))?;
         let policy = self.secret_policy_snapshot();
         tokio::task::spawn_blocking(move || snapshot_sources(&root, &paths, &policy))
             .await
             .map(Some)
-            .map_err(|_| Error::new("internal", "source snapshot task failed"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "source snapshot task failed"))
     }
 
     /// Replace `args.sources` of a launch or send with the delivered block
@@ -170,10 +177,9 @@ impl Router {
                 .and_then(Value::as_str)
                 .map(PathBuf::from),
             "send" => {
-                let target = request
-                    .target
-                    .as_deref()
-                    .ok_or_else(|| Error::new("invalid", "send sources need a target Agent"))?;
+                let target = request.target.as_deref().ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "send sources need a target Agent")
+                })?;
                 self.inner
                     .store
                     .lock()
@@ -184,14 +190,14 @@ impl Router {
             }
             _ => {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "sources are only valid for launch and send",
                 ));
             }
         }
-        .ok_or_else(|| Error::new("invalid", "sources need a workspace to read from"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "sources need a workspace to read from"))?;
         let root = std::fs::canonicalize(&root)
-            .map_err(|_| Error::new("unavailable", "source workspace is unavailable"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "source workspace is unavailable"))?;
         let text = request
             .args
             .get("text")
@@ -217,13 +223,13 @@ impl Router {
         } else {
             tokio::task::spawn_blocking(move || snapshot_sources(&root, &paths, &policy))
                 .await
-                .map_err(|_| Error::new("internal", "source delivery task failed"))?
+                .map_err(|_| Error::new(ErrorCode::Internal, "source delivery task failed"))?
         };
         let block = render_snapshot(&snapshot, after_rules, primary_reserve)?;
         let delivered_text = append_block(&text, &block.text);
         if delivered_text.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "required sources exceed the persisted-text limit",
             ));
         }
@@ -297,7 +303,12 @@ impl Router {
                 status: OwnerRulesDeliveryStatus::Pending,
                 delivered: false,
             })
-            .map_err(|_| Error::new("internal", "cannot encode launch owner rules receipt"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "cannot encode launch owner rules receipt",
+                )
+            })?;
             (revision, digest, text)
         };
         Ok(super::instructions::owner_rules_reservation(
@@ -312,27 +323,38 @@ impl Router {
         path: &str,
         owner_rules_reserve: usize,
     ) -> Result<(String, SourceDelivery)> {
-        let root = std::fs::canonicalize(root)
-            .map_err(|_| Error::new("unavailable", "instruction workspace is unavailable"))?;
+        let root = std::fs::canonicalize(root).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "instruction workspace is unavailable",
+            )
+        })?;
         let paths = vec![path.to_owned()];
         let budget = available_block_bytes(text).saturating_sub(owner_rules_reserve);
         let policy = self.secret_policy_snapshot();
         let snapshot =
             tokio::task::spawn_blocking(move || snapshot_sources(&root, &paths, &policy))
                 .await
-                .map_err(|_| Error::new("internal", "instruction source delivery task failed"))?;
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "instruction source delivery task failed",
+                    )
+                })?;
         let block = render_snapshot(&snapshot, budget, 0)?;
         let delivered_text = append_block(text, &block.text);
         if delivered_text.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "instruction source exceeds the persisted-text limit",
             ));
         }
-        let fact =
-            block.sources.into_iter().next().ok_or_else(|| {
-                Error::new("internal", "instruction source delivery fact is missing")
-            })?;
+        let fact = block.sources.into_iter().next().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "instruction source delivery fact is missing",
+            )
+        })?;
         Ok((delivered_text, fact))
     }
 }
@@ -483,7 +505,7 @@ fn render_snapshot(
     }
     if text.len() > budget {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "the prompt, frozen Owner rules and required-source framing exceed the input budget",
         ));
     }
@@ -501,7 +523,7 @@ fn quote_source_path(path: &str) -> String {
 fn parse_sources(value: &Value) -> Result<Vec<String>> {
     let invalid = || {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!(
                 "sources must be 1..={MAX_SOURCES} distinct non-empty paths of at most {MAX_SOURCE_PATH_BYTES} bytes without control characters"
             ),

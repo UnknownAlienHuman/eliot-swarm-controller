@@ -1,5 +1,6 @@
 //! Durable interactive intent and the existing automation timer's wait readback.
 use super::*;
+use eliot_core::ErrorCode;
 
 pub const LAUNCH_SOURCE_SNAPSHOT_ARG: &str = "_queued_source_snapshot";
 use eliot_core::api::{
@@ -76,7 +77,7 @@ impl TimerWait {
         };
         Some(Self {
             reason: LaunchWaitReason {
-                code: error.code.clone(),
+                code: error.code.as_str().to_owned(),
                 scope: scope.to_owned(),
                 changed_by: if scope.starts_with("manager_assignment:")
                     && error
@@ -96,8 +97,12 @@ impl TimerWait {
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
-    serde_json::from_str(value)
-        .map_err(|_| Error::new("source_integrity", "invalid stored arbitration data"))
+    serde_json::from_str(value).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "invalid stored arbitration data",
+        )
+    })
 }
 
 fn retained<T: serde::de::DeserializeOwned>(
@@ -110,7 +115,7 @@ fn retained<T: serde::de::DeserializeOwned>(
     if let Some((owner, kind, old_digest, result)) = write_binding(conn, id)? {
         if owner != principal || kind != method || old_digest != digest {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mutation id is bound to another write",
             ));
         }
@@ -118,7 +123,7 @@ fn retained<T: serde::de::DeserializeOwned>(
     }
     if command_binding(conn, id)?.is_some() || digest_id_bound(conn, id)? {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "mutation id is bound to another write",
         ));
     }
@@ -163,7 +168,10 @@ impl Store {
                 .optional()
                 .map_err(sql_error)?;
             let Some(stored) = stored else {
-                return Err(Error::new("bad_state", "launch intent is no longer queued"));
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "launch intent is no longer queued",
+                ));
             };
             let mut request: SubmitCommand = decode(&stored)?;
             if let Some(snapshot) = request.args.get(LAUNCH_SOURCE_SNAPSHOT_ARG) {
@@ -233,7 +241,7 @@ impl Store {
                 .map_err(sql_error)?;
             if count >= MAX_INTERACTIVE_INTENTS {
                 return Err(Error::new(
-                    "capacity_unavailable",
+                    ErrorCode::CapacityUnavailable,
                     "interactive launch intent queue is full",
                 ));
             }
@@ -244,7 +252,7 @@ impl Store {
                 ).map_err(sql_error)?;
                 if owned >= MAX_AGENT_INTENTS {
                     return Err(Error::new(
-                        "capacity_unavailable",
+                        ErrorCode::CapacityUnavailable,
                         "caller launch intent queue is full",
                     ));
                 }
@@ -282,10 +290,16 @@ impl Store {
     pub fn launch_intent(&self, principal: &str, id: &str) -> Result<LaunchIntentView> {
         self.ensure_committed_reads()?;
         let Some((owner, method, _, result)) = write_binding(&self.connection, id)? else {
-            return Err(Error::new("not_found", "launch intent was not found"));
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "launch intent was not found",
+            ));
         };
         if method != METHOD {
-            return Err(Error::new("not_found", "launch intent was not found"));
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "launch intent was not found",
+            ));
         }
         let view: LaunchIntentView = decode(&result)?;
         if principal != "owner"
@@ -293,7 +307,10 @@ impl Store {
             && crate::overview::queue_detail_access(&self.connection, principal)?.as_deref()
                 != Some(view.project.as_str())
         {
-            return Err(Error::new("not_found", "launch intent was not found"));
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "launch intent was not found",
+            ));
         }
         Ok(view)
     }
@@ -366,7 +383,7 @@ impl Store {
                 .map_err(sql_error)?;
             if parent_generation(&tx, &request)? != intent.parent_generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "queued launch parent generation changed",
                 ));
             }
@@ -381,7 +398,7 @@ impl Store {
                 )?;
                 if epoch != intent.assignment_epoch.unwrap_or_default() {
                     return Err(Error::new(
-                        "stale_assignment",
+                        ErrorCode::StaleAssignment,
                         "queued launch project assignment changed after enqueue",
                     ));
                 }
@@ -405,7 +422,7 @@ impl Store {
             )?;
             if !admission.is_new {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "queued launch command id already exists",
                 ));
             }
@@ -559,8 +576,12 @@ fn parent_generation(conn: &Connection, request: &SubmitCommand) -> Result<Optio
     let Some(parent) = request.args.get("parent").and_then(Value::as_str) else {
         return Ok(None);
     };
-    let agent = load_agent_by_num(conn, parse_agent_id(parent)?)?
-        .ok_or_else(|| Error::new("stale_generation", "queued launch parent disappeared"))?;
+    let agent = load_agent_by_num(conn, parse_agent_id(parent)?)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleGeneration,
+            "queued launch parent disappeared",
+        )
+    })?;
     Ok(Some(agent.generation))
 }
 
@@ -578,7 +599,10 @@ fn write_intent_state(
     }
     .map_err(sql_error)?;
     if changed != 1 {
-        return Err(Error::new("bad_state", "launch intent is no longer queued"));
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "launch intent is no longer queued",
+        ));
     }
     tx.execute(
         "UPDATE writes SET result=?2 WHERE id=?1",
@@ -598,7 +622,7 @@ pub(super) fn check_arbitrated_project(conn: &Connection, project: &str) -> Resu
         .map_err(sql_error)?;
     if transferring {
         return Err(Error::new(
-            "transfer_in_progress",
+            ErrorCode::TransferInProgress,
             "project manager transfer is pending",
         ));
     }
@@ -741,13 +765,14 @@ impl Store {
             let hierarchy::Caller::Agent { id, num, .. } = hierarchy::parse_caller(&tx, principal)?
             else {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "budget changes require the current manager",
                 ));
             };
             let assignment = project_assignment::read_assignment(&tx, &request.project)?;
-            let agent = load_agent_by_num(&tx, num)?
-                .ok_or_else(|| Error::new("stale_generation", "manager no longer exists"))?;
+            let agent = load_agent_by_num(&tx, num)?.ok_or_else(|| {
+                Error::new(ErrorCode::StaleGeneration, "manager no longer exists")
+            })?;
             if assignment.state != core::api::ProjectAssignmentState::Active
                 || assignment.manager
                     != Some(ProjectManagerIdentity::Local {
@@ -756,13 +781,15 @@ impl Store {
                     })
                 || assignment.revision != request.expected_revision
             {
-                return Err(Error::new("not_allowed", "manager assignment changed"));
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "manager assignment changed",
+                ));
             }
             check_arbitrated_project(&tx, &request.project)?;
-            let policy = limits
-                .projects
-                .get(&request.project)
-                .ok_or_else(|| Error::new("not_allowed", "Owner has not delegated a budget"))?;
+            let policy = limits.projects.get(&request.project).ok_or_else(|| {
+                Error::new(ErrorCode::NotAllowed, "Owner has not delegated a budget")
+            })?;
             let (old_max, old_priority, old_paused) =
                 budget_override(&tx, &request.project)?.unwrap_or_default();
             if let Some(limit) = request.max_live {
@@ -771,7 +798,7 @@ impl Store {
                     || limit > i64::MAX as u64
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "budget is outside the Owner's delegated range",
                     ));
                 }
@@ -779,7 +806,7 @@ impl Store {
                 let used = capacity::capacity_scope_usage(&tx, &scope)? as u64;
                 if limit < used {
                     return Err(Error::new(
-                        "capacity_unavailable",
+                        ErrorCode::CapacityUnavailable,
                         "only unused manager budget can be released",
                     ));
                 }
@@ -799,7 +826,7 @@ impl Store {
                             let occupied = capacity::capacity_scope_usage(&tx, &scope)? as u64;
                             if increase > cap.saturating_sub(occupied) {
                                 return Err(Error::new(
-                                    "capacity_unavailable",
+                                    ErrorCode::CapacityUnavailable,
                                     format!("{scope} has insufficient free capacity"),
                                 ));
                             }
@@ -811,13 +838,13 @@ impl Store {
                 policy.manager_priority_max.is_none_or(|max| priority > max)
             }) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "priority is outside the Owner's delegated range",
                 ));
             }
             if request.paused == Some(true) && policy.manager_assignment.is_none() {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "a pause needs the Owner's manager_max_live ceiling for this project",
                 ));
             }

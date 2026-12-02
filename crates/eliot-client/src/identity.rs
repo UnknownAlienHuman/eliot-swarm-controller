@@ -1,4 +1,5 @@
 //! Authority inherited from a launcher, bound to the selected daemon root.
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, is_lowercase_hex};
 use std::path::{Path, PathBuf};
 
@@ -115,7 +116,7 @@ pub(crate) fn caller_identity_for_target(target: &Path) -> Result<ClientIdentity
         && std::env::var_os(SHELL_IDENTITY_DISABLED_ENV).is_some()
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "this Agent shell has no scoped identity; use its managed Swarm MCP connection",
         ));
     }
@@ -144,7 +145,7 @@ fn caller_identity_from(
     let has_owner = owner_values.iter().any(Option::is_some);
     if has_owner || (has_agent && has_run) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "managed role credentials conflict",
         ));
     }
@@ -152,7 +153,7 @@ fn caller_identity_from(
     if has_agent {
         if agent_data_dir.is_none() && agent_data_scope.is_none() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "managed Agent credentials require an issuing data directory binding",
             ));
         }
@@ -160,47 +161,52 @@ fn caller_identity_from(
             && scope != std::ffi::OsStr::new(&identity_data_scope(target))
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "managed Agent credentials belong to another daemon data directory",
             ));
         }
         if let Some(issuing) = agent_data_dir.as_deref() {
             if issuing.is_empty() || !Path::new(issuing).is_absolute() {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "managed Agent issuing data directory is invalid",
                 ));
             }
             if !identity_data_dirs_equal(target, Path::new(issuing)) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "managed Agent credentials belong to another daemon data directory",
                 ));
             }
         }
         if agent_values.iter().any(Option::is_none) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "managed Agent credentials are incomplete",
             ));
         }
         let id = agent_values[0]
             .as_ref()
             .and_then(|value| value.to_str())
-            .ok_or_else(|| Error::new("not_allowed", "managed Agent id is invalid"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "managed Agent id is invalid"))?;
         let generation = agent_values[1]
             .as_ref()
             .and_then(|value| value.to_str())
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|value| *value > 0)
-            .ok_or_else(|| Error::new("not_allowed", "managed Agent generation is invalid"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::NotAllowed, "managed Agent generation is invalid")
+            })?;
         let token = agent_values[2]
             .as_ref()
             .and_then(|value| value.to_str())
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| Error::new("not_allowed", "managed Agent token is invalid"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "managed Agent token is invalid"))?;
         if eliot_core::parse_agent_id(id).is_err() {
-            return Err(Error::new("not_allowed", "managed Agent id is invalid"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "managed Agent id is invalid",
+            ));
         }
         return Ok(ClientIdentity::Agent {
             id: id.to_owned(),
@@ -211,18 +217,21 @@ fn caller_identity_from(
 
     if has_run {
         if run_values.iter().any(Option::is_none) {
-            return Err(Error::new("not_allowed", "Run credentials are incomplete"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Run credentials are incomplete",
+            ));
         }
         let run_command_id = run_values[0]
             .as_ref()
             .and_then(|value| value.to_str())
             .filter(|value| !value.trim().is_empty() && !value.contains('\0'))
-            .ok_or_else(|| Error::new("not_allowed", "Run command id is invalid"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "Run command id is invalid"))?;
         let token = run_values[1]
             .as_ref()
             .and_then(|value| value.to_str())
             .filter(|value| is_lowercase_hex(value, 64))
-            .ok_or_else(|| Error::new("not_allowed", "Run credential is invalid"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "Run credential is invalid"))?;
         return Ok(ClientIdentity::Run {
             run_command_id: run_command_id.to_owned(),
             token: token.to_owned(),

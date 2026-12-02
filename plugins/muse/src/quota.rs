@@ -1,5 +1,6 @@
 //! Translation of the vendor's one-shot subscription allowance command.
 
+use eliot_core::ErrorCode;
 use eliot_core::api::harness::{QuotaEvidence, QuotaWindowBounds};
 use eliot_plugin::quota;
 use serde_json::Value;
@@ -7,7 +8,7 @@ use serde_json::Value;
 #[cfg(not(windows))]
 pub(crate) async fn read(_: eliot_plugin::protocol::QuotaReadParams) -> eliot_core::Result<Value> {
     Err(eliot_core::Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         "Muse usage --json requires the Windows vendor launcher",
     ))
 }
@@ -26,7 +27,7 @@ pub(crate) async fn read(
     let launcher = Path::new(crate::install::LAUNCHER_DIR).join(".muse-launcher.ps1");
     if !launcher.is_file() {
         return Err(eliot_core::Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Muse vendor launcher is unavailable",
         ));
     }

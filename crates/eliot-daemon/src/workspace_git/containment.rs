@@ -4,6 +4,7 @@ use crate::{
     git_actions::{CleanupTransportOp, run_cleanup_transport},
     git_monitor::{Captured, GitProbe},
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, api::is_git_oid};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::time::Instant;
@@ -164,7 +165,10 @@ async fn proof_command(
         .await
         .map_err(|_| {
             if Instant::now() >= deadline {
-                Error::new("merge_scan_deadline", "upstream content scan timed out")
+                Error::new(
+                    ErrorCode::MergeScanDeadline,
+                    "upstream content scan timed out",
+                )
             } else {
                 merge_check_failed()
             }
@@ -173,14 +177,14 @@ async fn proof_command(
 
 fn merge_check_failed() -> Error {
     Error::new(
-        "merge_check_failed",
+        ErrorCode::MergeCheckFailed,
         "exact upstream containment is unavailable",
     )
 }
 
 fn content_not_at_tip() -> Error {
     Error::new(
-        "content_not_at_tip",
+        ErrorCode::ContentNotAtTip,
         "branch changes are absent from the current upstream default tip",
     )
 }
@@ -195,7 +199,7 @@ pub(crate) async fn classify_branch(
 ) -> Result<BranchClassification> {
     if !crate::git_actions::valid_cleanup_branch(branch) {
         return Err(Error::new(
-            "invalid_branch",
+            ErrorCode::InvalidBranch,
             "branch name is not admissible",
         ));
     }
@@ -206,7 +210,8 @@ pub(crate) async fn classify_branch(
     let url = branch_remote_url(&probe, repo, &remote, deadline).await?;
     let default_tip =
         fetch_default_tip(&probe, data_root, checkout, repo, &remote, &url, deadline).await?;
-    let tip = branch_rev_parse(&probe, repo, &branch_ref, "branch_absent", deadline).await?;
+    let tip =
+        branch_rev_parse(&probe, repo, &branch_ref, ErrorCode::BranchAbsent, deadline).await?;
     let upstream =
         branch_upstream_tip(&probe, repo, &branch_ref, &remote, branch, deadline).await?;
     let unpushed = match upstream.as_deref() {
@@ -219,11 +224,14 @@ pub(crate) async fn classify_branch(
                 )
                 .await
                 .map_err(|_| {
-                    Error::new("branch_read_failed", "branch ahead check is unavailable")
+                    Error::new(
+                        ErrorCode::BranchReadFailed,
+                        "branch ahead check is unavailable",
+                    )
                 })?;
             if count.code != 0 {
                 return Err(Error::new(
-                    "branch_read_failed",
+                    ErrorCode::BranchReadFailed,
                     "branch ahead check did not complete",
                 ));
             }
@@ -233,7 +241,7 @@ pub(crate) async fn classify_branch(
     };
     if unpushed {
         return Err(Error::new(
-            "ahead",
+            ErrorCode::Ahead,
             "branch carries commits its upstream tracking ref lacks",
         ));
     }
@@ -248,16 +256,21 @@ pub(crate) async fn classify_branch(
         deadline,
     )
     .await
-    .map_err(|_| Error::new("remote_check_failed", "branch remote check is unavailable"))?;
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::RemoteCheckFailed,
+            "branch remote check is unavailable",
+        )
+    })?;
     if remote_heads.interrupted || !remote_heads.quiescent || remote_heads.exit_code != Some(0) {
         return Err(Error::new(
-            "remote_check_failed",
+            ErrorCode::RemoteCheckFailed,
             "branch remote check did not complete",
         ));
     }
     if upstream.is_none() && !remote_heads.stdout.is_empty() {
         return Err(Error::new(
-            "remote_check_failed",
+            ErrorCode::RemoteCheckFailed,
             "remote branch exists without a freshly resolved tracking tip",
         ));
     }
@@ -290,31 +303,38 @@ async fn fetch_default_tip(
     .await
     .map_err(|error| match error.code.as_str() {
         "unsupported" => Error::new(
-            "remote_transport_unsupported",
+            ErrorCode::RemoteTransportUnsupported,
             "upstream transport is not file, HTTPS, HTTP or git",
         ),
-        "invalid_remote" | "invalid" => {
-            Error::new("invalid_remote", "upstream remote is not admissible")
-        }
+        "invalid_remote" | "invalid" => Error::new(
+            ErrorCode::InvalidRemote,
+            "upstream remote is not admissible",
+        ),
         _ => Error::new(
-            "fetch_failed",
+            ErrorCode::FetchFailed,
             format!("branch upstream fetch failed: {}", error.message),
         ),
     })?;
     if fetch.interrupted || !fetch.quiescent || fetch.exit_code != Some(0) {
         return Err(Error::new(
-            "fetch_failed",
+            ErrorCode::FetchFailed,
             "branch upstream fetch did not complete",
         ));
     }
     let (default_name, advertised_tip) =
         branch_default(data_root, checkout, remote, url, deadline).await?;
     let default_ref = format!("refs/remotes/{remote}/{default_name}");
-    let default_tip =
-        branch_rev_parse(probe, repo, &default_ref, "no_default_branch", deadline).await?;
+    let default_tip = branch_rev_parse(
+        probe,
+        repo,
+        &default_ref,
+        ErrorCode::NoDefaultBranch,
+        deadline,
+    )
+    .await?;
     if default_tip != advertised_tip {
         return Err(Error::new(
-            "no_default_branch",
+            ErrorCode::NoDefaultBranch,
             "upstream HEAD changed since the fetch",
         ));
     }
@@ -338,15 +358,19 @@ async fn branch_upstream_remote(
             deadline,
         )
         .await
-        .map_err(|_| Error::new("branch_read_failed", "branch upstream is unreadable"))?;
+        .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "branch upstream is unreadable"))?;
     if remote.code != 0 {
         return Err(Error::new(
-            "branch_read_failed",
+            ErrorCode::BranchReadFailed,
             "branch upstream is unreadable",
         ));
     }
-    let name = String::from_utf8(remote.stdout)
-        .map_err(|_| Error::new("branch_read_failed", "branch upstream is not Unicode"))?;
+    let name = String::from_utf8(remote.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::BranchReadFailed,
+            "branch upstream is not Unicode",
+        )
+    })?;
     let name = name.trim();
     if !name.is_empty() {
         return Ok(name.to_owned());
@@ -354,10 +378,10 @@ async fn branch_upstream_remote(
     let origin = probe
         .workspace_command(repo, &["remote", "get-url", "origin"], deadline)
         .await
-        .map_err(|_| Error::new("no_upstream_remote", "branch has no upstream remote"))?;
+        .map_err(|_| Error::new(ErrorCode::NoUpstreamRemote, "branch has no upstream remote"))?;
     if origin.code != 0 {
         return Err(Error::new(
-            "no_upstream_remote",
+            ErrorCode::NoUpstreamRemote,
             "branch has no upstream remote",
         ));
     }
@@ -377,19 +401,28 @@ async fn branch_remote_url(
     let configured = probe
         .workspace_command(repo, &["config", "--get", &key], deadline)
         .await
-        .map_err(|_| Error::new("no_upstream_remote", "branch remote URL is unreadable"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NoUpstreamRemote,
+                "branch remote URL is unreadable",
+            )
+        })?;
     if configured.code != 0 {
         return Err(Error::new(
-            "no_upstream_remote",
+            ErrorCode::NoUpstreamRemote,
             "branch has no configured upstream remote",
         ));
     }
-    let url = String::from_utf8(configured.stdout)
-        .map_err(|_| Error::new("no_upstream_remote", "branch remote URL is not Unicode"))?;
+    let url = String::from_utf8(configured.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::NoUpstreamRemote,
+            "branch remote URL is not Unicode",
+        )
+    })?;
     let url = url.trim().to_owned();
     if url.is_empty() || url.len() > 4096 || url.chars().any(char::is_control) {
         return Err(Error::new(
-            "no_upstream_remote",
+            ErrorCode::NoUpstreamRemote,
             "branch remote URL is not admissible",
         ));
     }
@@ -439,7 +472,7 @@ async fn branch_default(
         }
     }
     Err(Error::new(
-        "no_default_branch",
+        ErrorCode::NoDefaultBranch,
         "upstream default branch is unreadable",
     ))
 }
@@ -448,22 +481,22 @@ pub(crate) async fn branch_rev_parse(
     probe: &crate::git_monitor::GitProbe,
     repo: &Path,
     reference: &str,
-    missing_code: &'static str,
+    missing_code: ErrorCode,
     deadline: Instant,
 ) -> Result<String> {
     let parsed = probe
         .workspace_command(repo, &["rev-parse", "--verify", reference], deadline)
         .await
-        .map_err(|_| Error::new("branch_read_failed", "branch tip is unreadable"))?;
+        .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "branch tip is unreadable"))?;
     if parsed.code != 0 {
         return Err(Error::new(missing_code, "branch reference is absent"));
     }
     let oid = String::from_utf8(parsed.stdout)
-        .map_err(|_| Error::new("branch_read_failed", "branch tip is not Unicode"))?;
+        .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "branch tip is not Unicode"))?;
     let oid = oid.trim().to_owned();
     if !eliot_core::api::is_git_oid(&oid) {
         return Err(Error::new(
-            "branch_read_failed",
+            ErrorCode::BranchReadFailed,
             "branch tip is not an object id",
         ));
     }
@@ -485,15 +518,19 @@ async fn branch_upstream_tip(
             deadline,
         )
         .await
-        .map_err(|_| Error::new("branch_read_failed", "branch upstream is unreadable"))?;
+        .map_err(|_| Error::new(ErrorCode::BranchReadFailed, "branch upstream is unreadable"))?;
     if upstream.code != 0 {
         return Err(Error::new(
-            "branch_read_failed",
+            ErrorCode::BranchReadFailed,
             "branch upstream is unreadable",
         ));
     }
-    let name = std::str::from_utf8(&upstream.stdout)
-        .map_err(|_| Error::new("branch_read_failed", "branch upstream is not Unicode"))?;
+    let name = std::str::from_utf8(&upstream.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::BranchReadFailed,
+            "branch upstream is not Unicode",
+        )
+    })?;
     let name = name.trim();
     let same_name = format!("refs/remotes/{remote}/{branch}");
     // A configured ref can disappear during the fresh prune. In that case
@@ -502,9 +539,9 @@ async fn branch_upstream_tip(
         .into_iter()
         .filter(|name| !name.is_empty())
     {
-        match branch_rev_parse(probe, repo, reference, "branch_absent", deadline).await {
+        match branch_rev_parse(probe, repo, reference, ErrorCode::BranchAbsent, deadline).await {
             Ok(oid) => return Ok(Some(oid)),
-            Err(error) if error.code == "branch_absent" => {}
+            Err(error) if error.code == ErrorCode::BranchAbsent => {}
             Err(error) => return Err(error),
         }
     }

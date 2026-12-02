@@ -6,6 +6,7 @@
 //! optional compare-and-swap version; an absent row reads as version 0.
 
 use super::{mutations::nullable, reads::validate_identifier};
+use crate::ErrorCode;
 use crate::{AgentState, Error, GitCommit, Result, parse_agent_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,7 +65,7 @@ impl MailLimits {
     pub fn validate(&self) -> Result<()> {
         if self.max_unread_bytes_per_agent <= 0 || self.max_unread_messages_per_agent <= 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "mail unread bounds must be positive integers",
             ));
         }
@@ -235,7 +236,7 @@ impl MailDefinitionArgs {
     pub fn validate(&self) -> Result<()> {
         if self.to.is_empty() || self.to.len() > MAX_MAIL_RECIPIENTS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "mail recipients require 1 to 100 Agent ids",
             ));
         }
@@ -244,7 +245,7 @@ impl MailDefinitionArgs {
             parse_agent_id(recipient)?;
             if !seen.insert(recipient) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "mail recipients must not repeat an Agent",
                 ));
             }
@@ -308,7 +309,7 @@ impl MailDelivery {
         }
         if service_sender && self.sender_generation.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "service mail carries no sender generation",
             ));
         }
@@ -318,14 +319,14 @@ impl MailDelivery {
                 .is_none_or(|generation| generation < 0)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Agent mail carries its sender generation",
             ));
         }
         parse_agent_id(&self.recipient)?;
         if self.recipient_generation < 0 || self.admitted_at < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "mail delivery carries invalid stamps",
             ));
         }
@@ -338,7 +339,7 @@ impl MailDelivery {
         validate_mail_text(&self.text)?;
         if self.presented_at.is_some_and(|at| at < 0) || self.read_at.is_some_and(|at| at < 0) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "mail delivery carries invalid stamps",
             ));
         }
@@ -348,7 +349,7 @@ impl MailDelivery {
             .is_some_and(|command| command.trim().is_empty())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "mail presentation command must not be empty",
             ));
         }
@@ -401,11 +402,14 @@ impl MailInboxRequest {
             .as_deref()
             .is_some_and(|agent| parse_agent_id(agent).is_err())
         {
-            return Err(Error::new("invalid", "mail mailbox must name an Agent"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "mail mailbox must name an Agent",
+            ));
         }
         if !(1..=MAX_MAIL_INBOX_ROWS).contains(&self.effective_limit()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "mail inbox limit must be between 1 and 100",
             ));
         }
@@ -414,7 +418,10 @@ impl MailInboxRequest {
             .as_deref()
             .is_some_and(|after| validate_delivery_id(after).is_err())
         {
-            return Err(Error::new("invalid", "mail inbox cursor is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "mail inbox cursor is invalid",
+            ));
         }
         if let Some(thread) = self.thread.as_deref() {
             validate_mail_thread(thread).map_err(|e| {
@@ -487,7 +494,10 @@ impl MailReadRequest {
             .as_deref()
             .is_some_and(|agent| parse_agent_id(agent).is_err())
         {
-            return Err(Error::new("invalid", "mail mailbox must name an Agent"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "mail mailbox must name an Agent",
+            ));
         }
         validate_delivery_id(&self.delivery_id)?;
         Ok(())
@@ -534,11 +544,14 @@ impl MailAckRequest {
             .as_deref()
             .is_some_and(|agent| parse_agent_id(agent).is_err())
         {
-            return Err(Error::new("invalid", "mail mailbox must name an Agent"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "mail mailbox must name an Agent",
+            ));
         }
         if self.deliveries.is_empty() || self.deliveries.len() > MAX_MAIL_ACK_IDS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "mail acknowledgement requires 1 to 100 delivery ids",
             ));
         }
@@ -547,7 +560,7 @@ impl MailAckRequest {
             validate_delivery_id(delivery)?;
             if !seen.insert(delivery) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "mail acknowledgement must not repeat a delivery",
                 ));
             }
@@ -598,18 +611,21 @@ pub fn parse_var_scope(scope: &str) -> Result<VarScope> {
     }
     if scope == "tree" || scope.starts_with("tree:") {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "tree variable scopes need hierarchy membership",
         ));
     }
     if let Some(project) = scope.strip_prefix("project:") {
         if project.is_empty() || scope.len() > MAX_VAR_SCOPE_BYTES || scope.contains('\0') {
-            return Err(Error::new("invalid", "project variable scope is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "project variable scope is invalid",
+            ));
         }
         return Ok(VarScope::Project(project.to_owned()));
     }
     Err(Error::new(
-        "invalid",
+        ErrorCode::Invalid,
         "variable scope must be global or project:<name>",
     ))
 }
@@ -708,7 +724,7 @@ impl VarDefinitionArgs {
         validate_var_value(&self.value)?;
         if self.expect_version.is_some_and(|version| version < 0) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "expected variable version must be zero or positive",
             ));
         }
@@ -839,12 +855,15 @@ impl VarListRequest {
         if let Some(cursor) = &self.cursor {
             if cursor.revision < 0 || cursor.scope.len() > MAX_VAR_SCOPE_BYTES {
                 return Err(Error::new(
-                    "invalid_cursor",
+                    ErrorCode::InvalidCursor,
                     "variable list cursor is malformed",
                 ));
             }
             validate_var_key(&cursor.after).map_err(|_| {
-                Error::new("invalid_cursor", "variable list cursor key is malformed")
+                Error::new(
+                    ErrorCode::InvalidCursor,
+                    "variable list cursor key is malformed",
+                )
             })?;
         }
         Ok(())
@@ -915,10 +934,16 @@ pub struct VarListResponse {
 
 fn validate_mail_text(text: &str) -> Result<()> {
     if text.len() > MAX_MAIL_TEXT_BYTES {
-        return Err(Error::new("invalid", "mail text exceeds the 32 KiB bound"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "mail text exceeds the 32 KiB bound",
+        ));
     }
     if text.contains('\0') {
-        return Err(Error::new("invalid", "mail text must not contain NUL"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "mail text must not contain NUL",
+        ));
     }
     Ok(())
 }
@@ -928,7 +953,10 @@ fn validate_mail_thread(thread: &str) -> Result<()> {
         || thread.len() > MAX_MAIL_THREAD_BYTES
         || thread.chars().any(char::is_control)
     {
-        return Err(Error::new("invalid", "mail thread label is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "mail thread label is invalid",
+        ));
     }
     Ok(())
 }
@@ -936,12 +964,15 @@ fn validate_mail_thread(thread: &str) -> Result<()> {
 fn validate_delivery_id(delivery: &str) -> Result<()> {
     let Some((head, tail)) = delivery.split_once('/') else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "mail delivery id must use the <write-id>/<recipient> form",
         ));
     };
     if head.trim().is_empty() || delivery.len() > 512 || delivery.contains('\0') {
-        return Err(Error::new("invalid", "mail delivery id is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "mail delivery id is invalid",
+        ));
     }
     parse_agent_id(tail)?;
     Ok(())
@@ -966,17 +997,17 @@ fn validate_var_scope_and_key(scope: Option<&str>, key: &str) -> Result<()> {
 
 fn validate_var_key(key: &str) -> Result<()> {
     if key.trim().is_empty() || key.len() > MAX_VAR_KEY_BYTES || key.contains('\0') {
-        return Err(Error::new("invalid", "variable key is invalid"));
+        return Err(Error::new(ErrorCode::Invalid, "variable key is invalid"));
     }
     Ok(())
 }
 
 fn validate_var_value(value: &Value) -> Result<()> {
     let encoded = serde_json::to_string(value)
-        .map_err(|_| Error::new("invalid", "variable value is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "variable value is invalid"))?;
     if encoded.len() > MAX_VAR_VALUE_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "variable value exceeds the 16 KiB bound",
         ));
     }
@@ -985,14 +1016,14 @@ fn validate_var_value(value: &Value) -> Result<()> {
 
 fn validate_var_note(note: &str) -> Result<()> {
     if note.len() > MAX_VAR_NOTE_BYTES || note.contains('\0') {
-        return Err(Error::new("invalid", "variable note is invalid"));
+        return Err(Error::new(ErrorCode::Invalid, "variable note is invalid"));
     }
     Ok(())
 }
 
 fn unproven() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "coordination response does not match its requested binding",
     )
 }
@@ -1024,7 +1055,7 @@ pub const MAX_WHO_PATHS: usize = 100;
 /// [`MAX_CLAIM_DOUBLE_STAR_SEGMENTS`] `**` segments.
 pub fn normalize_claim_glob(glob: &str) -> Result<String> {
     if glob.len() > MAX_CLAIM_GLOB_BYTES || glob.contains('\0') || glob.trim().is_empty() {
-        return Err(Error::new("invalid", "claim glob is invalid"));
+        return Err(Error::new(ErrorCode::Invalid, "claim glob is invalid"));
     }
     if glob.contains('\\')
         || glob.contains('[')
@@ -1033,7 +1064,7 @@ pub fn normalize_claim_glob(glob: &str) -> Result<String> {
         || glob.contains('}')
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "claim globs use / separators with *, ** and ? only",
         ));
     }
@@ -1043,7 +1074,10 @@ pub fn normalize_claim_glob(glob: &str) -> Result<String> {
             && glob.as_bytes()[0].is_ascii_alphabetic()
             && glob.as_bytes()[1] == b':')
     {
-        return Err(Error::new("invalid", "claim globs are project-relative"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "claim globs are project-relative",
+        ));
     }
     let mut segments: Vec<&str> = Vec::new();
     for segment in glob.split('/') {
@@ -1052,19 +1086,19 @@ pub fn normalize_claim_glob(glob: &str) -> Result<String> {
         }
         if segment == ".." {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "claim globs must not escape the project",
             ));
         }
         segments.push(segment);
     }
     if segments.is_empty() {
-        return Err(Error::new("invalid", "claim glob is invalid"));
+        return Err(Error::new(ErrorCode::Invalid, "claim glob is invalid"));
     }
     if segments.iter().filter(|segment| **segment == "**").count() > MAX_CLAIM_DOUBLE_STAR_SEGMENTS
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("claim globs hold at most {MAX_CLAIM_DOUBLE_STAR_SEGMENTS} `**` segments"),
         ));
     }
@@ -1216,7 +1250,7 @@ fn segments_may_overlap(left: &[&str], right: &[&str]) -> bool {
 
 fn validate_claim_note(note: &str) -> Result<()> {
     if note.len() > MAX_CLAIM_NOTE_BYTES || note.contains('\0') {
-        return Err(Error::new("invalid", "claim note is invalid"));
+        return Err(Error::new(ErrorCode::Invalid, "claim note is invalid"));
     }
     Ok(())
 }
@@ -1246,7 +1280,10 @@ impl ClaimSetRequest {
             .as_deref()
             .is_some_and(|agent| parse_agent_id(agent).is_err())
         {
-            return Err(Error::new("invalid", "claim Agent must name an Agent"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "claim Agent must name an Agent",
+            ));
         }
         normalize_claim_glob(&self.glob)?;
         if let Some(note) = self.note.as_deref() {
@@ -1257,7 +1294,7 @@ impl ClaimSetRequest {
             .is_some_and(|ttl| ttl == 0 || ttl > MAX_CLAIM_TTL_SECS)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "claim TTL must be between 1 second and one day",
             ));
         }
@@ -1307,7 +1344,7 @@ impl ClaimConflict {
         parse_agent_id(&self.agent)?;
         if self.generation < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "claim conflict carries invalid stamps",
             ));
         }
@@ -1346,7 +1383,10 @@ impl ClaimView {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)?;
         if self.generation < 0 || self.created_at < 0 || self.expires_at <= self.created_at {
-            return Err(Error::new("invalid", "claim carries invalid stamps"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "claim carries invalid stamps",
+            ));
         }
         normalize_claim_glob(&self.glob)?;
         if let Some(note) = self.note.as_deref() {
@@ -1372,7 +1412,10 @@ impl ClaimListRequest {
             .as_deref()
             .is_some_and(|project| project.trim().is_empty())
         {
-            return Err(Error::new("invalid", "claim project filter is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "claim project filter is invalid",
+            ));
         }
         if self
             .agent
@@ -1380,7 +1423,7 @@ impl ClaimListRequest {
             .is_some_and(|agent| parse_agent_id(agent).is_err())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "claim Agent filter must name an Agent",
             ));
         }
@@ -1438,7 +1481,10 @@ impl ClaimReleaseRequest {
             .as_deref()
             .is_some_and(|agent| parse_agent_id(agent).is_err())
         {
-            return Err(Error::new("invalid", "claim Agent must name an Agent"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "claim Agent must name an Agent",
+            ));
         }
         normalize_claim_glob(&self.glob)?;
         Ok(())
@@ -1502,7 +1548,10 @@ impl WhoRequest {
             .as_deref()
             .is_some_and(|project| project.trim().is_empty())
         {
-            return Err(Error::new("invalid", "who project filter is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "who project filter is invalid",
+            ));
         }
         Ok(())
     }
@@ -1566,29 +1615,41 @@ impl WhoWorker {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)?;
         if self.generation < 0 {
-            return Err(Error::new("invalid", "who worker carries invalid stamps"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "who worker carries invalid stamps",
+            ));
         }
         if self.state.is_terminal() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "terminal Agents are never current workers",
             ));
         }
         if self.chat {
             if !self.project.is_empty() {
-                return Err(Error::new("invalid", "who worker chat carries a project"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "who worker chat carries a project",
+                ));
             }
         } else if self.project.trim().is_empty() {
-            return Err(Error::new("invalid", "who worker project is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "who worker project is invalid",
+            ));
         }
         if !self.singly_owned && !self.dirty.is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "shared checkouts never attribute dirty files",
             ));
         }
         if self.workspace.is_none() && (self.singly_owned || self.git_available) {
-            return Err(Error::new("invalid", "who worker without a workspace"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "who worker without a workspace",
+            ));
         }
         if self.attributed_edits.len() > MAX_WHO_PATHS
             || self.dirty.len() > MAX_WHO_PATHS
@@ -1596,14 +1657,17 @@ impl WhoWorker {
             || self.claims.len() > MAX_CLAIMS_PER_AGENT
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "who worker lists exceed their bounds",
             ));
         }
         for claim in &self.claims {
             claim.validate()?;
             if claim.agent != self.agent || claim.generation != self.generation {
-                return Err(Error::new("invalid", "who worker carries a foreign claim"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "who worker carries a foreign claim",
+                ));
             }
         }
         Ok(())
@@ -1621,13 +1685,19 @@ pub struct WhoSharedWorkspace {
 impl WhoSharedWorkspace {
     pub fn validate(&self) -> Result<()> {
         if self.workspace.trim().is_empty() || self.agents.len() < 2 {
-            return Err(Error::new("invalid", "shared workspace needs two owners"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "shared workspace needs two owners",
+            ));
         }
         for agent in &self.agents {
             parse_agent_id(agent)?;
         }
         if self.dirty.len() > MAX_WHO_PATHS {
-            return Err(Error::new("invalid", "shared dirty list exceeds its bound"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "shared dirty list exceeds its bound",
+            ));
         }
         Ok(())
     }

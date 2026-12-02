@@ -12,6 +12,7 @@
 //! shows the daemon's own failure and the owner's choices.
 
 use super::*;
+use eliot_core::ErrorCode;
 
 /// Restart attempts before the failure view. The pauses before attempts
 /// 2 to 5 grow as [`live::backoff_ms`]: 1, 2, 4 and 8 s.
@@ -152,7 +153,7 @@ impl DesktopApp {
             || self
                 .startup_error
                 .as_ref()
-                .is_some_and(|error| eliot_client::startup::retryable(&error.code))
+                .is_some_and(|error| eliot_client::startup::retryable(error.code.as_str()))
     }
 
     fn spawn_probe(&mut self, context: &ComponentContext<Self>) {
@@ -209,7 +210,7 @@ impl DesktopApp {
                         self.link.gave_up = true;
                         // Shown as "Stopped: Swarm stopped again …".
                         self.startup_error = Some(eliot_core::Error::new(
-                            "stopped",
+                            ErrorCode::Stopped,
                             format!(
                                 "{reason}, the {RESTART_ATTEMPTS}th restart in a row. Its log \
                                  may say why."
@@ -314,7 +315,8 @@ impl DesktopApp {
         self.link.task = None;
         match self.link.restarting.take() {
             Some((attempt, _))
-                if attempt < RESTART_ATTEMPTS && eliot_client::startup::retryable(&error.code) =>
+                if attempt < RESTART_ATTEMPTS
+                    && eliot_client::startup::retryable(error.code.as_str()) =>
             {
                 self.restart_daemon(attempt + 1, Some(error.user_message()), context);
             }

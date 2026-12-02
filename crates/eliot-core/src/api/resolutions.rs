@@ -3,6 +3,7 @@
 //! native receipt, replay an effect, or override capacity.
 
 use super::reads::validate_identifier;
+use crate::ErrorCode;
 use crate::{CommandState, Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,7 @@ impl FailedCustodyResolveRequest {
         crate::parse_agent_id(&self.agent)?;
         if self.generation <= 0 || self.reason.trim().is_empty() || self.reason.len() > 512 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "custody resolution requires a generation and a reason of at most 512 bytes",
             ));
         }
@@ -60,7 +61,7 @@ impl CommandResolution {
             "failed" => Ok(Self::Failed),
             "rejected" => Ok(Self::Rejected),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "command.resolve outcome must be applied, failed, or rejected",
             )),
         }
@@ -162,7 +163,7 @@ impl SettleStoppedRequest {
             && (review.len() != 64 || !review.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "stop settlement review must be a SHA-256 digest",
             ));
         }
@@ -242,7 +243,7 @@ impl TurnResolveStatus {
             "failed" => Ok(Self::Failed),
             "interrupted" => Ok(Self::Interrupted),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "turn.resolve status must be completed, failed, or interrupted",
             )),
         }
@@ -264,17 +265,20 @@ impl TurnResolveRequest {
     pub fn validate(&self) -> Result<()> {
         validate_identifier(&self.id, "resolution write id must be nonempty")?;
         if self.agent.trim().is_empty() {
-            return Err(Error::new("invalid", "turn.resolve agent must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "turn.resolve agent must be nonempty",
+            ));
         }
         if self.generation < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "turn.resolve generation must be a nonnegative integer",
             ));
         }
         if self.turn_id.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "turn.resolve turn_id must be nonempty",
             ));
         }
@@ -307,7 +311,7 @@ pub struct TurnResolveResponse {
 
 fn unproven() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "resolution response does not match its requested binding",
     )
 }

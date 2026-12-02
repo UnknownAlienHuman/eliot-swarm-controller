@@ -1,5 +1,6 @@
 //! No-prompt metadata read over the Claude Code initialize control request.
 
+use eliot_core::ErrorCode;
 use std::{collections::HashSet, ffi::OsString, path::Path, time::Duration};
 
 use crate::CLAUDE_EFFORT_LEVELS;
@@ -15,11 +16,11 @@ use super::{ClaudeProcess, types::InitializeReadback};
 
 pub(crate) async fn read(raw: &Value, workspace: &Path) -> Result<Value> {
     let params: ModelListParams = serde_json::from_value(raw.clone())
-        .map_err(|_| Error::new("invalid", "Claude model.list params are invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Claude model.list params are invalid"))?;
     if params.part != ModelListPart::Models || params.profile["harness"].as_str() != Some("claude")
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Claude model.list requires a Claude models request",
         ));
     }
@@ -28,7 +29,7 @@ pub(crate) async fn read(raw: &Value, workspace: &Path) -> Result<Value> {
         .filter(|cmd| Path::new(cmd).is_absolute())
         .ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Claude model.list requires a frozen native cmd",
             )
         })?;
@@ -98,7 +99,7 @@ pub(crate) async fn read(raw: &Value, workspace: &Path) -> Result<Value> {
 fn inventory_unavailable_if_not_dispatched(error: Error) -> Error {
     match error.code.as_str() {
         "native_spawn_refused" | "native_not_dispatched" => Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "Claude model.list could not dispatch the native inventory read",
         ),
         _ => error,
@@ -108,19 +109,19 @@ fn inventory_unavailable_if_not_dispatched(error: Error) -> Error {
 fn project_inventory(reply: Value) -> Result<Value> {
     let readback: InitializeReadback = serde_json::from_value(reply).map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Claude model.list received an invalid inventory",
         )
     })?;
     if readback.models.len() > 1024 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Claude model.list inventory exceeds 1024 entries",
         ));
     }
     if readback.models.is_empty() {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "Claude model.list received no native inventory",
         ));
     }
@@ -155,7 +156,7 @@ fn project_inventory(reply: Value) -> Result<Value> {
     }
     if models.is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Claude model.list inventory contains no usable model ids",
         ));
     }

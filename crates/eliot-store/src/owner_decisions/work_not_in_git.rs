@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::GitPathStatus;
 use serde_json::json;
 
@@ -143,8 +144,9 @@ impl Store {
             {
                 return Err(stale_item());
             }
-            let result = serde_json::to_value(proof)
-                .map_err(|_| Error::new("internal", "could not encode work commit proof"))?;
+            let result = serde_json::to_value(proof).map_err(|_| {
+                Error::new(ErrorCode::Internal, "could not encode work commit proof")
+            })?;
             tx.execute(
                 "UPDATE workspaces SET outcome = json_set(outcome, '$.work_in_git', json(?3))
                  WHERE agent = ?1 AND target_generation = ?2",

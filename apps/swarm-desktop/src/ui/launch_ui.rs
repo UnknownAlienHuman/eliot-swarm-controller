@@ -29,6 +29,7 @@ use super::*;
 use crate::picker::{self, Choice, Item, Pick, Row};
 use crate::settings::Access;
 use crate::shortcuts::{Popover as HookPopover, PopoverKey};
+use eliot_core::ErrorCode;
 use eliot_core::api::harness::ModelsCatalogWatchResponse;
 use eliot_core::api::{HarnessListResponse, ModelsCatalogResponse};
 use std::path::PathBuf;
@@ -1615,7 +1616,7 @@ impl DesktopApp {
                     // unknown, so the id is kept for a same-id retry.
                     agent: reply.agent.clone().ok_or_else(|| {
                         eliot_core::Error::new(
-                            "unknown",
+                            ErrorCode::Unknown,
                             "the launch was admitted without an Agent id",
                         )
                     })?,
@@ -1703,7 +1704,7 @@ impl DesktopApp {
                 // Full capacity is not a dead end: the notice offers the
                 // same launch as a queued intent the arbiter admits when a
                 // slot frees (`launch.enqueue`); nothing retries by itself.
-                let offer = (error.code == "capacity_unavailable")
+                let offer = (error.code == ErrorCode::CapacityUnavailable)
                     .then(|| self.launch.submission.take())
                     .flatten()
                     .map(|submission| QueueOffer {

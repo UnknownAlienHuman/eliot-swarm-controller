@@ -10,6 +10,7 @@
 //! any other absent id never existed.
 
 use super::*;
+use eliot_core::ErrorCode;
 
 const LIST_COMMAND_CHILDREN_FIRST_SQL: &str = concat!(
     command_record_select!(),
@@ -45,7 +46,10 @@ impl Store {
     ) -> Result<CommandChildrenPage> {
         validate_limit(limit)?;
         if after.is_some_and(|cursor| cursor.trim().is_empty()) {
-            return Err(Error::new("invalid", "child cursor must be a non-empty id"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "child cursor must be a non-empty id",
+            ));
         }
         let children_pruned = if self.has_first_owner_message {
             "SELECT children_pruned FROM commands WHERE id = ?1"
@@ -58,10 +62,16 @@ impl Store {
             .optional()
             .map_err(sql_error)?
             .ok_or_else(|| {
-                Error::new("not_found", format!("command {} was not found", parent.id))
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!("command {} was not found", parent.id),
+                )
             })?;
         if children_pruned {
-            return Err(Error::new("history_gap", "the command expansion expired"));
+            return Err(Error::new(
+                ErrorCode::HistoryGap,
+                "the command expansion expired",
+            ));
         }
         let mut children = Vec::new();
         match after {
@@ -117,7 +127,7 @@ fn child_ordinal(connection: &Connection, parent_id: &str, cursor: &str) -> Resu
         .map_err(sql_error)?
         .ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "child cursor does not match the requested parent",
             )
         })

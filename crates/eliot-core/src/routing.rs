@@ -1,6 +1,7 @@
 //! Frozen nonsecret route and capacity inputs shared by the daemon and plugins.
 //! Validation is pure; credentials are referenced only by environment-variable name.
 
+use crate::ErrorCode;
 use crate::{Agent, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -137,7 +138,7 @@ pub fn growth_switch_authority_matches(source: &Value, candidate: &Value) -> Res
 fn switch_authority(snapshot: &Value, include_account: bool) -> Result<[u8; 32]> {
     if !snapshot.is_object() || snapshot["harness"].as_str().is_none() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "provider switch has no frozen profile authority",
         ));
     }
@@ -184,8 +185,12 @@ fn switch_authority(snapshot: &Value, include_account: bool) -> Result<[u8; 32]>
             })
             .collect(),
     );
-    crate::canonical_json_sha256(&authority)
-        .map_err(|_| Error::new("internal", "provider switch authority could not be encoded"))
+    crate::canonical_json_sha256(&authority).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "provider switch authority could not be encoded",
+        )
+    })
 }
 
 /// Native access as a closed range on one ladder: 0 read-only, 1 every action
@@ -521,7 +526,10 @@ impl ProviderRestriction {
         if self.retry_after.is_some_and(|at| at < 0)
             || !valid_refusal_metadata(self.code.as_deref(), self.http_status)
         {
-            return Err(Error::new("invalid", "invalid provider restriction"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid provider restriction",
+            ));
         }
         Ok(())
     }
@@ -575,7 +583,7 @@ impl ProviderModelMismatch {
             })
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid provider model mismatch evidence",
             ));
         }
@@ -670,7 +678,10 @@ impl ProviderHold {
                     || self.state != ProviderHoldState::Held
                     || !self.scope.starts_with("model:")))
         {
-            return Err(Error::new("invalid", "invalid model mismatch hold"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid model mismatch hold",
+            ));
         }
         if let Some(mismatch) = mismatch {
             mismatch.validate()?;
@@ -702,7 +713,10 @@ impl ProviderHold {
             })
             || matches!(self.state, ProviderHoldState::Probing) != self.probe_command.is_some()
         {
-            return Err(Error::new("invalid", "invalid provider hold state"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid provider hold state",
+            ));
         }
         Ok(())
     }
@@ -775,7 +789,7 @@ pub(crate) fn validate_provider_scope(scope: &str) -> Result<()> {
 }
 
 fn invalid_provider_scope() -> Error {
-    Error::new("invalid", "frozen provider scope is invalid")
+    Error::new(ErrorCode::Invalid, "frozen provider scope is invalid")
 }
 
 fn validate_http_url(value: &str) -> std::result::Result<Url, ()> {
@@ -854,9 +868,9 @@ fn valid_client_key_env_name(value: &str) -> bool {
 }
 
 fn invalid_route(message: &str) -> Error {
-    Error::new("invalid", message)
+    Error::new(ErrorCode::Invalid, message)
 }
 
 fn invalid_capacity_scope() -> Error {
-    Error::new("invalid", "invalid capacity scope")
+    Error::new(ErrorCode::Invalid, "invalid capacity scope")
 }

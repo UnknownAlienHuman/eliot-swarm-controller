@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 impl Router {
     pub(in crate::router) async fn artifact_reconcile(
@@ -32,7 +33,7 @@ impl Router {
                 .artifact_reconciliation_quiescent(&artifact, request.release_custody.is_some())?
             {
                 return Err(Error::new(
-                    "agent_not_quiescent",
+                    ErrorCode::AgentNotQuiescent,
                     "artifact Agent custody is still active",
                 ));
             }
@@ -44,7 +45,7 @@ impl Router {
         ) || artifact.purpose == SWARM_ARTIFACT_ROOT_PURPOSE
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "artifact has separate workspace, Git or generation-root custody",
             ));
         }
@@ -53,7 +54,7 @@ impl Router {
         if request.release_custody.is_none() {
             if artifact.kind == ArtifactKind::NativeSession {
                 return Err(Error::new(
-                    "readback_unavailable",
+                    ErrorCode::ReadbackUnavailable,
                     "use --release-custody to keep the native session outside Swarm's cleanup custody",
                 ));
             }
@@ -64,7 +65,7 @@ impl Router {
                 let observed = self
                     .observe_cleanup_directory_absence(&artifact)?
                     .ok_or_else(|| {
-                        Error::new("identity_changed", "artifact directory reappeared")
+                        Error::new(ErrorCode::IdentityChanged, "artifact directory reappeared")
                     })?;
                 crate::workspace_git::wait_for_absence_grace(
                     Instant::now() + CLEANUP_ABSENCE_OBSERVATION_BUDGET,

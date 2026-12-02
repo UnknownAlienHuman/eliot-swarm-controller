@@ -5,6 +5,7 @@ use super::{
     ReportContext, Router, SourceFact,
 };
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     ObservationView, SourceState, agent_state_name, process_state_name, stats_coverage_name,
 };
@@ -53,7 +54,7 @@ pub(super) async fn probe_native_status(router: &Router, captured: &CapturedAgen
         .zip(captured.agent.active_turn.as_deref());
     let result = if captured.agent.active_turn.is_some() && turn.is_none() {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "exact turn command binding is unavailable",
         ))
     } else {
@@ -148,7 +149,12 @@ pub(super) async fn capture_agent(
             .into_iter()
             .map(serde_json::from_value::<SourceState>)
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| Error::new("internal", "Agent source state projection is invalid"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Agent source state projection is invalid",
+                )
+            })?;
         let last_model_progress_at = store.last_model_progress(agent_id, generation)?;
         let turn = agent
             .active_turn
@@ -507,7 +513,7 @@ pub(super) fn build_report(
 pub(super) async fn process_observation(router: &Router, agent: &Agent) -> ProcessObservation {
     let view = match router.inner.monitoring.view(agent).await {
         Ok(view) => view,
-        Err(error) => return ProcessObservation::unavailable(&error.code),
+        Err(error) => return ProcessObservation::unavailable(error.code.as_str()),
     };
     match view {
         ObservationView::Unavailable { error_code, .. } => {
@@ -606,7 +612,7 @@ impl NativeStatus {
     ) -> Self {
         let value = match result {
             Ok(value) => value,
-            Err(error) => return Self::unavailable(&error.code),
+            Err(error) => return Self::unavailable(error.code.as_str()),
         };
         let generation_matches = value.get("generation").and_then(Value::as_i64)
             == Some(expected_generation)

@@ -7,6 +7,7 @@ use crate::data_dir::{
     DATA_DIR_ACL_LOCATION, DATA_DIR_ACL_UNREPAIRABLE_LOCATION, ForeignDataDirAce,
 };
 use crate::io_error;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, display_path};
 use std::path::Path;
 use std::ptr::null_mut;
@@ -64,7 +65,7 @@ pub fn validate_store_file_acl(path: &Path) -> Result<()> {
 
 pub fn acl_repair_failed(problem: &Error, error: &Error) -> Error {
     let failure = Error::new(
-        "unsafe_data_dir",
+        ErrorCode::UnsafeDataDir,
         format!(
             "could not repair private data ACL: {}; {}",
             problem.message, error.message
@@ -101,7 +102,7 @@ impl PrivateAcl {
 
     pub fn problem(&self, path: &Path, directory: bool) -> Option<Error> {
         let error = |message| {
-            let error = Error::new("unsafe_data_dir", message);
+            let error = Error::new(ErrorCode::UnsafeDataDir, message);
             if directory {
                 error.with_where(DATA_DIR_ACL_LOCATION)
             } else {
@@ -235,7 +236,7 @@ unsafe fn collect_acl_entries(
     // SAFETY: dacl comes from GetSecurityInfo and is still live.
     if unsafe { IsValidAcl(dacl) } == 0 {
         return Err(Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             format!("invalid private data ACL on {}", path.display()),
         ));
     }

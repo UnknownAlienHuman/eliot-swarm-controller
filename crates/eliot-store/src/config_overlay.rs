@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::AgentConfigView;
 
 /// Retained model/effort overlay for one Agent generation: the requested
@@ -50,7 +51,7 @@ impl Store {
             .map(|config| {
                 if config.revision != revision {
                     Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "retained agent_config revision does not match its row",
                     ))
                 } else {
@@ -80,7 +81,10 @@ impl Store {
             .map(|revision| {
                 self.get_agent_config(agent, generation, revision)?
                     .ok_or_else(|| {
-                        Error::new("internal", "newest agent_config revision disappeared")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "newest agent_config revision disappeared",
+                        )
                     })
             })
             .transpose()
@@ -109,24 +113,29 @@ impl Store {
         allowed: &[&str],
     ) -> Result<Option<AgentConfig>> {
         let record = load_command_record(&self.connection, command_id)?.ok_or_else(|| {
-            Error::new("not_found", format!("command {command_id} was not found"))
+            Error::new(
+                ErrorCode::NotFound,
+                format!("command {command_id} was not found"),
+            )
         })?;
         if !allowed.contains(&record.command.verb.as_str()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "effective configuration resolves only for native commands",
             ));
         }
         let Some(target) = record.target else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "command has no retained Agent target",
             ));
         };
-        let generation = record
-            .command
-            .generation
-            .ok_or_else(|| Error::new("source_integrity", "command has no retained generation"))?;
+        let generation = record.command.generation.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "command has no retained generation",
+            )
+        })?;
         let agent = format_agent_id(target);
         self.get_agent_config(&agent, generation, record.config_revision)
     }
@@ -156,7 +165,7 @@ impl Store {
         };
         let agent = self.get_agent(target)?.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!("command target {target} was not found"),
             )
         })?;
@@ -220,7 +229,7 @@ impl Store {
     ) -> Result<Option<AgentConfigView>> {
         let Some(overlay) = self.get_agent_config(&agent.id, generation, revision)? else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!(
                     "retained agent_config revision {revision} for {} generation {generation} is missing",
                     agent.id
@@ -301,11 +310,14 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let record = load_command_record(&tx, command_id)?.ok_or_else(|| {
-            Error::new("not_found", format!("command {command_id} was not found"))
+            Error::new(
+                ErrorCode::NotFound,
+                format!("command {command_id} was not found"),
+            )
         })?;
         if record.state != CommandState::Dispatched {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "configure applies only after a committed dispatch",
             ));
         }
@@ -372,7 +384,7 @@ pub(super) fn apply_agent_config_tx(
 ) -> Result<AgentConfig> {
     if record.command.verb != "configure" {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "agent configuration applies only to configure commands",
         ));
     }
@@ -393,26 +405,27 @@ pub(super) fn apply_agent_config_tx(
         .map_err(sql_error)?
     {
         let (agent, generation, revision) = existing;
-        return get_agent_config_tx(tx, agent, generation, revision)?
-            .ok_or_else(|| Error::new("internal", "retained agent_config row disappeared"));
+        return get_agent_config_tx(tx, agent, generation, revision)?.ok_or_else(|| {
+            Error::new(ErrorCode::Internal, "retained agent_config row disappeared")
+        });
     }
     let agent_num = record.target.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "configure command has no retained Agent target",
         )
     })?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "configure Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "configure Agent was not found"))?;
     let generation = record.command.generation.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "configure command has no retained generation",
         )
     })?;
     if generation != agent.generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             format!(
                 "configure targets generation {generation}, current is {}",
                 agent.generation
@@ -426,7 +439,7 @@ pub(super) fn apply_agent_config_tx(
         )
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "configure requires a live Agent generation with a native session",
         ));
     }
@@ -472,7 +485,7 @@ pub(super) fn apply_agent_config_tx(
         Some((native_model, native_effort)) => {
             if requested.get("model").and_then(Value::as_str).is_some() && native_model.is_none() {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "configure stored no proven native model for its requested model",
                 ));
             }
@@ -481,7 +494,7 @@ pub(super) fn apply_agent_config_tx(
                 && native_effort.is_none()
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "configure stored no proven native effort for its requested effort",
                 ));
             }
@@ -532,5 +545,5 @@ pub(super) fn apply_agent_config_tx(
         params![revision, command_id],
     ));
     get_agent_config_tx(tx, agent_num, generation, revision)?
-        .ok_or_else(|| Error::new("internal", "new agent_config row was not visible"))
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "new agent_config row was not visible"))
 }

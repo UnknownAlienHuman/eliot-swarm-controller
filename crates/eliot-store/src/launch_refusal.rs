@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 impl Store {
     /// An exact linked launch SEND, with the native model resolver's refusal,
@@ -114,7 +115,7 @@ pub(super) fn require_refused_launch_stop(
         && refused_initial_model_workspace(tx, agent, turn, Some(&command.id))?.is_some();
     if !eligible {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "the refused launch is no longer eligible for automatic worktree rollback",
         ));
     }
@@ -133,7 +134,7 @@ pub(super) fn require_refused_launch_removal(
         return Ok(());
     }
     Err(Error::new(
-        "bad_state",
+        ErrorCode::BadState,
         "the refused launch no longer has a proved stopped worktree",
     ))
 }
@@ -215,7 +216,10 @@ pub(super) fn require_no_refused_launch_stop_in_flight(
         )
         .map_err(sql_error)?;
     if stopping {
-        return Err(Error::new("busy", "the refused launch is stopping"));
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "the refused launch is stopping",
+        ));
     }
     Ok(())
 }

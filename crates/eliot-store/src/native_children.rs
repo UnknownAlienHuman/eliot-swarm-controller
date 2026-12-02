@@ -3,6 +3,7 @@
 //! Agent and source rows remain authoritative for identity and publication.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::{ChildRegistration, ChildRegistrationAck, native_child_families_for_harness};
 use eliot_core::{NativeChildActivity, NativeChildActivityState};
 use std::collections::BTreeMap;
@@ -377,12 +378,16 @@ impl Store {
         now: i64,
     ) -> Result<Change<ChildRegistrationAck>> {
         request.validate()?;
-        let request_value = serde_json::to_value(&request)
-            .map_err(|_| Error::new("invalid", "child registration could not be encoded"))?;
+        let request_value = serde_json::to_value(&request).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "child registration could not be encoded",
+            )
+        })?;
         let request_json = encode_json(&request_value)?;
         if request_json.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "child registration exceeds 64 KiB",
             ));
         }
@@ -394,7 +399,7 @@ impl Store {
         let parent = require_parent(&tx, &producer_row, &request)?;
         let families = native_child_families_for_harness(&parent.harness).ok_or_else(|| {
             Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!(
                     "harness {} does not support native children",
                     parent.harness
@@ -423,13 +428,15 @@ impl Store {
         if let Some((retained_request, retained_ack)) = retained {
             if decode_child_registration(&retained_request)? != request {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "child registration id changed its binding",
                 ));
             }
             let ack: ChildRegistrationAck = decode_child_registration_ack(&retained_ack)?;
-            let child = load_agent_by_num(&tx, parse_agent_id(&ack.agent.id)?)?
-                .ok_or_else(|| Error::new("source_integrity", "registered child disappeared"))?;
+            let child =
+                load_agent_by_num(&tx, parse_agent_id(&ack.agent.id)?)?.ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "registered child disappeared")
+                })?;
             require_grant(
                 &tx,
                 producer,
@@ -453,7 +460,7 @@ impl Store {
             .map_err(sql_error)?;
         if existing {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "native child subject is already registered",
             ));
         }
@@ -475,7 +482,7 @@ impl Store {
         let depth = parent
             .depth
             .checked_add(1)
-            .ok_or_else(|| Error::new("invalid", "native child depth overflowed"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "native child depth overflowed"))?;
         // Existing native work is recorded without controller launch/fanout or
         // capacity admission. Shared process custody stays with the producer.
         db!(tx.execute(
@@ -502,7 +509,7 @@ impl Store {
         let child_num = tx.last_insert_rowid();
         install_stream_source_plan(&tx, child_num, 1, families, now)?;
         let child = load_agent_by_num(&tx, child_num)?
-            .ok_or_else(|| Error::new("internal", "new native child disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "new native child disappeared"))?;
         let ack = ChildRegistrationAck {
             registration_id: request.registration_id.clone(),
             agent: child,
@@ -515,7 +522,7 @@ impl Store {
         let ack_json = encode_json(&ack)?;
         if ack_json.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "child acknowledgement exceeds 900 KiB",
             ));
         }
@@ -564,7 +571,7 @@ impl Store {
     ) -> Result<Value> {
         let child_row = self
             .get_agent(child)?
-            .ok_or_else(|| Error::new("not_found", "native child was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "native child was not found"))?;
         require_grant(
             &self.connection,
             producer,
@@ -596,17 +603,18 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
-            let current = load_agent_by_num(&tx, producer_num)?
-                .ok_or_else(|| Error::new("not_found", "native child producer was not found"))?;
+            let current = load_agent_by_num(&tx, producer_num)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "native child producer was not found")
+            })?;
             if producer_generation <= 0 || producer_generation > current.generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "native child cleanup producer generation does not exist",
                 ));
             }
             if native_child_families_for_harness(&current.harness).is_none() {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     format!(
                         "native child producer harness {} is not supported",
                         current.harness
@@ -751,7 +759,7 @@ pub(crate) fn end_native_children_with_parent_tx(
         let registered_child = parse_agent_id(&ack.agent.id)?;
         if registered_child != child || ack.agent.generation <= 0 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native child retirement registration binding changed",
             ));
         }
@@ -804,7 +812,7 @@ pub(crate) fn end_native_children_with_parent_tx(
         ));
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native child changed while it ended with its parent",
             ));
         }
@@ -841,8 +849,12 @@ fn mark_one_native_child_unavailable_tx(
     let (producer, producer_generation) = producer;
     let (child_num, ack_json) = registration;
     let ack: ChildRegistrationAck = decode_child_registration_ack(ack_json)?;
-    let child = load_agent_by_num(tx, child_num)?
-        .ok_or_else(|| Error::new("source_integrity", "registered native child disappeared"))?;
+    let child = load_agent_by_num(tx, child_num)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "registered native child disappeared",
+        )
+    })?;
     if parse_agent_id(&ack.agent.id)? != child_num
         || ack.agent.generation <= 0
         || ack.agent.generation > child.generation
@@ -851,7 +863,7 @@ fn mark_one_native_child_unavailable_tx(
         || child.own_identity
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native child cleanup binding changed",
         ));
     }
@@ -878,7 +890,7 @@ fn mark_one_native_child_unavailable_tx(
         let changed = db!(tx.execute("UPDATE turns SET state = 'unknown' WHERE agent = ?1 AND generation = ?2 AND turn_id = ?3 AND state = 'running'", params![child_num, generation, turn_id]));
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native child running turn changed during unavailable commit",
             ));
         }
@@ -912,15 +924,19 @@ fn record_child_unavailable_gap_tx(
 ) -> Result<()> {
     let (producer, producer_generation) = producer;
     let (child, generation, child_harness) = child;
-    let state = load_source_state(tx, child, generation, INITIAL_SOURCE)?
-        .ok_or_else(|| Error::new("source_integrity", "registered child stream disappeared"))?;
+    let state = load_source_state(tx, child, generation, INITIAL_SOURCE)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "registered child stream disappeared",
+        )
+    })?;
     let gap_id = format!(
         "native-child-producer-unavailable:{producer}:{producer_generation}:{child}:{generation}"
     );
     if state.gap_id.as_deref() == Some(gap_id.as_str()) {
         if state.gap_seq.is_none_or(|seq| seq <= 0) || state.gap_digest.is_none() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native child unavailable gap acknowledgement is missing",
             ));
         }
@@ -930,7 +946,7 @@ fn record_child_unavailable_gap_tx(
     }
     let allowed = native_child_families_for_harness(child_harness).ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native child harness has no observation grant",
         )
     })?;
@@ -943,7 +959,7 @@ fn record_child_unavailable_gap_tx(
     });
     if encode_json(&data)?.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "native child unavailable gap exceeds 64 KiB",
         ));
     }
@@ -974,7 +990,7 @@ fn record_child_unavailable_gap_tx(
     ));
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native child stream changed during unavailable commit",
         ));
     }
@@ -984,10 +1000,10 @@ fn record_child_unavailable_gap_tx(
 
 fn require_producer(connection: &Connection, producer: &str, generation: i64) -> Result<Agent> {
     let row = load_agent_by_num(connection, parse_agent_id(producer)?)?
-        .ok_or_else(|| Error::new("not_found", "native child producer was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "native child producer was not found"))?;
     if generation <= 0 || row.generation != generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "native child producer generation changed",
         ));
     }
@@ -1006,7 +1022,7 @@ fn require_producer(connection: &Connection, producer: &str, generation: i64) ->
         .is_none_or(|state| state.state != "open")
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "native child requires a live bound producer",
         ));
     }
@@ -1018,11 +1034,16 @@ fn require_parent(
     producer: &Agent,
     request: &ChildRegistration,
 ) -> Result<Agent> {
-    let parent = load_agent_by_num(connection, parse_agent_id(&request.parent_id)?)?
-        .ok_or_else(|| Error::new("not_found", "native child's immediate parent was not found"))?;
+    let parent =
+        load_agent_by_num(connection, parse_agent_id(&request.parent_id)?)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "native child's immediate parent was not found",
+            )
+        })?;
     if parent.generation != request.parent_generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "native child's immediate parent generation changed",
         ));
     }
@@ -1035,7 +1056,7 @@ fn require_parent(
         || request.native_ref == producer.native_ref.as_deref().unwrap_or_default()
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native child immediate-parent provenance differs",
         ));
     }
@@ -1066,7 +1087,7 @@ fn registration_for_child(
         .map_err(sql_error)?;
     let request = request.ok_or_else(|| {
         Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "child is not bound to this producer generation",
         )
     })?;
@@ -1078,11 +1099,16 @@ fn require_child_identity(
     child: &Agent,
     request: &ChildRegistration,
 ) -> Result<()> {
-    let parent = load_agent_by_num(connection, parse_agent_id(&request.parent_id)?)?
-        .ok_or_else(|| Error::new("source_integrity", "registered native parent disappeared"))?;
+    let parent =
+        load_agent_by_num(connection, parse_agent_id(&request.parent_id)?)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "registered native parent disappeared",
+            )
+        })?;
     if parent.generation != request.parent_generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "registered native parent generation changed",
         ));
     }
@@ -1102,7 +1128,7 @@ fn require_child_identity(
         || parent.native_ref.as_deref() != Some(request.parent_native_ref.as_str())
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "registered native child identity changed",
         ));
     }
@@ -1120,7 +1146,7 @@ pub(super) fn require_grant(
     let producer = require_producer(connection, producer, producer_generation)?;
     if child.generation != generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "native child source generation changed",
         ));
     }
@@ -1129,13 +1155,13 @@ pub(super) fn require_grant(
     require_child_identity(connection, child, &request)?;
     if source != INITIAL_SOURCE {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "native child only publishes its registered stream",
         ));
     }
     let expected_families = native_child_families_for_harness(&child.harness).ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native child harness has no observation grant",
         )
     })?;
@@ -1163,7 +1189,7 @@ pub(super) fn require_grant(
         })
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native child source plan changed",
         ));
     }
@@ -1176,7 +1202,7 @@ pub(super) fn require_families(families: &[String]) -> Result<()> {
         .any(|family| !core::api::HarnessCapabilities::is_native_child_family(family))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "family is outside the native child observation grant",
         ));
     }
@@ -1184,9 +1210,9 @@ pub(super) fn require_families(families: &[String]) -> Result<()> {
 }
 
 fn decode_child_registration(value: &str) -> Result<ChildRegistration> {
-    serde_json::from_str(value).map_err(|error| Error::new("internal", error.to_string()))
+    serde_json::from_str(value).map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
 }
 
 fn decode_child_registration_ack(value: &str) -> Result<ChildRegistrationAck> {
-    serde_json::from_str(value).map_err(|error| Error::new("internal", error.to_string()))
+    serde_json::from_str(value).map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
 }

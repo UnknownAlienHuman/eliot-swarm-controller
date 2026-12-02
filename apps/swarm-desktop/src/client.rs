@@ -8,6 +8,7 @@
 //! rules, scripts) live in [`crate::config_client`], the Settings page's one
 //! client module.
 
+use eliot_core::ErrorCode;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -25,13 +26,13 @@ use eliot_core::api::{
     AgentArchiveRequest, AgentDeleteRequest, AgentGetRequest, AgentGetResponse, AgentListRequest,
     AgentListResponse, AgentResultRequest, AgentResultResponse, AgentTreeResponse, ArchivedFilter,
     ChatAttachRequest, ChatDetachRequest, ChatOrganizationMutationResponse,
-    ChatOrganizationRequest, ChatOrganizationResponse, ChatTagRequest, CleanupApplyRequest,
-    CleanupApplyResponse, CleanupJobState, CleanupJobStatus, CleanupPlan, CleanupPlanRequest,
-    CleanupStatusRequest, CommandCancelRequest, CommandCancelResponse, CommandChildrenRequest,
-    CommandChildrenResponse, CommandGetRequest, CommandResolution, CommandResolveRequest,
-    CommandResolveResponse, CommandSubmitRequest, CommandSubmitResponse, DaemonStatusRequest,
-    DaemonStatusResponse, DiagnoseRequest, DiagnoseResponse, EventsBoundsRequest,
-    EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
+    ChatOrganizationRequest, ChatOrganizationResponse, ChatTagRequest, Checked,
+    CleanupApplyRequest, CleanupApplyResponse, CleanupJobState, CleanupJobStatus, CleanupPlan,
+    CleanupPlanRequest, CleanupStatusRequest, CommandCancelRequest, CommandCancelResponse,
+    CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest, CommandResolution,
+    CommandResolveRequest, CommandResolveResponse, CommandSubmitRequest, CommandSubmitResponse,
+    DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest, DiagnoseResponse,
+    EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
     EventsSubscribeRequest, EventsSubscribeResponse, GenerationBoundary, HandoffRequest,
     HandoffResponse, HarnessModelsRequest, HarnessModelsResponse, LaunchIntentGetRequest,
     LaunchIntentView, LaunchQueueListRequest, LaunchQueueRequest, LaunchQueueView,
@@ -88,126 +89,6 @@ where
         .block_on(future)
 }
 
-/// A request that carries its own checks both ways (`validate`, and
-/// `validate_response` for its reply), with its method and reply type:
-/// [`call`] runs both, so the mapping of a reply that fails them lives in
-/// one place ([`invalid_reply`]).
-pub trait Checked: serde::Serialize {
-    type Reply: serde::de::DeserializeOwned;
-    const METHOD: &'static str;
-    fn check(&self) -> Result<()>;
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()>;
-}
-
-/// The requests the desktop sends through [`call`]: request type, reply
-/// type and method.
-macro_rules! checked {
-    ($($request:ty => $reply:ty, $method:literal;)*) => {$(
-        impl Checked for $request {
-            type Reply = $reply;
-            const METHOD: &'static str = $method;
-            fn check(&self) -> Result<()> {
-                self.validate()
-            }
-            fn check_reply(&self, reply: &$reply) -> Result<()> {
-                self.validate_response(reply)
-            }
-        }
-    )*};
-}
-
-checked! {
-    AgentListRequest => AgentListResponse, "agent.list";
-    AgentGetRequest => AgentGetResponse, "agent.get";
-    TurnPreviewWatchRequest => TurnPreviewWatchResponse, "turn.preview.watch";
-    AgentResultRequest => AgentResultResponse, "agent.result";
-    DiagnoseRequest => DiagnoseResponse, "diagnose";
-    DaemonStatusRequest => DaemonStatusResponse, "daemon.status";
-    eliot_core::api::ProjectDiscoverRequest => eliot_core::api::ProjectDiscoverResponse, "project.discover";
-    eliot_core::api::MailReadRequest => eliot_core::api::MailDelivery, "mail.read";
-    CommandSubmitRequest => CommandSubmitResponse, "command.submit";
-    CommandGetRequest => Command, "command.get";
-    CommandChildrenRequest => CommandChildrenResponse, "command.children";
-    CommandResolveRequest => CommandResolveResponse, "command.resolve";
-    ChatOrganizationRequest => ChatOrganizationResponse, "chat.organization";
-    ChatAttachRequest => ChatOrganizationMutationResponse, "chat.attach";
-    ChatDetachRequest => ChatOrganizationMutationResponse, "chat.detach";
-    ChatTagRequest => ChatOrganizationMutationResponse, "chat.tag";
-    HandoffRequest => HandoffResponse, "swarm.handoff";
-    SwitchRequest => SwitchResponse, "swarm.switch";
-    HarnessModelsRequest => HarnessModelsResponse, "harness.models";
-    UsageSummaryRequest => UsageSummaryResponse, "usage.summary";
-    eliot_core::api::GoalGetRequest => Option<eliot_core::api::GoalView>, "goal.get";
-    eliot_core::api::WorkspaceListRequest => eliot_core::api::WorkspaceListResponse, "workspace.list";
-    eliot_core::api::RoutingPreviewRequest => eliot_core::api::RoutingPreviewResponse, "routing.preview";
-    eliot_core::api::harness::ModelsCatalogWatchRequest => eliot_core::api::harness::ModelsCatalogWatchResponse, "models.catalog.watch";
-    eliot_core::api::ModelsCatalogRequest => eliot_core::api::ModelsCatalogResponse, "models.catalog";
-    eliot_core::api::HarnessQuotaRequest => eliot_core::api::HarnessQuotaResponse, "harness.quota";
-    eliot_core::api::ProviderHoldsRequest => eliot_core::api::ProviderHoldsResponse, "provider.holds";
-    eliot_core::api::ProviderClearHoldRequest => eliot_core::api::ProviderClearHoldResponse, "provider.clear_hold";
-    eliot_core::api::ProfileListRequest => eliot_core::api::ProfileListResponse, "profile.list";
-    eliot_core::api::RuleListRequest => eliot_core::api::RuleListResponse, "rule.list";
-    eliot_core::api::RuleReadRequest => eliot_core::api::RuleReadResponse, "rule.read";
-    eliot_core::api::RuleSaveRequest => eliot_core::api::RuleSaveResponse, "rule.save";
-    eliot_core::api::RuleDeleteRequest => eliot_core::api::RuleDeleteResponse, "rule.delete";
-    eliot_core::api::ScriptListRequest => eliot_core::api::ScriptListResponse, "script.list";
-    eliot_core::api::ScriptReadRequest => eliot_core::api::ScriptReadResponse, "script.read";
-    eliot_core::api::ScriptSaveRequest => eliot_core::api::ScriptSaveResponse, "script.save";
-    eliot_core::api::TimerRunRequest => Command, "timer.run";
-    eliot_core::api::WhoRequest => eliot_core::api::WhoResponse, "who";
-    eliot_core::api::SettingsReadRequest => eliot_core::api::SettingsReadResponse, "settings.read";
-    eliot_core::api::SettingsSaveRequest => eliot_core::api::SettingsSaveResponse, "settings.save";
-    eliot_core::api::AgentGitRequest => eliot_core::api::AgentGitResponse, "agent.git";
-    eliot_core::api::AgentPatchDigestRequest => eliot_core::api::AgentPatchDigestResponse, "agent.patch_digest";
-    eliot_core::api::AgentDiffRequest => eliot_core::api::AgentDiffResponse, "agent.diff";
-    eliot_core::api::AgentProcessesRequest => eliot_core::api::AgentProcessesResponse, "agent.processes";
-    eliot_core::api::AgentStatsRequest => eliot_core::api::AgentStatsResponse, "agent.stats";
-    eliot_core::api::TaskListRequest => eliot_core::api::TaskListResponse, "task.list";
-    eliot_core::api::TaskGetRequest => eliot_core::api::TaskGetResponse, "task.get";
-    eliot_core::api::CheckpointListRequest => eliot_core::api::CheckpointListResponse, "checkpoint.list";
-    eliot_core::api::CheckpointGetRequest => eliot_core::api::CheckpointGetResponse, "checkpoint.get";
-    eliot_core::api::ClaimListRequest => eliot_core::api::ClaimListResponse, "claim.list";
-    eliot_core::api::MailInboxRequest => eliot_core::api::MailInboxResponse, "mail.inbox";
-    eliot_core::api::GoalSetRequest => eliot_core::api::GoalView, "goal.set";
-    eliot_core::api::GoalPauseRequest => eliot_core::api::GoalView, "goal.pause";
-    eliot_core::api::GoalResumeRequest => eliot_core::api::GoalView, "goal.resume";
-    eliot_core::api::GoalClearRequest => eliot_core::api::GoalView, "goal.clear";
-}
-
-/// The event reads check their reply against the cursor they read after.
-impl Checked for EventsBoundsRequest {
-    type Reply = EventsBoundsResponse;
-    const METHOD: &'static str = "events.bounds";
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &EventsBoundsResponse) -> Result<()> {
-        reply.validate()
-    }
-}
-
-impl Checked for EventsReadRequest {
-    type Reply = EventsReadResponse;
-    const METHOD: &'static str = "events.read";
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &EventsReadResponse) -> Result<()> {
-        reply.validate(self.after)
-    }
-}
-
-impl Checked for EventsSubscribeRequest {
-    type Reply = EventsSubscribeResponse;
-    const METHOD: &'static str = "events.subscribe";
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &EventsSubscribeResponse) -> Result<()> {
-        reply.validate(self.after)
-    }
-}
-
 /// One daemon call: the request's own check, the authenticated call, and
 /// the reply's check against the request. A reply that does not decode as
 /// its type or fails its check is [`invalid_reply`]; transport and daemon
@@ -227,7 +108,7 @@ async fn call_raw<R: Checked>(data_dir: &Path, request: &R) -> Result<Value> {
     request.check()?;
     let params = serde_json::to_value(request).map_err(|_| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} request could not be encoded", R::METHOD),
         )
     })?;
@@ -332,18 +213,21 @@ pub async fn list_agents_by_row(
 /// instead of acting again, see [`crate::state::uncertain`]).
 pub fn invalid_reply(method: &str, what: &str) -> Error {
     Error::new(
-        crate::live::INVALID_REPLY,
+        ErrorCode::InvalidReply,
         format!("Swarm's {method} reply did not match the request: {what}"),
     )
 }
 
 fn check_text(text: &str) -> Result<()> {
     if text.trim().is_empty() {
-        return Err(Error::new("invalid", "input text must not be blank"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "input text must not be blank",
+        ));
     }
     if text.len() > MAX_TEXT_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "input text exceeds the 512 KiB limit",
         ));
     }
@@ -439,7 +323,7 @@ pub async fn cleanup_plan_page(
         };
         if !cursors.insert(next.clone()) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Cleanup review did not advance",
             ));
         }
@@ -474,13 +358,13 @@ pub async fn cleanup_apply_and_wait(
                 .await
                 .map_err(|error| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!("cleanup status unavailable: {}", error.user_message()),
                     )
                 })?;
         if status.id != request.id {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "cleanup status returned a different job ID",
             ));
         }
@@ -493,7 +377,7 @@ pub async fn cleanup_apply_and_wait(
             .filter(|apply| apply.plan_id == request.plan_id)
             .ok_or_else(|| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "terminal cleanup job has no matching plan result",
                 )
             })?;
@@ -534,7 +418,7 @@ pub async fn daemon_status(data_dir: &Path) -> Result<DaemonStatusResponse> {
 }
 
 fn lacks_disk_usage_freshness(error: &Error) -> bool {
-    error.code == "invalid"
+    error.code == ErrorCode::Invalid
         && error
             .details
             .as_deref()
@@ -546,8 +430,12 @@ async fn typed_call<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
     method: &str,
     request: &Req,
 ) -> Result<Resp> {
-    let params = serde_json::to_value(request)
-        .map_err(|_| Error::new("internal", format!("{method} request could not be encoded")))?;
+    let params = serde_json::to_value(request).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("{method} request could not be encoded"),
+        )
+    })?;
     let raw = eliot_client::client_call(data_dir, method, params).await?;
     serde_json::from_value(raw)
         .map_err(|error| invalid_reply(method, &format!("its fields: {error}")))
@@ -679,7 +567,10 @@ pub async fn agent_results(
         params.limit = limit - turns.len();
         let page = agent_result_page(data_dir, &params).await?;
         if page.generation != first.generation || (page.turns.is_empty() && page.next.is_some()) {
-            return Err(Error::new("unknown", "result window changed while paging"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "result window changed while paging",
+            ));
         }
         turns.extend(page.turns);
         boundaries.extend(page.generation_boundaries);
@@ -1017,7 +908,7 @@ pub async fn sidebar_status(data_dir: &Path) -> Result<eliot_core::api::DaemonSi
     let status: DaemonSidebarResponse =
         match eliot_client::client_call_typed(data_dir, "daemon.sidebar", &request).await {
             Err(error)
-                if error.code == "unsupported"
+                if error.code == ErrorCode::Unsupported
                     && error.message.starts_with("Method unavailable.") =>
             {
                 let status = call(data_dir, &DaemonStatusRequest::default()).await?;
@@ -1124,14 +1015,14 @@ pub(crate) async fn native_auth_helper(
         ) => *protocol_version,
         _ => {
             return Err(Error::new(
-                "invalid_reply",
+                ErrorCode::InvalidReply,
                 "native auth helper returned a different operation",
             ));
         }
     };
     if version != request.protocol_version {
         return Err(Error::new(
-            "unsupported_protocol_version",
+            ErrorCode::UnsupportedProtocolVersion,
             "native auth helper reply version differs from the request",
         ));
     }
@@ -1276,7 +1167,7 @@ pub async fn chat_organization(
         after = reply.next_after;
     }
     Err(Error::new(
-        "unavailable",
+        ErrorCode::Unavailable,
         "more project groups than one sidebar read pages",
     ))
 }
@@ -1295,8 +1186,10 @@ pub async fn organization_changes(data_dir: &Path, after: i64) -> Result<(Vec<Or
     for _ in 0..ORGANIZATION_PAGES {
         let page = events_read(data_dir, cursor, EVENT_SCAN_ROWS, &filter).await?;
         for event in page.events {
-            let change: OrganizationChangedEvent = serde_json::from_value(event.data)
-                .map_err(|_| Error::new("unknown", "organization change event is malformed"))?;
+            let change: OrganizationChangedEvent =
+                serde_json::from_value(event.data).map_err(|_| {
+                    Error::new(ErrorCode::Unknown, "organization change event is malformed")
+                })?;
             change.validate()?;
             rows.extend(change.rows);
         }
@@ -1463,7 +1356,7 @@ fn launch_args(
         }
         LaunchTarget::Profile(_) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "a profile is required for a profile launch",
             ));
         }
@@ -1480,7 +1373,7 @@ fn launch_args(
         }
     }
     serde_json::to_value(args)
-        .map_err(|error| Error::new("internal", format!("launch arguments: {error}")))
+        .map_err(|error| Error::new(ErrorCode::Internal, format!("launch arguments: {error}")))
 }
 
 /// Mid-run model/effort overlay for the next turn of exactly the generation
@@ -1503,7 +1396,7 @@ pub async fn submit_configure(
     }
     if args.is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "configure needs a model or an effort",
         ));
     }
@@ -1798,7 +1691,7 @@ pub async fn submit_answer(
 ) -> Result<CommandSubmitResponse> {
     if !answers.is_object() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "answers must be a JSON object keyed by question id",
         ));
     }
@@ -1846,7 +1739,7 @@ pub async fn submit_inject(
             point: eliot_core::InjectPoint::Soonest,
             expires_at_ms: None,
         })
-        .map_err(|_| Error::new("invalid", "the note could not be encoded"))?,
+        .map_err(|_| Error::new(ErrorCode::Invalid, "the note could not be encoded"))?,
     )?;
     request.expected_generation = Some(generation);
     submit(data_dir, &request).await
@@ -1859,7 +1752,7 @@ pub async fn goal_get(data_dir: &Path, agent: &str) -> Result<Option<eliot_core:
         mode: eliot_core::api::GoalMode::Eliot,
     };
     match call(data_dir, &request).await {
-        Err(error) if error.code == "not_found" => Ok(None),
+        Err(error) if error.code == ErrorCode::NotFound => Ok(None),
         reply => reply,
     }
 }
@@ -2104,8 +1997,12 @@ pub async fn submit_integrate(
     definition: &eliot_core::api::GitIntegrateDefinitionArgs,
 ) -> Result<CommandSubmitResponse> {
     definition.validate()?;
-    let args = serde_json::to_value(definition)
-        .map_err(|_| Error::new("invalid", "the integration request could not be encoded"))?;
+    let args = serde_json::to_value(definition).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "the integration request could not be encoded",
+        )
+    })?;
     submit(
         data_dir,
         &submit_request(mutation_id, None, "git.integrate", args)?,

@@ -1,13 +1,14 @@
 //! Native diagnostics for Codex app-server initialization failures.
 
 use eliot_core::Error;
+use eliot_core::ErrorCode;
 
 const SQLITE_INIT_SIGNATURE: &str = "failed to initialize sqlite state runtime";
 const STATE_RUNTIME_SIGNATURE: &str = "failed to initialize state runtime";
 
 pub(crate) fn native_start_failed() -> Error {
     Error::new(
-        "native_start_failed",
+        ErrorCode::NativeStartFailed,
         "Codex native startup failed before any session or thread was created",
     )
 }

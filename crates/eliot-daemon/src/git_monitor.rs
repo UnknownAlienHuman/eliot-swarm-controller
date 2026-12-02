@@ -4,6 +4,7 @@
 //! custody; the publication path uses the separate scoped effect runner below.
 
 use crate::platform::{OwnedChild, is_reparse_point};
+use eliot_core::ErrorCode;
 use eliot_core::api::is_git_oid;
 use eliot_core::{Error, GitBaseline, GitCommit, GitPathStatus, GitSnapshot, GitWorkProbe, Result};
 use sha2::{Digest, Sha256};
@@ -662,7 +663,9 @@ impl GitProbe {
                 .await
             {
                 Ok(paths) => parse_paths(&paths)?,
-                Err(error) if error.code == "git_leaf_fence_unavailable" => return Err(error),
+                Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => {
+                    return Err(error);
+                }
                 Err(_) => {
                     complete = false;
                     break;
@@ -723,7 +726,7 @@ impl GitProbe {
             .await
         {
             Ok(output) if output.code == 0 => output,
-            Err(error) if error.code == "git_leaf_fence_unavailable" => return Err(error),
+            Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => return Err(error),
             _ => return Ok((Vec::new(), false)),
         };
         let paths = parse_paths(&output.stdout)?;
@@ -836,7 +839,9 @@ impl GitProbe {
                 .await
             {
                 Ok(output) => output,
-                Err(error) if error.code == "git_leaf_fence_unavailable" => return Err(error),
+                Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => {
+                    return Err(error);
+                }
                 Err(_) => return Ok(unavailable("git_unavailable")),
             };
             let ahead = if output.code == 0 {
@@ -870,7 +875,9 @@ impl GitProbe {
                     .await
                 {
                     Ok(output) => output,
-                    Err(error) if error.code == "git_leaf_fence_unavailable" => return Err(error),
+                    Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => {
+                        return Err(error);
+                    }
                     Err(_) => return Ok(unavailable("git_unavailable")),
                 };
                 let reason = if ancestor.code != 0 {
@@ -903,7 +910,7 @@ impl GitProbe {
             .await
         {
             Ok(output) if output.code == 0 => output,
-            Err(error) if error.code == "git_leaf_fence_unavailable" => return Err(error),
+            Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => return Err(error),
             _ => {
                 return Ok(unavailable_work(
                     "git_unavailable",
@@ -1290,7 +1297,7 @@ impl GitProbe {
                 (String::from_utf8_lossy(&output.stdout).into_owned(), true)
             }
             Ok(_) => return Err(unavailable("Git could not diff the patch")),
-            Err(error) if error.code == "git_leaf_fence_unavailable" => return Err(error),
+            Err(error) if error.code == ErrorCode::GitLeafFenceUnavailable => return Err(error),
             Err(_) => (String::new(), false),
         };
         let mut diff = diff;
@@ -1401,7 +1408,7 @@ impl GitProbe {
     ) -> Result<BTreeSet<String>> {
         if args.first() != Some(&"ls-files") || !args.contains(&"-z") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace path listing requires git ls-files -z",
             ));
         }
@@ -1448,13 +1455,13 @@ impl GitProbe {
         .and_then(|(status, stdout)| Ok((git_exit_code(status)?, stdout)));
         if !result
             .as_ref()
-            .is_err_and(|error| error.code == "git_cleanup_unconfirmed")
+            .is_err_and(|error| error.code == ErrorCode::GitCleanupUnconfirmed)
         {
             writer.close().await?;
         }
         let (code, stdout) = result.map_err(|error| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "checkpoint restore Git write did not settle: {}",
                     error.message
@@ -1523,7 +1530,7 @@ impl GitProbe {
     ) -> Result<crate::scripts::process::ProcessOutcome> {
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or_else(|| Error::new("invalid", "Git effect timeout is out of range"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Git effect timeout is out of range"))?;
         let command = self
             .prepare_workspace_effect_with_index(root, args, index_file, deadline)
             .await?;
@@ -1592,7 +1599,7 @@ impl GitProbe {
     ) -> Result<Captured> {
         if !is_metadata_read(args) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "unsupported project Git metadata read",
             ));
         }
@@ -1936,8 +1943,8 @@ impl GitProbe {
             OwnedChild::spawn(command)?
         } else {
             OwnedChild::spawn_leaf(command).map_err(|error| {
-                if error.code == "unavailable" {
-                    Error::new("git_leaf_fence_unavailable", *error.message)
+                if error.code == ErrorCode::Unavailable {
+                    Error::new(ErrorCode::GitLeafFenceUnavailable, *error.message)
                 } else {
                     error
                 }
@@ -1946,7 +1953,7 @@ impl GitProbe {
         Box::pin(Self::capture_git_child(child, input, deadline, read_stdout))
             .await
             .map_err(|error| {
-                if error.code == "git_cleanup_unconfirmed" {
+                if error.code == ErrorCode::GitCleanupUnconfirmed {
                     unavailable(&error.message)
                 } else {
                     error
@@ -2009,7 +2016,7 @@ impl GitProbe {
         let cleanup = Instant::now() + CLEANUP_TIME;
         if !matches!(timeout_at(cleanup, child.wait()).await, Ok(Ok(_))) {
             return Err(Error::new(
-                "git_cleanup_unconfirmed",
+                ErrorCode::GitCleanupUnconfirmed,
                 "Git process cleanup is unconfirmed",
             ));
         }
@@ -2021,7 +2028,7 @@ impl GitProbe {
             Ok(true)
         ) {
             return Err(Error::new(
-                "git_cleanup_unconfirmed",
+                ErrorCode::GitCleanupUnconfirmed,
                 "Git family cleanup is unconfirmed",
             ));
         }
@@ -2282,7 +2289,7 @@ async fn read_nul_records(
 
 fn listing_limit(records: usize, bytes: usize, limit: &str) -> Error {
     Error::new(
-        GIT_LISTING_LIMIT,
+        ErrorCode::GitListingLimit,
         format!("Git listing reached {records} records and {bytes} bytes and exceeded {limit}"),
     )
 }
@@ -2448,7 +2455,7 @@ fn null_device() -> &'static str {
 }
 
 fn unavailable(message: &str) -> Error {
-    Error::new("unavailable", message)
+    Error::new(ErrorCode::Unavailable, message)
 }
 
 fn dirty_worktree_digest(

@@ -1,5 +1,6 @@
 //! Exact historical interrupt evidence from Claude's main transcript.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, api::TurnResolveStatus};
 use eliot_plugin::{
     protocol::NativeTurnEvidenceRequest,
@@ -14,7 +15,7 @@ use std::{
 
 pub(crate) async fn read(raw: &Value) -> Result<Value> {
     let request: NativeTurnEvidenceRequest = serde_json::from_value(raw.clone())
-        .map_err(|_| Error::new("invalid", "Invalid Claude history binding"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid Claude history binding"))?;
     tokio::task::spawn_blocking(move || {
         let outcome = interrupted(&request)?;
         Ok(
@@ -23,7 +24,7 @@ pub(crate) async fn read(raw: &Value) -> Result<Value> {
         )
     })
     .await
-    .map_err(|_| Error::new("unavailable", "Claude history reader stopped"))?
+    .map_err(|_| Error::new(ErrorCode::Unavailable, "Claude history reader stopped"))?
 }
 
 #[derive(Default)]
@@ -117,7 +118,7 @@ fn interrupted(r: &NativeTurnEvidenceRequest) -> Result<bool> {
         };
         if nodes.insert(id.to_owned(), node).is_some() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Claude transcript repeats a native message identity",
             ));
         }

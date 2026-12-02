@@ -5,6 +5,7 @@ use super::{
 };
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Command, CommandState, Error, ProcessState, Result, SecretPolicy, StderrSnapshot,
     api::{AgentWakeCondition, AgentWakeRequest, SwarmWaitRequest, WaitTurnRef},
@@ -43,7 +44,10 @@ impl Router {
             )
         })?;
         let Principal::Agent { id, generation } = principal else {
-            return Err(Error::new("not_allowed", "agent.wake is Agent-only"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "agent.wake is Agent-only",
+            ));
         };
         let name = principal_name(principal);
         let response = {
@@ -57,7 +61,7 @@ impl Router {
         self.signal_progress();
         RpcReply::encode(response).map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "Agent wake acknowledgement could not be encoded",
             )
         })
@@ -187,7 +191,7 @@ impl Router {
                 match file_exists_in_workspace(&workspace.worktree_path, path) {
                     Ok(true) => Ok(WakeFact::Satisfied(format!("file appeared: {path}"))),
                     Ok(false) => Ok(WakeFact::Pending),
-                    Err(error) if error.code == "stale_generation" => Ok(WakeFact::Stale),
+                    Err(error) if error.code == ErrorCode::StaleGeneration => Ok(WakeFact::Stale),
                     Err(error) => Err(error),
                 }
             }
@@ -571,28 +575,36 @@ pub(crate) async fn run_agent_wakes(
 
 fn file_exists_in_workspace(root: &str, relative: &str) -> Result<bool> {
     let root_path = Path::new(root);
-    let root_metadata = fs::symlink_metadata(root_path)
-        .map_err(|_| Error::new("stale_generation", "Agent managed worktree is unavailable"))?;
+    let root_metadata = fs::symlink_metadata(root_path).map_err(|_| {
+        Error::new(
+            ErrorCode::StaleGeneration,
+            "Agent managed worktree is unavailable",
+        )
+    })?;
     if !root_metadata.is_dir()
         || root_metadata.file_type().is_symlink()
         || crate::platform::is_reparse_point(&root_metadata)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "Agent managed worktree identity changed",
         ));
     }
-    let canonical_root = fs::canonicalize(root_path)
-        .map_err(|_| Error::new("stale_generation", "Agent worktree could not be resolved"))?;
+    let canonical_root = fs::canonicalize(root_path).map_err(|_| {
+        Error::new(
+            ErrorCode::StaleGeneration,
+            "Agent worktree could not be resolved",
+        )
+    })?;
     let mut current = canonical_root.clone();
     let components: Vec<_> = Path::new(relative).components().collect();
     if components.is_empty() {
-        return Err(Error::new("invalid", "wake target path is empty"));
+        return Err(Error::new(ErrorCode::Invalid, "wake target path is empty"));
     }
     for (index, component) in components.iter().enumerate() {
         let Component::Normal(part) = component else {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wake path is not a safe relative path",
             ));
         };
@@ -602,14 +614,14 @@ fn file_exists_in_workspace(root: &str, relative: &str) -> Result<bool> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(_) => {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "wake path could not be inspected",
                 ));
             }
         };
         if metadata.file_type().is_symlink() || crate::platform::is_reparse_point(&metadata) {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "wake path contains a link or reparse point",
             ));
         }
@@ -617,11 +629,12 @@ fn file_exists_in_workspace(root: &str, relative: &str) -> Result<bool> {
             if !metadata.is_file() {
                 return Ok(false);
             }
-            let canonical_target = fs::canonicalize(&current)
-                .map_err(|_| Error::new("unavailable", "wake target could not be resolved"))?;
+            let canonical_target = fs::canonicalize(&current).map_err(|_| {
+                Error::new(ErrorCode::Unavailable, "wake target could not be resolved")
+            })?;
             if !canonical_target.starts_with(&canonical_root) {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "wake target escaped the Agent worktree",
                 ));
             }

@@ -1,4 +1,5 @@
 use super::super::{Error, Result, encode_json, sql_error};
+use eliot_core::ErrorCode;
 use eliot_core::{
     ProviderHold, ProviderHoldState, ProviderRestrictionKind,
     api::{ProviderHoldsRequest, ProviderHoldsResponse},
@@ -74,7 +75,7 @@ pub(super) fn list_page(
     };
     request.validate()?;
     let sql_limit = i64::try_from(request.effective_limit())
-        .map_err(|_| Error::new("invalid", "provider hold page limit is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "provider hold page limit is invalid"))?;
 
     let mut statement = connection
         .prepare(
@@ -133,18 +134,21 @@ pub(super) fn clear_hold_tx(
             Ok(false)
         } else {
             Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "provider hold probe binding is no longer present",
             ))
         };
     };
 
     if hold.state == ProviderHoldState::Probing && hold.probe_command.is_some() {
-        return Err(Error::new("bad_state", "provider hold probe is unresolved"));
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "provider hold probe is unresolved",
+        ));
     }
     if hold.probe_command.as_deref() != expected_probe {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "provider hold probe binding changed",
         ));
     }
@@ -195,12 +199,22 @@ fn hold_from_raw(raw: RawHold) -> Result<ProviderHold> {
         "auth" => ProviderRestrictionKind::Auth,
         "model_removed" => ProviderRestrictionKind::ModelRemoved,
         "model_mismatch" => ProviderRestrictionKind::ModelMismatch,
-        _ => return Err(Error::new("internal", "unknown provider hold kind")),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "unknown provider hold kind",
+            ));
+        }
     };
     let state = match state.as_str() {
         "held" => ProviderHoldState::Held,
         "probing" => ProviderHoldState::Probing,
-        _ => return Err(Error::new("internal", "unknown provider hold state")),
+        _ => {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "unknown provider hold state",
+            ));
+        }
     };
     let hold = ProviderHold {
         scope,
@@ -209,7 +223,7 @@ fn hold_from_raw(raw: RawHold) -> Result<ProviderHold> {
             .as_deref()
             .map(serde_json::from_str)
             .transpose()
-            .map_err(|_| Error::new("internal", "invalid stored provider hold source"))?,
+            .map_err(|_| Error::new(ErrorCode::Internal, "invalid stored provider hold source"))?,
         retry_after,
         next_probe_at,
         probe_command,
@@ -220,6 +234,6 @@ fn hold_from_raw(raw: RawHold) -> Result<ProviderHold> {
         probe_outcome_unknown,
     };
     hold.validate()
-        .map_err(|_| Error::new("internal", "provider hold row is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "provider hold row is invalid"))?;
     Ok(hold)
 }

@@ -1,6 +1,7 @@
 //! Granted normalized observer facts. This path never applies controlled Agent
 //! reduction, command effects, identity changes or speculative input association.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::SourceHealthUpdate;
 
 pub(super) fn require_transcript_families(
@@ -11,7 +12,7 @@ pub(super) fn require_transcript_families(
 ) -> Result<()> {
     if source != "transcript" || families.is_empty() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "observer facts require the granted transcript source",
         ));
     }
@@ -19,20 +20,20 @@ pub(super) fn require_transcript_families(
     let id = parse_agent_id(&agent.id)?;
     let state = load_source_state(connection, id, agent.generation, source)?.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "observer successor has no committed source state",
         )
     })?;
     if state.state != "open" {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "observer successor is closed",
         ));
     }
     for family in families {
         if !supported.contains(&family.as_str()) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "family is outside the observed live-fact grant",
             ));
         }
@@ -45,7 +46,7 @@ pub(super) fn require_transcript_families(
             .is_none_or(|(owner, mechanism)| owner != source || mechanism != "rollout_tail")
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "observer family has not been handed to the live transcript",
             ));
         }
@@ -58,7 +59,7 @@ fn optional_text<'a>(data: &'a Value, field: &str) -> Result<Option<&'a str>> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text)),
         _ => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "observed text field must be a string or null",
         )),
     }
@@ -69,9 +70,14 @@ fn optional_turn_usage(data: &Value) -> Result<Option<TurnUsage>> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Object(_)) => serde_json::from_value(data["usage"].clone())
             .map(Some)
-            .map_err(|_| Error::new("invalid", "observed turn usage must be a usage object")),
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "observed turn usage must be a usage object",
+                )
+            }),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "observed turn usage must be a usage object",
         )),
     }
@@ -82,7 +88,7 @@ fn optional_time(data: &Value, field: &str) -> Result<Option<i64>> {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value.as_i64().map(Some).ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observed turn timing must be integer epoch milliseconds",
             )
         }),
@@ -132,7 +138,7 @@ pub(super) fn persist_turn_fact(
         "turn.started" => {
             if turn.state == TurnState::Completed {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "observed start would regress a completed turn",
                 ));
             }
@@ -140,7 +146,7 @@ pub(super) fn persist_turn_fact(
             if let Some(at) = optional_time(&event.data, "started_at")? {
                 if turn.started_at.is_some_and(|known| known != at) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "observed start timing changed",
                     ));
                 }
@@ -152,11 +158,11 @@ pub(super) fn persist_turn_fact(
             let outcome = match event.data.get("outcome") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(value)) => Some(TurnOutcome::parse(value).ok_or_else(|| {
-                    Error::new("invalid", "observed turn outcome is not canonical")
+                    Error::new(ErrorCode::Invalid, "observed turn outcome is not canonical")
                 })?),
                 Some(_) => {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "observed turn outcome must be a string or null",
                     ));
                 }
@@ -166,7 +172,7 @@ pub(super) fn persist_turn_fact(
                 .map(str::to_owned);
             if turn.state == TurnState::Completed {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "observed turn terminal fact changed after completion",
                 ));
             }
@@ -177,7 +183,7 @@ pub(super) fn persist_turn_fact(
             if let Some(at) = optional_time(&event.data, "started_at")? {
                 if turn.started_at.is_some_and(|known| known != at) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "observed start timing changed",
                     ));
                 }
@@ -299,11 +305,11 @@ impl Store {
         ) {
             return Err(match expected_subject {
                 Some(_) => Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "observer health cannot change monitor sources",
                 ),
                 None => Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "controlled health cannot change monitor sources",
                 ),
             });
@@ -314,7 +320,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let agent = load_agent_by_num(&tx, id)?
-            .ok_or_else(|| Error::new("not_found", "health Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "health Agent was not found"))?;
         match expected_subject {
             Some(subject) => {
                 observer::require_live_subject(&tx, &agent, update.generation, subject)?;
@@ -330,7 +336,7 @@ impl Store {
             None => {
                 if update.generation <= 0 || update.generation != agent.generation {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "health requires the current admitted generation",
                     ));
                 }
@@ -339,11 +345,14 @@ impl Store {
         }
         let state =
             load_source_state(&tx, id, update.generation, &update.source)?.ok_or_else(|| {
-                Error::new("source_integrity", "health source has no committed state")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "health source has no committed state",
+                )
             })?;
         if state.state != "open" {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "health cannot reopen a closed source",
             ));
         }
@@ -353,7 +362,7 @@ impl Store {
         // This adapter must start another generation to reopen input.
         if input_gate && state.health == "error" && update.health != "error" {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "source input is closed for this generation",
             ));
         }
@@ -401,7 +410,7 @@ pub(super) fn update_open_source_health(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "health source changed before commit",
         ));
     }

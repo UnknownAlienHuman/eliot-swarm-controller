@@ -7,6 +7,7 @@ use crate::native::{
         is_contributor_model, is_reasoning_effort_tier,
     },
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, SecretPolicy};
 use eliot_plugin::{
     AgentStartParams, PeerClient,
@@ -177,7 +178,12 @@ impl CatalogueHost {
             .stderr(Stdio::null())
             .kill_on_drop(false)
             .spawn()
-            .map_err(|_| Error::new("native_spawn", "Muse catalogue refresh could not start"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::NativeSpawn,
+                    "Muse catalogue refresh could not start",
+                )
+            })?;
         *refresh_pid = child.id();
         register_native_process(
             peer,
@@ -195,28 +201,33 @@ impl CatalogueHost {
             .await
             .map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Muse catalogue refresh did not exit by its deadline",
                 )
             })?
-            .map_err(|_| Error::new("unknown", "Muse catalogue refresh exit could not be read"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Muse catalogue refresh exit could not be read",
+                )
+            })?;
         if !status.success() {
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Muse catalogue refresh failed",
             ));
         }
         let provider = &self.catalogue.provider_id;
         let profile = self.catalogue.profile_id.as_deref().ok_or_else(|| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Muse catalogue omitted its provider profile",
             )
         })?;
         let cache = read_provider_cache(Path::new(&self.identity.muse_home), provider, profile)
             .ok_or_else(|| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Muse refreshed catalogue scope was not proved",
                 )
             })?;
@@ -304,27 +315,35 @@ async fn read_snapshot(
     deadline: Instant,
     observe_models: bool,
 ) -> Result<(NativeInitializeResult, NativeModelListResult)> {
-    let init = serde_json::to_value(native_initialize_params(observe_models))
-        .map_err(|_| Error::new("internal", "Muse initialize params could not be encoded"))?;
+    let init = serde_json::to_value(native_initialize_params(observe_models)).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Muse initialize params could not be encoded",
+        )
+    })?;
     let identity = client
         .call("initialize", init, deadline)
         .await
         .map_err(|error| {
             contextual_error(
                 error,
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse session host initialize failed",
             )
         })?;
-    let identity = serde_json::from_value(identity)
-        .map_err(|_| Error::new("profile_error", "Muse initialize response was invalid"))?;
+    let identity = serde_json::from_value(identity).map_err(|_| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "Muse initialize response was invalid",
+        )
+    })?;
     client
         .notify("initialized", None, deadline)
         .await
         .map_err(|error| {
             contextual_error(
                 error,
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse session host did not accept initialized",
             )
         })?;
@@ -335,16 +354,19 @@ async fn read_snapshot(
             .map_err(|error| {
                 contextual_error(
                     error,
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Muse account state could not be read",
                 )
             })?;
         let account: NativeAccountState = serde_json::from_value(account).map_err(|_| {
-            Error::new("native_readback", "Muse account state response was invalid")
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Muse account state response was invalid",
+            )
         })?;
         if account.credential_required && account.state == "loggedOut" {
             return Err(Error::new(
-                "auth_required",
+                ErrorCode::AuthRequired,
                 "Muse requires sign-in or an API key for this profile",
             )
             .with_where("plugin.muse.start.account")
@@ -354,21 +376,26 @@ async fn read_snapshot(
             ));
         }
     }
-    let params = serde_json::to_value(NativeModelListParams { session_id: None })
-        .map_err(|_| Error::new("internal", "Muse model/list params could not be encoded"))?;
+    let params =
+        serde_json::to_value(NativeModelListParams { session_id: None }).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Muse model/list params could not be encoded",
+            )
+        })?;
     let models = client
         .call("model/list", params, deadline)
         .await
         .map_err(|error| {
             contextual_error(
                 error,
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse model/list did not return a catalogue",
             )
         })?;
     let models = serde_json::from_value(models).map_err(|_| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Muse model/list result did not match the installed schema",
         )
     })?;

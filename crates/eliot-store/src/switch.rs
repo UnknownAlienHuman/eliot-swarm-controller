@@ -1,5 +1,6 @@
 //! Switch orchestration uses only existing command rows and normal launch/handoff admission.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     HandoffReason, ORGANIZATION_CHANGED_KIND, OrgRowChange, OrganizationChangedEvent,
     ProjectAssignmentState, ProjectManagerIdentity, ReparentRequest, SwitchAgent, SwitchLaunch,
@@ -24,7 +25,7 @@ const OWNER_AUTOMATION: &str = "owner_automation";
 const CONTINUATION: &str = "continuation";
 const REQUESTED_BY: &str = "requested_by";
 const TARGET_PROJECT: &str = "switch_target_project";
-const PROVIDER_ROUTE_WITHHELD: &str = "provider_route_withheld";
+const PROVIDER_ROUTE_WITHHELD: ErrorCode = ErrorCode::ProviderRouteWithheld;
 
 pub type SwitchLiveCheckout = (String, i64, String, String);
 
@@ -55,7 +56,7 @@ pub(super) fn require_no_active_checkout_switch(connection: &Connection, agent: 
         .map_err(sql_error)?;
     if active {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "checkout is fenced by an unsettled switch",
         ));
     }
@@ -96,7 +97,7 @@ pub(super) fn require_checkout_owner_tx(
             || handoff::session_exit_blocker(connection, &owner_agent)?.is_some();
         if owner_is_live {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 format!(
                     "canonical checkout is owned by Agent {}#{}",
                     owner_agent.id, owner_agent.generation
@@ -141,7 +142,7 @@ pub(super) fn require_checkout_launch_tx(
         Some((Some(parent), Some(state))) if state == "dispatched" => Some(parent),
         Some(_) => {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "switch launch requires its dispatched parent",
             ));
         }
@@ -166,7 +167,7 @@ pub(super) fn require_checkout_launch_tx(
         let (checkout, switch) = row.map_err(sql_error)?;
         if parent.as_deref() != Some(&switch) && checkout_contains_workspace(&checkout, &key) {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "checkout is fenced by an unsettled switch",
             ));
         }
@@ -212,7 +213,7 @@ impl ProviderSwitchFailure {
             return Ok(candidate);
         }
         Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "automatic switch authority differs from the original launch",
         ))
     }
@@ -278,14 +279,14 @@ fn read_switch_project(
     project_transfer::require_no_intent(conn, project)?;
     let registration = projects::project_registration_tx(conn, project)?.ok_or_else(|| {
         Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             format!("switch target project {project} was not found"),
         )
     })?;
     let assignment = project_assignment::read_assignment(conn, project)?;
     if assignment.manager.is_some() && assignment.state != ProjectAssignmentState::Active {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "switch target manager is not active",
         ));
     }
@@ -312,7 +313,7 @@ fn require_switch_project(
     // authorize a manager binding and cannot acquire one during recovery.
     if expected.map_or(current.manager.is_some(), |binding| *binding != current) {
         return Err(Error::new(
-            "stale_assignment",
+            ErrorCode::StaleAssignment,
             "switch target project or manager changed",
         ));
     }
@@ -321,11 +322,14 @@ fn require_switch_project(
             load_agent_by_num(conn, parse_agent_id(&agent)?)?
                 .filter(|agent| agent.generation == generation && agent.project == project)
                 .map(Some)
-                .ok_or_else(|| Error::new("stale_assignment", "switch target manager changed"))
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::StaleAssignment, "switch target manager changed")
+                })
         }
-        Some(ProjectManagerIdentity::Remote { .. }) => {
-            Err(Error::new("unsupported", "switch target manager is remote"))
-        }
+        Some(ProjectManagerIdentity::Remote { .. }) => Err(Error::new(
+            ErrorCode::Unsupported,
+            "switch target manager is remote",
+        )),
         None => Ok(None),
     }
 }
@@ -338,7 +342,7 @@ fn require_assignment_launch_profile(
         || !registration.actions.iter().any(|action| action == "launch")
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "continuation into an assigned project requires a project-approved named profile",
         ));
     }
@@ -346,7 +350,7 @@ fn require_assignment_launch_profile(
 }
 
 fn malformed_switch() -> Error {
-    Error::new("source_integrity", "switch request malformed")
+    Error::new(ErrorCode::SourceIntegrity, "switch request malformed")
 }
 
 fn take_switch_field<T: DeserializeOwned>(
@@ -396,7 +400,7 @@ fn decode_switch(mut args: Value) -> Result<RetainedSwitch> {
 /// principal, so another caller cannot read it back by reusing the ID.
 fn switch_args(principal: &str, request: &SwitchRequest) -> Result<(Value, Vec<u8>)> {
     let mut args = serde_json::to_value(request)
-        .map_err(|_| Error::new("internal", "cannot encode switch"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch"))?;
     if principal != "owner" {
         args[REQUESTED_BY] = json!(principal);
     }
@@ -409,7 +413,7 @@ fn require_switch_principal(principal: &str) -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "only the Owner or a manager may switch Agents",
         ))
     }
@@ -427,10 +431,17 @@ fn require_switch_caller(
     }
     let caller = hierarchy::parse_caller(tx, principal)?;
     let hierarchy::Caller::Agent { num, id, .. } = &caller else {
-        return Err(Error::new("not_allowed", "switch caller is not a manager"));
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "switch caller is not a manager",
+        ));
     };
-    let manager = load_agent_by_num(tx, *num)?
-        .ok_or_else(|| Error::new("stale_generation", "caller generation is not current"))?;
+    let manager = load_agent_by_num(tx, *num)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleGeneration,
+            "caller generation is not current",
+        )
+    })?;
     observer::require_controlled(&manager)?;
     let launch = &request.launch;
     if request.from == *id
@@ -443,12 +454,12 @@ fn require_switch_caller(
         || launch.base.is_some()
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "a manager switches another worker to a profile or role in that worker's worktree",
         ));
     }
     let source = load_agent_by_num(tx, parse_agent_id(&request.from)?)?
-        .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
     hierarchy::caller_may_command(tx, &caller, &source)
 }
 
@@ -516,7 +527,7 @@ pub(super) fn rejected_switch_waiting_tx(
     outcome: Option<&Value>,
     now: i64,
 ) -> Result<Option<Event>> {
-    if !outcome.is_some_and(|result| result["error"] == PROVIDER_ROUTE_WITHHELD) {
+    if !outcome.is_some_and(|result| result["error"] == PROVIDER_ROUTE_WITHHELD.as_str()) {
         return Ok(None);
     }
     let retained = decode_switch(command.args.clone())?;
@@ -543,13 +554,13 @@ fn require_handoff_bounds(
 ) -> Result<()> {
     if let Some(reason) = core::handoff_authority_refusal(&source.profile_snapshot, successor) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             format!("successor authority refused: {reason}"),
         ));
     }
     if workspace != source.workspace.as_deref() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "a bounded handoff must keep the source worktree",
         ));
     }
@@ -557,17 +568,24 @@ fn require_handoff_bounds(
         let caller = hierarchy::parse_caller(tx, principal)?;
         hierarchy::caller_may_command(tx, &caller, source)?;
         let hierarchy::Caller::Agent { num, .. } = caller else {
-            return Err(Error::new("not_allowed", "switch caller is not a manager"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "switch caller is not a manager",
+            ));
         };
-        let manager = load_agent_by_num(tx, num)?
-            .ok_or_else(|| Error::new("stale_generation", "caller generation is not current"))?;
+        let manager = load_agent_by_num(tx, num)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::StaleGeneration,
+                "caller generation is not current",
+            )
+        })?;
         let allowed = profile == Some(source.profile.as_str())
             || manager.profile_snapshot["child_profiles"]
                 .as_array()
                 .is_some_and(|names| names.iter().any(|name| name.as_str() == profile));
         if !allowed {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "successor profile is outside the manager's child profiles",
             ));
         }
@@ -595,14 +613,17 @@ fn switch_blocker(
         .map_err(sql_error)?;
     if open {
         return Ok(Some(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!("Agent {} already has a switch in progress", request.from),
         )));
     }
     let source = load_agent_by_num(tx, parse_agent_id(&request.from)?)?
-        .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
     if source.generation != request.from_generation {
-        return Err(Error::new("stale_generation", "source generation moved"));
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "source generation moved",
+        ));
     }
     let source_num = parse_agent_id(&source.id)?;
     let successor: Option<i64> = tx
@@ -615,7 +636,7 @@ fn switch_blocker(
         .map_err(sql_error)?;
     if let Some(successor) = successor {
         return Ok(Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "Agent {} already handed this checkout to {}; switch that Agent instead",
                 source.id,
@@ -628,7 +649,7 @@ fn switch_blocker(
         && (owner != source_num || active_switch.is_some())
     {
         return Ok(Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "canonical checkout is owned by {}#{}{}",
                 format_agent_id(owner),
@@ -701,7 +722,7 @@ fn require_live_checkout_snapshot(
         })
     {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "live workspace custody changed during switch preflight; retry the switch",
         ));
     }
@@ -714,10 +735,15 @@ fn require_live_checkout_snapshot(
                     && known_workspace == &workspace
             })
             .map(|(_, _, _, key)| key.as_str())
-            .ok_or_else(|| Error::new("source_integrity", "live checkout identity is missing"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "live checkout identity is missing",
+                )
+            })?;
         if key == checkout_key && agent != except_agent {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!("canonical checkout has a competing live writer {agent}#{generation}"),
             ));
         }
@@ -741,7 +767,7 @@ fn claim_source_checkout(
                 .is_some_and(|active| active != switch_id))
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "canonical checkout is owned by {}#{}{}",
                 format_agent_id(owner),
@@ -798,7 +824,7 @@ fn transfer_switch_checkout_fences(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "switch target checkout fence was not retained",
         ));
     }
@@ -884,26 +910,30 @@ fn require_switch_source_exit(
     stop_id: &str,
     request: &SwitchRequest,
 ) -> Result<()> {
-    let stop = component(tx, switch_id, stop_id, 3)?
-        .ok_or_else(|| Error::new("source_integrity", "switch source stop is not retained"))?;
+    let stop = component(tx, switch_id, stop_id, 3)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "switch source stop is not retained",
+        )
+    })?;
     if stop.verb != "stop"
         || stop.target.as_deref() != Some(request.from.as_str())
         || stop.generation != Some(request.from_generation)
         || stop.state != CommandState::Applied
     {
         return Err(Error::new(
-            "process_custody_unproven",
+            ErrorCode::ProcessCustodyUnproven,
             "switch source stop did not settle for the reserved generation",
         ));
     }
     let source = load_agent_by_num(tx, parse_agent_id(&request.from)?)?
-        .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
     if source.generation != request.from_generation
         || !source.is_terminal()
         || handoff::session_exit_blocker(tx, &source)?.is_some()
     {
         return Err(Error::new(
-            "process_custody_unproven",
+            ErrorCode::ProcessCustodyUnproven,
             "switch requires committed process-family exit and native source drain proof",
         ));
     }
@@ -950,24 +980,24 @@ pub(super) fn reserve_rule_switch_tx(
     owner(principal)?;
     request.validate()?;
     let mut args = serde_json::to_value(request)
-        .map_err(|_| Error::new("internal", "cannot encode rule switch"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode rule switch"))?;
     let digest = canonical::digest(&args)?;
     args[OWNER_AUTOMATION] = json!(true);
     if policy.contains_value(&args) {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "switch contains a known secret",
         ));
     }
     if encode_json(&args)?.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "switch exceeds command budget",
         ));
     }
     if let Err(error) = source_tx(tx, request, limits, policy, false) {
-        return if error.code == "busy" {
-            Err(Error::new("bad_state", *error.message))
+        return if error.code == ErrorCode::Busy {
+            Err(Error::new(ErrorCode::BadState, *error.message))
         } else {
             Err(error)
         };
@@ -985,9 +1015,12 @@ fn reserve_switch_tx(
     charge_switch: bool,
 ) -> Result<Change<SwitchResponse>> {
     let source = load_agent_by_num(tx, parse_agent_id(&request.from)?)?
-        .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
     if source.generation != request.from_generation {
-        return Err(Error::new("stale_generation", "source generation moved"));
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "source generation moved",
+        ));
     }
     // The replay digest binds the original caller payload. Capture current
     // routing and discovered SENDs only on the retained worker request.
@@ -1003,7 +1036,7 @@ fn reserve_switch_tx(
                 || !selected.is_empty()
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "continuing into an assignment requires a projectless root chat with no controlled children or transferable SENDs",
                 ));
             }
@@ -1034,7 +1067,7 @@ fn reserve_switch_tx(
     }
     if charge_switch && !Store::charge_switch_reservation_tx(tx, &source, &request.id, now)? {
         return Err(Error::new(
-            "switch_budget_unavailable",
+            ErrorCode::SwitchBudgetUnavailable,
             "the task continuation switch budget is exhausted or its previous reservation is unresolved",
         ));
     }
@@ -1082,7 +1115,7 @@ fn reserve_switch_tx(
                 .map_err(sql_error)?
         {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "generated switch child id is already reserved",
             ));
         }
@@ -1090,7 +1123,7 @@ fn reserve_switch_tx(
     let mut parent = SubmitCommand::new(&request.id, "switch");
     parent.args = args;
     let outcome = serde_json::to_value(&value)
-        .map_err(|_| Error::new("internal", "cannot encode switch result"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
     let event = admit_command(
         tx,
         &CommandInsert {
@@ -1154,7 +1187,7 @@ pub(super) fn reserve_provider_switch_tx(
     }
     match handoff::quiescent(tx, agent, false) {
         Ok(()) => {}
-        Err(error) if error.code == "busy" => return Ok(()),
+        Err(error) if error.code == ErrorCode::Busy => return Ok(()),
         Err(error) => return Err(error),
     }
     let agent_num = parse_agent_id(&agent.id)?;
@@ -1183,7 +1216,7 @@ pub(super) fn reserve_provider_switch_tx(
         return Ok(());
     }
     let mut args = serde_json::to_value(&request)
-        .map_err(|_| Error::new("internal", "cannot encode provider switch"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode provider switch"))?;
     args[PROVIDER_FAILURE] = json!(restriction.kind);
     args[PROVIDER_AUTHORITY] = json!(core::provider_switch_authority(&agent.profile_snapshot)?);
     if agent
@@ -1213,7 +1246,7 @@ pub(super) fn reserve_provider_switch_tx(
                 json!({
                     "task_command": task,
                     "kind": restriction.kind,
-                    "state": if error.code == "fanout_limit" { "input_scope_refused" } else { "budget_unavailable" },
+                    "state": if error.code == ErrorCode::FanoutLimit { "input_scope_refused" } else { "budget_unavailable" },
                 }),
             )?);
             return Ok(());
@@ -1244,12 +1277,15 @@ fn require_provider_retry(
         && retention::coverage_pruned_through(tx)? > boundary
     {
         return Err(Error::new(
-            "history_gap",
+            ErrorCode::HistoryGap,
             "provider retry source evidence was pruned after STOP",
         ));
     }
     if !provider_retry_allowed(tx, agent, task, stop, stop_boundary)? {
-        return Err(Error::new("bad_state", "provider retry source changed"));
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "provider retry source changed",
+        ));
     }
     Ok(())
 }
@@ -1325,7 +1361,10 @@ impl Store {
         let tx = self.connection.unchecked_transaction().map_err(sql_error)?;
         let parent = switch_parent(&tx, id)?;
         if parent.state != CommandState::Dispatched {
-            return Err(Error::new("bad_state", "switch is no longer preparing"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "switch is no longer preparing",
+            ));
         }
         let retained = decode_switch(parent.args)?;
         let plan = stored_result(&parent.outcome)?;
@@ -1350,10 +1389,15 @@ impl Store {
         let binding = facts.task_command.clone().zip(facts.task_ref.clone());
         let brief = if provider && binding.is_none() && !facts.original_task_missing {
             let task = handoff::source_task(&tx, &source, &request.task_command, None)?
-                .ok_or_else(|| Error::new("source_integrity", "provider retry input is missing"))?;
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "provider retry input is missing",
+                    )
+                })?;
             if policy.contains_value(&task.args) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "retry input contains a known secret",
                 ));
             }
@@ -1512,20 +1556,20 @@ impl Store {
             validate_id_age(&request.id, now)?;
             if policy.contains_value(&args) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "switch contains a known secret",
                 ));
             }
             if encode_json(&args)?.len() > MAX_EVENT_BYTES {
                 return Err(Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "switch exceeds command budget",
                 ));
             }
             require_switch_caller(&tx, principal, request)?;
             if let Some(revision) = audit_revision {
                 let source = load_agent_by_num(&tx, parse_agent_id(&request.from)?)?
-                    .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
                 goals::bind_goal_audit_switch_tx(&tx, &source, revision, &request.id, now)?;
             }
             source_tx(&tx, request, self.hierarchy_limits, policy, false)?;
@@ -1577,16 +1621,16 @@ impl Store {
                 || !switch_child_id_reserved(&tx, &value.handoff_command, "handoff", id)?
             {
                 let error = Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "legacy switch child id was already bound before reservation recovery",
                 );
                 let mut rejected = value;
-                rejected.error = Some(error.code.clone());
+                rejected.error = Some(error.code.as_str().to_owned());
                 rejected.error_reason = Some(error.message.to_string());
                 rejected.state = CommandState::Rejected;
                 rejected.next_action.clear();
                 let outcome = serde_json::to_value(&rejected)
-                    .map_err(|_| Error::new("internal", "cannot encode switch result"))?;
+                    .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
                 let settled = Self::settle_command_tx(
                     &tx,
                     id,
@@ -1642,13 +1686,16 @@ impl Store {
                     )
                     .map_err(sql_error)?;
             let source = load_agent_by_num(&tx, parse_agent_id(&request.from)?)?
-                .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
             if source.generation != request.from_generation {
-                return Err(Error::new("stale_generation", "source generation moved"));
+                return Err(Error::new(
+                    ErrorCode::StaleGeneration,
+                    "source generation moved",
+                ));
             }
             if source.workspace != source_checkout {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "source canonical checkout changed after switch reservation",
                 ));
             }
@@ -1658,7 +1705,7 @@ impl Store {
             ) {
                 if core::workspace_path_key(root) != key {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "reserved source checkout key does not match its canonical root",
                     ));
                 }
@@ -1669,7 +1716,7 @@ impl Store {
                         || active.as_deref() != Some(id)
                 }) {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "source checkout ownership changed after reservation",
                     ));
                 }
@@ -1752,7 +1799,7 @@ impl Store {
         }
         match ready_destination_tx(&self.connection, &launch) {
             Ok(_) => Ok(true),
-            Err(error) if error.code == "internal" => Err(error),
+            Err(error) if error.code == ErrorCode::Internal => Err(error),
             Err(_) => Ok(false),
         }
     }
@@ -1768,7 +1815,7 @@ impl Store {
         };
         match require_switch_source_exit(&self.connection, id, stop_id, &retained.request) {
             Ok(()) => Ok(true),
-            Err(error) if error.code == "process_custody_unproven" => Ok(false),
+            Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -1814,7 +1861,7 @@ impl Store {
                 || request.args.get("parent").is_some()
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "switch launch binding or phase differs",
                 ));
             }
@@ -1844,35 +1891,38 @@ impl Store {
                         .is_some_and(|retained| reason.as_str() == Some(retained)))
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "switch can only carry the source project's existing policy opt-out",
                 ));
             }
             let manager = require_switch_project(&tx, &source, target_project.as_ref())?;
             if manager.is_some() != brief.enters_assignment {
                 return Err(Error::new(
-                    "stale_assignment",
+                    ErrorCode::StaleAssignment,
                     "switch brief target assignment changed",
                 ));
             }
             if agent.workspace != source_checkout {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "source canonical checkout changed after switch reservation",
                 ));
             }
             let source_checkout_key = source_checkout_key.as_deref().ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "switch source checkout identity is missing",
                 )
             })?;
             let source_checkout_root = source_checkout_root.as_deref().ok_or_else(|| {
-                Error::new("source_integrity", "switch source checkout root is missing")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "switch source checkout root is missing",
+                )
             })?;
             if core::workspace_path_key(source_checkout_root) != source_checkout_key {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "reserved source checkout key does not match its canonical root",
                 ));
             }
@@ -1885,13 +1935,13 @@ impl Store {
                 },
             ) {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "source checkout ownership changed before launch admission",
                 ));
             }
             let source_stop = source_stop_command.as_deref().ok_or_else(|| {
                 Error::new(
-                    "process_custody_unproven",
+                    ErrorCode::ProcessCustodyUnproven,
                     "switch has no reserved source stop command",
                 )
             })?;
@@ -1924,14 +1974,14 @@ impl Store {
                 && !automatic::hold_is_current(&tx, &agent, held_since)?
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "the provider hold changed before the handoff",
                 ));
             }
             if let Some(failure) = provider_failure {
                 let boundary = brief.provider_boundary.ok_or_else(|| {
                     Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "provider retry has no frozen source boundary",
                     )
                 })?;
@@ -1954,13 +2004,13 @@ impl Store {
                     })
                 {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "provider switch selection is outside the frozen continuation list",
                     ));
                 }
             }
             let requested = serde_json::to_value(&source.launch)
-                .map_err(|_| Error::new("internal", "cannot encode switch selectors"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch selectors"))?;
             for key in [
                 "profile", "harness", "model", "effort", "auth", "cmd", "worktree", "base",
             ] {
@@ -1968,7 +2018,7 @@ impl Store {
                     && request.args.get(key) != Some(value)
                 {
                     return Err(Error::new(
-                        "id_conflict",
+                        ErrorCode::IdConflict,
                         "prepared launch differs from reserved selectors",
                     ));
                 }
@@ -1976,7 +2026,7 @@ impl Store {
 
             if request.args.get("project").and_then(Value::as_str) != Some(agent.project_scope()) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "switch launch must keep the source project",
                 ));
             }
@@ -1993,7 +2043,7 @@ impl Store {
                     != Some(registration.id.as_str())
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "switch target project differs from prepared registration",
                     ));
                 }
@@ -2003,7 +2053,7 @@ impl Store {
                     .and_then(Value::as_i64);
                 if revision != Some(registration.revision) {
                     return Err(Error::new(
-                        "stale_assignment",
+                        ErrorCode::StaleAssignment,
                         "switch target registration changed",
                     ));
                 }
@@ -2014,7 +2064,7 @@ impl Store {
                     )?;
                     if preparation.is_none() {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "continuation requires a prepared worktree",
                         ));
                     }
@@ -2027,7 +2077,7 @@ impl Store {
                     != Some(registration.checkout.as_str())
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "switch workspace differs from its target registration",
                     ));
                 }
@@ -2037,7 +2087,7 @@ impl Store {
                         || input.project != registration.checkout)
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "switch workspace preparation differs from its target registration",
                     ));
                 }
@@ -2051,7 +2101,7 @@ impl Store {
                         || preparation_project != Some(registration.checkout.as_str())
                     {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "switch workspace preparation differs from its target registration",
                         ));
                     }
@@ -2071,7 +2121,7 @@ impl Store {
                 // An ordinary switch preserves both the execution project and
                 // the authorization scope.
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "switch must keep the source execution project",
                 ));
             }
@@ -2079,7 +2129,7 @@ impl Store {
                 && component(&tx, id, &request.id, 0)?.is_none()
             {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "reserved launch id occupied by another command",
                 ));
             }
@@ -2113,10 +2163,11 @@ impl Store {
             )?;
             let target_num =
                 parse_agent_id(admission.command.target.as_deref().ok_or_else(|| {
-                    Error::new("source_integrity", "switch launch Agent is missing")
+                    Error::new(ErrorCode::SourceIntegrity, "switch launch Agent is missing")
                 })?)?;
-            let target_agent = load_agent_by_num(&tx, target_num)?
-                .ok_or_else(|| Error::new("source_integrity", "switch launch Agent is missing"))?;
+            let target_agent = load_agent_by_num(&tx, target_num)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "switch launch Agent is missing")
+            })?;
             let explicit_owner_profile = requested_by.is_none()
                 && profile_authority.is_none()
                 && continuation.is_none()
@@ -2142,7 +2193,7 @@ impl Store {
                         "UPDATE commands SET outcome=?1 WHERE id=?2",
                         params![
                             encode_json(&serde_json::to_value(plan).map_err(|_| Error::new(
-                                "internal",
+                                ErrorCode::Internal,
                                 "cannot encode switch warning"
                             ))?)?,
                             id
@@ -2153,7 +2204,10 @@ impl Store {
             }
             let (actual_checkout_root, actual_checkout_key) = if generated_target {
                 let root = target_agent.workspace.clone().ok_or_else(|| {
-                    Error::new("source_integrity", "generated switch checkout is missing")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "generated switch checkout is missing",
+                    )
                 })?;
                 let key = core::workspace_path_key(&root).into_owned();
                 (root, key)
@@ -2166,7 +2220,7 @@ impl Store {
             let same_checkout = source_checkout_key == actual_checkout_key.as_str();
             if !same_checkout && !brief.enters_assignment && source_checkout_clean != Some(true) {
                 return Err(Error::new(
-                    "dirty",
+                    ErrorCode::Dirty,
                     "switch to a different checkout requires a fully verified clean source worktree",
                 ));
             }
@@ -2228,7 +2282,7 @@ impl Store {
             }
             if brief.switch_id != id {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "the frozen brief belongs to another switch",
                 ));
             }
@@ -2256,7 +2310,7 @@ impl Store {
             let mut uncertain = false;
             let plan = stored_result(&parent.outcome)?;
             let launch = component(&tx, id, &plan.launch_command, 0)?
-                .ok_or_else(|| Error::new("bad_state", "switch launch not admitted"))?;
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "switch launch not admitted"))?;
             let mut events = Vec::new();
             let mut state = CommandState::Failed;
             let error;
@@ -2285,7 +2339,7 @@ impl Store {
                         })
                     {
                         return Err(Error::new(
-                            "stale_assignment",
+                            ErrorCode::StaleAssignment,
                             "switch successor is outside the reserved assignment",
                         ));
                     }
@@ -2306,14 +2360,14 @@ impl Store {
                     if let Some(failure) = provider_failure {
                         let stop = source_stop_command.as_deref().ok_or_else(|| {
                             Error::new(
-                                "source_integrity",
+                                ErrorCode::SourceIntegrity,
                                 "provider switch has no reserved source stop",
                             )
                         })?;
                         require_switch_source_exit(&tx, id, stop, &request)?;
                         let boundary = brief.provider_boundary.ok_or_else(|| {
                             Error::new(
-                                "source_integrity",
+                                ErrorCode::SourceIntegrity,
                                 "provider retry has no frozen source boundary",
                             )
                         })?;
@@ -2344,7 +2398,7 @@ impl Store {
                     let current_audit_text = goals::goal_audit_switch_text(&tx, &source, id)?;
                     if current_audit_text != brief.audit_text {
                         return Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "Goal audit was paused, cleared, or changed before transfer",
                         ));
                     }
@@ -2369,10 +2423,16 @@ impl Store {
                     }
                     Store::transfer_handoff_lineage_tx(&tx, &source, &destination)?;
                     let target_root = target_checkout_root.as_deref().ok_or_else(|| {
-                        Error::new("source_integrity", "switch target checkout root is missing")
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "switch target checkout root is missing",
+                        )
                     })?;
                     let target_key = target_checkout_key.as_deref().ok_or_else(|| {
-                        Error::new("source_integrity", "switch target checkout key is missing")
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "switch target checkout key is missing",
+                        )
                     })?;
                     transfer_switch_checkout_fences(
                         &tx,
@@ -2428,7 +2488,7 @@ impl Store {
                             organization,
                             tags,
                             revision: revision.ok_or_else(|| {
-                                Error::new("internal", "switch overlay row is missing")
+                                Error::new(ErrorCode::Internal, "switch overlay row is missing")
                             })?,
                         }],
                     };
@@ -2442,7 +2502,7 @@ impl Store {
                         None,
                         None,
                         serde_json::to_value(&organization_change).map_err(|_| {
-                            Error::new("internal", "cannot encode organization event")
+                            Error::new(ErrorCode::Internal, "cannot encode organization event")
                         })?,
                     )?);
                     // B takes A's place under A's live manager.
@@ -2477,9 +2537,9 @@ impl Store {
                             | CommandState::Dispatched
                             | CommandState::Unknown
                     ) {
-                        "unknown"
+                        ErrorCode::Unknown
                     } else {
-                        "launch_not_ready"
+                        ErrorCode::LaunchNotReady
                     },
                     "launch has no proven readiness",
                 ))
@@ -2499,7 +2559,7 @@ impl Store {
                         tx.execute_batch("ROLLBACK TO switch_transfer; RELEASE switch_transfer")
                             .map_err(sql_error)?;
                     }
-                    if refusal.code == "unknown" {
+                    if refusal.code == ErrorCode::Unknown {
                         state = CommandState::Unknown;
                     } else if let Some(destination) = launch_destination_tx(&tx, &launch)?
                         && switch_successor_needs_stop(&tx, &destination)?
@@ -2532,13 +2592,13 @@ impl Store {
                             disposal = Some(admitted.command);
                         }
                     }
-                    if refusal.code != "unknown" && disposal.is_none() {
+                    if refusal.code != ErrorCode::Unknown && disposal.is_none() {
                         if disposal_reason.is_some() {
                             if let Some(destination) = launch_destination_tx(&tx, &launch)? {
                                 let target_key =
                                     target_checkout_key.as_deref().ok_or_else(|| {
                                         Error::new(
-                                            "source_integrity",
+                                            ErrorCode::SourceIntegrity,
                                             "switch target checkout key is missing",
                                         )
                                     })?;
@@ -2581,7 +2641,7 @@ impl Store {
             // H2 owns the full transfer result; keep only its fixed reference here.
             value.handoff = None;
             let outcome = serde_json::to_value(&value)
-                .map_err(|_| Error::new("internal", "cannot encode switch result"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
             update_command_state(&tx, id, state, Some(&outcome), None, now)?;
             if state != CommandState::Applied
                 && let Some(source) = load_agent_by_num(&tx, parse_agent_id(&request.from)?)?
@@ -2735,7 +2795,7 @@ impl Store {
             value.next_action.clear();
             value.routing = error.routing.clone();
             let outcome = serde_json::to_value(value)
-                .map_err(|_| Error::new("internal", "cannot encode switch result"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
             let change = Self::settle_command_tx(
                 &tx,
                 id,
@@ -2788,7 +2848,10 @@ impl Store {
 }
 
 fn set_switch_error(value: &mut SwitchResponse, error: &Error, policy: &core::SecretPolicy) {
-    value.error = Some(core::bound_chars(&policy.redact_text(&error.code), 128));
+    value.error = Some(core::bound_chars(
+        &policy.redact_text(error.code.as_str()),
+        128,
+    ));
     value.error_reason = Some(core::bound_chars(&policy.redact_text(&error.message), 512));
 }
 
@@ -2800,14 +2863,20 @@ fn replay_on(
 ) -> Result<Option<SwitchResponse>> {
     if let Some((p, m, d)) = command_binding(connection, &request.id)? {
         if p != principal || m != METHOD || d != digest {
-            return Err(Error::new("id_conflict", "switch id has another binding"));
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "switch id has another binding",
+            ));
         }
         let result = result_on(connection, &request.id)?;
         request.validate_response(&result)?;
         return Ok(Some(result));
     }
     if write_exists(connection, &request.id)? || digest_id_bound(connection, &request.id)? {
-        return Err(Error::new("id_conflict", "switch id used by another write"));
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "switch id used by another write",
+        ));
     }
     Ok(None)
 }
@@ -2816,15 +2885,18 @@ fn owner(principal: &str) -> Result<()> {
     if principal == "owner" {
         Ok(())
     } else {
-        Err(Error::new("not_allowed", "only Owner may switch Agents"))
+        Err(Error::new(
+            ErrorCode::NotAllowed,
+            "only Owner may switch Agents",
+        ))
     }
 }
 
 fn switch_parent(connection: &Connection, id: &str) -> Result<Command> {
-    let parent =
-        load_command(connection, id)?.ok_or_else(|| Error::new("not_found", "switch missing"))?;
+    let parent = load_command(connection, id)?
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "switch missing"))?;
     if parent.method != METHOD || parent.verb != "switch" || parent.principal != "owner" {
-        return Err(Error::new("bad_state", "not an Owner switch"));
+        return Err(Error::new(ErrorCode::BadState, "not an Owner switch"));
     }
     Ok(parent)
 }
@@ -2833,9 +2905,9 @@ fn stored_result(outcome: &Option<Value>) -> Result<SwitchResponse> {
     serde_json::from_value(
         outcome
             .clone()
-            .ok_or_else(|| Error::new("source_integrity", "switch plan missing"))?,
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "switch plan missing"))?,
     )
-    .map_err(|_| Error::new("source_integrity", "switch plan malformed"))
+    .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "switch plan malformed"))
 }
 
 fn component(
@@ -2887,7 +2959,7 @@ fn consume_switch_child_id(
         let ordinal = if kind == "launch" { 0 } else { 1 };
         if component(tx, switch_id, child_id, ordinal)?.is_none() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "switch child id reservation is missing",
             ));
         }
@@ -2918,24 +2990,24 @@ pub(super) fn require_unused_switch_successor(
     if parent.state != CommandState::Failed || receipt.disposal_command.as_deref() != Some(stop_id)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "switch successor stop does not match the refusal",
         ));
     }
     let launch = component(tx, &switch_id, &receipt.launch_command, 0)?
-        .ok_or_else(|| Error::new("source_integrity", "switch launch is not retained"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "switch launch is not retained"))?;
     let destination = launch_destination_tx(tx, &launch)?;
     if destination.as_ref().is_none_or(|destination| {
         destination.id != agent.id || destination.generation != agent.generation
     }) {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "switch successor generation moved",
         ));
     }
     if switch_successor_has_input(tx, agent)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "Successor has a SEND or turn. Its session was left running.",
         ));
     }
@@ -3035,14 +3107,13 @@ fn result_on(connection: &Connection, id: &str) -> Result<SwitchResponse> {
         });
     }
     if let Some(handoff) = component(connection, id, &result.handoff_command, 1)? {
-        result.handoff = Some(
-            serde_json::from_value(
-                handoff
-                    .outcome
-                    .ok_or_else(|| Error::new("source_integrity", "handoff result missing"))?,
-            )
-            .map_err(|_| Error::new("source_integrity", "handoff result malformed"))?,
-        );
+        result.handoff =
+            Some(
+                serde_json::from_value(handoff.outcome.ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "handoff result missing")
+                })?)
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "handoff result malformed"))?,
+            );
     }
     if let Some(disposal_id) = &result.disposal_command {
         let Some(disposal) = component(connection, id, disposal_id, 2)? else {
@@ -3055,9 +3126,15 @@ fn result_on(connection: &Connection, id: &str) -> Result<SwitchResponse> {
                 )
                 .map_err(sql_error)?;
             return Err(if pruned {
-                Error::new("history_gap", "the switch successor stop was deleted")
+                Error::new(
+                    ErrorCode::HistoryGap,
+                    "the switch successor stop was deleted",
+                )
             } else {
-                Error::new("source_integrity", "switch successor stop is not retained")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "switch successor stop is not retained",
+                )
             });
         };
         if disposal.verb != "stop"
@@ -3067,7 +3144,7 @@ fn result_on(connection: &Connection, id: &str) -> Result<SwitchResponse> {
             })
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "switch successor stop binding changed",
             ));
         }
@@ -3099,14 +3176,17 @@ fn source_tx(
 ) -> Result<(Agent, Option<core::api::ProjectRegistrationView>)> {
     if request.commands.len() as i64 > limits.max_selector_targets {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "switch selection exceeds configured bound",
         ));
     }
     let source = load_agent_by_num(tx, parse_agent_id(&request.from)?)?
-        .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
     if source.generation != request.from_generation {
-        return Err(Error::new("stale_generation", "source generation moved"));
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "source generation moved",
+        ));
     }
     // A proven broken generation can reserve the switch's owned Stop while
     // a command is unknown. Launch and transfer still require exit proof.
@@ -3133,7 +3213,7 @@ fn source_tx(
     )?;
     if inputs.len() as i64 > limits.max_selector_targets {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "switch selection exceeds configured bound",
         ));
     }
@@ -3144,7 +3224,7 @@ fn source_tx(
             .ne(&request.commands)
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "switch gained a transferable SEND after its reservation",
         ));
     }
@@ -3161,14 +3241,14 @@ fn source_tx(
         Some(project) => Some(projects::project_registration_tx(tx, project)?.ok_or_else(
             || {
                 Error::new(
-                    "not_found",
+                    ErrorCode::NotFound,
                     format!("switch target project {project} was not found"),
                 )
             },
         )?),
         None if source.project.is_empty() => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "switch from a projectless chat needs a target project",
             ));
         }
@@ -3194,7 +3274,7 @@ fn require_switch_children(
     let members = hierarchy::controlled_subtree_member_nums(tx, source_num, count_limit)?;
     if members.len() as i64 > count_limit {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             format!(
                 "Agent {} has too many controlled descendants to transfer",
                 source.id
@@ -3204,10 +3284,10 @@ fn require_switch_children(
     let mut direct = 0_i64;
     for id in members.into_iter().filter(|id| *id != source_num) {
         let child = load_agent_by_num(tx, id)?
-            .ok_or_else(|| Error::new("source_integrity", "switch child disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "switch child disappeared"))?;
         if child.project_scope() != source.project_scope() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!(
                     "controlled child {} is outside the source project scope",
                     child.id
@@ -3216,7 +3296,7 @@ fn require_switch_children(
         }
         if !(1..=limits.max_depth).contains(&child.depth.saturating_sub(source.depth)) {
             return Err(Error::new(
-                "fanout_limit",
+                ErrorCode::FanoutLimit,
                 format!(
                     "controlled child {} would exceed the successor depth limit",
                     child.id
@@ -3227,7 +3307,7 @@ fn require_switch_children(
     }
     if direct > limits.max_children_per_agent {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             format!(
                 "Agent {} has too many direct controlled children to transfer",
                 source.id
@@ -3283,7 +3363,7 @@ pub(super) fn require_switch_successor_accepting_input(
         .map_err(sql_error)?;
     if disposing {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "Switch successor stop is already in flight.",
         ));
     }
@@ -3293,7 +3373,7 @@ pub(super) fn require_switch_successor_accepting_input(
 fn ready_destination_tx(tx: &Connection, launch: &Command) -> Result<Agent> {
     let destination = launch_destination_tx(tx, launch)?.ok_or_else(|| {
         Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "switch launch generation is unavailable",
         )
     })?;
@@ -3317,13 +3397,13 @@ fn ready_destination_tx(tx: &Connection, launch: &Command) -> Result<Agent> {
             .is_some()
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "switch requires exact committed session readiness",
         ));
     }
     if switch_successor_has_input(tx, &destination)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "switch destination already has input",
         ));
     }

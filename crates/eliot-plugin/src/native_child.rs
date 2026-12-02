@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use eliot_core::{ChildRegistration, ChildRegistrationAck, Error, Result};
 use tokio::time::Instant;
 
@@ -24,12 +25,12 @@ pub async fn register_child(
         credential: credential.to_owned(),
         registration: registration.clone(),
     })
-    .map_err(|_| Error::new("internal", "child params could not be encoded"))?;
+    .map_err(|_| Error::new(ErrorCode::Internal, "child params could not be encoded"))?;
     let value = host
         .call("child", params, Instant::now() + EVENT_DEADLINE)
         .await?;
     let ack: ChildRegistrationAck = serde_json::from_value(value)
-        .map_err(|_| Error::new("source_integrity", "child ACK was not well formed"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "child ACK was not well formed"))?;
     registration.validate_ack(&ack, harness, families)?;
     Ok(ack)
 }

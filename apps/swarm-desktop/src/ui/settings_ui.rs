@@ -33,6 +33,7 @@ mod worktrees;
 use super::*;
 use crate::settings::{Access, Startup, ThemeChoice};
 use crate::settings_model::{self as model, AssignmentField};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     HarnessQuotaResponse, SettingsClientSource, SettingsHistoryEntry, SettingsReadIssue,
     SettingsReadResponse, SettingsSaveRequest, SettingsSaveResponse, SettingsSection as Section,
@@ -1220,7 +1221,7 @@ impl DesktopApp {
                 {
                     match &result {
                         Ok(_) => self.automation.form = None,
-                        Err(error) if error.code == "conflict" => {}
+                        Err(error) if error.code == ErrorCode::Conflict => {}
                         Err(error) => {
                             form.error = Some(Note::of(false, &result).text);
                             form.saving = crate::state::uncertain(error);
@@ -1251,7 +1252,7 @@ impl DesktopApp {
                     }
                     // Another writer moved the revision and nothing was
                     // written: the next read decides (`SettingsState::take`).
-                    Err(error) if error.code == "conflict" => {
+                    Err(error) if error.code == ErrorCode::Conflict => {
                         let s = &mut self.settings;
                         s.queued.retain(|queued| *queued != page);
                         if !s.retry.contains(&page) {
@@ -1739,7 +1740,8 @@ impl DesktopApp {
         else {
             return;
         };
-        policy.saving = !dry_run && matches!(result, Err(error) if error.code == "conflict");
+        policy.saving =
+            !dry_run && matches!(result, Err(error) if error.code == ErrorCode::Conflict);
         policy.note = Some(Note::of(dry_run, result));
         if !dry_run && !policy.saving {
             let sent = policy.sent.take();

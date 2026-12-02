@@ -21,6 +21,7 @@ use super::{
 };
 use crate::monitor::Monitoring;
 use crate::platform::OwnedChild;
+use eliot_core::ErrorCode;
 use eliot_core::{Agent, AgentStartParams, AgentState, CommandState, Error, FailureOrigin, Result};
 use eliot_plugin::protocol::{AgentStartBlocker, ArchivedResumeBinding};
 use eliot_plugin::start_classification::{StartFailureFact, is_proven_no_effect};
@@ -317,7 +318,7 @@ async fn run_agent_startup(
     let source_plan = match initialize_agent(actor, client).await {
         Ok(source_plan) => source_plan,
         Err(error) => {
-            let proven_no_dispatch = error.code == "native_not_dispatched";
+            let proven_no_dispatch = error.code == ErrorCode::NativeNotDispatched;
             let origin = startup_loss_origin(&error);
             cleanup_startup(
                 actor,
@@ -395,7 +396,7 @@ async fn run_agent_startup(
         // allocated request ID and newline, before any bytes reach the writer.
         Ok(params) => start_with_archive_recovery(actor, client, params, start_deadline()).await,
         Err(_) => Err(Error::new(
-            "internal",
+            ErrorCode::Internal,
             "agent.start params could not be encoded",
         )),
     };
@@ -498,22 +499,25 @@ async fn run_agent_startup(
             let _ = started.send(Ok(value));
         }
         Ok(_) => {
-            let error = Error::new("unknown", "plugin start did not prove session readiness");
+            let error = Error::new(
+                ErrorCode::Unknown,
+                "plugin start did not prove session readiness",
+            );
             let _ = started.send(Err(error));
         }
         Err(error) => {
             let error = redact_native_error(error, &actor.source_credentials);
             let native_endpoint_exited =
-                error.code == eliot_plugin::native_stdio::NATIVE_ENDPOINT_EXITED;
+                error.code.as_str() == eliot_plugin::native_stdio::NATIVE_ENDPOINT_EXITED;
             let error = if native_endpoint_exited {
                 // Endpoint death settles Agent lifecycle, not the dispatched
                 // native effect: the caller still receives Unknown.
-                error.with_code("unknown")
+                error.with_code(ErrorCode::Unknown)
             } else {
                 error
             };
-            let uncertain = error.code == "unknown";
-            let proven_no_dispatch = error.code == "native_not_dispatched";
+            let uncertain = error.code == ErrorCode::Unknown;
+            let proven_no_dispatch = error.code == ErrorCode::NativeNotDispatched;
             let origin = startup_loss_origin(&error);
             let _ = started.send(Err(error));
             if !uncertain || native_endpoint_exited {
@@ -537,7 +541,7 @@ async fn run_agent_startup(
 }
 
 fn decode_start_failure(actor: &AgentActorConfig, value: &Value) -> Result<StartFailureFact> {
-    let invalid = || Error::new("unknown", "invalid native start failure evidence");
+    let invalid = || Error::new(ErrorCode::Unknown, "invalid native start failure evidence");
     let fact: StartFailureFact =
         serde_json::from_value(value["start_failure"].clone()).map_err(|_| invalid())?;
     if fact.phase.is_empty()
@@ -578,7 +582,7 @@ async fn record_start_failure_custody(
     };
     let state = actor.state.upgrade().ok_or_else(|| {
         Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "daemon stopped before retaining startup custody",
         )
     })?;
@@ -605,7 +609,7 @@ async fn record_start_failure_custody(
                 ("command_id", &actor.start_command.id),
                 ("native_scope", &subject.native_scope),
                 ("native_ref", &subject.native_ref),
-                ("error_code", &error.code),
+                ("error_code", error.code.as_str()),
             ],
             None,
         );
@@ -628,7 +632,7 @@ async fn start_with_archive_recovery(
     let Ok(AgentStartBlocker::NativeSessionArchived(binding)) = serde_json::from_value(start)
     else {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "native archive refusal has no exact binding",
         ));
     };
@@ -644,28 +648,28 @@ async fn start_with_archive_recovery(
             != Some(binding.native_ref.as_str())
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "native archive refusal does not match the dispatched Resume",
         ));
     }
     let request = serde_json::to_value(&binding).map_err(|_| {
         Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "archive restore binding could not be encoded",
         )
     })?;
     if !archive_resume_is_current(actor).await? {
         return Err(Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "archived Resume is no longer current",
         ));
     }
     let restored = client.call("native.unarchive", request.clone(), deadline).await
         .map_err(|error| {
-            if error.code == "native_not_dispatched" {
+            if error.code == ErrorCode::NativeNotDispatched {
                 error.with_message(format!("Native restoration was refused for {}. Restore that session in its retained harness store before retrying Resume.", binding.native_ref))
             } else {
-                error.with_code("unknown")
+                error.with_code(ErrorCode::Unknown)
             }
         })?;
     if serde_json::from_value::<ArchivedResumeBinding>(restored)
@@ -674,16 +678,16 @@ async fn start_with_archive_recovery(
         != Some(&binding)
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "archive restore did not acknowledge the exact Resume binding",
         ));
     }
     if !archive_resume_is_current(actor)
         .await
-        .map_err(|error| error.with_code("unknown"))?
+        .map_err(|error| error.with_code(ErrorCode::Unknown))?
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "native archive restored after the Resume binding changed",
         ));
     }
@@ -691,8 +695,8 @@ async fn start_with_archive_recovery(
         .call("agent.start.continue", request, deadline)
         .await
         .map_err(|error| {
-            if error.code == "native_not_dispatched" {
-                error.with_code("unknown").with_message(
+            if error.code == ErrorCode::NativeNotDispatched {
+                error.with_code(ErrorCode::Unknown).with_message(
                     "native archive was restored but Resume continuation was not dispatched",
                 )
             } else {
@@ -702,10 +706,12 @@ async fn start_with_archive_recovery(
 }
 
 async fn archive_resume_is_current(actor: &AgentActorConfig) -> Result<bool> {
-    let state = actor
-        .state
-        .upgrade()
-        .ok_or_else(|| Error::new("unknown", "plugin host stopped during archived Resume"))?;
+    let state = actor.state.upgrade().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Unknown,
+            "plugin host stopped during archived Resume",
+        )
+    })?;
     let mut store = state.store.lock().await;
     let agent = &actor.agent;
     let current = store.get_agent(&agent.id)?.is_some_and(|current| {
@@ -847,7 +853,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     } => {
                         if interrupt_deadline.is_some_and(|until| Instant::now() >= until) {
                             let _ = reply.send(Err(Error::new(
-                                "native_not_dispatched",
+                                ErrorCode::NativeNotDispatched,
                                 "Owner interrupt reached the plugin queue after its deadline",
                             )));
                             continue;
@@ -892,7 +898,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                             command,
                                             reply,
                                             result: Err(Error::new(
-                                                "native_not_dispatched",
+                                                ErrorCode::NativeNotDispatched,
                                                 "plugin has reached its bounded in-flight request limit",
                                             )),
                                         },
@@ -957,7 +963,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                     RuntimeMessage::Snapshot { agent_id, generation, command_id, turn_id, reply } => {
                         if pending_snapshots.len() >= MAX_PENDING_SNAPSHOT_READS {
                             let _ = reply.send(Err(Error::new(
-                                "busy",
+                                ErrorCode::Busy,
                                 "Agent status snapshot is already in flight",
                             )));
                         } else {
@@ -973,7 +979,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                     reply,
                                     // Identity pre-built by the caller; the future
                                     // fills the diagnosed result before resolving.
-                                    result: Err(Error::new("internal", "snapshot result unset")),
+                                    result: Err(Error::new(ErrorCode::Internal, "snapshot result unset")),
                                 },
                             ));
                         }
@@ -985,7 +991,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                             // actor provides the equivalent weaker Unix custody.
                             if Instant::now() >= deadlines.queued_until {
                                 let _ = reply.send(Err(Error::new(
-                                    "native_not_dispatched",
+                                    ErrorCode::NativeNotDispatched,
                                     "stop queue deadline elapsed before custody termination",
                                 )));
                                 continue;
@@ -1018,7 +1024,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                     ).await;
                                     (native, graceful, exited)
                                 }
-                                Err(ref error) if error.code == "unknown" || client.reader_closed() => {
+                                Err(ref error) if error.code == ErrorCode::Unknown || client.reader_closed() => {
                                     // The effect is uncertain. Retire owned custody
                                     // without calling the plugin again.
                                     let _ = child.terminate();
@@ -1117,7 +1123,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 fence_runtime_generation(&state, key);
                             }
                             let _ = reply.send(Err(Error::new(
-                                "unknown",
+                                ErrorCode::Unknown,
                                 format!(
                                     "daemon force could not confirm owned custody termination ({})",
                                     custody_label(guarantee)

@@ -4,6 +4,7 @@
 //! and the ordinary firing admission. Event-rule traversal stays in `rules`.
 
 use super::*;
+use eliot_core::ErrorCode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerDefinitionInput {
@@ -122,7 +123,7 @@ fn derived_timer_id(
     }))?;
     let bytes: [u8; 16] = digest[..16]
         .try_into()
-        .map_err(|_| Error::new("internal", "timer command digest is too short"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "timer command digest is too short"))?;
     Ok(Ulid::from_bytes(bytes).to_string())
 }
 
@@ -136,7 +137,7 @@ fn derived_manual_timer_id(principal: &str, rule: &str, mutation_id: &str) -> Re
     }))?;
     let bytes: [u8; 16] = digest[..16]
         .try_into()
-        .map_err(|_| Error::new("internal", "manual timer digest is too short"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "manual timer digest is too short"))?;
     Ok(Ulid::from_bytes(bytes).to_string())
 }
 
@@ -266,13 +267,13 @@ impl Store {
             || parent.args.get("project").and_then(Value::as_str) != state.project.as_deref()
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "scheduled timer parent does not match its slot identity",
             ));
         }
         let expected_children = recorded_rule_children(&parent).ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "scheduled timer parent has no child set",
             )
         })?;
@@ -289,21 +290,21 @@ impl Store {
                 .is_some_and(|child| child.as_str() != Some(child_id.as_str()))
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "scheduled timer parent has an invalid fixed child set",
             ));
         }
         let child = load_rule_child(&self.connection, &parent.id, &child_id)?;
         if expected_children.is_empty() == child.is_some() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "scheduled timer child rows differ from the retained parent",
             ));
         }
         let state = load_timer_state(&self.connection, principal, &state.id)?
             .ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "scheduled timer parent has no retained timer state",
                 )
             })?
@@ -350,9 +351,9 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let rule = load_rule_state(&tx, principal, &state.id)?
-            .ok_or_else(|| Error::new("not_found", "timer rule was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "timer rule was not found"))?;
         let stored = load_timer_state(&tx, principal, &state.id)?
-            .ok_or_else(|| Error::new("not_found", "timer state was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "timer state was not found"))?;
         let mut key = RuleFiringKey::timer(
             principal,
             &rule.view,
@@ -362,7 +363,7 @@ impl Store {
         if let Some(parent) = load_command(&tx, &key.parent_id)? {
             if !key.matches_parent(&parent, principal) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "timer parent id is bound to another scheduled slot",
                 ));
             }
@@ -372,7 +373,7 @@ impl Store {
                 .is_none_or(|last| last < slot.scheduled_at_ms)
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "timer parent exists before its slot cursor commit",
                 ));
             }
@@ -393,7 +394,7 @@ impl Store {
             .is_some_and(|last| slot.scheduled_at_ms < last)
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "timer slot is older than the persisted cursor",
             ));
         }
@@ -422,7 +423,10 @@ impl Store {
             });
         }
         if stored.view != *state || !stored.view.enabled || !rule.view.enabled {
-            return Err(Error::new("bad_state", "timer state is stale or disabled"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "timer state is stale or disabled",
+            ));
         }
         if stored.view.schedule_revision != state.schedule_revision
             || stored
@@ -431,7 +435,7 @@ impl Store {
                 .is_none_or(|due| slot.scheduled_at_ms < due)
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "timer slot is not at or after the persisted next due time",
             ));
         }
@@ -440,7 +444,7 @@ impl Store {
             .is_some_and(|next| next <= slot.scheduled_at_ms)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "next timer due time must be after its committed slot",
             ));
         }
@@ -501,15 +505,17 @@ impl Store {
                         None
                     }
                     Err(error)
-                        if error.code == "rule_action_binding_invalid"
-                            || core::is_deterministic_pre_admission_rejection(&error.code) =>
+                        if error.code == ErrorCode::RuleActionBindingInvalid
+                            || core::is_deterministic_pre_admission_rejection(
+                                error.code.as_str(),
+                            ) =>
                     {
                         Some(error.code)
                     }
                     Err(error) => return Err(error),
                 }
             } else if !valid_timer_action_request(&action) {
-                Some("rule_action_binding_invalid".to_owned())
+                Some(ErrorCode::RuleActionBindingInvalid)
             } else {
                 None
             };
@@ -517,7 +523,9 @@ impl Store {
                 Some(code)
             } else {
                 match validate_project_rule_action_tx(&tx, principal, &action) {
-                    Err(error) if core::is_deterministic_pre_admission_rejection(&error.code) => {
+                    Err(error)
+                        if core::is_deterministic_pre_admission_rejection(error.code.as_str()) =>
+                    {
                         Some(error.code)
                     }
                     Err(error) => return Err(error),
@@ -536,7 +544,7 @@ impl Store {
                             || rule_min_interval_reached(last_action_at, &limit, now)
                             || global >= GLOBAL_RULE_ACTION_LIMIT
                         {
-                            Some("rate_limited".to_owned())
+                            Some(ErrorCode::RateLimited)
                         } else {
                             None
                         }
@@ -544,8 +552,8 @@ impl Store {
                 }
             };
             if let Some(code) = rejected {
-                outcome = Some(code.clone());
-                let error = Error::new(code.clone(), code);
+                outcome = Some(code.as_str().to_owned());
+                let error = Error::new(code.clone(), code.as_str());
                 let (rejected_parent, event) = reject_timer_fire_tx(&tx, &key, &error, now)?;
                 parent = Some(rejected_parent);
                 events.extend(event);
@@ -608,8 +616,10 @@ impl Store {
                             blocked: true,
                         });
                     }
-                    Err(error) if core::is_deterministic_pre_admission_rejection(&error.code) => {
-                        outcome = Some(error.code.clone());
+                    Err(error)
+                        if core::is_deterministic_pre_admission_rejection(error.code.as_str()) =>
+                    {
+                        outcome = Some(error.code.as_str().to_owned());
                         let (rejected_parent, rejected_events) =
                             reject_timer_fire_tx(&tx, &key, &error, now)?;
                         parent = Some(rejected_parent);
@@ -736,22 +746,22 @@ impl Store {
                 .map(|registration| registration.id.as_str())
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "timer project does not match its rule principal",
             ));
         }
         let rule = load_rule_state(&tx, principal, &request.rule)?
-            .ok_or_else(|| Error::new("not_found", "timer rule was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "timer rule was not found"))?;
         if rule.view.revision != expected_rule_revision {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "timer rule definition changed before manual run admission",
             ));
         }
         state.validate()?;
         if write_exists(&tx, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "timer mutation id is already used",
             ));
         }
@@ -759,33 +769,36 @@ impl Store {
         if action.verb == "run" {
             if !valid_targetless_rule_run_request(&action) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "timer Run must be targetless and have no Agent bindings",
                 ));
             }
         } else if !valid_timer_action_request(&action) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "timer action is not a valid rule action",
             ));
         }
         validate_project_rule_action_tx(&tx, principal, &action)?;
         if state.id != request.rule {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "timer state does not match the request",
             ));
         }
         let timer = load_timer_state(&tx, principal, &request.rule)?
-            .ok_or_else(|| Error::new("not_found", "timer state was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "timer state was not found"))?;
         if timer.view.schedule_revision != state.schedule_revision {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "timer schedule changed before manual run admission",
             ));
         }
         if !timer.view.enabled || !rule.view.enabled {
-            return Err(Error::new("bad_state", "timer is disabled or paused"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "timer is disabled or paused",
+            ));
         }
         let timer_context = if action.verb == "run" {
             let expected = expected_timer_script_context(
@@ -826,7 +839,7 @@ impl Store {
             || global >= GLOBAL_RULE_ACTION_LIMIT
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "timer action rate limit is reached",
             ));
         }
@@ -859,7 +872,7 @@ impl Store {
                     blocked: false,
                 })
             }
-            Err(error) if core::is_deterministic_pre_admission_rejection(&error.code) => {
+            Err(error) if core::is_deterministic_pre_admission_rejection(error.code.as_str()) => {
                 let (parent, events) = reject_timer_fire_tx(&tx, &key, &error, now)?;
                 commit_transaction(tx, &self.write_faulted)?;
                 Ok(TimerSlotAdmission {
@@ -885,31 +898,34 @@ pub(super) fn ensure_timer_state_tx(
     require_nonempty(principal, "principal")?;
     if input.schedule_revision <= 0 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "timer schedule revision must be positive",
         ));
     }
     input.schedule.validate()?;
     let trigger = serde_json::to_string(&input.schedule)
-        .map_err(|_| Error::new("invalid", "timer schedule cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "timer schedule cannot be encoded"))?;
     let rule = load_rule_state(tx, principal, &input.id)?
-        .ok_or_else(|| Error::new("not_found", "timer rule was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "timer rule was not found"))?;
     let catch_up = rule_catch_up(&rule)?;
     if rule.view.enabled != input.enabled {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "timer enabled state differs from its rule definition",
         ));
     }
 
     if let Some(existing) = load_timer_state(tx, principal, &input.id)? {
         if input.schedule_revision < existing.view.schedule_revision {
-            return Err(Error::new("bad_state", "timer schedule revision is stale"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "timer schedule revision is stale",
+            ));
         }
         if input.schedule_revision == existing.view.schedule_revision {
             if existing.trigger != trigger || existing.catch_up != catch_up {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "timer schedule or catch_up changed without a new schedule revision",
                 ));
             }
@@ -947,7 +963,7 @@ pub(super) fn ensure_timer_state_tx(
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "timer schedule changed concurrently",
             ));
         }
@@ -1041,8 +1057,12 @@ fn timer_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimerRecor
 
 fn timer_view_from_record(record: TimerRecord) -> Result<core::api::TimerStateView> {
     parse_catch_up(&record.catch_up)?;
-    let schedule = serde_json::from_str(&record.trigger)
-        .map_err(|_| Error::new("source_integrity", "stored timer schedule is invalid"))?;
+    let schedule = serde_json::from_str(&record.trigger).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored timer schedule is invalid",
+        )
+    })?;
     let view = core::api::TimerStateView {
         id: record.id,
         project: rule_project_id(&record.principal)?,
@@ -1055,7 +1075,7 @@ fn timer_view_from_record(record: TimerRecord) -> Result<core::api::TimerStateVi
         last_outcome: record.last_outcome,
     };
     view.validate()
-        .map_err(|_| Error::new("source_integrity", "stored timer state is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "stored timer state is invalid"))?;
     Ok(view)
 }
 
@@ -1096,7 +1116,7 @@ fn parse_catch_up(value: &str) -> Result<core::api::CatchUp> {
         "latest" => Ok(core::api::CatchUp::Latest),
         "none" => Ok(core::api::CatchUp::None),
         _ => Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored timer catch_up is invalid",
         )),
     }
@@ -1115,15 +1135,19 @@ fn replay_timer_run_tx(
     };
     if old_principal != principal || old_method != COMMAND_METHOD || old_digest != digest {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "timer mutation id is already bound to another request",
         ));
     }
-    let parent = load_command(connection, &request.id)?
-        .ok_or_else(|| Error::new("internal", "timer command binding has no command row"))?;
+    let parent = load_command(connection, &request.id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "timer command binding has no command row",
+        )
+    })?;
     if parent.verb != "timer.run" || request.validate_response(&parent).is_err() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer command binding does not match its retained parent",
         ));
     }
@@ -1138,7 +1162,7 @@ fn replay_timer_run_tx(
             .and_then(Value::as_str);
         if child_include != request.include.as_deref() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "manual timer child assignment include differs from its request",
             ));
         }
@@ -1152,7 +1176,7 @@ fn validate_manual_include_scope(
 ) -> Result<()> {
     if request.include.is_some() && (principal != "owner" || request.project.is_some()) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "manual timer include is available only to a global Owner assignment",
         ));
     }
@@ -1172,7 +1196,7 @@ fn validate_manual_assignment_include(
         .and_then(Value::as_str);
     if request.include.as_deref() != child_include {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "manual timer assignment include must match its frozen launch",
         ));
     }
@@ -1180,7 +1204,7 @@ fn validate_manual_assignment_include(
         && (action.verb != "launch" || action.args.get("assignment").is_none())
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "manual timer include is available only to a global Owner assignment",
         ));
     }
@@ -1205,13 +1229,17 @@ fn timer_run_digest(request: &core::api::TimerRunRequest) -> Result<Vec<u8>> {
 }
 
 fn rule_catch_up(rule: &StoredRuleState) -> Result<core::api::CatchUp> {
-    let value: Value = serde_json::from_str(&rule.canonical_definition)
-        .map_err(|_| Error::new("source_integrity", "stored rule definition is invalid"))?;
+    let value: Value = serde_json::from_str(&rule.canonical_definition).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored rule definition is invalid",
+        )
+    })?;
     match value.get("catch_up") {
         None => Ok(core::api::CatchUp::None),
         Some(Value::String(value)) => parse_catch_up(value),
         Some(_) => Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored rule catch_up is invalid",
         )),
     }
@@ -1228,7 +1256,7 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
     } = &frozen.context
     else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer Run has no frozen timer context",
         ));
     };
@@ -1240,39 +1268,47 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
         )
         .optional()
         .map_err(sql_error)?;
-    let (Some(parent_id), Some(link_kind), Some(ordinal)) =
-        link.ok_or_else(|| Error::new("source_integrity", "timer Run has no stored parent link"))?
+    let (Some(parent_id), Some(link_kind), Some(ordinal)) = link.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "timer Run has no stored parent link",
+        )
+    })?
     else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer Run has incomplete parent ordering metadata",
         ));
     };
     if link_kind != "rule_action" || ordinal < 0 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer Run is not an ordered rule action",
         ));
     }
     let parent = load_command_record(tx, &parent_id)?
-        .ok_or_else(|| Error::new("source_integrity", "timer Run parent is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "timer Run parent is missing"))?;
     if parent.command.principal != run.principal
         || parent.command.state != CommandState::Applied
         || !matches!(parent.command.verb.as_str(), "rule" | "timer.run")
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer Run has an unsupported or differently-authorized parent",
         ));
     }
-    let firing_children = recorded_rule_children(&parent.command)
-        .ok_or_else(|| Error::new("source_integrity", "timer parent has no fixed child set"))?;
+    let firing_children = recorded_rule_children(&parent.command).ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "timer parent has no fixed child set",
+        )
+    })?;
     if !firing_children
         .iter()
         .any(|child| child.as_str() == Some(run.id.as_str()))
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer Run is absent from its parent fixed child set",
         ));
     }
@@ -1281,11 +1317,11 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
         .args
         .get("rule")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "timer parent has no rule id"))?
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "timer parent has no rule id"))?
         .to_owned();
     if script_rule.id != rule {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "frozen timer context rule differs from its parent",
         ));
     }
@@ -1295,26 +1331,37 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
         .as_ref()
         .and_then(|outcome| outcome.get("script_context"))
         .cloned()
-        .ok_or_else(|| Error::new("source_integrity", "timer Run parent has no script context"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "timer Run parent has no script context",
+            )
+        })
         .and_then(|value| {
             serde_json::from_value::<core::api::FrozenScriptContext>(value).map_err(|_| {
-                Error::new("source_integrity", "stored timer script context is invalid")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "stored timer script context is invalid",
+                )
             })
         })?;
     if stored_context != frozen.context {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "frozen timer context differs from its stored parent snapshot",
         ));
     }
-    timer_context
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "frozen timer context is invalid"))?;
+    timer_context.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "frozen timer context is invalid",
+        )
+    })?;
 
     let project = rule_project_id(&run.principal)?;
     if parent.command.args.get("project").and_then(Value::as_str) != project.as_deref() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer parent project differs from its stored principal",
         ));
     }
@@ -1327,7 +1374,7 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
                 .and_then(Value::as_i64)
                 .ok_or_else(|| {
                     Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "scheduled timer parent has no schedule revision",
                     )
                 })?;
@@ -1337,7 +1384,10 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
                 .get("scheduled_at_ms")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "scheduled timer parent has no slot key")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "scheduled timer parent has no slot key",
+                    )
                 })?;
             if parent.command.args.get("event_seq").is_some()
                 || timer_context.schedule_revision != schedule_revision
@@ -1354,7 +1404,7 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
                     != parent.command.id.as_str()
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "scheduled timer context differs from its stored slot identity",
                 ));
             }
@@ -1366,7 +1416,7 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
                 })
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "manual timer context differs from its stored parent identity",
                 ));
             }
@@ -1378,22 +1428,25 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
             if let Some(include) = parent.command.args.get("include") {
                 let Some(include) = include.as_str() else {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "manual timer include is malformed",
                     ));
                 };
                 request.include = Some(include.to_owned());
             }
-            request
-                .validate_response(&parent.command)
-                .map_err(|_| Error::new("source_integrity", "manual timer parent is invalid"))?;
+            request.validate_response(&parent.command).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "manual timer parent is invalid")
+            })?;
             let digest = timer_run_digest(&request)?;
             let binding = command_binding(tx, &parent.command.id)?.ok_or_else(|| {
-                Error::new("source_integrity", "manual timer parent binding is absent")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "manual timer parent binding is absent",
+                )
             })?;
             if binding.0 != run.principal || binding.1 != COMMAND_METHOD || binding.2 != digest {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "manual timer parent differs from its request binding",
                 ));
             }
@@ -1402,9 +1455,13 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
     }
 
     let cause = command_cause_tx(tx, &run.id)?
-        .ok_or_else(|| Error::new("source_integrity", "timer Run has no stored cause"))?;
-    let parent_cause = command_cause_tx(tx, &parent_id)?
-        .ok_or_else(|| Error::new("source_integrity", "timer parent has no stored cause"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "timer Run has no stored cause"))?;
+    let parent_cause = command_cause_tx(tx, &parent_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "timer parent has no stored cause",
+        )
+    })?;
     if parent_cause.command_id != parent_id
         || parent_cause.rule.as_deref() != Some(rule.as_str())
         || parent_cause.depth != 1
@@ -1414,7 +1471,7 @@ pub(super) fn validate_timer_script_run_admitted_origin_tx(
         || cause.depth > 5
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer Run cause differs from its verified parent",
         ));
     }
@@ -1432,7 +1489,7 @@ pub(super) fn resolve_timer_script_run_origin_tx(
     } = &frozen.context
     else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer Run has no frozen timer context",
         ));
     };
@@ -1442,8 +1499,9 @@ pub(super) fn resolve_timer_script_run_origin_tx(
         // so successful output stays valid after the timer rule definition is
         // retired or replaced. Provenance and current authority were verified
         // above; the live definition pair is not consulted.
-        let cause = command_cause_tx(tx, &run.id)?
-            .ok_or_else(|| Error::new("source_integrity", "timer Run has no stored cause"))?;
+        let cause = command_cause_tx(tx, &run.id)?.ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "timer Run has no stored cause")
+        })?;
         return Ok(ScriptRunOrigin {
             principal: run.principal.clone(),
             rule: script_rule.id.clone(),
@@ -1455,24 +1513,23 @@ pub(super) fn resolve_timer_script_run_origin_tx(
     // Rows committed before the parent policy freeze fall back to the retained
     // current/retiring definition pair.
     let stored = load_rule_state(tx, &run.principal, &script_rule.id)?
-        .ok_or_else(|| Error::new("source_integrity", "timer rule state was removed"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "timer rule state was removed"))?;
     let revision = script_rule.revision;
     let definition = if stored.view.revision == revision {
         stored.canonical_definition.as_str()
     } else if stored.view.retiring_revision == Some(revision) {
-        stored
-            .retiring_definition
-            .as_deref()
-            .ok_or_else(|| Error::new("source_integrity", "retiring timer rule is absent"))?
+        stored.retiring_definition.as_deref().ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "retiring timer rule is absent")
+        })?
     } else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer rule revision is no longer retained",
         ));
     };
     let limit = rule_action_limit_for_definition(definition)?;
     let cause = command_cause_tx(tx, &run.id)?
-        .ok_or_else(|| Error::new("source_integrity", "timer Run has no stored cause"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "timer Run has no stored cause"))?;
     Ok(ScriptRunOrigin {
         principal: run.principal.clone(),
         rule: script_rule.id.clone(),
@@ -1493,7 +1550,7 @@ fn validate_timer_definition(input: &TimerDefinitionInput, registration_ms: i64)
     require_nonempty(&input.id, "timer id")?;
     if input.schedule_revision <= 0 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "timer schedule revision must be positive",
         ));
     }
@@ -1508,11 +1565,15 @@ fn validate_timer_definition(input: &TimerDefinitionInput, registration_ms: i64)
                 elapsed / i128::from(*period_ms) + 1
             };
             let expected = i128::from(effective_anchor) + periods * i128::from(*period_ms);
-            let expected = i64::try_from(expected)
-                .map_err(|_| Error::new("invalid", "first timer slot overflows epoch millis"))?;
+            let expected = i64::try_from(expected).map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "first timer slot overflows epoch millis",
+                )
+            })?;
             if input.initial_next_due_at != Some(expected) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "interval timer first due time does not match its captured anchor",
                 ));
             }
@@ -1521,7 +1582,7 @@ fn validate_timer_definition(input: &TimerDefinitionInput, registration_ms: i64)
             let expected = (*at > registration_ms).then_some(*at);
             if input.initial_next_due_at != expected {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "once timer first due time does not match its UTC instant",
                 ));
             }
@@ -1532,7 +1593,7 @@ fn validate_timer_definition(input: &TimerDefinitionInput, registration_ms: i64)
                 .is_some_and(|due| due <= registration_ms)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "cron timer first due time must be after registration",
                 ));
             }
@@ -1543,13 +1604,16 @@ fn validate_timer_definition(input: &TimerDefinitionInput, registration_ms: i64)
 
 fn validate_timer_slot(slot: &TimerSlotCommit, now: i64) -> Result<()> {
     if slot.scheduled_at_ms > now {
-        return Err(Error::new("invalid", "timer slot is in the future"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "timer slot is in the future",
+        ));
     }
     match (&slot.action, &slot.skip_code) {
         (Some(_), None) | (None, Some(_)) => {}
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "timer slot must contain either one action or one skip reason",
             ));
         }
@@ -1557,7 +1621,10 @@ fn validate_timer_slot(slot: &TimerSlotCommit, now: i64) -> Result<()> {
     if let Some(code) = &slot.skip_code
         && (code.trim().is_empty() || code.len() > 512)
     {
-        return Err(Error::new("invalid", "timer skip reason is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "timer skip reason is invalid",
+        ));
     }
     if let Some(message) = &slot.skip_capacity_message
         && (slot.skip_code.as_deref() != Some("capacity_unavailable")
@@ -1566,7 +1633,7 @@ fn validate_timer_slot(slot: &TimerSlotCommit, now: i64) -> Result<()> {
             || message.contains(char::is_control))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "timer capacity skip message is invalid",
         ));
     }
@@ -1591,7 +1658,7 @@ fn expected_timer_script_context(
 ) -> Result<core::api::FrozenScriptContext> {
     if rule.id != timer.id {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "timer and rule state identities differ",
         ));
     }
@@ -1607,9 +1674,12 @@ fn expected_timer_script_context(
             revision: rule.revision,
         },
     };
-    context
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "stored timer script context is invalid"))?;
+    context.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored timer script context is invalid",
+        )
+    })?;
     Ok(context)
 }
 
@@ -1619,19 +1689,19 @@ fn validate_timer_script_run_request(
 ) -> Result<()> {
     if !valid_targetless_rule_run_request(request) {
         return Err(Error::new(
-            "rule_action_binding_invalid",
+            ErrorCode::RuleActionBindingInvalid,
             "timer Run must be targetless and have no Agent bindings",
         ));
     }
     let frozen = scripts::decode_frozen_run(&request.args).map_err(|_| {
         Error::new(
-            "rule_action_binding_invalid",
+            ErrorCode::RuleActionBindingInvalid,
             "timer Run arguments are not a valid frozen script snapshot",
         )
     })?;
     if &frozen.context != expected {
         return Err(Error::new(
-            "rule_action_binding_invalid",
+            ErrorCode::RuleActionBindingInvalid,
             "frozen timer context differs from its stored firing identity",
         ));
     }
@@ -1664,7 +1734,10 @@ fn update_timer_slot_tx(
         )
         .map_err(sql_error)?;
     if changed != 1 {
-        return Err(Error::new("bad_state", "timer cursor changed concurrently"));
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "timer cursor changed concurrently",
+        ));
     }
     let mut view = stored.view.clone();
     view.last_key = Some(slot_ms);

@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 fn bounded(text: &str, limit: usize) -> (String, bool) {
     const MARKER: &str = "\n[TRUNCATED: retained text exceeds handoff brief budget]";
@@ -47,7 +48,7 @@ fn unresolved(state: CommandState) -> bool {
 pub(crate) fn validate_frame(request: &HandoffRequest, text: &str) -> Result<()> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "handoff text exceeds its input budget",
         ));
     }
@@ -296,7 +297,7 @@ pub(crate) fn build(
         }
         if budget == 0 {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "handoff framing exceeds its input budget",
             ));
         }
@@ -468,17 +469,27 @@ fn priority_instructions(
         else {
             continue;
         };
-        let command = load_command(tx, &id)?
-            .ok_or_else(|| Error::new("source_integrity", "retained handoff input disappeared"))?;
+        let command = load_command(tx, &id)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "retained handoff input disappeared",
+            )
+        })?;
         let text = if kind == 3 {
             String::new()
         } else {
             policy.redact_text(input_before_owner_rules(&command).ok_or_else(|| {
-                Error::new("source_integrity", "retained handoff input has no text")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "retained handoff input has no text",
+                )
             })?)
         };
         let instruction = TaskInstruction::from_command(&command, text).ok_or_else(|| {
-            Error::new("source_integrity", "retained handoff input has no source")
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "retained handoff input has no source",
+            )
         })?;
         let delivery = if transferred.iter().any(|send| send.id == id) {
             "\nA separate successor SEND will deliver this input. Wait for that SEND before acting on it."

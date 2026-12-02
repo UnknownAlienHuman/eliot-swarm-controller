@@ -17,6 +17,7 @@
 //! per Agent.
 
 use super::instructions::{InstructionInventoryPath, normalize_instruction_inventory};
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -82,7 +83,7 @@ impl AdhocAccess {
             "auto" => Ok(Self::Auto),
             "full" => Ok(Self::Full),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "ad-hoc access must be ask, auto or full",
             )),
         }
@@ -307,7 +308,7 @@ pub type ModelCataloguePresentation = fn(
 pub struct ModelReaderOptions {
     pub budget_seconds: Option<u64>,
     pub separate_variant_reader: bool,
-    pub interruption_code: Option<&'static str>,
+    pub interruption_code: Option<&'static ErrorCode>,
 }
 
 /// Local metadata that changes when an adapter's effective login changes.
@@ -348,7 +349,7 @@ pub struct FrozenStoreEnvironment {
     pub account_identity_keys: &'static [(&'static str, &'static str)],
     pub private_directory: &'static str,
     pub guard_file: &'static str,
-    pub direct_login_refusal: (&'static str, &'static str),
+    pub direct_login_refusal: (&'static ErrorCode, &'static str),
     pub binding_refusal: &'static str,
 }
 
@@ -696,7 +697,7 @@ pub fn register_harness_capabilities(
         })
     {
         return Err(Error::new(
-            "internal",
+            ErrorCode::Internal,
             "built-in adapter declarations do not match supported harnesses",
         ));
     }
@@ -707,7 +708,7 @@ pub fn register_harness_capabilities(
             || capabilities.profile.native_subagents_policy.is_none()
     }) {
         return Err(Error::new(
-            "internal",
+            ErrorCode::Internal,
             "built-in adapter declaration is missing its documentation section or native-subagent policy",
         ));
     }
@@ -723,7 +724,7 @@ pub fn register_harness_capabilities(
         })
         .map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "built-in adapter capabilities already registered",
             )
         })
@@ -755,7 +756,7 @@ impl HarnessCapabilities {
     pub fn require_registered() -> Result<()> {
         BUILTIN_CAPABILITIES.get().map(|_| ()).ok_or_else(|| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "built-in adapter capabilities were not registered",
             )
         })
@@ -851,14 +852,14 @@ impl HarnessListRequest {
     pub fn validate_response(&self, reply: &HarnessListResponse) -> Result<()> {
         if reply.harnesses.is_empty() || reply.harnesses.len() > 16 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness list response is empty or oversized",
             ));
         }
         for entry in &reply.harnesses {
             if entry.harness.trim().is_empty() || entry.harness.len() > MAX_HARNESS_NAME_BYTES {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "harness list entry names an invalid harness",
                 ));
             }
@@ -1004,14 +1005,14 @@ impl HarnessModelsRequest {
                 || workspace.chars().any(char::is_control))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace requires a valid path and cannot be combined with an Agent route",
             ));
         }
         if let Some(agent) = self.agent.as_deref() {
             if self.profile.is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "name a profile or an Agent route, not both",
                 ));
             }
@@ -1023,7 +1024,7 @@ impl HarnessModelsRequest {
     pub fn validate_response(&self, reply: &HarnessModelsResponse) -> Result<()> {
         if reply.harness.trim() != self.harness.trim() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness models response names another harness",
             ));
         }
@@ -1035,13 +1036,13 @@ fn validate_harness(harness: &str) -> Result<()> {
     let trimmed = harness.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_HARNESS_NAME_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "harness must be a non-empty string of at most 32 characters",
         ));
     }
     if !is_supported_harness(trimmed) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("unsupported harness {harness}"),
         ));
     }
@@ -1056,7 +1057,7 @@ fn validate_profile_opt(profile: Option<&str>) -> Result<()> {
             || trimmed.chars().any(char::is_control)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "profile must be a non-empty string of at most 256 characters with no controls",
             ));
         }
@@ -1070,7 +1071,7 @@ fn validate_scope(scope: &str) -> Result<()> {
         || scope.chars().any(char::is_control)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "harness scope must be a non-empty string of at most 512 characters with no controls",
         ));
     }
@@ -1083,7 +1084,7 @@ fn validate_credential(credential: &str) -> Result<()> {
         || credential.chars().any(char::is_control)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "credential identity must be a non-empty name of at most 256 characters with no controls",
         ));
     }
@@ -1098,7 +1099,7 @@ fn validate_source(source: Option<&str>) -> Result<()> {
             || trimmed.chars().any(char::is_control)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue entry source must be a non-empty string of at most 64 characters with no controls",
             ));
         }
@@ -1109,7 +1110,7 @@ fn validate_source(source: Option<&str>) -> Result<()> {
 fn validate_freshness(fetched_at_ms: i64, ttl_ms: u64) -> Result<()> {
     if fetched_at_ms < 0 || ttl_ms == 0 || ttl_ms > MAX_HARNESS_READ_TTL_MS {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "catalogue freshness must carry a non-negative fetch time and a positive TTL of at most one hour",
         ));
     }
@@ -1254,7 +1255,7 @@ impl HarnessModelsResponse {
     pub fn validate(&self) -> Result<()> {
         if self.models.len() > MAX_HARNESS_MODELS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness model catalogue exceeds 1024 entries",
             ));
         }
@@ -1264,7 +1265,7 @@ impl HarnessModelsResponse {
                 || model.id.chars().any(char::is_control)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "harness model id must be non-empty of at most 256 characters",
                 ));
             }
@@ -1274,7 +1275,7 @@ impl HarnessModelsResponse {
                 .is_some_and(|name| native_model_display_name(name).is_none())
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "harness model display name must be non-blank, control-free and at most 512 bytes",
                 ));
             }
@@ -1287,7 +1288,7 @@ impl HarnessModelsResponse {
             failure.validate()?;
             if !self.stale || failure.harness != self.harness {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "refresh failure must match the stale harness catalogue",
                 ));
             }
@@ -1319,7 +1320,7 @@ impl HarnessQuotaRequest {
     pub fn validate_response(&self, reply: &HarnessQuotaResponse) -> Result<()> {
         if reply.harness.trim() != self.harness.trim() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness quota response names another harness",
             ));
         }
@@ -1406,7 +1407,10 @@ impl QuotaWindowBounds {
                 .starts_at_ms
                 .is_some_and(|start| start < 0 || start > self.through_ms)
         {
-            return Err(Error::new("invalid", "quota window bounds are invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "quota window bounds are invalid",
+            ));
         }
         Ok(())
     }
@@ -1475,7 +1479,10 @@ impl QuotaWindowUsage {
             || self.coverage.history_reason.trim().is_empty()
             || self.coverage.window_bounds_available != self.starts_at_ms.is_some()
         {
-            return Err(Error::new("invalid", "quota usage window is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "quota usage window is invalid",
+            ));
         }
         let origins = [
             &self.by_origin.owner,
@@ -1487,13 +1494,19 @@ impl QuotaWindowUsage {
         let mut without_usage = 0_usize;
         for origin in origins {
             if origin.turns_without_usage > origin.turns_counted {
-                return Err(Error::new("invalid", "quota usage coverage is invalid"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "quota usage coverage is invalid",
+                ));
             }
             let scoped = origin.by_scope.iter().try_fold(0_usize, |total, scope| {
                 total.checked_add(scope.turns_counted)
             });
             if scoped != Some(origin.turns_counted - origin.turns_without_usage) {
-                return Err(Error::new("invalid", "quota usage scopes are invalid"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "quota usage scopes are invalid",
+                ));
             }
             let mut names = std::collections::BTreeSet::new();
             for scope in &origin.by_scope {
@@ -1523,7 +1536,10 @@ impl QuotaWindowUsage {
                     .into_iter()
                     .any(|missing| missing > scope.turns_counted)
                 {
-                    return Err(Error::new("invalid", "quota usage scope is invalid"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "quota usage scope is invalid",
+                    ));
                 }
             }
             counted = counted.saturating_add(origin.turns_counted);
@@ -1534,7 +1550,10 @@ impl QuotaWindowUsage {
             || self.coverage.turns_without_usage > self.coverage.turns_counted
             || self.coverage.turns_missing_command > self.coverage.turns_counted
         {
-            return Err(Error::new("invalid", "quota usage coverage is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "quota usage coverage is invalid",
+            ));
         }
         Ok(())
     }
@@ -1547,7 +1566,7 @@ impl HarnessQuotaResponse {
             HARNESS_QUOTA_SUPPORTED | HARNESS_QUOTA_UNSUPPORTED | HARNESS_QUOTA_UNKNOWN
         ) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness quota status must be supported, unsupported or unknown",
             ));
         }
@@ -1555,29 +1574,33 @@ impl HarnessQuotaResponse {
             && (note.len() > MAX_HARNESS_QUOTA_NOTE_BYTES || note.chars().any(char::is_control))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness quota note must be at most 1024 characters with no controls",
             ));
         }
         if let Some(details) = self.details.as_ref() {
             if !details.is_object() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "harness quota details must be an object",
                 ));
             }
-            let encoded = serde_json::to_vec(details)
-                .map_err(|_| Error::new("invalid", "harness quota details could not be encoded"))?;
+            let encoded = serde_json::to_vec(details).map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "harness quota details could not be encoded",
+                )
+            })?;
             if encoded.len() > MAX_HARNESS_QUOTA_DETAILS_BYTES {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "harness quota details exceeds 8192 encoded bytes",
                 ));
             }
         }
         if self.status.as_str() != HARNESS_QUOTA_SUPPORTED && self.details.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness quota details requires supported status",
             ));
         }
@@ -1588,7 +1611,10 @@ impl HarnessQuotaResponse {
                 .iter()
                 .any(|usage| usage.validate().is_err())
         {
-            return Err(Error::new("invalid", "harness quota usage is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "harness quota usage is invalid",
+            ));
         }
         validate_scope(&self.scope)?;
         validate_credential(&self.credential)?;
@@ -1648,7 +1674,7 @@ impl ModelsCatalogRequest {
             .is_some_and(|query| query.len() > MAX_CATALOG_QUERY_BYTES)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue query must be at most 128 bytes",
             ));
         }
@@ -1656,13 +1682,13 @@ impl ModelsCatalogRequest {
             after.trim().is_empty() || after.len() > 512 || after.chars().any(char::is_control)
         }) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue cursor must be non-empty and at most 512 bytes",
             ));
         }
         if !(1..=MAX_CATALOG_LIMIT).contains(&self.effective_limit()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue limit must be from 1 through 100",
             ));
         }
@@ -1671,7 +1697,10 @@ impl ModelsCatalogRequest {
 
     pub fn validate_response(&self, reply: &ModelsCatalogResponse) -> Result<()> {
         if reply.models.len() > self.effective_limit() {
-            return Err(Error::new("invalid", "catalogue page exceeds its limit"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "catalogue page exceeds its limit",
+            ));
         }
         reply.validate()
     }
@@ -1727,19 +1756,19 @@ impl ModelsCatalogEntry {
             || self.id.chars().any(char::is_control)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue model id must be non-empty of at most 256 characters",
             ));
         }
         if native_model_display_name(&self.display_name).is_none() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue display name must be non-blank, control-free and at most 512 bytes",
             ));
         }
         if self.provider.trim().is_empty() || self.provider.len() > 128 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue provider must be non-empty of at most 128 characters",
             ));
         }
@@ -1748,7 +1777,7 @@ impl ModelsCatalogEntry {
             CATALOG_AVAILABLE | CATALOG_HELD | CATALOG_UNKNOWN
         ) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue availability must be available, held or unknown",
             ));
         }
@@ -1809,7 +1838,7 @@ impl ModelsCatalogWatchRequest {
         validate_catalog_revision(reply.revision.as_deref())?;
         if reply.revision.is_some() && reply.revision == self.revision {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue watch returned its current revision",
             ));
         }
@@ -1822,7 +1851,10 @@ fn validate_catalog_revision(revision: Option<&str>) -> Result<()> {
         && (!matches!(revision.as_bytes().first(), Some(b'0'..=b'7'))
             || super::agent_lifecycle::validate_ulid(revision).is_err())
     {
-        return Err(Error::new("invalid", "catalogue revision must be a ULID"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "catalogue revision must be a ULID",
+        ));
     }
     Ok(())
 }
@@ -1861,7 +1893,7 @@ impl ModelsCatalogFailure {
         }
         Self {
             harness: harness.to_owned(),
-            code: error.code.chars().take(64).collect(),
+            code: error.code.as_str().chars().take(64).collect(),
             message,
             origin: error.origin_or_unknown(),
         }
@@ -1871,7 +1903,7 @@ impl ModelsCatalogFailure {
         validate_harness(&self.harness)?;
         if self.code.trim().is_empty() || self.code.len() > 64 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue failure code must be non-empty of at most 64 bytes",
             ));
         }
@@ -1879,7 +1911,7 @@ impl ModelsCatalogFailure {
             || self.message.chars().any(char::is_control)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue failure message must be at most 512 bytes with no controls",
             ));
         }
@@ -1891,13 +1923,13 @@ impl ModelsCatalogResponse {
     pub fn validate(&self) -> Result<()> {
         if self.harnesses.is_empty() || self.harnesses.len() > 16 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue harness list is empty or oversized",
             ));
         }
         if self.failures.len() > self.harnesses.len() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue failures exceed the harness list",
             ));
         }
@@ -1906,7 +1938,7 @@ impl ModelsCatalogResponse {
         }
         if self.models.len() > MAX_CATALOG_MODELS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "catalogue model list exceeds 1024 entries",
             ));
         }
@@ -2038,7 +2070,10 @@ impl QuotaObservation {
                     || w.window_duration_mins.is_some_and(|m| m <= 0)
             })
         {
-            return Err(Error::new("invalid", "quota observation is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "quota observation is invalid",
+            ));
         }
         Ok(())
     }

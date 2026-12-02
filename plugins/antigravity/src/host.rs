@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use std::{collections::BTreeMap, path::PathBuf};
 
 use eliot_core::{Error, Result};
@@ -110,7 +111,7 @@ pub(crate) async fn run() -> Result<()> {
                                 .respond(
                                     request.id.clone(),
                                     Err(Error::new(
-                                        "busy",
+                                        ErrorCode::Busy,
                                         "status snapshot was preempted by a host request",
                                     )),
                                     Instant::now() + TIMEOUT,
@@ -220,7 +221,7 @@ pub(crate) async fn run() -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(
-            "transport_closed",
+            ErrorCode::TransportClosed,
             "Antigravity plugin input closed before shutdown completed",
         ))
     }
@@ -242,7 +243,7 @@ impl Plugin {
                 "details":{},
             }))),
             "profile.store" => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Antigravity exposes no verified metadata-only native-store readback",
             )),
             "model.list" => self
@@ -308,7 +309,7 @@ impl Plugin {
                 Ok(DispatchOutcome::Immediate(json!({"state": "shutdown"})))
             }
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Antigravity method is unconnected",
             )),
         }
@@ -323,7 +324,12 @@ impl Plugin {
     ) -> Result<Value> {
         self.session
             .as_mut()
-            .ok_or_else(|| Error::new("unknown", "Antigravity session is no longer retained"))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity session is no longer retained",
+                )
+            })?
             .settle_steer(generation, command_id, turn_id, outcome)
     }
 
@@ -361,10 +367,9 @@ impl Plugin {
         self.initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Antigravity"))?;
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("not_found", "Antigravity session is not retained"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, "Antigravity session is not retained")
+        })?;
         validate_binding(
             &session.agent,
             session.generation,
@@ -379,14 +384,14 @@ impl Plugin {
         let params: InitializeParams = decode(raw, "Invalid Antigravity initialization")?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity requires protocol, private instance directory and credential",
             ));
         }
         let instance_dir = PathBuf::from(&params.instance_dir);
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity requires an existing absolute private instance directory",
             ));
         }
@@ -395,7 +400,7 @@ impl Plugin {
                 || existing.credential != params.credential
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Antigravity already belongs to another instance",
                 ));
             }
@@ -426,7 +431,7 @@ impl Plugin {
             "none",
         );
         serde_json::to_value(manifest)
-            .map_err(|_| Error::new("internal", "Could not encode Antigravity manifest"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "Could not encode Antigravity manifest"))
     }
 
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
@@ -447,7 +452,7 @@ impl Plugin {
         // plugin process: a bound or settled plugin never starts again.
         if self.session.is_some() || self.start.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Antigravity plugin already received agent.start",
             ));
         }
@@ -473,17 +478,17 @@ impl Plugin {
             .filter(|path| path.is_absolute() && path.is_dir())
             .ok_or_else(|| {
                 eliot_core::Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "Antigravity skill staging requires the Agent-bound Eliot data root",
                 )
             })?;
         let hook_config =
             crate::session::stage_hook_config(&instance_dir, &workspace_path, &helper, &data_dir)
-                .map_err(|error| error.with_code("native_not_dispatched"))?;
+                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         let plan =
             crate::profile::Plan::new(&params, &credential, hooks.token(), hook_config.root())?;
         let mcp_config = crate::mcp::install(&plan, &instance_dir)
-            .map_err(|error| error.with_code("native_not_dispatched"))?;
+            .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
         // Latch before creating a native conversation: this generation
         // never starts a second process on retry.
         self.start = Some(());
@@ -500,13 +505,12 @@ impl Plugin {
         {
             Ok(session) => {
                 self.session = Some(session);
-                let session = self
-                    .session
-                    .as_mut()
-                    .ok_or_else(|| Error::new("internal", "Antigravity session disappeared"))?;
+                let session = self.session.as_mut().ok_or_else(|| {
+                    Error::new(ErrorCode::Internal, "Antigravity session disappeared")
+                })?;
                 let result = session.start(&plan, peer, &credential).await;
                 match result {
-                    Err(error) if error.code == "native_model_unavailable" => {
+                    Err(error) if error.code == ErrorCode::NativeModelUnavailable => {
                         if session.terminate(true).await.is_ok() {
                             let error = eliot_plugin::session::classify_start_failure(
                                 error,
@@ -517,13 +521,13 @@ impl Plugin {
                             Ok(value)
                         } else {
                             Err(Error::new(
-                                "unknown",
+                                ErrorCode::Unknown,
                                 "Antigravity start failed and owned cleanup is unconfirmed",
                             ))
                         }
                     }
                     Err(_) if session.terminate(true).await.is_err() => Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Antigravity start failed and owned cleanup is unconfirmed",
                     )),
                     other => other,

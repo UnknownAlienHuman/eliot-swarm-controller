@@ -1,6 +1,7 @@
 //! Bounded cross-generation result pages and durable generation causes.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AgentResultRequest, AgentResultResponse, GenerationBoundary, GenerationReason, ResultCursor,
 };
@@ -30,7 +31,9 @@ impl Store {
         if let Some(turn_id) = request.turn_id.as_deref() {
             let mut turn = self
                 .get_turn(&response.agent, generation, turn_id)?
-                .ok_or_else(|| Error::new("not_found", format!("turn {turn_id} was not found")))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("turn {turn_id} was not found"))
+                })?;
             self.fill_turn_readback(agent, &mut turn)?;
             let mask_growth = unknown_status_growth(&turn);
             response.turns.push(turn);
@@ -158,9 +161,9 @@ impl Store {
         }
         let agent_num = parse_agent_id(agent)?;
         let turn_keys = serde_json::to_string(turns)
-            .map_err(|_| Error::new("internal", "cannot encode unknown turn keys"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode unknown turn keys"))?;
         let memory_unknown = serde_json::to_string(memory_unknown)
-            .map_err(|_| Error::new("internal", "cannot encode unknown command keys"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode unknown command keys"))?;
         let mut statement = self
             .connection
             .prepare(
@@ -299,7 +302,7 @@ fn boundary_with_reason(generation: i64, reason: Option<&str>) -> GenerationBoun
 fn ensure_result_budget(bytes: usize) -> Result<()> {
     if bytes > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "Agent result exceeds the page byte bound",
         ));
     }

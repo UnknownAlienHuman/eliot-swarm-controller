@@ -6,6 +6,7 @@
 //! any native write. Optional native constraints that are absent stay absent;
 //! nothing here invents minimums, maximums, required flags or empty bans.
 
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,8 +80,12 @@ pub type Answers = BTreeMap<String, Answer>;
 
 /// Owning syntax parse for the bare answers map.
 pub fn parse_answers_map(value: &Value) -> Result<Answers> {
-    serde_json::from_value(value.clone())
-        .map_err(|_| Error::new("invalid", "answers must be an object keyed by question id"))
+    serde_json::from_value(value.clone()).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "answers must be an object keyed by question id",
+        )
+    })
 }
 
 /// Universal `answer` command args (`{"answers": {question: {answers: [string]}}}`).
@@ -96,7 +101,7 @@ impl AnswerArgs {
     pub fn parse(args: &Value) -> Result<Self> {
         serde_json::from_value(args.clone()).map_err(|_| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "answer args must be {\"answers\": {question: {answers: [string]}}}",
             )
         })
@@ -118,7 +123,7 @@ impl ApprovalArgs {
     pub fn parse(args: &Value) -> Result<Self> {
         serde_json::from_value(args.clone()).map_err(|_| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "approval reply args must be an object with only optional string choice_id and feedback",
             )
         })

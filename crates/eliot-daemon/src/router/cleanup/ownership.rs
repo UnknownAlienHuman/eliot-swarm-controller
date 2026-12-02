@@ -1,5 +1,6 @@
 use super::*;
 use crate::workspaces::require_managed_cleanup_path;
+use eliot_core::ErrorCode;
 
 pub(super) fn require_native_cleanup_ownership(
     store: &eliot_store::Store,
@@ -11,7 +12,7 @@ pub(super) fn require_native_cleanup_ownership(
         != Some(store.custody_namespace()?.as_str())
     {
         return Err(Error::new(
-            "native_session_foreign",
+            ErrorCode::NativeSessionForeign,
             format!(
                 "{} generation {} has foreign native custody; retry from the daemon that owns this generation",
                 artifact.agent, artifact.generation
@@ -33,10 +34,9 @@ impl Router {
                     .map(|()| None);
             }
             ArtifactKind::Branch => {
-                let git = artifact
-                    .git
-                    .as_ref()
-                    .ok_or_else(|| Error::new("source_integrity", "branch Git binding absent"))?;
+                let git = artifact.git.as_ref().ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent")
+                })?;
                 return require_managed_cleanup_path(data_root, Path::new(&git.worktree))
                     .map(|()| None);
             }
@@ -81,7 +81,7 @@ impl Router {
             return Ok(Some(path));
         }
         Err(Error::new(
-            "artifact_root_foreign",
+            ErrorCode::ArtifactRootForeign,
             "artifact is outside this daemon's roots and has no local custody binding",
         ))
     }

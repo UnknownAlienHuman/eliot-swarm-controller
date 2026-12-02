@@ -1,5 +1,6 @@
 //! Provider model evidence from the owned MSP session's raw live stream.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::turn_containment::{CancellationProof, ObservedModel};
 use serde::{Deserialize, Serialize};
@@ -42,12 +43,16 @@ pub(super) async fn subscribe(
             id: session_id,
         },
     };
-    let params = serde_json::to_value(params)
-        .map_err(|_| Error::new("internal", "Muse log/subscribe params could not be encoded"))?;
+    let params = serde_json::to_value(params).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Muse log/subscribe params could not be encoded",
+        )
+    })?;
     let reply = client.call("log/subscribe", params, deadline).await?;
     let result: Subscription = serde_json::from_value(reply).map_err(|_| {
         Error::new(
-            "native_protocol",
+            ErrorCode::NativeProtocol,
             "Muse log/subscribe omitted its subscription identity",
         )
     })?;

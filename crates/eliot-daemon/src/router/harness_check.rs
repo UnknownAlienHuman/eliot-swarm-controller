@@ -15,6 +15,7 @@
 //! goes to the Owner inbox through the `harness_check` projection.
 
 use super::*;
+use eliot_core::ErrorCode;
 use tokio::sync::watch;
 
 /// Scenario-drive result. `CheckEnd` is declared below; the alias keeps
@@ -192,7 +193,7 @@ impl Router {
         if snapshot.get("harness").and_then(Value::as_str) != Some(harness) {
             return Err((
                 Box::new(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "harness check profile changed its harness after selection",
                 )),
                 "select_profile",
@@ -232,7 +233,7 @@ impl Router {
             .ok_or_else(|| {
                 (
                     Box::new(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "harness check launch lost its frozen profile snapshot",
                     )),
                     "launch",
@@ -241,7 +242,7 @@ impl Router {
         if snapshot.get("harness").and_then(Value::as_str) != Some(harness) {
             return Err((
                 Box::new(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "harness check harness changed during preparation",
                 )),
                 "launch",
@@ -250,7 +251,7 @@ impl Router {
         let profile_digest = eliot_core::canonical_json_sha256(snapshot).map_err(|_| {
             (
                 Box::new(Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "the check profile could not be hashed",
                 )),
                 "launch",
@@ -264,7 +265,7 @@ impl Router {
             .routing_refusal(profile, harness, snapshot, None)
             .map_err(|error| (Box::new(error), "launch"))?;
         if let Some(error) = refusal
-            && error.code == "provider_held"
+            && error.code == ErrorCode::ProviderHeld
         {
             return Err((Box::new(error), "launch"));
         }
@@ -275,7 +276,7 @@ impl Router {
         let send = admission.linked_command.as_ref().ok_or_else(|| {
             (
                 Box::new(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "harness check launch did not admit its linked SEND",
                 )),
                 "launch",
@@ -284,7 +285,7 @@ impl Router {
         let agent_id = send.target.clone().ok_or_else(|| {
             (
                 Box::new(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "harness check SEND has no Agent target",
                 )),
                 "launch",
@@ -312,7 +313,7 @@ impl Router {
         step: &str,
         error: &Error,
     ) {
-        self.note_harness_auth_required(harness, Some(&error.code))
+        self.note_harness_auth_required(harness, Some(error.code.as_str()))
             .await;
         let result = self.inner.store.lock().await.record_harness_check_failure(
             harness,
@@ -322,9 +323,9 @@ impl Router {
                 step,
                 message: &check_error_text(error),
                 key: None,
-                quota: eliot_core::is_quota_refusal(&error.code),
+                quota: eliot_core::is_quota_refusal(error.code.as_str()),
                 preflight: true,
-                auth_pending: error.code == "auth_required"
+                auth_pending: error.code == ErrorCode::AuthRequired
                     && super::auth_login::supports_login(harness),
             },
             now_ms(),
@@ -408,11 +409,11 @@ impl Router {
     /// Block only when a second exact attempt repeats an attributable
     /// refusal. Transport, timeouts and unclassified errors stay inconclusive.
     async fn record_drive_failure(&self, work: &HarnessCheckWork, step: &str, error: &Error) {
-        self.note_harness_auth_required(&work.harness, Some(&error.code))
+        self.note_harness_auth_required(&work.harness, Some(error.code.as_str()))
             .await;
-        let quota =
-            eliot_core::is_quota_refusal(&error.code) || self.check_held_for_drive(work).await;
-        let attributable = error.code == "model_not_found"
+        let quota = eliot_core::is_quota_refusal(error.code.as_str())
+            || self.check_held_for_drive(work).await;
+        let attributable = error.code == ErrorCode::ModelNotFound
             || (error.origin == Some(eliot_core::FailureOrigin::Harness)
                 && matches!(error.code.as_str(), "unsupported" | "native_protocol"));
         let key = (!quota && attributable)
@@ -427,7 +428,7 @@ impl Router {
                 key: key.as_deref(),
                 quota,
                 preflight: false,
-                auth_pending: error.code == "auth_required"
+                auth_pending: error.code == ErrorCode::AuthRequired
                     && super::auth_login::supports_login(&work.harness),
             },
             now_ms(),
@@ -457,7 +458,7 @@ impl Router {
             .routing_refusal(&work.profile, &work.harness, &snapshot, None)
             .ok()
             .flatten()
-            .is_some_and(|refusal| refusal.code == "provider_held")
+            .is_some_and(|refusal| refusal.code == ErrorCode::ProviderHeld)
     }
 
     /// The five scenario steps after launch: tool-call turn, steer, stop,
@@ -496,7 +497,7 @@ impl Router {
         let turn = turn.ok_or_else(|| {
             CheckEnd::fail(
                 "turn_with_tool_call",
-                "unknown",
+                ErrorCode::Unknown,
                 "harness check SEND left no provable turn outcome",
             )
         })?;
@@ -512,7 +513,7 @@ impl Router {
         if calls < 1 {
             return Err(CheckEnd::fail(
                 "turn_with_tool_call",
-                "harness_vendor",
+                ErrorCode::HarnessVendor,
                 "the harness completed the scenario turn without a tool call",
             ));
         }
@@ -553,7 +554,7 @@ impl Router {
         let send = resume.linked_command.ok_or_else(|| {
             CheckEnd::fail(
                 "resume",
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "harness check resume did not admit its linked SEND",
             )
         })?;
@@ -564,7 +565,7 @@ impl Router {
         let resumed = resumed.ok_or_else(|| {
             CheckEnd::fail(
                 "resume",
-                "unknown",
+                ErrorCode::Unknown,
                 "harness check resume left no provable turn outcome",
             )
         })?;
@@ -580,7 +581,11 @@ impl Router {
             .map_err(|error| CheckEnd::fail("launch", error.code, *error.message))
             .and_then(|agent| {
                 agent.ok_or_else(|| {
-                    CheckEnd::fail("launch", "unknown", "harness check Agent disappeared")
+                    CheckEnd::fail(
+                        "launch",
+                        ErrorCode::Unknown,
+                        "harness check Agent disappeared",
+                    )
                 })
             })
     }
@@ -603,7 +608,7 @@ impl Router {
         if Instant::now() >= deadline {
             return Err(CheckEnd::fail(
                 step,
-                "timeout",
+                ErrorCode::Timeout,
                 "harness check exceeded its time budget",
             ));
         }
@@ -647,7 +652,7 @@ impl Router {
             if Instant::now() >= arm_by.min(work.deadline) {
                 return Err(CheckEnd::fail(
                     "steer",
-                    "harness_vendor",
+                    ErrorCode::HarnessVendor,
                     "the harness started no live turn to steer",
                 ));
             }
@@ -661,7 +666,7 @@ impl Router {
                     .ok_or_else(|| {
                         CheckEnd::fail(
                             "turn_with_tool_call",
-                            "unknown",
+                            ErrorCode::Unknown,
                             "harness check Agent disappeared",
                         )
                     })?;
@@ -673,7 +678,7 @@ impl Router {
                     .ok_or_else(|| {
                         CheckEnd::fail(
                             "turn_with_tool_call",
-                            "unknown",
+                            ErrorCode::Unknown,
                             "harness check SEND disappeared",
                         )
                     })?;
@@ -695,7 +700,7 @@ impl Router {
                     }
                     return Err(CheckEnd::fail(
                         "steer",
-                        "harness_vendor",
+                        ErrorCode::HarnessVendor,
                         "the scenario turn ended before the steer was accepted",
                     ));
                 } else {
@@ -719,7 +724,9 @@ impl Router {
                     // admission: re-read on the next pass instead of matching
                     // message text.
                     Ok(None) => continue,
-                    Err(CheckEnd::Step { error, .. }) if error.code == "bad_state" => continue,
+                    Err(CheckEnd::Step { error, .. }) if error.code == ErrorCode::BadState => {
+                        continue;
+                    }
                     Err(other) => return Err(other),
                 }
             }
@@ -762,7 +769,7 @@ impl Router {
                 else {
                     return Err(CheckEnd::fail(
                         step,
-                        "unknown",
+                        ErrorCode::Unknown,
                         "harness check command disappeared",
                     ));
                 };
@@ -813,7 +820,7 @@ impl Router {
                             {
                                 return Err(CheckEnd::fail(
                                     step,
-                                    "unknown",
+                                    ErrorCode::Unknown,
                                     "harness check turn outcome is unknown",
                                 ));
                             }
@@ -837,7 +844,7 @@ impl Router {
             if Instant::now() >= deadline {
                 return Err(CheckEnd::fail(
                     step,
-                    "timeout",
+                    ErrorCode::Timeout,
                     "harness check exceeded its time budget",
                 ));
             }
@@ -852,12 +859,12 @@ impl Router {
                     }
                 }, if !command_settles => {
                     if matches!(completion, Err(broadcast::error::RecvError::Closed)) {
-                        return Err(CheckEnd::fail(step, "unavailable", "harness check event bus closed"));
+                        return Err(CheckEnd::fail(step, ErrorCode::Unavailable, "harness check event bus closed"));
                     }
                 }
                 changed = progress.changed() => {
                     if changed.is_err() {
-                        return Err(CheckEnd::fail(step, "unavailable", "harness check progress closed"));
+                        return Err(CheckEnd::fail(step, ErrorCode::Unavailable, "harness check progress closed"));
                     }
                 }
                 changed = shutdown.changed() => {
@@ -930,8 +937,12 @@ impl Router {
             id: ulid::Ulid::new().to_string(),
             agent: agent_id.to_owned(),
         };
-        let params = serde_json::to_value(request)
-            .map_err(|_| Error::new("internal", "harness check cleanup request is invalid"))?;
+        let params = serde_json::to_value(request).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "harness check cleanup request is invalid",
+            )
+        })?;
         let id = required_text(&params, "id")?;
         let agent = required_text(&params, "agent")?;
         let deadline = tokio::time::Instant::now() + CHECK_CLEANUP_WAIT;
@@ -959,7 +970,9 @@ impl Router {
             };
             match inspected {
                 Ok(_) => break,
-                Err(error) if error.code == "busy" && tokio::time::Instant::now() < deadline => {
+                Err(error)
+                    if error.code == ErrorCode::Busy && tokio::time::Instant::now() < deadline =>
+                {
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "This bounded wait is owned by the surrounding operation."
@@ -1028,9 +1041,10 @@ fn check_command_failure(command: &Command, step: &'static str) -> CheckEnd {
             .and_then(|outcome| outcome.get(field))
             .and_then(Value::as_str)
     };
-    let mut error = Error::new(
-        text("code").or_else(|| text("reason")).unwrap_or("unknown"),
-        text("message").unwrap_or("harness check command ended without a proven result"),
+    let message = text("message").unwrap_or("harness check command ended without a proven result");
+    let mut error = text("code").or_else(|| text("reason")).map_or_else(
+        || Error::new(ErrorCode::Unknown, message),
+        |code| super::error_from_wire_code(code, message),
     );
     error.origin = outcome
         .and_then(|outcome| outcome.get("origin"))
@@ -1053,7 +1067,7 @@ enum CheckEnd {
 }
 
 impl CheckEnd {
-    fn fail(step: &'static str, code: impl Into<String>, message: impl Into<String>) -> Self {
+    fn fail(step: &'static str, code: ErrorCode, message: impl Into<String>) -> Self {
         Self::Step {
             step,
             error: Box::new(Error::new(code, message)),
@@ -1082,23 +1096,27 @@ fn check_turn_verdict(
         "succeeded" => Ok(()),
         "still_running" => Err(CheckEnd::fail(
             step,
-            "internal",
+            ErrorCode::Internal,
             "harness check read a running turn as settled",
         )),
-        _ => Err(CheckEnd::fail(
-            step,
-            store
+        _ => {
+            let code = store
                 .harness_check_turn_error_code(turn)
-                .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?
-                .unwrap_or_else(|| "unconfirmed_turn".to_owned()),
-            turn.native_error_message
+                .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?;
+            let message = turn
+                .native_error_message
                 .as_deref()
                 .filter(|message| !message.trim().is_empty())
-                .map_or_else(
-                    || "the harness ended the scenario turn without success".to_owned(),
-                    str::to_owned,
-                ),
-        )),
+                .unwrap_or("the harness ended the scenario turn without success");
+            let error = code.as_deref().map_or_else(
+                || Error::new(ErrorCode::UnconfirmedTurn, message),
+                |code| super::error_from_wire_code(code, message),
+            );
+            Err(CheckEnd::Step {
+                step,
+                error: Box::new(error),
+            })
+        }
     }
 }
 

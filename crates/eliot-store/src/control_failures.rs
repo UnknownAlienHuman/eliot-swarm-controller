@@ -1,6 +1,7 @@
 //! Indexed readback of retained Owner control failures.
 
 use super::*;
+use eliot_core::ErrorCode;
 use rusqlite::{OptionalExtension, params};
 
 impl Store {
@@ -24,7 +25,7 @@ impl Store {
         };
         let command = self.get_command(&command_id)?.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "latest retained Resume failure disappeared",
             )
         })?;
@@ -37,7 +38,7 @@ impl Store {
             || command.generation.is_none()
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "latest retained Resume failure has a mismatched binding",
             ));
         }
@@ -67,7 +68,7 @@ impl Store {
         };
         let command = self.get_command(&command_id)?.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "latest retained control result disappeared during read",
             )
         })?;
@@ -75,7 +76,7 @@ impl Store {
             || command.generation != Some(agent.generation)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "latest retained control result has a mismatched Agent binding",
             ));
         }
@@ -89,7 +90,7 @@ impl Store {
                 | eliot_core::CommandState::Unknown
         ) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "latest retained control result has an unexpected state",
             ));
         }

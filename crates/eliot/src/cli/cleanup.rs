@@ -2,6 +2,7 @@ use super::{
     args::*,
     support::{Failure, mutation_id, print_value},
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::*;
 use std::path::PathBuf;
 
@@ -82,7 +83,7 @@ pub(crate) async fn run_cleanup(
                 .await
                 .and_then(|r| {
                     serde_json::to_value(r)
-                        .map_err(|_| eliot_core::Error::new("unknown", "invalid plan"))
+                        .map_err(|_| eliot_core::Error::new(ErrorCode::Unknown, "invalid plan"))
                 })
                 .map_err(Failure::for_read)?
         }
@@ -111,7 +112,7 @@ pub(crate) async fn run_cleanup(
                     .map_err(Failure::for_mutation)?;
             if reply.id != request.id {
                 return Err(Failure::invalid_response(eliot_core::Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "cleanup apply-all returned a different job ID",
                 )));
             }
@@ -152,7 +153,7 @@ pub(crate) async fn run_cleanup(
                     .map_err(Failure::for_read)?;
             if reply.id != request.id {
                 return Err(Failure::invalid_response(eliot_core::Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "cleanup status returned a different job ID",
                 )));
             }

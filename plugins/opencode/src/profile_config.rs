@@ -1,6 +1,7 @@
 //! Named profile settings for this adapter.
 
 use crate::local_provider::LocalProvider;
+use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{
     NativeProfileInput, NativeProfileMapping, NativeProfileRefusal, NativeProfileResult,
     ProfileEffort,
@@ -58,7 +59,7 @@ fn fields(
             return Err(NativeProfileRefusal::new(
                 "auth_integration",
                 "must be a non-empty integration ID or name of at most 128 bytes with no control characters and no leading dash",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -71,8 +72,9 @@ fn route(
     snapshot: &mut JsonMap<String, Value>,
 ) -> NativeProfileResult<()> {
     if let Some(payload) = entry.local_provider {
-        let field_error =
-            |field, message: &str| NativeProfileRefusal::new(field, message, "profile_error");
+        let field_error = |field, message: &str| {
+            NativeProfileRefusal::new(field, message, ErrorCode::ProfileError)
+        };
         let provider = crate::local_provider::decode_and_validate(payload, pass_env)
             .map_err(|message| field_error("local_provider", &message))?;
         if !entry
@@ -108,7 +110,7 @@ fn validate_model(model: &str) -> NativeProfileResult<()> {
         return Err(NativeProfileRefusal::new(
             "model",
             "must be provider/model with non-empty slash segments and no variant suffix",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     Ok(())
@@ -122,7 +124,7 @@ pub(super) fn launch_model_stays_on_route(
         .local_provider
         .map(LocalProvider::decode)
         .transpose()
-        .map_err(|_| Error::new("profile_error", "invalid frozen local provider"))?;
+        .map_err(|_| Error::new(ErrorCode::ProfileError, "invalid frozen local provider"))?;
     let Some((provider, model)) = split_provider_model(selected) else {
         return Ok(false);
     };

@@ -12,6 +12,7 @@
 //! advisory rows for terminal Agents.
 
 use super::*;
+use eliot_core::ErrorCode;
 
 mod preview;
 
@@ -162,7 +163,7 @@ fn retention_cutoffs(
         .any(|seconds| seconds <= 0)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "event and process retention windows must be positive seconds",
         ));
     }
@@ -171,7 +172,7 @@ fn retention_cutoffs(
         Some(days) => {
             if days <= 0 {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "retention windows must be positive days",
                 ));
             }
@@ -191,7 +192,7 @@ fn retention_cutoffs(
         Some(days) => {
             if days <= 0 {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "retention windows must be positive days",
                 ));
             }
@@ -252,7 +253,7 @@ impl Store {
         let space = self.retention_space_status()?;
         if space.auto_vacuum_mode != 2 {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "SQLite did not enable incremental auto-vacuum",
             ));
         }
@@ -411,7 +412,12 @@ impl Store {
             )
             .optional()
             .map_err(sql_error)?
-            .ok_or_else(|| Error::new("source_integrity", "rule history coverage is absent"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "rule history coverage is absent",
+                )
+            })?;
         // Bound the sequence range before applying the age and source pins.
         // A large expired prefix must not be scanned again on every batch.
         let batch_end: Option<i64> = tx
@@ -460,7 +466,7 @@ impl Store {
         ));
         if advanced != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "rule history coverage disappeared",
             ));
         }
@@ -814,7 +820,7 @@ fn bounded_command_set(
         Ok((members, false)) => Ok(Some(members)),
         Ok((_, true)) => Ok(None),
         // Preserve a set past the traversal bound without failing the pass.
-        Err(error) if error.code == "source_integrity" => Ok(None),
+        Err(error) if error.code == ErrorCode::SourceIntegrity => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -1003,7 +1009,12 @@ pub(crate) fn coverage_pruned_through(connection: &Connection) -> Result<i64> {
         )
         .optional()
         .map_err(sql_error)?
-        .ok_or_else(|| Error::new("source_integrity", "rule history coverage is absent"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "rule history coverage is absent",
+            )
+        })
 }
 
 /// Every member of one command set with its keep signals. The caller deletes
@@ -1032,7 +1043,7 @@ fn subtree_members_tx(
         let depth = depth_of[&parent];
         if depth >= MAX_SET_DEPTH {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "command set exceeds its traversal bound",
             ));
         }
@@ -1143,7 +1154,7 @@ fn subtree_members_tx(
     }
     if members.iter().any(|member| member.depth >= MAX_SET_DEPTH) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "command set exceeds its traversal bound",
         ));
     }

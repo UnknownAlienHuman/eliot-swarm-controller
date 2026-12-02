@@ -1,3 +1,4 @@
+use crate::ErrorCode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +49,10 @@ impl CheckpointListRequest {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)?;
         if self.generation < 0 || !(1..=MAX_CHECKPOINT_PAGE).contains(&self.limit) {
-            return Err(Error::new("invalid", "checkpoint list bounds are invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "checkpoint list bounds are invalid",
+            ));
         }
         if self.cursor.as_ref().is_some_and(|cursor| {
             cursor.agent != self.agent
@@ -60,7 +64,7 @@ impl CheckpointListRequest {
                 || cursor.after.contains('\0')
         }) {
             return Err(Error::new(
-                "invalid_cursor",
+                ErrorCode::InvalidCursor,
                 "checkpoint list cursor is malformed",
             ));
         }
@@ -106,7 +110,10 @@ impl CheckpointListRequest {
                         .is_none_or(|e| e.checkpoint_ref != c.after)
             })
         {
-            return Err(Error::new("unknown", "checkpoint.list response is invalid"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "checkpoint.list response is invalid",
+            ));
         }
         Ok(())
     }
@@ -164,11 +171,14 @@ impl CheckpointGetRequest {
             || self.checkpoint_ref.len() > 512
             || self.checkpoint_ref.contains('\0')
         {
-            return Err(Error::new("invalid", "checkpoint identity is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "checkpoint identity is invalid",
+            ));
         }
         if !(1..=100).contains(&self.limit) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "checkpoint metadata page limit is invalid",
             ));
         }
@@ -176,7 +186,7 @@ impl CheckpointGetRequest {
             cursor.checkpoint_ref != self.checkpoint_ref || cursor.oid != self.oid
         }) {
             return Err(Error::new(
-                "invalid_cursor",
+                ErrorCode::InvalidCursor,
                 "checkpoint metadata cursor is malformed",
             ));
         }
@@ -214,7 +224,10 @@ impl CheckpointGetRequest {
             })
             || serde_json::to_vec(reply).map_or(true, |bytes| bytes.len() > 64 * 1024)
         {
-            return Err(Error::new("unknown", "checkpoint.get response is invalid"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "checkpoint.get response is invalid",
+            ));
         }
         Ok(())
     }
@@ -233,22 +246,31 @@ pub struct CheckpointRestoreRequest {
 impl CheckpointRestoreRequest {
     pub fn validate(&self) -> Result<()> {
         crate::api::inference::inference_id(&self.id)
-            .map_err(|_| Error::new("invalid", "checkpoint restore id must be a ULID"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "checkpoint restore id must be a ULID"))?;
         parse_agent_id(&self.agent)?;
         if self.generation < 0 {
-            return Err(Error::new("invalid", "checkpoint generation is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "checkpoint generation is invalid",
+            ));
         }
         if self.checkpoint_ref.is_empty()
             || self.checkpoint_ref.len() > 512
             || self.checkpoint_ref.contains('\0')
         {
-            return Err(Error::new("invalid", "checkpoint reference is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "checkpoint reference is invalid",
+            ));
         }
         if self.workspace.trim().is_empty()
             || self.workspace.len() > 32_768
             || self.workspace.contains('\0')
         {
-            return Err(Error::new("invalid", "restore workspace is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "restore workspace is invalid",
+            ));
         }
         Ok(())
     }

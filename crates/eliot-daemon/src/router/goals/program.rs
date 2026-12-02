@@ -1,6 +1,7 @@
 //! Resolve a Goal check without executing it. Rust's process launcher still
 //! owns the final check for races, sharing violations and platform custody.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::{
     env,
@@ -10,7 +11,12 @@ use std::{
 pub(super) async fn resolve(program: String, cwd: Option<String>) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || resolve_program(&program, cwd.as_deref().map(Path::new)))
         .await
-        .map_err(|_| Error::new("unavailable", "Goal executable lookup was interrupted"))?
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Goal executable lookup was interrupted",
+            )
+        })?
 }
 
 pub(in crate::router) fn is_bare_program(program: &str) -> bool {
@@ -86,7 +92,7 @@ fn path_candidates(program: &Path) -> Vec<PathBuf> {
 }
 
 fn unrunnable(message: String) -> Error {
-    Error::new("check_unrunnable", message)
+    Error::new(ErrorCode::CheckUnrunnable, message)
 }
 
 fn check_executable(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {

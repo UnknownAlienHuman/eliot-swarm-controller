@@ -19,6 +19,7 @@ mod coordination;
 pub mod desktop_recovery;
 mod digests;
 pub mod discovery;
+pub use discovery::Checked;
 mod git;
 mod git_integrate;
 mod goals;
@@ -309,6 +310,7 @@ pub use wakes::{
 };
 pub use workspaces::{ManagedWorkspaceView, WorkspaceListRequest, WorkspaceListResponse};
 
+use crate::ErrorCode;
 use crate::{Error, Event, Result};
 use serde::{Deserialize, Serialize};
 
@@ -370,7 +372,10 @@ pub struct EventsBoundsResponse {
 impl EventsBoundsResponse {
     pub fn validate(&self) -> Result<()> {
         if self.pruned_through < 0 || self.hi < self.pruned_through {
-            return Err(Error::new("unknown", "event bounds response is invalid"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "event bounds response is invalid",
+            ));
         }
         Ok(())
     }
@@ -473,12 +478,12 @@ impl EventsSubscribeResponse {
 
 fn validate_event_response(after: i64, next: i64, high_water: i64, events: &[Event]) -> Result<()> {
     if after < 0 || next < after || high_water < next {
-        return Err(Error::new("unknown", "event response is invalid"));
+        return Err(Error::new(ErrorCode::Unknown, "event response is invalid"));
     }
     let mut previous = after;
     for event in events {
         if event.seq <= previous || event.seq > next {
-            return Err(Error::new("unknown", "event response is invalid"));
+            return Err(Error::new(ErrorCode::Unknown, "event response is invalid"));
         }
         previous = event.seq;
     }
@@ -491,10 +496,16 @@ fn default_limit() -> usize {
 
 fn validate_query(after: i64, limit: usize, filter: &EventsFilter) -> Result<()> {
     if after < 0 {
-        return Err(Error::new("invalid", "after must be a nonnegative integer"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "after must be a nonnegative integer",
+        ));
     }
     if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(Error::new("invalid", "limit must be between 1 and 1000"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "limit must be between 1 and 1000",
+        ));
     }
     filter.validate()
 }
@@ -502,7 +513,7 @@ fn validate_query(after: i64, limit: usize, filter: &EventsFilter) -> Result<()>
 fn validate_filter_values(values: &[String]) -> Result<()> {
     if values.len() > MAX_LIMIT || values.iter().any(String::is_empty) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "event filter lists require at most 1000 non-empty strings",
         ));
     }

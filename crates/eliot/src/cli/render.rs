@@ -1,6 +1,7 @@
 //! The CLI owns these streams. Process and MCP protocols keep their own IO.
 use super::{args::ColorChoice, support::Failure};
 use eliot_client::MAX_RPC_FRAME_BYTES;
+use eliot_core::ErrorCode;
 use eliot_core::{MAX_STDERR_DIAGNOSTIC_BYTES, StderrDiagnostic, bound_stderr_diagnostics};
 use serde_json::{Value, json};
 use std::{
@@ -207,7 +208,7 @@ pub(super) fn mutation_id(id: &str) -> eliot_core::Result<()> {
     };
     stderr(frame).map_err(|error| {
         eliot_core::Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             format!("cannot write or flush mutation id: {error}"),
         )
         .with_where("cli.output.mutation_id")

@@ -1,5 +1,6 @@
 //! Compact, retention-coupled facts for the context portion of usage summaries.
 use crate::{Result, encode_json, sql_error};
+use eliot_core::ErrorCode;
 use eliot_core::{Error, SessionUsage};
 use rusqlite::{Transaction, params};
 use serde::Deserialize;
@@ -37,15 +38,15 @@ pub(crate) fn backfill(tx: &Transaction<'_>) -> Result<()> {
     while let Some(row) = rows.next().map_err(sql_error)? {
         let kind: Option<String> = row.get(4).map_err(sql_error)?;
         let usage = match kind.as_deref() {
-            None => Err(Error::new("internal", MISSING)),
+            None => Err(Error::new(ErrorCode::Internal, MISSING)),
             Some("object" | "array") => serde_json::from_str::<SessionUsage>(
                 row.get_ref(5)
                     .map_err(sql_error)?
                     .as_str()
-                    .map_err(|_| Error::new("internal", MALFORMED))?,
+                    .map_err(|_| Error::new(ErrorCode::Internal, MALFORMED))?,
             )
-            .map_err(|_| Error::new("internal", MALFORMED)),
-            Some(_) => Err(Error::new("internal", MALFORMED)),
+            .map_err(|_| Error::new(ErrorCode::Internal, MALFORMED)),
+            Some(_) => Err(Error::new(ErrorCode::Internal, MALFORMED)),
         };
         insert(
             tx,
@@ -68,11 +69,11 @@ pub(crate) fn record(
     data: &Value,
 ) -> Result<()> {
     let usage = match data.get("usage") {
-        None => Err(Error::new("internal", MISSING)),
+        None => Err(Error::new(ErrorCode::Internal, MISSING)),
         Some(value @ (Value::Object(_) | Value::Array(_))) => {
-            SessionUsage::deserialize(value).map_err(|_| Error::new("internal", MALFORMED))
+            SessionUsage::deserialize(value).map_err(|_| Error::new(ErrorCode::Internal, MALFORMED))
         }
-        Some(_) => Err(Error::new("internal", MALFORMED)),
+        Some(_) => Err(Error::new(ErrorCode::Internal, MALFORMED)),
     };
     insert(tx, seq, agent, generation, ts, usage)
 }

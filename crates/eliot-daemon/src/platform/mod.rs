@@ -2,6 +2,7 @@
 //!
 //! Owner: platform slice. Daemon worker and `plugin_host` consume this API.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::path::Path;
 
@@ -27,7 +28,7 @@ pub(crate) use process_observation::CommandClass;
 pub use process_observation::CustodyObserver;
 
 fn io_error(action: &str, error: std::io::Error) -> Error {
-    Error::new("platform_io", format!("{action}: {error}"))
+    Error::new(ErrorCode::PlatformIo, format!("{action}: {error}"))
 }
 
 /// Return free bytes available to the current owner on the filesystem that
@@ -45,7 +46,7 @@ pub(crate) fn available_disk_space(path: &Path) -> Result<u64> {
     {
         let _ = path;
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "free disk space is unavailable on this platform",
         ))
     }
@@ -132,7 +133,10 @@ pub(crate) fn exact_process_alive(identity: &eliot_core::ProcessIdentity) -> Res
     #[cfg(not(any(windows, unix)))]
     {
         let _ = identity;
-        Err(Error::new("unsupported", "process liveness is unavailable"))
+        Err(Error::new(
+            ErrorCode::Unsupported,
+            "process liveness is unavailable",
+        ))
     }
 }
 

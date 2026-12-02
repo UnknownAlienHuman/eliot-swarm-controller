@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, MAX_NATIVE_WARNING_BYTES, NativeWarning, Result, SecretPolicy, is_native_discriminator,
 };
@@ -155,7 +156,7 @@ impl Warnings {
             last_batch_id: None,
         };
         let data = serde_json::to_value(warning)
-            .map_err(|_| Error::new("internal", "Codex warning could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "Codex warning could not be encoded"))?;
         Ok(Some(WarningBatch {
             id,
             data,

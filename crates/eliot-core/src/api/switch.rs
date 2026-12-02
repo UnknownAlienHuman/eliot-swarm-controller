@@ -1,5 +1,6 @@
 //! Owner launch-plus-handoff. Native launch and task delivery remain separate facts.
 use super::{HandoffRequest, HandoffResponse};
+use crate::ErrorCode;
 use crate::{CommandState, Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -62,7 +63,7 @@ impl SwitchLaunch {
             .any(|value| value.as_deref().is_some_and(|text| text.trim().is_empty()))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "switch requires one of profile, role or ad-hoc harness and valid launch selectors",
             ));
         }
@@ -70,7 +71,7 @@ impl SwitchLaunch {
             && !matches!(access.trim(), "ask" | "auto" | "full")
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "switch access must be ask, auto or full",
             ));
         }
@@ -78,7 +79,7 @@ impl SwitchLaunch {
             && (project.len() > 1024 || project.contains(char::is_control))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "switch project must be a name of at most 1024 bytes",
             ));
         }
@@ -87,7 +88,7 @@ impl SwitchLaunch {
 
     pub fn args(&self, workspace: &str) -> Result<Value> {
         let mut args = serde_json::to_value(self)
-            .map_err(|_| Error::new("internal", "cannot encode switch launch"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch launch"))?;
         let object = args.as_object_mut().unwrap();
         object.retain(|_, value| !value.is_null());
         // The target project is switch routing, never a launch arg: the
@@ -190,7 +191,7 @@ impl SwitchRequest {
             || value.handoff_command == self.id
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "switch response binding differs",
             ));
         }
@@ -200,13 +201,16 @@ impl SwitchRequest {
                 || warning.expires_at < 0
         }) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "switch warning is not bound to its explicit preset or retained evidence",
             ));
         }
         if let Some(handoff) = &value.handoff {
             let created = value.created.as_ref().ok_or_else(|| {
-                Error::new("source_integrity", "switch handoff has no destination")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "switch handoff has no destination",
+                )
             })?;
             let mut expected =
                 self.handoff(&value.handoff_command, &created.agent, created.generation);
@@ -219,7 +223,7 @@ impl SwitchRequest {
                 || super::handoff::validate_send_selection(&expected.commands).is_err()
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "switch reply changed its explicit SEND selection",
                 ));
             }
@@ -236,7 +240,7 @@ impl SwitchRequest {
             })
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "switch successor stop has an invalid binding",
             ));
         }

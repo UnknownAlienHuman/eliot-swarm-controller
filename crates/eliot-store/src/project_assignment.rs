@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     PROJECT_ASSIGNMENT_CLAIM_ACTION, ProjectAssignment, ProjectAssignmentClaimRequest,
     ProjectAssignmentLaunchRequest, ProjectAssignmentOutcome, ProjectAssignmentReleaseRequest,
@@ -28,8 +29,12 @@ impl<'a> AssignmentWrite<'a> {
         now: i64,
     ) -> Result<Self> {
         validate_ulid(id)?;
-        let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new("internal", "assignment request could not be encoded"))?;
+        let payload = serde_json::to_value(request).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "assignment request could not be encoded",
+            )
+        })?;
         Ok(Self {
             id,
             method,
@@ -46,17 +51,17 @@ impl<'a> AssignmentWrite<'a> {
         if let Some((principal, method, digest, result)) = write_binding(conn, self.id)? {
             if principal != self.principal || method != self.method || digest != self.digest {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "assignment operation ID is already bound",
                 ));
             }
             return serde_json::from_str(&result)
                 .map(Some)
-                .map_err(|error| Error::new("internal", error.to_string()));
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()));
         }
         if command_binding(conn, self.id)?.is_some() || digest_id_bound(conn, self.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "assignment operation ID is already in use",
             ));
         }
@@ -85,7 +90,7 @@ impl Store {
             let (id, generation) = match (&request.manager, &caller) {
                 (Some(ProjectManagerIdentity::Remote { .. }), _) => {
                     return Err(Error::new(
-                        "unsupported",
+                        ErrorCode::Unsupported,
                         "remote manager grants are not supported",
                     ));
                 }
@@ -94,7 +99,10 @@ impl Store {
                 }
                 (None, Some(agent)) => (&agent.id, agent.generation),
                 (None, None) => {
-                    return Err(Error::new("invalid", "Owner claim requires a manager"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "Owner claim requires a manager",
+                    ));
                 }
             };
             if let Some(caller) = &caller
@@ -103,14 +111,14 @@ impl Store {
                     || !registration.actions.iter().any(|action| action == CLAIM))
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project policy does not allow this Agent claim",
                 ));
             }
             let current = read_assignment(tx, &request.project)?;
             if request.manager.is_some() && request.expected_revision.is_none() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "explicit manager claim requires the current assignment revision",
                 ));
             }
@@ -119,7 +127,7 @@ impl Store {
                 .is_some_and(|expected| expected != current.revision)
             {
                 return Err(Error::new(
-                    "stale_assignment",
+                    ErrorCode::StaleAssignment,
                     format!(
                         "assignment revision changed to {}; read it before claiming",
                         current.revision
@@ -134,9 +142,12 @@ impl Store {
             }
             let num = parse_agent_id(id)?;
             let agent = load_agent_by_num(tx, num)?
-                .ok_or_else(|| Error::new("not_found", "manager Agent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "manager Agent was not found"))?;
             if agent.generation != generation {
-                return Err(Error::new("stale_generation", "manager generation changed"));
+                return Err(Error::new(
+                    ErrorCode::StaleGeneration,
+                    "manager generation changed",
+                ));
             }
             if agent.project != request.project
                 || agent.parent.is_some()
@@ -150,7 +161,7 @@ impl Store {
                     .any(|profile| profile == &agent.profile)
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "claim requires a live, approved root Agent in the registered project",
                 ));
             }
@@ -164,7 +175,7 @@ impl Store {
                         != core::workspace_path_key(&registration.repo_common_dir))
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "retained manager worktree is not ready in the current registered repository",
                 ));
             }
@@ -220,7 +231,7 @@ impl Store {
                 || !registration.profiles.contains(&request.profile)
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "manager launch binding differs from the approved project and profile",
                 ));
             }
@@ -234,7 +245,7 @@ impl Store {
                 (None, true) => {
                     if launch.args["workspace"].as_str() != Some(registration.checkout.as_str()) {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "manager worktree must start from the registered checkout",
                         ));
                     }
@@ -250,7 +261,7 @@ impl Store {
                 }
                 _ => {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "manager launch prepares a worktree or adopts a checkout, never both",
                     ));
                 }
@@ -272,13 +283,13 @@ impl Store {
                 Some(workspace) => workspace,
                 None => {
                     let agent_id = admission.command.target.as_deref().ok_or_else(|| {
-                        Error::new("internal", "manager launch admitted no Agent")
+                        Error::new(ErrorCode::Internal, "manager launch admitted no Agent")
                     })?;
                     workspace::load_workspace(tx, parse_agent_id(agent_id)?)?
                         .map(|workspace| workspace.worktree_path)
                         .ok_or_else(|| {
                             Error::new(
-                                "source_integrity",
+                                ErrorCode::SourceIntegrity,
                                 "manager worktree record absent after admission",
                             )
                         })?
@@ -311,7 +322,7 @@ impl Store {
             });
             if local.is_some() && local != current.manager {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "only the current manager or Owner can release",
                 ));
             }
@@ -377,7 +388,7 @@ impl Store {
 
     pub fn check_assignment_dispatch(&self, id: &str) -> Result<()> {
         let command = load_command_record(&self.connection, id)?
-            .ok_or_else(|| Error::new("not_found", "assignment command not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "assignment command not found"))?;
         check_dispatch(&self.connection, &command)
     }
 }
@@ -390,11 +401,12 @@ fn authorize_project(
     let caller = match hierarchy::parse_caller(conn, principal)? {
         hierarchy::Caller::Owner => None,
         hierarchy::Caller::Agent { num, .. } => {
-            let agent = load_agent_by_num(conn, num)?
-                .ok_or_else(|| Error::new("stale_generation", "assignment caller disappeared"))?;
+            let agent = load_agent_by_num(conn, num)?.ok_or_else(|| {
+                Error::new(ErrorCode::StaleGeneration, "assignment caller disappeared")
+            })?;
             if agent.project != project || agent.chat || agent.observe_only {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "assignment is outside the caller's registered project",
                 ));
             }
@@ -402,7 +414,7 @@ fn authorize_project(
         }
     };
     let registration = projects::project_registration_tx(conn, project)?
-        .ok_or_else(|| Error::new("not_found", "project registration was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration was not found"))?;
     Ok((registration, caller))
 }
 
@@ -471,35 +483,37 @@ pub(super) fn read_assignment(conn: &Connection, project: &str) -> Result<Projec
         .optional()
         .map_err(sql_error)?
         .unwrap_or_default();
-    let (manager, state) =
-        if let Some(remote) = remote {
-            (
-                Some(serde_json::from_str(&remote).map_err(|_| {
-                    Error::new("source_integrity", "stored remote manager is invalid")
-                })?),
-                ProjectAssignmentState::Active,
-            )
-        } else if let Some((num, generation)) = num.zip(generation) {
-            let state = match state.as_deref() {
-                Some("unknown") => ProjectAssignmentState::Blocked,
-                Some("accepted" | "queued" | "dispatched") => ProjectAssignmentState::Starting,
-                _ => match load_agent_by_num(conn, num)? {
-                    Some(agent) if agent.generation == generation && manager_live(agent.state) => {
-                        ProjectAssignmentState::Active
-                    }
-                    _ => ProjectAssignmentState::Blocked,
-                },
-            };
-            (
-                Some(ProjectManagerIdentity::Local {
-                    agent: format_agent_id(num),
-                    generation,
-                }),
-                state,
-            )
-        } else {
-            (None, ProjectAssignmentState::Vacant)
+    let (manager, state) = if let Some(remote) = remote {
+        (
+            Some(serde_json::from_str(&remote).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "stored remote manager is invalid",
+                )
+            })?),
+            ProjectAssignmentState::Active,
+        )
+    } else if let Some((num, generation)) = num.zip(generation) {
+        let state = match state.as_deref() {
+            Some("unknown") => ProjectAssignmentState::Blocked,
+            Some("accepted" | "queued" | "dispatched") => ProjectAssignmentState::Starting,
+            _ => match load_agent_by_num(conn, num)? {
+                Some(agent) if agent.generation == generation && manager_live(agent.state) => {
+                    ProjectAssignmentState::Active
+                }
+                _ => ProjectAssignmentState::Blocked,
+            },
         };
+        (
+            Some(ProjectManagerIdentity::Local {
+                agent: format_agent_id(num),
+                generation,
+            }),
+            state,
+        )
+    } else {
+        (None, ProjectAssignmentState::Vacant)
+    };
     Ok(ProjectAssignment {
         project: project.to_owned(),
         manager,
@@ -557,7 +571,7 @@ pub(super) fn clear_failed_preparation(
 pub(super) fn next_epoch(epoch: i64) -> Result<i64> {
     epoch
         .checked_add(1)
-        .ok_or_else(|| Error::new("bad_state", "assignment sequence exhausted"))
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "assignment sequence exhausted"))
 }
 
 /// Record the current workspace binding for a manager assignment, separate
@@ -585,7 +599,7 @@ pub(super) fn bind_manager_workspace(
     {
         if workspaces_overlap(path, &other.map_err(sql_error)?) {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "bound worktree overlaps a retained worktree",
             ));
         }
@@ -604,7 +618,7 @@ fn require_no_retained_root_writers(
 ) -> Result<()> {
     if let Some(other) = organization::retained_root_writers(tx, project, selected, 1)?.first() {
         return Err(Error::new(
-            "legacy_project_writers",
+            ErrorCode::LegacyProjectWriters,
             format!(
                 "{} retains independent control or workspace custody in this project",
                 format_agent_id(*other)
@@ -630,7 +644,7 @@ fn require_no_adoption_writers(tx: &Transaction<'_>, path: &str) -> Result<()> {
     {
         if workspaces_overlap(path, &other.map_err(sql_error)?) {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "adopted checkout overlaps a live Agent workspace",
             ));
         }
@@ -663,7 +677,7 @@ pub(super) fn reserve_launch(
     let current = read_assignment(tx, project)?;
     if current.manager.is_some() {
         return Err(Error::new(
-            "assignment_occupied",
+            ErrorCode::AssignmentOccupied,
             "project already has a manager",
         ));
     }
@@ -776,8 +790,8 @@ fn enforce_agent(
     if bindings.is_empty() || !principal.starts_with("agent:") {
         return Ok(());
     }
-    let caller =
-        caller.ok_or_else(|| Error::new("stale_generation", "assignment caller disappeared"))?;
+    let caller = caller
+        .ok_or_else(|| Error::new(ErrorCode::StaleGeneration, "assignment caller disappeared"))?;
     hierarchy::parse_caller(conn, principal)?;
     project_transfer::fence(conn, principal, "coordination", Some(caller), None)?;
     for binding in bindings {
@@ -793,7 +807,7 @@ fn enforce_agent(
         });
         if !eligible {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "controlling a managed project requires the current assignment",
             ));
         }
@@ -821,7 +835,7 @@ pub(super) fn queued_launch_epoch(
             .unwrap_or(false)
         {
             return Err(Error::new(
-                "stale_assignment",
+                ErrorCode::StaleAssignment,
                 "queued launch parent is outside the current project assignment",
             ));
         }
@@ -834,13 +848,13 @@ pub(super) fn queued_launch_epoch(
             .filter(|agent| generation.parse::<i64>() == Ok(agent.generation))
             .ok_or_else(|| {
                 Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "queued launch caller generation changed",
                 )
             })?;
         if !assignment_team_member(conn, &caller, project, binding)? {
             return Err(Error::new(
-                "stale_assignment",
+                ErrorCode::StaleAssignment,
                 "queued launch caller is outside the current project assignment",
             ));
         }
@@ -885,7 +899,7 @@ fn enforce_launch(
                 && !project_transfer::successor_launch(conn, principal, verb, id, args, agent)?)
         {
             return Err(Error::new(
-                "assignment_occupied",
+                ErrorCode::AssignmentOccupied,
                 "startup is outside the remote manager's retained team",
             ));
         }
@@ -900,7 +914,7 @@ fn enforce_launch(
         && !project_transfer::successor_launch(conn, principal, verb, id, args, agent)?
     {
         return Err(Error::new(
-            "assignment_occupied",
+            ErrorCode::AssignmentOccupied,
             "project already has a manager; startup requires its current team",
         ));
     }
@@ -927,11 +941,14 @@ pub(super) fn capture_binding(
             .as_i64()
             .filter(|value| *value >= 0)
             .ok_or_else(|| {
-                Error::new("invalid", "assignment_epoch must be a nonnegative integer")
+                Error::new(
+                    ErrorCode::Invalid,
+                    "assignment_epoch must be a nonnegative integer",
+                )
             })?;
         if projects.len() > 1 || projects.first().map_or(0, |binding| binding.epoch) != expected {
             return Err(Error::new(
-                "stale_assignment",
+                ErrorCode::StaleAssignment,
                 "project assignment epoch changed before admission",
             ));
         }
@@ -990,7 +1007,7 @@ pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Resu
             .is_some_and(|registration| registration.revision == revision)
         {
             return Err(Error::new(
-                "stale_assignment",
+                ErrorCode::StaleAssignment,
                 "manager launch registration changed",
             ));
         }
@@ -1008,13 +1025,13 @@ pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Resu
         let project = required_string(&command.command.args, "registered_project")?;
         let Some(registration) = projects::project_registration_tx(conn, &project)? else {
             return Err(Error::new(
-                "stale_assignment",
+                ErrorCode::StaleAssignment,
                 "switch target registration changed",
             ));
         };
         if registration.revision != revision {
             return Err(Error::new(
-                "stale_assignment",
+                ErrorCode::StaleAssignment,
                 "switch target registration changed",
             ));
         }
@@ -1025,7 +1042,7 @@ pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Resu
                 || !matches!(assignment.manager, Some(ProjectManagerIdentity::Local { agent, .. }) if agent == parent)
             {
                 return Err(Error::new(
-                    "stale_assignment",
+                    ErrorCode::StaleAssignment,
                     "continuation manager is no longer active",
                 ));
             }
@@ -1033,7 +1050,7 @@ pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Resu
         let workspace = required_string(&command.command.args, "workspace")?;
         if workspace != registration.checkout {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "switch workspace differs from its target registration",
             ));
         }
@@ -1044,7 +1061,7 @@ pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Resu
                 || workspace.project != registration.checkout)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "switch workspace preparation differs from its target registration",
             ));
         }
@@ -1057,7 +1074,7 @@ pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Resu
                 || preparation_project != Some(registration.checkout.as_str())
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "switch workspace preparation differs from its target registration",
                 ));
             }
@@ -1083,11 +1100,11 @@ pub(super) fn check_dispatch(conn: &Connection, command: &CommandRecord) -> Resu
         .as_deref()
         .map(serde_json::from_str::<Vec<Binding>>)
         .transpose()
-        .map_err(|error| Error::new("internal", error.to_string()))?
+        .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?
         .unwrap_or_default();
     if retained != projects {
         return Err(Error::new(
-            "stale_assignment",
+            ErrorCode::StaleAssignment,
             "project assignment epoch changed before dispatch",
         ));
     }

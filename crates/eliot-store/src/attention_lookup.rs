@@ -1,4 +1,5 @@
 use crate::{Store, event_from_record, event_record_from_row, sql_error};
+use eliot_core::ErrorCode;
 use eliot_core::{Event, Result, parse_agent_id};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -93,7 +94,7 @@ pub(super) fn guard_attention_interrupt(
         && owner_input_after_question(connection, agent, generation, turn, after)?
     {
         return Err(eliot_core::Error::new(
-            "owner_input",
+            ErrorCode::OwnerInput,
             "newer Owner input superseded the automatic interrupt",
         ));
     }

@@ -1,5 +1,6 @@
 use super::{Principal, Router, hierarchy, principal_name};
 use super::{RpcParams, RpcReply};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{TurnPreviewWatchRequest, TurnPreviewWatchResponse},
@@ -86,7 +87,7 @@ impl Router {
 fn active(store: &eliot_store::Store, request: &TurnPreviewWatchRequest) -> Result<bool> {
     let agent = store
         .get_agent(&request.agent)?
-        .ok_or_else(|| Error::new("not_found", "preview Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "preview Agent was not found"))?;
     Ok(agent.generation == request.generation
         && agent.active_turn.as_deref() == Some(&request.turn_id))
 }
@@ -101,5 +102,5 @@ fn ended() -> TurnPreviewWatchResponse {
 
 fn encoded(response: TurnPreviewWatchResponse) -> Result<RpcReply<TurnPreviewWatchResponse>> {
     RpcReply::encode(response)
-        .map_err(|_| Error::new("internal", "turn preview could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "turn preview could not be encoded"))
 }

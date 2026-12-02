@@ -5,6 +5,7 @@ use super::{
     load_agent_by_num, load_turn, parse_agent_id, process_record_from_row, sql_error,
     validate_limit, wakes::unique_wake_command_id,
 };
+use eliot_core::ErrorCode;
 use eliot_core::limits::MAX_TOOL_COMMAND_BYTES;
 use eliot_core::{
     BACKGROUND_SERVER_TOPIC, BACKGROUND_WAKE_PRINCIPAL, InjectPoint,
@@ -360,7 +361,7 @@ impl Store {
             || input.expires_at < now
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "background wake arm input is invalid",
             ));
         }
@@ -376,8 +377,12 @@ impl Store {
         now: i64,
     ) -> Result<Option<BackgroundWakeRecord>> {
         let agent_num = parse_agent_id(&input.agent)?;
-        let start_time = i64::try_from(input.process.start_time)
-            .map_err(|_| Error::new("invalid", "process start time overflows Store integer"))?;
+        let start_time = i64::try_from(input.process.start_time).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "process start time overflows Store integer",
+            )
+        })?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -446,7 +451,7 @@ impl Store {
             .map_err(sql_error)?;
         if active >= MAX_ACTIVE_BACKGROUND_WAKES {
             return Err(Error::new(
-                "capacity",
+                ErrorCode::Capacity,
                 "active automatic background wake limit has been reached",
             ));
         }
@@ -554,7 +559,7 @@ impl Store {
     ) -> Result<Vec<BackgroundWakeRecord>> {
         if limit == 0 || limit > MAX_BACKGROUND_WAKE_PAGE {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "background wake page limit is out of range",
             ));
         }
@@ -610,7 +615,10 @@ impl Store {
             || note_text.trim().is_empty()
             || note_text.contains('\0')
         {
-            return Err(Error::new("invalid", "background wake note is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "background wake note is invalid",
+            ));
         }
         self.ensure_writer_healthy()?;
         let result = self
@@ -645,7 +653,10 @@ impl Store {
         verb: &str,
     ) -> Result<bool> {
         if !matches!(verb, "send" | "inject") {
-            return Err(Error::new("invalid", "background wake verb is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "background wake verb is invalid",
+            ));
         }
         self.ensure_writer_healthy()?;
         let result = self
@@ -686,8 +697,9 @@ impl Store {
             let Some(attempts) = attempts else {
                 return Ok(false);
             };
-            let attempts = u32::try_from(attempts)
-                .map_err(|_| Error::new("source_integrity", "wake attempt count is invalid"))?;
+            let attempts = u32::try_from(attempts).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "wake attempt count is invalid")
+            })?;
             let next_attempt = attempts.saturating_add(1);
             let changed = if next_attempt >= MAX_PRE_ADMISSION_ATTEMPTS {
                 tx.execute(
@@ -727,7 +739,7 @@ impl Store {
             "delivered" | "expired" | "stale" | "cancelled" | "failed" | "unknown"
         ) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "background wake terminal state is invalid",
             ));
         }
@@ -765,7 +777,7 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let agent = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new("bad_state", "wake target Agent is absent"))?;
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "wake target Agent is absent"))?;
             if agent.generation != wake.generation
                 || agent.is_terminal()
                 || agent.observe_only
@@ -776,7 +788,7 @@ impl Store {
                 || agent.active_turn.as_deref() != Some(active_turn)
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Agent is no longer in the active turn for mid-turn wake inject",
                 ));
             }
@@ -786,7 +798,7 @@ impl Store {
                 .any(|point| matches!(point, InjectPoint::TurnSafePoint | InjectPoint::ActiveTurn))
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Agent does not support mid-turn context injection",
                 ));
             }
@@ -804,7 +816,7 @@ impl Store {
                 context::admit_tx(&tx, BACKGROUND_WAKE_PRINCIPAL, &request, &digest, now, None)?;
             if accepted.data["application_point"] == "next_input" {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "wake inject resolved to next_input instead of active turn",
                 ));
             }
@@ -1022,12 +1034,16 @@ fn decode_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Backgro
     let expires_at: i64 = row.get(19)?;
     Ok((|| {
         let pid = u32::try_from(pid_raw)
-            .map_err(|_| Error::new("source_integrity", "stored wake pid is invalid"))?;
-        let start_time = u64::try_from(start_raw)
-            .map_err(|_| Error::new("source_integrity", "stored wake start_time is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "stored wake pid is invalid"))?;
+        let start_time = u64::try_from(start_raw).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "stored wake start_time is invalid",
+            )
+        })?;
         let delivery_attempts = u32::try_from(delivery_attempts_raw).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stored wake delivery attempts are invalid",
             )
         })?;

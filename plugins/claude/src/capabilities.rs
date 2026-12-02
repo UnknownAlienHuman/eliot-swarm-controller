@@ -1,6 +1,7 @@
 //! Claude native adapter capability declaration.
 
 use crate::CLAUDE_EFFORT_LEVELS;
+use eliot_core::ErrorCode;
 use eliot_core::McpPolicy;
 use eliot_core::api::harness::{
     AdhocEffort, AdhocLaunchDefaults, DocumentedModelCatalog, LegacyPreWriteRefusal,
@@ -111,7 +112,7 @@ pub fn declaration() -> HarnessCapabilities {
             ..ProfileCapabilities::default()
         },
         model_reader: ModelReaderOptions {
-            interruption_code: Some("unknown"),
+            interruption_code: Some(&eliot_core::ErrorCode::Unknown),
             ..ModelReaderOptions::default()
         },
         external_route: Some(external_route),
@@ -249,5 +250,5 @@ fn skill_manifest() -> eliot_core::Result<String> {
         "description": "Eliot Swarm coordination: identity, mail, claims, shared variables, children and handoff.",
         "skills": ["./skills/eliot-swarm"],
     }))
-    .map_err(|_| eliot_core::Error::new("internal", "skill plugin manifest could not be encoded"))
+    .map_err(|_| eliot_core::Error::new(ErrorCode::Internal, "skill plugin manifest could not be encoded"))
 }

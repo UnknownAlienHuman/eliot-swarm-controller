@@ -1,5 +1,6 @@
 //! Owner task transfer to an existing Agent; ordinary commands own delivery.
 use super::{ClaimConflict, ReparentedAgent};
+use crate::ErrorCode;
 use crate::{CommandState, Error, Result, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,10 @@ pub struct HandoffRequest {
 impl HandoffRequest {
     pub fn validate(&self) -> Result<()> {
         if self.task_command.is_empty() {
-            return Err(Error::new("invalid", "handoff names no original task"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "handoff names no original task",
+            ));
         }
         validate_selection(
             &self.id,
@@ -36,7 +40,10 @@ impl HandoffRequest {
         )?;
         parse_agent_id(&self.to)?;
         if self.from == self.to || self.to_generation < 1 {
-            return Err(Error::new("invalid", "invalid handoff destination"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid handoff destination",
+            ));
         }
         Ok(())
     }
@@ -60,7 +67,7 @@ impl HandoffRequest {
                 })
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "handoff response binding differs",
             ));
         }
@@ -78,7 +85,7 @@ pub(super) fn validate_selection(
     parse_agent_id(from)?;
     if id.trim().is_empty() || generation < 1 || task.len() > 256 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "invalid transfer source or selection",
         ));
     }
@@ -93,7 +100,7 @@ pub(super) fn validate_send_selection(commands: &[String]) -> Result<()> {
             .any(|id| id.is_empty() || id.len() > 256 || !seen.insert(id))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "transfer SEND ids must be distinct and bounded",
         ));
     }
@@ -151,7 +158,10 @@ pub struct CommandCancelRequest {
 impl CommandCancelRequest {
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() {
-            return Err(Error::new("invalid", "cancel mutation id must be nonblank"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "cancel mutation id must be nonblank",
+            ));
         }
         crate::command::validate_command_id(&self.command_id)
     }

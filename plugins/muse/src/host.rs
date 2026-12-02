@@ -26,6 +26,7 @@ use crate::{
         },
     },
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     ContextOutcome, Error, FailureOrigin, InjectArgs, InjectPoint, Result, SecretPolicy,
     StderrSnapshot,
@@ -100,7 +101,7 @@ fn project_model_catalog(
 fn validate_steer_readback(readback: Result<Value>, session_id: &str, turn_id: &str) -> Result<()> {
     let refusal = || {
         Error::new(
-            "native_rejected",
+            ErrorCode::NativeRejected,
             "Muse steer refused before dispatch: session/read did not prove a readable native log and the exact running turn; no turn/steer was sent",
         )
     };
@@ -314,7 +315,7 @@ pub(crate) async fn run() -> Result<()> {
                                 .respond(
                                     request.id.clone(),
                                     Err(Error::new(
-                                        "busy",
+                                        ErrorCode::Busy,
                                         "status snapshot was preempted by a host request",
                                     )),
                                     stop_deadline.unwrap_or_else(|| Instant::now() + RPC_TIMEOUT),
@@ -359,7 +360,7 @@ pub(crate) async fn run() -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(
-            "transport_closed",
+            ErrorCode::TransportClosed,
             "Muse plugin input closed before shutdown completed",
         ))
     }
@@ -383,7 +384,7 @@ impl MusePlugin {
             "agent.stop" => self.stop(&request.params, deadline).await,
             "shutdown" => self.shutdown().await,
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Muse plugin method is not implemented",
             )),
         };
@@ -395,7 +396,7 @@ impl MusePlugin {
             &request.method,
             "Muse",
             |error| session.native_client.diagnostic_error(error),
-            |_| Error::new("unknown", ""),
+            |_| Error::new(ErrorCode::Unknown, ""),
         )
     }
 
@@ -403,7 +404,7 @@ impl MusePlugin {
         let params: InitializeParams = decode(raw, "Muse plugin initialize params are invalid")?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Muse plugin initialize requires protocol, private instance directory, and credential",
             ));
         }
@@ -412,7 +413,7 @@ impl MusePlugin {
                 || existing.instance_dir != params.instance_dir
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Muse plugin is already initialized for another instance",
                 ));
             }
@@ -422,8 +423,12 @@ impl MusePlugin {
                 instance_dir: params.instance_dir,
             });
         }
-        serde_json::to_value(muse_manifest())
-            .map_err(|_| Error::new("internal", "Muse plugin manifest could not be encoded"))
+        serde_json::to_value(muse_manifest()).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Muse plugin manifest could not be encoded",
+            )
+        })
     }
 
     fn validate_start(&self, raw: &Value) -> Result<Value> {
@@ -494,7 +499,7 @@ impl MusePlugin {
         // plugin process: a bound or settled plugin never starts again.
         if self.session.is_some() || self.failed_start.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Muse plugin already received agent.start",
             ));
         }
@@ -625,7 +630,7 @@ impl MusePlugin {
                     StartPoint::NativeRefusalBeforeDispatch,
                     "resume_preflight",
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Muse resume subject is outside the authenticated native scope",
                     ),
                 );
@@ -644,10 +649,10 @@ impl MusePlugin {
                     error.message
                 );
                 // Only prerequisite reads ran; native session effects were not dispatched.
-                let error = if error.code == "profile_error" {
+                let error = if error.code == ErrorCode::ProfileError {
                     error
                 } else {
-                    error.with_code("native_readback")
+                    error.with_code(ErrorCode::NativeReadback)
                 }
                 .with_message(message);
                 return self.fail_session_start(
@@ -671,7 +676,7 @@ impl MusePlugin {
             };
             let encoded = serde_json::to_value(native_params).map_err(|_| {
                 Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "Muse session/resume params could not be encoded",
                 )
             });
@@ -694,7 +699,10 @@ impl MusePlugin {
                 approval_mode: requested_approval.clone(),
             };
             let encoded = serde_json::to_value(native_params).map_err(|_| {
-                Error::new("internal", "Muse session/start params could not be encoded")
+                Error::new(
+                    ErrorCode::Internal,
+                    "Muse session/start params could not be encoded",
+                )
             });
             match encoded {
                 Ok(value) => ("session/start", value),
@@ -716,7 +724,9 @@ impl MusePlugin {
         {
             Ok(response) => response,
             Err(error) => {
-                let point = if error.code == "native_rejected" || native_no_write(&error.code) {
+                let point = if error.code == ErrorCode::NativeRejected
+                    || native_no_write(error.code.as_str())
+                {
                     StartPoint::NativeRefusalBeforeDispatch
                 } else {
                     StartPoint::TransportLost
@@ -755,7 +765,7 @@ impl MusePlugin {
                     // identity (or served history) fails the resume without
                     // adopting the foreign identity.
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!(
                             "Muse {session_method} returned without the exact retained session identity and excluded history"
                         ),
@@ -783,7 +793,7 @@ impl MusePlugin {
             }
             if resumed.session.status != "idle" {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Muse session/resume did not prove the resumed session idle; no input was sent",
                 ));
             }
@@ -803,7 +813,7 @@ impl MusePlugin {
                         session.session_id = Some(session_id.to_owned());
                     }
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!(
                             "Muse {session_method} returned without the exact expected session identity"
                         ),
@@ -813,7 +823,7 @@ impl MusePlugin {
             if started.session.status != "idle" {
                 session.session_id = Some(started.session.session_id.clone());
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Muse session/start did not prove the new session idle; no input was sent",
                 ));
             }
@@ -867,7 +877,7 @@ impl MusePlugin {
                                     .await;
                                 loss?;
                                 return Err(Error::new(
-                                    "unknown",
+                                    ErrorCode::Unknown,
                                     "Muse settings readback view is unavailable",
                                 ));
                             }
@@ -955,7 +965,7 @@ impl MusePlugin {
                 None => "<absent>".to_owned(),
             };
             return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!(
                         "Muse {field} did not match the frozen profile (expected {}, reported {})",
                         describe(requested),
@@ -1057,7 +1067,7 @@ impl MusePlugin {
                 self.reply_request(params).await
             }
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Muse plugin command verb is not implemented",
             )),
         }
@@ -1070,14 +1080,14 @@ impl MusePlugin {
     ) -> Result<Value> {
         if params.turn_id.is_some() || params.request_id.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "compact requires an idle session binding",
             ));
         }
         let session = self
             .session
             .as_ref()
-            .ok_or_else(|| Error::new("bad_state", "Muse Agent session has not started"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1112,7 +1122,7 @@ impl MusePlugin {
         })
         .map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "Muse session/compact params could not be encoded",
             )
         })?;
@@ -1123,13 +1133,20 @@ impl MusePlugin {
             .await
         {
             Ok(value) => value,
-            Err(error) if native_no_write(&error.code) || error.code == "native_rejected" => {
+            Err(error)
+                if native_no_write(error.code.as_str())
+                    || error.code == ErrorCode::NativeRejected =>
+            {
                 return Ok(rejected_control(&error.message));
             }
             Err(error) => return Err(error),
         };
-        let ack: NativeSessionCompactResult = serde_json::from_value(value)
-            .map_err(|_| Error::new("unknown", "Muse session/compact response was invalid"))?;
+        let ack: NativeSessionCompactResult = serde_json::from_value(value).map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Muse session/compact response was invalid",
+            )
+        })?;
         match (ack.command_id == native_command_id, ack.status.as_str()) {
             (true, "accepted") => {}
             (true, "noop") => return Ok(rejected_control("Muse reported no compactable history")),
@@ -1206,7 +1223,7 @@ impl MusePlugin {
         let session = self
             .session
             .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Muse Agent session has not started"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1216,14 +1233,14 @@ impl MusePlugin {
         )?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Muse session or event source outcome is unresolved",
             ));
         }
         let session_id = session
             .session_id
             .clone()
-            .ok_or_else(|| Error::new("unknown", "Muse session identity is unresolved"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Unknown, "Muse session identity is unresolved"))?;
         let requested = match parse_configure_request(&params.args) {
             Ok(request) => request,
             Err(error) => {
@@ -1277,7 +1294,10 @@ impl MusePlugin {
                     session_id: Some(session_id.clone()),
                 })
                 .map_err(|_| {
-                    Error::new("internal", "Muse model/list params could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Muse model/list params could not be encoded",
+                    )
                 })?,
                 deadline,
             )
@@ -1333,7 +1353,7 @@ impl MusePlugin {
                 })
                 .map_err(|_| {
                     Error::new(
-                        "internal",
+                        ErrorCode::Internal,
                         "Muse session/setModel params could not be encoded",
                     )
                 })?,
@@ -1342,7 +1362,7 @@ impl MusePlugin {
             .await
         {
             Ok(value) => value,
-            Err(error) if error.code == "native_rejected" => {
+            Err(error) if error.code == ErrorCode::NativeRejected => {
                 return Ok(with_model_catalogue_diagnostic(
                     json!({
                         "state": "rejected",
@@ -1354,7 +1374,7 @@ impl MusePlugin {
                     selection.catalogue_omits_model(),
                 ));
             }
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 return Ok(json!({
                     "state": "rejected",
                     "reason": "Muse session/setModel was not dispatched",
@@ -1363,7 +1383,7 @@ impl MusePlugin {
             Err(error) => {
                 return Err(contextual_error(
                     error,
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Muse session/setModel may have changed native state; it will not be repeated",
                 ));
             }
@@ -1376,7 +1396,7 @@ impl MusePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "Muse session/read did not prove the model switch ({})",
                         error.message
@@ -1385,7 +1405,7 @@ impl MusePlugin {
             })?;
         if reread.session.model_id.as_deref() != Some(requested_model.as_str()) {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("Muse session/read did not prove the model switch to {requested_model}"),
             ));
         }
@@ -1441,7 +1461,7 @@ impl MusePlugin {
         let session = self
             .session
             .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Muse Agent session has not started"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1451,15 +1471,18 @@ impl MusePlugin {
         )?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Muse session or event source outcome is unresolved",
             ));
         }
         let text = params
             .input_text()
-            .ok_or_else(|| Error::new("invalid", "Muse send requires args.text"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Muse send requires args.text"))?;
         if text.len() > MAX_TEXT_BYTES {
-            return Err(Error::new("frame_too_large", "Muse input exceeds 512 KiB"));
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Muse input exceeds 512 KiB",
+            ));
         }
         // One request budget (k167b): every proof read below shares the
         // dispatch `deadline`, and proof reads stop at `proof_deadline`
@@ -1484,7 +1507,7 @@ impl MusePlugin {
         let session_id = session
             .session_id
             .clone()
-            .ok_or_else(|| Error::new("unknown", "Muse session identity is unresolved"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Unknown, "Muse session identity is unresolved"))?;
         let mut event_status = match session
             .events
             .view_readback_at(session_id, None, proof_deadline)
@@ -1634,18 +1657,21 @@ impl MusePlugin {
             .flatten();
         let turn_params = Self::turn_start_params(
             native_command_id.clone(),
-            session
-                .session_id
-                .clone()
-                .ok_or_else(|| Error::new("unknown", "Muse session identity is unresolved"))?,
+            session.session_id.clone().ok_or_else(|| {
+                Error::new(ErrorCode::Unknown, "Muse session identity is unresolved")
+            })?,
             vec![NativeTurnInputPart {
                 part_type: "text".to_owned(),
                 text: Some(combined),
             }],
             effort.clone(),
         );
-        let encoded = serde_json::to_value(turn_params)
-            .map_err(|_| Error::new("internal", "Muse turn/start params could not be encoded"))?;
+        let encoded = serde_json::to_value(turn_params).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Muse turn/start params could not be encoded",
+            )
+        })?;
         if session
             .events
             .expect_turn_start(command_id.clone(), native_command_id.clone())
@@ -1664,21 +1690,21 @@ impl MusePlugin {
             .await;
         let response = match response {
             Ok(value) => value,
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 let _ = session
                     .events
                     .reject_turn_start(native_command_id.clone())
                     .await;
                 return Ok(rejected_control("Muse turn/start was not dispatched"));
             }
-            Err(error) if error.code == "native_rejected" => {
+            Err(error) if error.code == ErrorCode::NativeRejected => {
                 let _ = session
                     .events
                     .reject_turn_start(native_command_id.clone())
                     .await;
                 return Ok(rejected_control("Muse rejected turn/start"));
             }
-            Err(error) if error.code == "frame_too_large" => {
+            Err(error) if error.code == ErrorCode::FrameTooLarge => {
                 let _ = session
                     .events
                     .reject_turn_start(native_command_id.clone())
@@ -1695,7 +1721,7 @@ impl MusePlugin {
                 session.phase = SessionPhase::Unknown;
                 return Err(contextual_error(
                     error,
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Muse turn/start may have applied; the input will not be repeated",
                 ));
             }
@@ -1727,7 +1753,7 @@ impl MusePlugin {
                         .await;
                     session.phase = SessionPhase::Unknown;
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Muse turn/start steered the input into a turn it did not create",
                     ));
                 }
@@ -1738,7 +1764,7 @@ impl MusePlugin {
                         .await;
                     session.phase = SessionPhase::Unknown;
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Muse turn/start returned no exact turn identity",
                     ));
                 }
@@ -1765,7 +1791,7 @@ impl MusePlugin {
                 let _ = session.events.unknown_turn_start(native_command_id).await;
                 session.phase = SessionPhase::Unknown;
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Muse turn was accepted but its exact turn association was not retained",
                 ));
             }
@@ -1789,7 +1815,7 @@ impl MusePlugin {
         let session = self
             .session
             .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Muse Agent session has not started"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1799,7 +1825,7 @@ impl MusePlugin {
         )?;
         if params.request_id.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "turn/steer does not accept request_id",
             ));
         }
@@ -1807,16 +1833,21 @@ impl MusePlugin {
             .turn_id
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| Error::new("stale_turn", "turn/steer requires a captured turn id"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleTurn,
+                    "turn/steer requires a captured turn id",
+                )
+            })?;
         let text = params
             .input_text()
-            .ok_or_else(|| Error::new("invalid", "Muse steer requires args.text"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Muse steer requires args.text"))?;
         if params.verb != AgentCommandVerb::Inject && text.len() > MAX_TEXT_BYTES {
             return Ok(rejected_control("Muse steer input exceeds 512 KiB"));
         }
         if session.secrets.iter().any(|secret| text.contains(secret)) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "Muse steer contains a known credential",
             ));
         }
@@ -1845,7 +1876,10 @@ impl MusePlugin {
                     exclude_items: Some(true),
                 })
                 .map_err(|_| {
-                    Error::new("internal", "Muse steer read params could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Muse steer read params could not be encoded",
+                    )
                 })?,
                 Instant::now() + STEER_READ_DEADLINE,
             )
@@ -1914,9 +1948,9 @@ impl MusePlugin {
             .await;
         match response {
             Err(error)
-                if native_no_write(&error.code)
-                    || error.code == "native_rejected"
-                    || error.code == "frame_too_large" =>
+                if native_no_write(error.code.as_str())
+                    || error.code == ErrorCode::NativeRejected
+                    || error.code == ErrorCode::FrameTooLarge =>
             {
                 let mut result = rejected_control("Muse turn/steer was not applied");
                 eliot_plugin::session::attach_failure_origin(
@@ -1980,10 +2014,10 @@ impl MusePlugin {
     /// context outcome; rejected/unknown results settle unchanged.
     async fn inject_active_turn(&mut self, params: AgentCommandParams) -> Result<Value> {
         let args: InjectArgs = serde_json::from_value(params.args.clone())
-            .map_err(|_| Error::new("invalid", "inject args are malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "inject args are malformed"))?;
         if args.point != InjectPoint::ActiveTurn {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Muse inject point is not available on the active turn",
             ));
         }
@@ -1995,7 +2029,7 @@ impl MusePlugin {
                 application_point: InjectPoint::ActiveTurn,
                 consumer_id,
             })
-            .map_err(|_| Error::new("internal", "context outcome could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "context outcome could not be encoded"))?;
         }
         Ok(result)
     }
@@ -2004,7 +2038,7 @@ impl MusePlugin {
         let session = self
             .session
             .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Muse Agent session has not started"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -2015,13 +2049,13 @@ impl MusePlugin {
         let turn_id = params.turn_id.as_deref().filter(|id| !id.is_empty());
         if params.request_id.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "turn/cancel does not accept request_id",
             ));
         }
         if session.phase == SessionPhase::Stopped {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Muse plugin is stopping; no further input is accepted",
             ));
         }
@@ -2101,9 +2135,9 @@ impl MusePlugin {
             .await;
         match response {
             Err(error)
-                if native_no_write(&error.code)
-                    || error.code == "native_rejected"
-                    || error.code == "frame_too_large" =>
+                if native_no_write(error.code.as_str())
+                    || error.code == ErrorCode::NativeRejected
+                    || error.code == ErrorCode::FrameTooLarge =>
             {
                 let result = rejected_control(&format!(
                     "Muse turn/cancel was not applied: {}",
@@ -2144,7 +2178,7 @@ impl MusePlugin {
         let session = self
             .session
             .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Muse Agent session has not started"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Muse Agent session has not started"))?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -2165,11 +2199,11 @@ impl MusePlugin {
             .await
         {
             Ok(result) => Ok(result),
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 let result = rejected_control("Muse request reply was not dispatched");
                 Ok(result)
             }
-            Err(error) if error.code == "unknown" => {
+            Err(error) if error.code == ErrorCode::Unknown => {
                 Ok(unknown_control("Muse request reply outcome is unknown"))
             }
             Err(error)
@@ -2196,7 +2230,7 @@ impl MusePlugin {
         let session = self
             .session
             .as_mut()
-            .ok_or_else(|| Error::new("not_found", "Muse Agent session is not retained"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Muse Agent session is not retained"))?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -2270,7 +2304,7 @@ impl MusePlugin {
         let session = self
             .session
             .as_mut()
-            .ok_or_else(|| Error::new("not_found", "Muse Agent session is not retained"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Muse Agent session is not retained"))?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -2289,10 +2323,9 @@ impl MusePlugin {
         )? {
             return Ok(json!({"state": "applied"}));
         }
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("unknown", "stop lost its retained native session"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::Unknown, "stop lost its retained native session")
+        })?;
         terminate_session(session, false, deadline).await?;
         Ok(json!({"state": "applied"}))
     }
@@ -2413,13 +2446,13 @@ fn parse_configure_request(args: &Value) -> Result<eliot_core::ConfigureCommandA
         && !is_reasoning_effort_tier(effort)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("Muse effort {effort} is not a supported reasoning tier"),
         ));
     }
     if model.is_none() && effort.is_none() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Muse configure needs a model or an effort",
         ));
     }
@@ -2443,8 +2476,12 @@ impl MusePlugin {
         )?;
         let program =
             required_native_cmd(snapshot, "Muse model.list requires a discovered native cmd")?;
-        let cwd = std::env::current_dir()
-            .map_err(|_| Error::new("internal", "Muse model.list could not read its cwd"))?;
+        let cwd = std::env::current_dir().map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Muse model.list could not read its cwd",
+            )
+        })?;
         let initialized = self
             .initialized
             .as_ref()
@@ -2472,7 +2509,7 @@ impl MusePlugin {
         host.close().await?;
         if host.catalogue.models.is_empty() && host.refresh_failed() {
             return Err(host.catalogue_error(Error::new(
-                "native_model_unavailable",
+                ErrorCode::NativeModelUnavailable,
                 "Muse model/list still returned an empty catalogue",
             )));
         }
@@ -2520,8 +2557,12 @@ async fn read_live_snapshot(
         }
     };
     let explicit_idle = raw.pointer("/session/activeTurnId") == Some(&Value::Null);
-    let readback: NativeSessionReadResult = serde_json::from_value(raw)
-        .map_err(|_| Error::new("native_readback", "Muse session/read response was invalid"))?;
+    let readback: NativeSessionReadResult = serde_json::from_value(raw).map_err(|_| {
+        Error::new(
+            ErrorCode::NativeReadback,
+            "Muse session/read response was invalid",
+        )
+    })?;
     let event_status = session.events.status();
     let mut last_turn = if let Some(turn_id) = turn_id {
         let exact_running = readback.session.status == "running"
@@ -2682,7 +2723,12 @@ async fn read_owned_session_value(
                 session_id: session_id.to_owned(),
                 exclude_items: Some(true),
             })
-            .map_err(|_| Error::new("internal", "Muse session/read params could not be encoded"))?,
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Muse session/read params could not be encoded",
+                )
+            })?,
             deadline,
         )
         .await?;
@@ -2692,7 +2738,7 @@ async fn read_owned_session_value(
         .and_then(Value::as_str);
     if owned != Some(session_id) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Muse session/read returned another native session",
         ));
     }
@@ -2705,8 +2751,12 @@ async fn read_owned_session_at(
     deadline: Instant,
 ) -> Result<NativeSessionReadResult> {
     let value = read_owned_session_value(client, session_id, deadline).await?;
-    serde_json::from_value(value)
-        .map_err(|_| Error::new("native_readback", "Muse session/read response was invalid"))
+    serde_json::from_value(value).map_err(|_| {
+        Error::new(
+            ErrorCode::NativeReadback,
+            "Muse session/read response was invalid",
+        )
+    })
 }
 
 async fn read_owned_session(
@@ -2742,25 +2792,33 @@ async fn read_view_page(
             .call(
                 "view/page",
                 serde_json::to_value(params).map_err(|_| {
-                    Error::new("internal", "Muse view/page params could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Muse view/page params could not be encoded",
+                    )
                 })?,
                 Instant::now() + RPC_TIMEOUT,
             )
             .await?,
     )
-    .map_err(|_| Error::new("native_readback", "Muse view/page response was invalid"))
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::NativeReadback,
+            "Muse view/page response was invalid",
+        )
+    })
 }
 
 fn check_configure_model_ack(response: Value, command_id: &str) -> Result<()> {
     let ack: NativeSessionSetModelResult = serde_json::from_value(response).map_err(|_| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Muse session/setModel ack did not match the installed schema",
         )
     })?;
     if ack.command_id != command_id || ack.status != "accepted" {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Muse session/setModel did not acknowledge the exact submitted command",
         ));
     }
@@ -2783,7 +2841,7 @@ async fn read_effective_reasoning_effort(
         let changed: NativeSessionReasoningEffortChangedNotification =
             serde_json::from_value(event.params.clone()).map_err(|_| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Muse view session/reasoningEffortChanged did not match the 1.4 schema",
                 )
             })?;
@@ -2812,7 +2870,7 @@ async fn verify_resume_preflight(
     let readback = read_owned_session(client, session_id).await?;
     if let Some(reason) = readback.history.unavailable_reason() {
         return Err(Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             format!("Muse retained view is unavailable ({})", reason.label()),
         ));
     }
@@ -2856,7 +2914,7 @@ async fn read_latest_native_turn_status(
                 let completed: NativeTurnCompletedNotification =
                     serde_json::from_value(event.params.clone()).map_err(|_| {
                         Error::new(
-                            "native_readback",
+                            ErrorCode::NativeReadback,
                             "Muse view turn/completed did not match the 1.4 schema",
                         )
                     })?;
@@ -2869,7 +2927,7 @@ async fn read_latest_native_turn_status(
                     NativeTurnTerminal::Cancelled => "cancelled",
                     NativeTurnTerminal::Other => {
                         return Err(Error::new(
-                            "native_readback",
+                            ErrorCode::NativeReadback,
                             "Muse view turn/completed carried an unknown terminal",
                         ));
                     }
@@ -2880,7 +2938,7 @@ async fn read_latest_native_turn_status(
                 let started: NativeTurnStartedNotification =
                     serde_json::from_value(event.params.clone()).map_err(|_| {
                         Error::new(
-                            "native_readback",
+                            ErrorCode::NativeReadback,
                             "Muse view turn/started did not match the 1.4 schema",
                         )
                     })?;
@@ -2946,7 +3004,10 @@ async fn read_owned_turn(
                 cursor = Some(next);
             }
             Some(_) => {
-                return Err(Error::new("native_readback", "Muse view cursor repeated"));
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Muse view cursor repeated",
+                ));
             }
             None => break,
         }
@@ -2981,7 +3042,7 @@ fn observe_view_event(
             let completed: NativeTurnCompletedNotification =
                 serde_json::from_value(event.params.clone()).map_err(|_| {
                     Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "Muse view turn/completed did not match the 1.4 schema",
                     )
                 })?;
@@ -2995,7 +3056,7 @@ fn observe_view_event(
                     NativeTurnTerminal::Cancelled => "interrupted".to_owned(),
                     NativeTurnTerminal::Other => {
                         return Err(Error::new(
-                            "native_readback",
+                            ErrorCode::NativeReadback,
                             "Muse view turn/completed carried an unknown terminal",
                         ));
                     }
@@ -3012,7 +3073,7 @@ fn observe_view_event(
             let completed: NativeItemCompletedNotification =
                 serde_json::from_value(event.params.clone()).map_err(|_| {
                     Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "Muse view item/completed did not match the 1.4 schema",
                     )
                 })?;
@@ -3208,7 +3269,7 @@ async fn check_model_mode(session: &AgentSession, model: &str, deadline: Instant
             Ok(())
         } else {
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Muse Contributor mode is fixed on for this host. Start a new Muse Agent with an ordinary model to use that selector.",
             ))
         };
@@ -3230,7 +3291,7 @@ async fn check_model_mode(session: &AgentSession, model: &str, deadline: Instant
         return Ok(());
     }
     Err(Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         "Muse Contributor mode is unconfirmed for this host. Enable it in Muse or start a new Agent with a Contributor profile.",
     ))
 }

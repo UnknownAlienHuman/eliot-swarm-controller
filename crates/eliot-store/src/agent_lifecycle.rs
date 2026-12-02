@@ -1,13 +1,14 @@
 //! Explicit owner tree operations, sharing retention's command deletion.
 use super::*;
 use context::{UNDISPATCHED_SWARM_NOTE_SQL, withdraw_swarm_notes_tx};
+use eliot_core::ErrorCode;
 use eliot_core::NativeChildActivityState;
 use eliot_core::api::AgentTreeResponse;
 
 fn delete_sql_error(error: rusqlite::Error) -> Error {
     if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
         return Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Agent deletion violates a Store constraint",
         );
     }
@@ -60,7 +61,15 @@ impl From<StoredAgentDeleteReceipt> for AgentDeleteReceipt {
             } => Self::Pending,
             StoredAgentDeleteReceipt::Staged {
                 stage: AgentDeleteStage::Refused { error },
-            } => Self::Refused(Error::new(error.code, error.message)),
+            } => {
+                let Some(code) = ErrorCode::decode_wire(&error.code) else {
+                    return Self::Refused(Error::new(
+                        ErrorCode::InvalidReply,
+                        "stored agent deletion error code is invalid",
+                    ));
+                };
+                Self::Refused(Error::new(code, error.message))
+            }
         }
     }
 }
@@ -88,7 +97,7 @@ fn agent_delete_error_value(error: &Error) -> Value {
 fn agent_delete_replay_result(receipt: AgentDeleteReceipt) -> Result<AgentTreeResponse> {
     match receipt {
         AgentDeleteReceipt::Pending => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Agent deletion has an unsettled external cleanup receipt",
         )),
         AgentDeleteReceipt::Completed(value) => Ok(value),
@@ -111,12 +120,12 @@ fn current_agent_tree_tx(
     before_cleanup: bool,
 ) -> Result<(Vec<i64>, Vec<Agent>)> {
     if load_agent_by_num(tx, root)?.is_none() {
-        return Err(Error::new("not_found", "Agent was not found"));
+        return Err(Error::new(ErrorCode::NotFound, "Agent was not found"));
     }
     let members = hierarchy::subtree_member_nums(tx, root, MAX_PAGE_ENTRIES as i64)?;
     if members.len() > MAX_PAGE_ENTRIES {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "Agent tree exceeds operation bound",
         ));
     }
@@ -138,7 +147,7 @@ fn current_agent_tree_tx(
     let mut agents = Vec::with_capacity(members.len());
     for num in &members {
         let row = load_agent_by_num(tx, *num)?
-            .ok_or_else(|| Error::new("source_integrity", "Agent tree changed"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Agent tree changed"))?;
         // Archive hides a tree that is not working: idle, ended
         // (stopped, failed or lost), or detached external observation.
         // Delete needs a settled end or a detached observer. A detached
@@ -171,10 +180,10 @@ fn current_agent_tree_tx(
             if archived.is_some()
                 && let Some(message) = native_children::archive_blocker(tx, &row)?
             {
-                return Err(Error::new("busy", message));
+                return Err(Error::new(ErrorCode::Busy, message));
             }
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!(
                     "{} is {:?}; {} requires {}",
                     row.id,
@@ -199,12 +208,15 @@ fn current_agent_tree_tx(
                 [num], |r| r.get(0),
             ).map_err(sql_error)?;
             if bound {
-                return Err(Error::new("busy", "provider probe hold is still bound"));
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "provider probe hold is still bound",
+                ));
             }
         }
         if let Some(turn) = row.active_turn.as_deref() {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!(
                     "{} generation {} has active turn {turn}",
                     row.id, row.generation
@@ -213,7 +225,7 @@ fn current_agent_tree_tx(
         }
         if !row.pending.is_empty() {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!(
                     "{} generation {} has {} pending requests",
                     row.id,
@@ -245,7 +257,7 @@ fn current_agent_tree_tx(
             let generation =
                 generation.map_or_else(|| "unassigned".to_owned(), |value| value.to_string());
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!(
                     "{} has {state} command {command} (generation {generation})",
                     row.id
@@ -275,7 +287,7 @@ fn current_agent_tree_tx(
             .map_err(sql_error)?;
         if let Some((turn, state, generation)) = turn {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!("{} generation {generation} has {state} turn {turn}", row.id),
             ));
         }
@@ -308,7 +320,7 @@ fn current_agent_tree_tx(
                 custody_blocker_tx(tx, *num, observers, workspace_cleanup_generation)?
         {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!(
                     "{} still has {}; {method} requires {} custody",
                     row.id,
@@ -363,7 +375,7 @@ fn verify_agent_delete_snapshot(expected: &[Agent], current: &[Agent]) -> Result
     current_ids.sort_unstable();
     if expected_ids.windows(2).any(|pair| pair[0].0 == pair[1].0) || expected_ids != current_ids {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "Agent tree membership or generation changed since delete inspection",
         ));
     }
@@ -407,7 +419,7 @@ impl Store {
         if outcome.is_err() && !self.connection.is_autocommit() {
             self.write_faulted.set(true);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent delete inspection rollback could not be verified",
             ));
         }
@@ -428,11 +440,11 @@ impl Store {
         if let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? {
             return match result {
                 AgentDeleteReceipt::Pending => Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Agent deletion already has an unsettled external cleanup receipt",
                 )),
                 AgentDeleteReceipt::Completed(_) => Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Agent deletion is already complete; inspect its retained result",
                 )),
                 AgentDeleteReceipt::Refused(error) => Err(error),
@@ -443,7 +455,7 @@ impl Store {
         if outcome.is_err() && !self.connection.is_autocommit() {
             self.write_faulted.set(true);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent delete reservation rollback could not be verified",
             ));
         }
@@ -466,11 +478,11 @@ impl Store {
         if let Some(receipt) = agent_delete_receipt_tx(&tx, id, &digest)? {
             return match receipt {
                 AgentDeleteReceipt::Pending => Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Agent deletion already has an unsettled external cleanup receipt",
                 )),
                 AgentDeleteReceipt::Completed(_) => Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Agent deletion is already complete; inspect its retained result",
                 )),
                 AgentDeleteReceipt::Refused(error) => Err(error),
@@ -513,7 +525,7 @@ impl Store {
         if outcome.is_err() && !self.connection.is_autocommit() {
             self.write_faulted.set(true);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent deletion rollback could not be verified",
             ));
         }
@@ -539,7 +551,7 @@ impl Store {
             Some(AgentDeleteReceipt::Refused(error)) => return Err(error),
             None => {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Agent deletion has no cleanup reservation",
                 ));
             }
@@ -569,7 +581,7 @@ impl Store {
             .map_err(delete_sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Agent delete reservation changed before settlement",
             ));
         }
@@ -579,7 +591,7 @@ impl Store {
             {
                 self.write_faulted.set(true);
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Agent deletion commit outcome is unknown",
                 ));
             }
@@ -595,12 +607,12 @@ impl Store {
         let payload = agent_delete_payload(agent);
         let Some(result) = self.cleanup_replay("owner", id, "agent.delete", &payload)? else {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Agent deletion has no cleanup reservation to fail",
             ));
         };
         match result {
-            AgentDeleteReceipt::Pending if error.code == "unknown" => return Ok(()),
+            AgentDeleteReceipt::Pending if error.code == ErrorCode::Unknown => return Ok(()),
             AgentDeleteReceipt::Pending => {}
             AgentDeleteReceipt::Completed(_) | AgentDeleteReceipt::Refused(_) => return Ok(()),
         }
@@ -609,7 +621,7 @@ impl Store {
         if outcome.is_err() && !self.connection.is_autocommit() {
             self.write_faulted.set(true);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent delete refusal rollback could not be verified",
             ));
         }
@@ -635,7 +647,7 @@ impl Store {
             }
             None => {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Agent deletion has no cleanup reservation to fail",
                 ));
             }
@@ -643,7 +655,7 @@ impl Store {
         let root = parse_agent_id(agent)?;
         if load_agent_by_num(&tx, root)?.is_none() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Agent deletion is reserved but its Agent row is absent",
             ));
         }
@@ -662,7 +674,7 @@ impl Store {
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Agent delete reservation changed before refusal settlement",
             ));
         }
@@ -893,7 +905,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     ));
     if retained_root {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "a retained native observation still refers to this root",
         ));
     }
@@ -929,7 +941,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     }
     if command_count > MAX_DELETE_COMMANDS {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "Agent command tree exceeds deletion bound",
         ));
     }
@@ -969,7 +981,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     );
     if let Some(command) = crossing {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!(
                 "command {command} crosses the selected Agent tree and still needs its linked history"
             ),
@@ -991,7 +1003,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
     );
     if let Some((principal, rule)) = pin {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!("retained history is pinned by a live rule cursor ({principal}/{rule}); retry after it catches up or remove the obsolete rule"),
         ).with_where(AGENT_DELETE_RULE_CURSOR));
     }
@@ -1014,7 +1026,7 @@ fn prepare_delete_tree_tx(tx: &Transaction<'_>, members: &[i64]) -> Result<Vec<S
         .map_err(delete_sql_error)?;
     if ids.len() != command_count {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "command tree is incomplete or exceeds its depth bound",
         ));
     }
@@ -1294,9 +1306,15 @@ impl Store {
 
 fn decode_quota_observation(data: String) -> Result<core::api::harness::QuotaObservation> {
     let value: Value = decode_json(&data)?;
-    let observation: core::api::harness::QuotaObservation =
-        serde_json::from_value(value.get("observation").cloned().unwrap_or(Value::Null))
-            .map_err(|_| Error::new("source_integrity", "retained quota observation invalid"))?;
+    let observation: core::api::harness::QuotaObservation = serde_json::from_value(
+        value.get("observation").cloned().unwrap_or(Value::Null),
+    )
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "retained quota observation invalid",
+        )
+    })?;
     observation.validate()?;
     Ok(observation)
 }

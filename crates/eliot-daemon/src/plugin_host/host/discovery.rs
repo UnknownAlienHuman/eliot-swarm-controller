@@ -4,6 +4,7 @@ use super::{
     AgentKey, PluginHost, build_process_environment, metadata_secret_snapshot, redact_native_error,
     require_proxy_capability, signal_progress,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy, StderrSource,
     api::{DiscoverPage, HarnessCapabilities, harness::NativeArchiveBinding, is_supported_harness},
@@ -37,12 +38,15 @@ const MAX_PAGE_BYTES: usize = 900 * 1024;
 
 /// The interactive readers are at their in-flight bound.
 fn readers_busy() -> Error {
-    Error::new("busy", "metadata_readers in-flight bound reached (limit=4)")
-        .with_where("router.dispatch.discovery_readers")
-        .with_origin(
-            eliot_core::FailureOrigin::Swarm,
-            "discovery readers at their in-flight bound",
-        )
+    Error::new(
+        ErrorCode::Busy,
+        "metadata_readers in-flight bound reached (limit=4)",
+    )
+    .with_where("router.dispatch.discovery_readers")
+    .with_origin(
+        eliot_core::FailureOrigin::Swarm,
+        "discovery readers at their in-flight bound",
+    )
 }
 
 pub(super) struct Reader {
@@ -85,7 +89,7 @@ impl PluginHost {
         });
         response
             .await
-            .map_err(|_| Error::new("unavailable", "Native history reader stopped"))?
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "Native history reader stopped"))?
     }
 
     async fn read_historical_turn(
@@ -120,8 +124,9 @@ impl PluginHost {
         let until = Instant::now() + READER_DEADLINE;
         let read = async {
             reader.initialize(harness, until).await?;
-            let payload = serde_json::to_value(&request)
-                .map_err(|_| Error::new("invalid", "Could not encode turn history binding"))?;
+            let payload = serde_json::to_value(&request).map_err(|_| {
+                Error::new(ErrorCode::Invalid, "Could not encode turn history binding")
+            })?;
             let reply = reader.client.call(method, payload, until).await?;
             reject_reserved_metadata(&reply, &reader.metadata_secrets, method)?;
             if reply["native_scope"].as_str() != Some(request.native_scope.as_str())
@@ -129,20 +134,27 @@ impl PluginHost {
                 || reply["turn_id"].as_str() != Some(request.turn_id.as_str())
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Native history reply changed its binding",
                 ));
             }
             let outcome = reply.get("outcome").ok_or_else(|| {
-                Error::new("source_integrity", "Native history omitted its outcome")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Native history omitted its outcome",
+                )
             })?;
-            serde_json::from_value(outcome.clone())
-                .map_err(|_| Error::new("source_integrity", "Native history outcome is malformed"))
+            serde_json::from_value(outcome.clone()).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Native history outcome is malformed",
+                )
+            })
         };
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new("unavailable", "Native history reader exceeded its deadline"))),
-            _ = stop.changed() => Err(Error::new("cancelled", "Native history reader was cancelled")),
+                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "Native history reader exceeded its deadline"))),
+            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "Native history reader was cancelled")),
         };
         let closure = reader
             .close_until(self, None, metadata_reader_close_deadline(&stop))
@@ -191,7 +203,10 @@ impl PluginHost {
         limit: usize,
     ) -> Result<Value> {
         if !(1..=1_000).contains(&limit) {
-            return Err(Error::new("invalid", "discovery limit must be 1..=1000"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "discovery limit must be 1..=1000",
+            ));
         }
         for (name, value, max) in [
             ("scope", native_scope.as_deref(), 512),
@@ -200,14 +215,17 @@ impl PluginHost {
             if value.is_some_and(|value| {
                 value.is_empty() || value.len() > max || value.chars().any(char::is_control)
             }) {
-                return Err(Error::new("invalid", format!("invalid discovery {name}")));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    format!("invalid discovery {name}"),
+                ));
             }
         }
         if !HarnessCapabilities::of(profile["harness"].as_str().unwrap_or_default())
             .native_discovery
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "profile does not support discovery",
             ));
         }
@@ -236,7 +254,7 @@ impl PluginHost {
         });
         response
             .await
-            .map_err(|_| Error::new("unavailable", "discovery reader stopped"))?
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "discovery reader stopped"))?
     }
 
     /// Archive one terminal native session through the harness's own
@@ -257,7 +275,7 @@ impl PluginHost {
             .is_none()
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "native archive needs a codex or opencode profile",
             ));
         }
@@ -265,7 +283,10 @@ impl PluginHost {
             || native_ref.len() > 512
             || native_ref.chars().any(char::is_control)
         {
-            return Err(Error::new("invalid", "native session reference is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "native session reference is invalid",
+            ));
         }
         let environment = Value::Object(build_process_environment(&profile)?);
         let (id, stop_rx, done_tx) = self.register_metadata_reader()?;
@@ -282,7 +303,7 @@ impl PluginHost {
         });
         response
             .await
-            .map_err(|_| Error::new("unavailable", "archive reader stopped"))?
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "archive reader stopped"))?
     }
 
     /// Reuse the native adapter's exact start-plan validator in a tracked
@@ -322,7 +343,10 @@ impl PluginHost {
             .transpose()?;
         if is_resume {
             agent.generation = agent.generation.checked_add(1).ok_or_else(|| {
-                Error::new("unknown", "no successor generation for readiness probe")
+                Error::new(
+                    ErrorCode::Unknown,
+                    "no successor generation for readiness probe",
+                )
             })?;
         }
         let (environment, mcp) = super::build_target_environment(
@@ -373,7 +397,7 @@ impl PluginHost {
         });
         response
             .await
-            .map_err(|_| Error::new("unknown", "start-plan reader stopped"))?
+            .map_err(|_| Error::new(ErrorCode::Unknown, "start-plan reader stopped"))?
     }
 
     async fn read_start_plan(
@@ -388,7 +412,7 @@ impl PluginHost {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "start-plan reader cancelled before opening",
                 )),
                 cleanup: ReaderCleanup::Confirmed,
@@ -418,17 +442,17 @@ impl PluginHost {
                 require_proxy_capability(&profile, &manifest)?;
                 let verb = if is_resume { "resume" } else { "launch" };
                 if !manifest.verbs.iter().any(|value| value == verb) {
-                    return Err(Error::new("unsupported", "adapter has no matching managed start verb"));
+                    return Err(Error::new(ErrorCode::Unsupported, "adapter has no matching managed start verb"));
                 }
                 params.source_plan = Some(super::manifest_source_plan(&manifest, &harness)?);
-                let wire = serde_json::to_value(params).map_err(|_| Error::new("unknown", "cannot encode start plan"))?;
+                let wire = serde_json::to_value(params).map_err(|_| Error::new(ErrorCode::Unknown, "cannot encode start plan"))?;
                 let reply = reader.client.call(method, wire, until).await?;
                 if reply != json!({"validated":true}) {
-                    return Err(Error::new("unknown", "adapter did not confirm startup validation"));
+                    return Err(Error::new(ErrorCode::Unknown, "adapter did not confirm startup validation"));
                 }
                 Ok(())
             } => result,
-            _ = stop.changed() => Err(Error::new("unknown", "start-plan reader cancelled")),
+            _ = stop.changed() => Err(Error::new(ErrorCode::Unknown, "start-plan reader cancelled")),
         };
         let secrets = reader.secrets.clone();
         let closure = reader
@@ -456,19 +480,19 @@ impl PluginHost {
             .is_none()
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "profile.store requires a Codex profile",
             ));
         }
         if profile.get("pass_env_values").is_none() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "legacy native store inputs cannot be reselected",
             ));
         }
         if !std::path::Path::new(workspace).is_dir() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "profile.store requires the prepared workspace",
             ));
         }
@@ -488,7 +512,7 @@ impl PluginHost {
         });
         response
             .await
-            .map_err(|_| Error::new("unavailable", "profile.store reader stopped"))?
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "profile.store reader stopped"))?
     }
 
     /// Read-only native model catalogue for `harness.models`. A dedicated
@@ -508,7 +532,7 @@ impl PluginHost {
             .filter(|harness| is_supported_harness(harness))
         else {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "harness.models needs a codex, claude, muse, opencode or antigravity profile",
             ));
         };
@@ -549,7 +573,10 @@ impl PluginHost {
         });
         response.await.map_err(|_| {
             Error::new(
-                options.interruption_code.unwrap_or("unavailable"),
+                options
+                    .interruption_code
+                    .cloned()
+                    .unwrap_or(ErrorCode::Unavailable),
                 "model.list reader stopped",
             )
         })?
@@ -571,7 +598,7 @@ impl PluginHost {
             .is_some_and(is_supported_harness)
         {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "harness.quota needs a supported native profile",
             ));
         }
@@ -589,7 +616,7 @@ impl PluginHost {
         });
         response
             .await
-            .map_err(|_| Error::new("unavailable", "quota.read reader stopped"))?
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "quota.read reader stopped"))?
     }
 
     async fn read_quota(
@@ -602,7 +629,7 @@ impl PluginHost {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
-                    "cancelled",
+                    ErrorCode::Cancelled,
                     "quota.read was cancelled before spawn",
                 )),
                 cleanup: ReaderCleanup::Confirmed,
@@ -616,7 +643,7 @@ impl PluginHost {
         }
         let Some(harness) = profile["harness"].as_str() else {
             return MetadataRead {
-                result: Err(Error::new("invalid", "missing harness")),
+                result: Err(Error::new(ErrorCode::Invalid, "missing harness")),
                 cleanup: ReaderCleanup::Confirmed,
             };
         };
@@ -653,14 +680,17 @@ impl PluginHost {
                 profile,
                 environment,
             })
-            .map_err(|_| Error::new("internal", "quota.read params encoding failed"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "quota.read params encoding failed"))?;
             let value = reader.client.call("quota.read", request, until).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "quota.read")?;
             let details = value
                 .get("details")
                 .filter(|details| details.is_object())
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "quota.read details are malformed")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "quota.read details are malformed",
+                    )
                 })?;
             if serde_json::to_vec(details)
                 .map(|bytes| bytes.len())
@@ -668,7 +698,7 @@ impl PluginHost {
                 > 8192
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "quota.read details exceed 8192 encoded bytes",
                 ));
             }
@@ -676,8 +706,8 @@ impl PluginHost {
         };
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new("timeout", "quota.read deadline exceeded"))),
-            _ = stop.changed() => Err(Error::new("cancelled", "quota.read was cancelled")),
+                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Timeout, "quota.read deadline exceeded"))),
+            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "quota.read was cancelled")),
         };
         let result = result.map_err(|error| {
             let message = error.message.clone();
@@ -702,7 +732,7 @@ impl PluginHost {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
-                    "cancelled",
+                    ErrorCode::Cancelled,
                     "native.archive was cancelled before spawn",
                 )),
                 cleanup: ReaderCleanup::Confirmed,
@@ -710,7 +740,7 @@ impl PluginHost {
         }
         let Some(harness) = profile["harness"].as_str() else {
             return MetadataRead {
-                result: Err(Error::new("invalid", "missing harness")),
+                result: Err(Error::new(ErrorCode::Invalid, "missing harness")),
                 cleanup: ReaderCleanup::Confirmed,
             };
         };
@@ -757,8 +787,9 @@ impl PluginHost {
                     .flatten(),
                 workspace: workspace_bound.then(|| agent.workspace.clone()).flatten(),
             };
-            let request = serde_json::to_value(&request)
-                .map_err(|_| Error::new("invalid", "native.archive params cannot encode"))?;
+            let request = serde_json::to_value(&request).map_err(|_| {
+                Error::new(ErrorCode::Invalid, "native.archive params cannot encode")
+            })?;
             archive_dispatched = true;
             let value = reader.client.call("native.archive", request, until).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "native.archive")?;
@@ -766,11 +797,14 @@ impl PluginHost {
                 .get("archived")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "native.archive result is malformed")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "native.archive result is malformed",
+                    )
                 })?;
             if !archived {
                 return Err(Error::new(
-                    "native_archive_failed",
+                    ErrorCode::NativeArchiveFailed,
                     "native archive did not confirm the session",
                 ));
             }
@@ -778,13 +812,16 @@ impl PluginHost {
         };
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new("unavailable", "native.archive deadline exceeded"))),
-            _ = stop.changed() => Err(Error::new("cancelled", "native.archive was cancelled")),
+                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "native.archive deadline exceeded"))),
+            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "native.archive was cancelled")),
         };
         let result = result.map_err(|error| {
-            let refused = workspace_bound && error.code == "native_archive_refused";
+            let refused = workspace_bound && error.code == ErrorCode::NativeArchiveRefused;
             let error = if archive_dispatched && !refused {
-                Error::new("unknown", "native.archive may have taken effect; no replay")
+                Error::new(
+                    ErrorCode::Unknown,
+                    "native.archive may have taken effect; no replay",
+                )
             } else {
                 error
             };
@@ -850,7 +887,7 @@ impl PluginHost {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
-                    "cancelled",
+                    ErrorCode::Cancelled,
                     "model.list was cancelled before spawn",
                 )),
                 cleanup: ReaderCleanup::Confirmed,
@@ -859,7 +896,7 @@ impl PluginHost {
         if Instant::now() >= until {
             return MetadataRead {
                 result: Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "model.list deadline exceeded before spawn",
                 )),
                 cleanup: ReaderCleanup::Confirmed,
@@ -869,7 +906,7 @@ impl PluginHost {
         let environment = request.target_environment.as_ref().unwrap_or(&Value::Null);
         let Some(harness) = profile["harness"].as_str() else {
             return MetadataRead {
-                result: Err(Error::new("invalid", "missing harness")),
+                result: Err(Error::new(ErrorCode::Invalid, "missing harness")),
                 cleanup: ReaderCleanup::Confirmed,
             };
         };
@@ -901,8 +938,9 @@ impl PluginHost {
             }
             let manifest = reader.initialize(&harness, until).await?;
             require_proxy_capability(profile, &manifest)?;
-            let request = serde_json::to_value(&request)
-                .map_err(|_| Error::new("internal", "model.list params encoding failed"))?;
+            let request = serde_json::to_value(&request).map_err(|_| {
+                Error::new(ErrorCode::Internal, "model.list params encoding failed")
+            })?;
             let value = reader.client.call("model.list", request, until).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "model.list")?;
             ModelCatalogue::decode(value, None)
@@ -910,10 +948,14 @@ impl PluginHost {
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
                 result.unwrap_or_else(|_| Err(Error::new(
-                    HarnessCapabilities::of(&harness).model_reader.interruption_code.unwrap_or("unavailable"),
+                    HarnessCapabilities::of(&harness)
+                        .model_reader
+                        .interruption_code
+                        .cloned()
+                        .unwrap_or(ErrorCode::Unavailable),
                     "model.list deadline exceeded",
                 ))),
-            _ = stop.changed() => Err(Error::new("cancelled", "model.list was cancelled")),
+            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "model.list was cancelled")),
         };
         self.close_metadata_reader(reader, &stop, result, "model.list")
             .await
@@ -937,7 +979,7 @@ impl PluginHost {
             );
             crate::logging::record(
                 &SecretPolicy::new(secrets.iter()),
-                &error.code,
+                error.code.as_str(),
                 &[("operation", operation)],
                 Some(&error),
             );
@@ -963,7 +1005,10 @@ impl PluginHost {
         .await
         {
             Ok(Ok(slot)) => Ok(slot),
-            Ok(Err(_)) => Err(Error::new("unavailable", "discovery admission is closed")),
+            Ok(Err(_)) => Err(Error::new(
+                ErrorCode::Unavailable,
+                "discovery admission is closed",
+            )),
             Err(_) => Err(readers_busy()),
         }
     }
@@ -982,7 +1027,7 @@ impl PluginHost {
             .try_acquire_owned()
             .map_err(|error| match error {
                 tokio::sync::TryAcquireError::Closed => {
-                    Error::new("unavailable", "discovery admission is closed")
+                    Error::new(ErrorCode::Unavailable, "discovery admission is closed")
                 }
                 tokio::sync::TryAcquireError::NoPermits => readers_busy(),
             })?;
@@ -1005,7 +1050,7 @@ impl PluginHost {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| Error::new("unavailable", "discovery admission is closed"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "discovery admission is closed"))?;
         self.register_metadata_reader_slot(slot)
     }
 
@@ -1022,7 +1067,10 @@ impl PluginHost {
         let (done_tx, done_rx) = watch::channel(ReaderCleanup::Pending);
         let mut readers = self.state.readers.lock_recover();
         if self.state.discovery_closed.load(Ordering::SeqCst) {
-            return Err(Error::new("unavailable", "discovery admission is closed"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "discovery admission is closed",
+            ));
         }
         readers.insert(
             id.clone(),
@@ -1053,7 +1101,7 @@ impl PluginHost {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
-                    "cancelled",
+                    ErrorCode::Cancelled,
                     "profile.store was cancelled before spawn",
                 )),
                 cleanup: ReaderCleanup::Confirmed,
@@ -1061,7 +1109,7 @@ impl PluginHost {
         }
         let Some(harness) = params.profile["harness"].as_str() else {
             return MetadataRead {
-                result: Err(Error::new("invalid", "missing harness")),
+                result: Err(Error::new(ErrorCode::Invalid, "missing harness")),
                 cleanup: ReaderCleanup::Confirmed,
             };
         };
@@ -1091,12 +1139,16 @@ impl PluginHost {
         let read = async {
             let manifest = reader.initialize(harness, until).await?;
             require_proxy_capability(&params.profile, &manifest)?;
-            let request = serde_json::to_value(&params)
-                .map_err(|_| Error::new("internal", "cannot encode profile.store params"))?;
+            let request = serde_json::to_value(&params).map_err(|_| {
+                Error::new(ErrorCode::Internal, "cannot encode profile.store params")
+            })?;
             let value = reader.client.call("profile.store", request, until).await?;
             reject_reserved_metadata(&value, &metadata_secrets, "profile.store")?;
             let preparation: ProfileStoreResult = serde_json::from_value(value).map_err(|_| {
-                Error::new("source_integrity", "profile.store binding is malformed")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "profile.store binding is malformed",
+                )
             })?;
             let binding = &preparation.binding;
             if [&binding.home, &binding.root, &binding.native_scope]
@@ -1110,7 +1162,7 @@ impl PluginHost {
                     .is_some_and(|digest| !eliot_core::is_lowercase_hex(digest, 64))
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "profile.store binding is unverified",
                 ));
             }
@@ -1118,8 +1170,8 @@ impl PluginHost {
         };
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new("unavailable", "profile.store deadline exceeded"))),
-            _ = stop.changed() => Err(Error::new("cancelled", "profile.store was cancelled")),
+                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "profile.store deadline exceeded"))),
+            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "profile.store was cancelled")),
         };
         self.close_metadata_reader(reader, &stop, result, "profile.store")
             .await
@@ -1142,7 +1194,7 @@ impl PluginHost {
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Err(Error::new(
-                    "cancelled",
+                    ErrorCode::Cancelled,
                     "discovery was cancelled before spawn",
                 )),
                 cleanup: ReaderCleanup::Confirmed,
@@ -1150,7 +1202,7 @@ impl PluginHost {
         }
         let Some(harness) = profile["harness"].as_str() else {
             return MetadataRead {
-                result: Err(Error::new("invalid", "missing harness")),
+                result: Err(Error::new(ErrorCode::Invalid, "missing harness")),
                 cleanup: ReaderCleanup::Confirmed,
             };
         };
@@ -1179,7 +1231,7 @@ impl PluginHost {
             require_proxy_capability(&profile, &manifest)?;
             if !manifest.features.discover {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "plugin does not advertise discovery",
                 ));
             }
@@ -1202,13 +1254,17 @@ impl PluginHost {
                 cursor.as_deref(),
                 limit,
             )?;
-            serde_json::to_value(page)
-                .map_err(|_| Error::new("source_integrity", "cannot encode discovery metadata"))
+            serde_json::to_value(page).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "cannot encode discovery metadata",
+                )
+            })
         };
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
-                result.unwrap_or_else(|_| Err(Error::new("unavailable", "discovery deadline exceeded"))),
-            _ = stop.changed() => Err(Error::new("cancelled", "discovery was cancelled")),
+                result.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unavailable, "discovery deadline exceeded"))),
+            _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "discovery was cancelled")),
         };
         let secrets = reader.secrets.clone();
         let metadata_secrets = reader.metadata_secrets.clone();
@@ -1219,7 +1275,7 @@ impl PluginHost {
             Ok(mut value) => {
                 if crate::redaction::redact_value(&mut value, &metadata_secrets) {
                     Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "discovery metadata contains reserved credentials",
                     ))
                 } else {
@@ -1233,7 +1289,7 @@ impl PluginHost {
                 );
                 crate::logging::record(
                     &SecretPolicy::new(secrets.iter()),
-                    &error.code,
+                    error.code.as_str(),
                     &[("operation", "discover")],
                     Some(&error),
                 );
@@ -1271,7 +1327,7 @@ fn overlay_model_metadata(catalogue: &mut ModelCatalogue, metadata: &ModelCatalo
 fn reject_reserved_metadata(value: &Value, secrets: &[String], method: &str) -> Result<()> {
     if SecretPolicy::new(secrets.iter()).contains_value(value) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("{method} metadata contains reserved credentials"),
         ));
     }
@@ -1302,7 +1358,7 @@ fn require_reader_cleanup<T>(
         result
     } else {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("{operation} reader cleanup is unconfirmed"),
         ))
     }
@@ -1407,7 +1463,7 @@ fn validate_page(
     limit: usize,
 ) -> Result<DiscoverPage> {
     let page: DiscoverPage = serde_json::from_value(value.clone())
-        .map_err(|_| Error::new("source_integrity", "malformed discovery page"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "malformed discovery page"))?;
     if page.harness != harness
         || !valid_text(&page.native_scope, 512)
         || scope.is_some_and(|scope| scope != page.native_scope)
@@ -1420,7 +1476,7 @@ fn validate_page(
             .is_some_and(|next| !valid_text(next, MAX_CURSOR_BYTES) || Some(next) == cursor)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "discovery page binding or coverage is invalid",
         ));
     }
@@ -1431,18 +1487,18 @@ fn validate_page(
             || !subjects.insert(&subject.native_ref)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "invalid or duplicate discovery subject",
             ));
         }
     }
     if serde_json::to_vec(&page)
-        .map_err(|_| Error::new("source_integrity", "cannot encode discovery page"))?
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "cannot encode discovery page"))?
         .len()
         > MAX_PAGE_BYTES
     {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "discovery page exceeds 900 KiB",
         ));
     }

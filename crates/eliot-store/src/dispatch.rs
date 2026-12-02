@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::{is_attachment_verb, is_request_reply_verb};
 
 mod targetless;
@@ -7,10 +8,10 @@ mod targetless;
 /// longer be dispatched.
 fn load_dispatchable_tx(tx: &Transaction<'_>, id: &str) -> Result<CommandRecord> {
     let command = load_command_record(tx, id)?
-        .ok_or_else(|| Error::new("not_found", format!("command {id} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("command {id} was not found")))?;
     if !matches!(command.state, CommandState::Accepted | CommandState::Queued) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "command {} in state {:?} cannot be dispatched",
                 command.command.id, command.state
@@ -23,11 +24,14 @@ fn load_dispatchable_tx(tx: &Transaction<'_>, id: &str) -> Result<CommandRecord>
 /// Target gates shared by every Agent-bound verb: Agent load, project
 /// scope, generation binding, observer control, and provider holds.
 fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(i64, Agent, i64)> {
-    let agent_num = command
-        .target
-        .ok_or_else(|| Error::new("bad_state", "L1 dispatch requires a concrete Agent target"))?;
+    let agent_num = command.target.ok_or_else(|| {
+        Error::new(
+            ErrorCode::BadState,
+            "L1 dispatch requires a concrete Agent target",
+        )
+    })?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "command target Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "command target Agent was not found"))?;
     projects::validate_project_command_dispatch_tx(tx, command)?;
     if command.command.principal.starts_with("agent:") {
         let caller = hierarchy::parse_caller(tx, &command.command.principal)?;
@@ -82,7 +86,7 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
             .flatten()
         else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Goal auditor accepts only its linked audit input",
             ));
         };
@@ -95,7 +99,7 @@ fn dispatch_target_tx(tx: &Transaction<'_>, command: &CommandRecord) -> Result<(
         .is_none()
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Goal auditor has no bound audit launch",
             ));
         }
@@ -120,7 +124,7 @@ fn dispatch_rule_hold_tx(
         rules::RuleActionDispatchGate::Ready => Ok(None),
         rules::RuleActionDispatchGate::Held | rules::RuleActionDispatchGate::Cancelled => {
             let command = load_command(tx, id)?
-                .ok_or_else(|| Error::new("internal", "gated command disappeared"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "gated command disappeared"))?;
             Ok(Some(command))
         }
     }
@@ -149,7 +153,7 @@ fn dispatch_launch_tx(
         || agent.state != AgentState::Created
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "launch no longer targets the initial created Agent generation",
         ));
     }
@@ -179,7 +183,7 @@ fn dispatch_launch_tx(
     ));
     if changed != 1 {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "launch target changed before its generation token was committed",
         ));
     }
@@ -264,7 +268,7 @@ fn dispatch_resume_tx(
         || agent.active_turn.is_some()
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "resume no longer targets the captured terminal Agent generation",
         ));
     }
@@ -274,13 +278,13 @@ fn dispatch_resume_tx(
     require_resolved_start(tx, agent_num)?;
     if has_pending_resume_tx(tx, agent_num, old_generation, id)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "another pending resume targets this Agent generation",
         ));
     }
     if stop_fences_resume_tx(tx, agent_num, old_generation)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "a dispatched Stop, or an unknown Stop without proven owned exit, still targets this Agent generation",
         ));
     }
@@ -289,7 +293,7 @@ fn dispatch_resume_tx(
             || capacity::restart_ancestor_fences_resume_tx(tx, agent_num)?)
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "restart Resume is fenced by an Owner Stop or an unresolved ancestor",
         ));
     }
@@ -297,16 +301,28 @@ fn dispatch_resume_tx(
         .native_scope
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| Error::new("unsupported", "resume has no retained native subject"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "resume has no retained native subject",
+            )
+        })?;
     let native_ref = agent
         .native_ref
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| Error::new("unsupported", "resume has no retained native subject"))?;
-    let next_generation = agent
-        .generation
-        .checked_add(1)
-        .ok_or_else(|| Error::new("bad_state", "Agent generation cannot be incremented"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "resume has no retained native subject",
+            )
+        })?;
+    let next_generation = agent.generation.checked_add(1).ok_or_else(|| {
+        Error::new(
+            ErrorCode::BadState,
+            "Agent generation cannot be incremented",
+        )
+    })?;
     let restart_fresh_native = if restart_resume
         && let Some(text) = capacity::restart_initial_launch_input(tx, agent_num, old_generation)?
     {
@@ -317,7 +333,7 @@ fn dispatch_resume_tx(
                 && send.args.get("text").and_then(Value::as_str) == Some(text.as_str())
         }) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "restart first input no longer matches its exact retained launch SEND",
             ));
         }
@@ -380,7 +396,7 @@ fn dispatch_resume_tx(
     ));
     if changed != 1 {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "resume target changed before its new generation was committed",
         ));
     }
@@ -428,7 +444,7 @@ fn dispatch_resume_tx(
         let source =
             get_agent_config_tx(tx, agent_num, old_generation, inherited)?.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "resume source overlay disappeared before inheritance",
                 )
             })?;
@@ -526,7 +542,7 @@ fn dispatch_worktree_remove_tx(
     events: &mut Vec<Event>,
 ) -> Result<Option<Command>> {
     let mut workspace = workspace::load_workspace(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "managed worktree was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "managed worktree was not found"))?;
     workspace::require_workspace_removable(
         tx,
         agent,
@@ -543,14 +559,14 @@ fn dispatch_worktree_remove_tx(
             != Some(workspace.target_generation)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "worktree removal binding changed",
         ));
     }
     if repo_git_write_blocked_tx(tx, id, &workspace.repo_common_dir)? {
         queue_repository_write_tx(tx, command, now, events)?;
         let queued = load_command(tx, id)?
-            .ok_or_else(|| Error::new("internal", "queued removal disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "queued removal disappeared"))?;
         return Ok(Some(queued));
     }
     let old = workspace.clone();
@@ -633,7 +649,7 @@ fn dispatch_send_tx(
 ) -> Result<Option<Command>> {
     if command_generation != agent.generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             format!(
                 "command targets generation {command_generation}, current is {}",
                 agent.generation
@@ -646,13 +662,13 @@ fn dispatch_send_tx(
         .is_some_and(|expected| agent.active_turn.as_deref() != Some(expected))
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "send command's captured turn is no longer current",
         ));
     }
     if agent.is_terminal() {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "cannot dispatch input to a terminal Agent",
         ));
     }
@@ -681,7 +697,7 @@ fn dispatch_send_tx(
             )?);
         }
         let queued = load_command_record(tx, id)?
-            .ok_or_else(|| Error::new("internal", "queued command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "queued command disappeared"))?;
         return Ok(Some(queued.command));
     }
     let claimed_input = if input.is_some() {
@@ -747,7 +763,7 @@ fn dispatch_stop_tx(
 ) -> Result<()> {
     if command_generation != agent.generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             format!(
                 "command targets generation {command_generation}, current is {}",
                 agent.generation
@@ -767,7 +783,7 @@ fn dispatch_stop_tx(
         .is_some_and(|expected| turn.as_deref() != Some(expected))
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "stop command's captured turn is no longer current",
         ));
     }
@@ -788,7 +804,7 @@ fn dispatch_stop_tx(
         && has_in_flight_stop_tx(tx, agent_num, agent.generation)?
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "another stop is unresolved for this generation",
         ));
     }
@@ -829,7 +845,7 @@ fn dispatch_configure_tx(
             .is_some_and(|expected| expected != agent.generation)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             format!(
                 "configure targets generation {command_generation}, current is {}",
                 agent.generation
@@ -843,7 +859,7 @@ fn dispatch_configure_tx(
         )
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "configure requires a live Agent generation with a native session",
         ));
     }
@@ -865,7 +881,7 @@ fn dispatch_configure_tx(
         .is_some_and(|(_, created_at, rowid)| (created_at, rowid) < own_key);
     if earlier_send && uses_native_session {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "native configure requires no pending input; retry between turns",
         ));
     }
@@ -883,7 +899,7 @@ fn dispatch_configure_tx(
             )?);
         }
         let queued = load_command_record(tx, id)?
-            .ok_or_else(|| Error::new("internal", "queued command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "queued command disappeared"))?;
         return Ok(Some(queued.command));
     }
     check_rpc_frame(
@@ -912,7 +928,7 @@ fn dispatch_configure_tx(
 fn require_no_in_flight_stop(tx: &Transaction<'_>, agent: i64, generation: i64) -> Result<()> {
     if has_in_flight_stop_tx(tx, agent, generation)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "native control is fenced by an unresolved stop for this generation",
         ));
     }
@@ -947,7 +963,7 @@ fn dispatch_inject_tx(
     }
     if args.point != InjectPoint::ActiveTurn {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "queued inject commands are claimed, not dispatched directly",
         ));
     }
@@ -958,20 +974,20 @@ fn dispatch_inject_tx(
             .is_some_and(|expected| expected != agent.generation)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "active_turn inject targets a stale Agent generation",
         ));
     }
     require_no_in_flight_stop(tx, agent_num, agent.generation)?;
     if !matches!(agent.state, AgentState::Busy | AgentState::Waiting) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "active_turn inject requires a busy or waiting Agent",
         ));
     }
     let turn_id = command.command.turn_id.as_deref().ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "active_turn inject has no captured turn",
         )
     })?;
@@ -983,13 +999,13 @@ fn dispatch_inject_tx(
         || !context::turn_accepts_context_tx(tx, agent_num, agent.generation, turn_id)?
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "active_turn inject no longer targets the exact active turn",
         ));
     }
     if command.command.request_id.is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "active_turn inject unexpectedly has a native request id",
         ));
     }
@@ -1063,7 +1079,7 @@ fn dispatch_control_tx(
             .is_some_and(|expected| expected != agent.generation)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "control command targets a stale Agent generation",
         ));
     }
@@ -1075,7 +1091,7 @@ fn dispatch_control_tx(
     let owner_interrupt = command.command.is_owner_interrupt();
     if !owner_interrupt && !matches!(agent.state, AgentState::Busy | AgentState::Waiting) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "control command requires a busy or waiting Agent",
         ));
     }
@@ -1083,7 +1099,7 @@ fn dispatch_control_tx(
     let current_turn = if owner_interrupt {
         if agent.native_ref.is_none() || agent.is_terminal() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "interrupt requires a live controlled native session",
             ));
         }
@@ -1091,7 +1107,7 @@ fn dispatch_control_tx(
     } else {
         if turn_id.is_none() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "control command has no captured turn",
             ));
         }
@@ -1104,7 +1120,7 @@ fn dispatch_control_tx(
         || current_turn.as_deref() != turn_id
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "control command no longer targets the exact active turn",
         ));
     }
@@ -1116,7 +1132,7 @@ fn dispatch_control_tx(
     if is_request_reply_verb(command.command.verb.as_str()) {
         let request_id = command.command.request_id.as_deref().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "request reply has no captured request id",
             )
         })?;
@@ -1124,7 +1140,7 @@ fn dispatch_control_tx(
             load_pending_request(tx, agent_num, agent.generation, request_id)?
         else {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "captured native request is no longer present",
             ));
         };
@@ -1133,19 +1149,19 @@ fn dispatch_control_tx(
             || !agent.pending.contains(&pending)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "request reply no longer matches its exact pending request",
             ));
         }
         if has_open_request_reply(tx, agent_num, agent.generation, request_id, Some(id))? {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "another reply command is unresolved for this native request",
             ));
         }
     } else if command.command.request_id.is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "turn control unexpectedly has a native request id",
         ));
     }
@@ -1202,18 +1218,20 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
-            let interrupt = load_command_record(&tx, interrupt_id)?
-                .ok_or_else(|| Error::new("not_found", "interrupt command was not found"))?;
+            let interrupt = load_command_record(&tx, interrupt_id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "interrupt command was not found")
+            })?;
             let (Some(agent_num), Some(generation)) =
                 (interrupt.target, interrupt.command.generation)
             else {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "interrupt has no generation binding",
                 ));
             };
-            let agent = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new("not_found", "interrupt target Agent was not found"))?;
+            let agent = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "interrupt target Agent was not found")
+            })?;
             observer::require_controlled(&agent)?;
             if !interrupt.command.is_owner_interrupt()
                 || !(interrupt.state == CommandState::Dispatched
@@ -1264,7 +1282,10 @@ impl Store {
                 &mut events,
             )?;
             let value = load_command(&tx, &request.id)?.ok_or_else(|| {
-                Error::new("source_integrity", "interrupt fallback stop disappeared")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "interrupt fallback stop disappeared",
+                )
             })?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Some(Change {
@@ -1286,16 +1307,19 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let stop = load_command_record(&tx, stop_id)?
-                .ok_or_else(|| Error::new("not_found", "stop command was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop command was not found"))?;
             let (Some(agent_num), Some(generation)) = (stop.target, stop.command.generation) else {
-                return Err(Error::new("bad_state", "stop has no captured generation"));
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "stop has no captured generation",
+                ));
             };
             if stop.command.verb != "stop"
                 || stop.state != CommandState::Dispatched
                 || core::StopCommandArgs::retained(&stop.command.args).force == Some(true)
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "interrupt requires a dispatched graceful stop",
                 ));
             }
@@ -1309,12 +1333,13 @@ impl Store {
                 .map_err(sql_error)?;
             if already_attempted {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "stop interrupt was already dispatched",
                 ));
             }
-            let agent = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new("not_found", "stop target Agent was not found"))?;
+            let agent = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "stop target Agent was not found")
+            })?;
             observer::require_controlled(&agent)?;
             let current_turn = if stop.command.principal == "owner" {
                 admission::owner_control_turn(&tx, &agent)?
@@ -1323,7 +1348,7 @@ impl Store {
             };
             if current_turn.is_none() || current_turn != stop.expected_turn_id {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "stop interrupt no longer targets the captured turn",
                 ));
             }
@@ -1353,8 +1378,9 @@ impl Store {
                 now,
                 &mut events,
             )?;
-            let value = load_command(&tx, &request.id)?
-                .ok_or_else(|| Error::new("source_integrity", "stop interrupt disappeared"))?;
+            let value = load_command(&tx, &request.id)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "stop interrupt disappeared")
+            })?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change { value, events })
         })();
@@ -1390,7 +1416,7 @@ impl Store {
         let mut events = Vec::new();
         if native_store.is_some() && command.command.verb != "launch" {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "native store binding can be appended only at launch dispatch",
             ));
         }
@@ -1403,7 +1429,7 @@ impl Store {
         }
         if handoff::gate_tx(&tx, &command, now, &mut events)? {
             let value = load_command(&tx, id)?
-                .ok_or_else(|| Error::new("source_integrity", "handoff child missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff child missing"))?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change { value, events });
         }
@@ -1411,8 +1437,9 @@ impl Store {
         // A safe-point steer has no direct native effect: it stays pending for
         // the hook claim of its exact turn, which applies the rule-action gate.
         if command.command.verb == "steer" && agent.steers_at_turn_safe_point() {
-            let value = load_command(&tx, id)?
-                .ok_or_else(|| Error::new("source_integrity", "pending steer disappeared"))?;
+            let value = load_command(&tx, id)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "pending steer disappeared")
+            })?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change { value, events });
         }
@@ -1500,7 +1527,7 @@ impl Store {
             "compact" => {
                 if command_generation != agent.generation {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "compact Agent generation changed",
                     ));
                 }
@@ -1546,7 +1573,7 @@ impl Store {
             }
             verb => {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     format!("Store does not dispatch the {verb} verb"),
                 ));
             }
@@ -1557,7 +1584,7 @@ impl Store {
             return Ok(Change { value, events });
         }
         let command = load_command_record(&tx, id)?
-            .ok_or_else(|| Error::new("internal", "dispatched command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "dispatched command disappeared"))?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change {
             value: command.command,

@@ -7,6 +7,7 @@
 //! own cancel and readback into the removal proof; the settlement policy and
 //! its diagnostic wording live here.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, ProviderRestrictionKind, TurnOutcome};
 
 pub enum PermissionRefusal<'a> {
@@ -77,13 +78,13 @@ pub fn settle_unproven_input(removed: bool, message: &str) -> UnprovenInputSettl
     if removed {
         UnprovenInputSettlement {
             latch_unknown: false,
-            error: Error::new("unknown", message.to_owned()),
+            error: Error::new(ErrorCode::Unknown, message.to_owned()),
         }
     } else {
         UnprovenInputSettlement {
             latch_unknown: true,
             error: Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("{message}; the session is latched unknown behind the unresolved input"),
             ),
         }

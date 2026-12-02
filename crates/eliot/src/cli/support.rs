@@ -4,6 +4,7 @@ use super::{
     render,
     waits::{WaitClient, wait_read},
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     CleanupJobStatus, CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest,
     CommandSubmitResponse, TurnGetRequest,
@@ -130,12 +131,12 @@ impl Failure {
                 error.failure_where.as_deref(),
                 Some("cli.output.mutation_id" | "client.rpc.before_send")
             )
-            && error.code != "invalid"
+            && error.code != ErrorCode::Invalid
         {
             3
         } else if mutation {
-            Self::mutation_exit_code(&error.code)
-        } else if error.code == "invalid" {
+            Self::mutation_exit_code(error.code.as_str())
+        } else if error.code == ErrorCode::Invalid {
             2
         } else {
             1
@@ -145,7 +146,7 @@ impl Failure {
 
     fn with_wire(exit_code: u8, mut error: CoreError) -> Self {
         let mut failure = Self::new(exit_code, error.to_string());
-        failure.code = Some(error.code.clone());
+        failure.code = Some(error.code.as_str().to_owned());
         failure.diagnostics = std::mem::take(error.diagnostics.as_mut());
         eliot_core::bound_stderr_diagnostics(
             &mut failure.diagnostics,
@@ -360,8 +361,12 @@ pub(super) async fn call_typed_at<P: Serialize + ?Sized, R: DeserializeOwned>(
     if !is_mutation_id_method(name) {
         return eliot_client::client_call_typed(data_dir, name, request).await;
     }
-    let params = serde_json::to_value(request)
-        .map_err(|_| CoreError::new("invalid", "daemon RPC parameters could not be serialized"))?;
+    let params = serde_json::to_value(request).map_err(|_| {
+        CoreError::new(
+            ErrorCode::Invalid,
+            "daemon RPC parameters could not be serialized",
+        )
+    })?;
     let seconds = if name == "daemon.shutdown" && params["backup"] == true {
         150
     } else {
@@ -369,8 +374,12 @@ pub(super) async fn call_typed_at<P: Serialize + ?Sized, R: DeserializeOwned>(
     };
     let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(seconds));
     let value = call_mutation(data_dir, name, params, deadline).await?;
-    serde_json::from_value(value)
-        .map_err(|_| CoreError::new("unknown", "daemon returned a malformed typed result"))
+    serde_json::from_value(value).map_err(|_| {
+        CoreError::new(
+            ErrorCode::Unknown,
+            "daemon returned a malformed typed result",
+        )
+    })
 }
 
 pub(super) async fn call_mutation(
@@ -382,13 +391,14 @@ pub(super) async fn call_mutation(
     let id = params
         .get("id")
         .and_then(Value::as_str)
-        .ok_or_else(|| CoreError::new("invalid", "mutation requires an id"))?;
+        .ok_or_else(|| CoreError::new(ErrorCode::Invalid, "mutation requires an id"))?;
     let budget = deadline.saturating_duration_since(Instant::now());
     if budget.is_zero() {
-        return Err(
-            CoreError::new("unavailable", "deadline elapsed before mutation send")
-                .with_where("client.rpc.before_send"),
-        );
+        return Err(CoreError::new(
+            ErrorCode::Unavailable,
+            "deadline elapsed before mutation send",
+        )
+        .with_where("client.rpc.before_send"));
     }
     let has_readback = matches!(
         name,
@@ -416,12 +426,15 @@ pub(super) async fn call_mutation(
         Ok(Ok(value)) => return Ok(value),
         Ok(Err(error))
             if error.failure_where.as_deref() == Some("client.rpc.before_send")
-                || Failure::mutation_exit_code(&error.code) != 4 =>
+                || Failure::mutation_exit_code(error.code.as_str()) != 4 =>
         {
             return Err(error);
         }
         Ok(Err(error)) => error,
-        Err(_) => CoreError::new("unknown", "no mutation reply within the call deadline"),
+        Err(_) => CoreError::new(
+            ErrorCode::Unknown,
+            "no mutation reply within the call deadline",
+        ),
     };
     if !has_readback {
         return Err(failure);
@@ -449,7 +462,7 @@ async fn read_mutation(
             let value =
                 read_receipt(data_dir, "cleanup.status", json!({"id": id}), deadline).await?;
             let response: CleanupJobStatus = serde_json::from_value(value.clone())
-                .map_err(|_| CoreError::new("unknown", "invalid cleanup readback"))?;
+                .map_err(|_| CoreError::new(ErrorCode::Unknown, "invalid cleanup readback"))?;
             if response.id != id {
                 return Ok(None);
             }
@@ -466,7 +479,7 @@ async fn read_mutation(
             let request = CommandGetRequest::new(id);
             let value = read_receipt(data_dir, "command.get", json!(request), deadline).await?;
             let command: CoreCommand = serde_json::from_value(value)
-                .map_err(|_| CoreError::new("unknown", "invalid command readback"))?;
+                .map_err(|_| CoreError::new(ErrorCode::Unknown, "invalid command readback"))?;
             request.validate_response(&command)?;
             if matches!(name, "rule.catch_up" | "timer.run") {
                 return Ok((command.verb == name).then(|| json!(command)));
@@ -507,8 +520,10 @@ async fn read_mutation(
                 let query = CommandChildrenRequest::new(id);
                 let children =
                     read_receipt(data_dir, "command.children", json!(query), deadline).await?;
-                let children: CommandChildrenResponse = serde_json::from_value(children)
-                    .map_err(|_| CoreError::new("unknown", "invalid linked command readback"))?;
+                let children: CommandChildrenResponse =
+                    serde_json::from_value(children).map_err(|_| {
+                        CoreError::new(ErrorCode::Unknown, "invalid linked command readback")
+                    })?;
                 query.validate_response(&children)?;
                 children
                     .children
@@ -545,18 +560,19 @@ async fn read_receipt(
         {
             Ok(Ok(value)) => return Ok(value),
             Ok(Err(error))
-                if error.code == "not_found" || super::waits::retryable_wait_read(&error) => {}
+                if error.code == ErrorCode::NotFound
+                    || super::waits::retryable_wait_read(&error) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {
                 return Err(CoreError::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "mutation readback deadline elapsed",
                 ));
             }
         }
         if Instant::now() >= deadline {
             return Err(CoreError::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "mutation readback deadline elapsed",
             ));
         }

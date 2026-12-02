@@ -8,6 +8,7 @@ pub use audit::{
 pub(super) use audit::{
     bind_goal_audit_switch_tx, goal_audit_switch_text, settle_goal_audit_switch_tx,
 };
+use eliot_core::ErrorCode;
 
 /// Only the exact read-only launch bound to the blocked Goal can share its
 /// checkout. The active switch fence applies separately to all launches.
@@ -51,7 +52,7 @@ pub(super) fn audit_launch_checkout_owner_tx(
         || args.pointer("/profile_snapshot/goal_audit_read_only") != Some(&Value::Bool(true))
     {
         return Err(Error::new(
-            "stale_goal",
+            ErrorCode::StaleGoal,
             "read-only audit launch no longer matches the blocked Goal checkout",
         ));
     }
@@ -234,7 +235,7 @@ fn replay_goal_write<T: serde::de::DeserializeOwned>(
 ) -> Result<Option<T>> {
     if command_binding(tx, id)?.is_some() {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             format!("{method} id is already used by a command"),
         ));
     }
@@ -244,12 +245,12 @@ fn replay_goal_write<T: serde::de::DeserializeOwned>(
     };
     if old_principal != principal || old_method != method || old_digest != payload_digest {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             format!("{method} id is bound to another principal, method, or payload"),
         ));
     }
     let value: T = serde_json::from_value(decode_json(&old_result)?)
-        .map_err(|error| Error::new("internal", error.to_string()))?;
+        .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
     Ok(Some(value))
 }
 
@@ -272,7 +273,7 @@ fn retain_goal_result<T: Serialize>(
     // smaller persisted-event budget used for ordinary events.
     if result_json.len() > MAX_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             format!("{method} result exceeds the frame bound"),
         ));
     }
@@ -363,14 +364,16 @@ impl GoalRoundCommitResult {
         let outcome = match response.outcome {
             GoalRoundOutcome::Completed => GoalCommitOutcome::Completed,
             GoalRoundOutcome::Blocked => GoalCommitOutcome::Blocked {
-                reason: response
-                    .reason
-                    .clone()
-                    .ok_or_else(|| Error::new("internal", "stored blocked round has no reason"))?,
+                reason: response.reason.clone().ok_or_else(|| {
+                    Error::new(ErrorCode::Internal, "stored blocked round has no reason")
+                })?,
             },
             GoalRoundOutcome::Continued => GoalCommitOutcome::Continued {
                 command_id: response.command_id.clone().ok_or_else(|| {
-                    Error::new("internal", "stored continued round has no command id")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "stored continued round has no command id",
+                    )
                 })?,
             },
             GoalRoundOutcome::Retryable => GoalCommitOutcome::Retryable,
@@ -460,7 +463,7 @@ fn insert_goal_round_event(
         check_timeout_ms,
         retry_timeout_ms,
     })
-    .map_err(|_| Error::new("internal", "could not encode Goal round event"))?;
+    .map_err(|_| Error::new(ErrorCode::Internal, "could not encode Goal round event"))?;
     let event = DaemonEventInput::new(
         now,
         "goal.round",
@@ -493,7 +496,10 @@ fn goal_request_key(request: &GoalRoundRequest) -> Result<GoalRoundKey> {
     match (request.idle_seq, request.slot) {
         (Some(seq), None) => Ok(GoalRoundKey::Idle(seq)),
         (None, Some(slot)) => Ok(GoalRoundKey::Slot(slot)),
-        _ => Err(Error::new("invalid", "goal round needs exactly one key")),
+        _ => Err(Error::new(
+            ErrorCode::Invalid,
+            "goal round needs exactly one key",
+        )),
     }
 }
 
@@ -501,7 +507,7 @@ fn update_goal_round_tx(tx: &Transaction<'_>, record: &GoalRoundRecord) -> Resul
     let result = encode_json(record)?;
     if result.len() > MAX_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "goal.round result exceeds the frame bound",
         ));
     }
@@ -511,7 +517,7 @@ fn update_goal_round_tx(tx: &Transaction<'_>, record: &GoalRoundRecord) -> Resul
     ));
     if changed != 1 {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "goal round reservation is no longer retained",
         ));
     }
@@ -571,7 +577,10 @@ fn abandon_goal_marker_tx(
 }
 
 fn unknown_goal_round_error() -> Error {
-    Error::new("unknown", "goal round ended without a retained result")
+    Error::new(
+        ErrorCode::Unknown,
+        "goal round ended without a retained result",
+    )
 }
 
 fn retain_goal_round_error_tx(
@@ -581,7 +590,7 @@ fn retain_goal_round_error_tx(
 ) -> Result<Error> {
     record.outcome = StoredGoalRoundOutcome::Failed(error.clone());
     if let Err(failure) = update_goal_round_tx(tx, record) {
-        if failure.code != "frame_too_large" {
+        if failure.code != ErrorCode::FrameTooLarge {
             return Err(failure);
         }
         // If the original error cannot fit, retain and return unknown.
@@ -628,7 +637,7 @@ fn replay_goal_round_tx(
     )?;
     if record.holder == holder && marker.is_some_and(|marker| marker.is_live(holder)) {
         return Ok(Some(Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "goal round already in flight",
         ))));
     }
@@ -1030,7 +1039,7 @@ pub(super) fn advance_resume_tx(
     let revision = row
         .revision
         .checked_add(1)
-        .ok_or_else(|| Error::new("bad_state", "Goal revision overflow"))?;
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "Goal revision overflow"))?;
     db!(tx.execute(
         "UPDATE goals SET generation = ?1, revision = ?2, state = ?3,
              last_round_key = NULL, updated_at = ?4
@@ -1092,7 +1101,7 @@ fn require_handoff_round(tx: &Transaction<'_>, source: &Agent, continuation: boo
         .map_err(sql_error)?;
     if running {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!("Agent {} has a Goal round still running", source.id),
         ));
     }
@@ -1106,7 +1115,7 @@ fn require_settled_handoff_round(tx: &Transaction<'_>, agent: i64) -> Result<()>
     ).map_err(sql_error)?;
     if unsettled {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!(
                 "Agent {} has an unresolved Goal round",
                 super::format_agent_id(agent)
@@ -1140,13 +1149,13 @@ fn transferable_source_goal(
         })
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "blocked source Goal requires an explicit set or clear before handoff",
         ));
     }
     if source.generation != from.generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "source Goal belongs to another generation",
         ));
     }
@@ -1161,14 +1170,17 @@ fn transferable_source_goal(
             )
         })
     {
-        return Err(Error::new("busy", "source Goal continuation is unresolved"));
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "source Goal continuation is unresolved",
+        ));
     }
     if policy.contains_value(
         &serde_json::to_value(&source.definition)
-            .map_err(|_| Error::new("internal", "cannot encode Goal"))?,
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode Goal"))?,
     ) {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "Goal contains a known secret",
         ));
     }
@@ -1255,13 +1267,13 @@ fn transfer_goal_inner_tx(
     });
     if options.audit_binding.is_some() && audit_cycle.is_none() {
         return Err(Error::new(
-            "stale_goal",
+            ErrorCode::StaleGoal,
             "audit Goal or switch binding changed before transfer",
         ));
     }
     if source.state.status == GoalStatus::Blocked && audit_cycle.is_none() {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "blocked Goal transfer requires its exact bound audit switch and text",
         ));
     }
@@ -1277,7 +1289,7 @@ fn transfer_goal_inner_tx(
             && count_turns(tx, to_num, to.generation)? == 0)
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "destination already has an Eliot Goal",
         ));
     }
@@ -1295,7 +1307,7 @@ fn transfer_goal_inner_tx(
     cleared.last_continuation_command_id = None;
     cleared.audit_cycle = None;
     tx.execute("UPDATE goals SET revision=?1,state=?2,last_round_key=NULL,updated_at=?3 WHERE agent=?4 AND mode='eliot'",
-        params![source.revision.checked_add(1).ok_or_else(||Error::new("bad_state","Goal revision overflow"))?,encode_json(&cleared)?,now,from_num]).map_err(sql_error)?;
+        params![source.revision.checked_add(1).ok_or_else(||Error::new(ErrorCode::BadState,"Goal revision overflow"))?,encode_json(&cleared)?,now,from_num]).map_err(sql_error)?;
     let revision = if audit_cycle.is_some() {
         destination
             .as_ref()
@@ -1304,7 +1316,7 @@ fn transfer_goal_inner_tx(
     } else {
         destination.map_or(Some(1), |row| row.revision.checked_add(1))
     }
-    .ok_or_else(|| Error::new("bad_state", "Goal revision overflow"))?;
+    .ok_or_else(|| Error::new(ErrorCode::BadState, "Goal revision overflow"))?;
     // A continuing successor keeps the Goal running: its first round waits
     // for the brief's turn. Any other transfer needs an explicit resume.
     let keep_active = audit_cycle.is_some()
@@ -1345,12 +1357,12 @@ fn transfer_goal_inner_tx(
         let switch_id = cycle
             .switch_command
             .as_deref()
-            .ok_or_else(|| Error::new("bad_state", "audit switch binding missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "audit switch binding missing"))?;
         audit::advance_goal_audit_tx(tx, from, to, source.revision, switch_id, &mut source.state)?;
         source.state.blocked_reason = None;
         source.state.unverified_completion_rounds = 0;
         let destination_agent = load_agent_by_num(tx, to_num)?
-            .ok_or_else(|| Error::new("not_found", "audit successor Agent missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "audit successor Agent missing"))?;
         source.state.cost_base = goal_cost_base_tx(
             tx,
             to_num,
@@ -1412,7 +1424,7 @@ impl Store {
         definition.validate()?;
         if definition.tracks_changes() != scope_base.is_some() {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "a Goal tracks changes exactly when its starting point is recorded",
             ));
         }
@@ -1474,7 +1486,7 @@ impl Store {
             let (agent, project_id, encoded) = row.map_err(sql_error)?;
             let definition: GoalDefinition = serde_json::from_str(&encoded).map_err(|error| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     format!("stored Goal is invalid: {error}"),
                 )
             })?;
@@ -1495,7 +1507,7 @@ impl Store {
             || !check_digest.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal check history identity is invalid",
             ));
         }
@@ -1679,10 +1691,10 @@ impl Store {
         let mut candidates = Vec::with_capacity(agents.len());
         for agent_num in agents {
             let goal = load_goal_row(&self.connection, agent_num, "eliot")?
-                .ok_or_else(|| Error::new("internal", "reconcile goal disappeared"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "reconcile goal disappeared"))?;
             let generation = goal.generation;
             let agent_row = load_agent_by_num(&self.connection, agent_num)?
-                .ok_or_else(|| Error::new("internal", "reconcile goal lost its Agent"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "reconcile goal lost its Agent"))?;
             let (idle_seq, key_consumed) =
                 match latest_idle_key(&self.connection, &goal, &self.goal_holder)? {
                     Some((seq, consumed)) => (Some(seq), consumed),
@@ -1759,23 +1771,23 @@ impl Store {
         require_key_range(key)?;
         let agent_num = parse_agent_id(agent)?;
         let agent_row = load_agent_by_num(&self.connection, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "goal Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "goal Agent was not found"))?;
         super::provider_holds::require_model_unheld(&self.connection, &agent_row)?;
         if agent_row.observe_only {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "observe-only Agents take no Goal rounds",
             ));
         }
         let Some(row) = load_goal_row(&self.connection, agent_num, mode)? else {
-            return Err(Error::new("not_found", "goal was not found"));
+            return Err(Error::new(ErrorCode::NotFound, "goal was not found"));
         };
         if row.generation != agent_row.generation {
             if row.state.status == GoalStatus::Active {
                 self.pause_goal_tx(agent_num, &row, "Agent generation advanced", now)?;
             }
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 format!(
                     "goal binds generation {} but Agent {} is at generation {}",
                     row.generation, agent, agent_row.generation
@@ -1784,16 +1796,16 @@ impl Store {
         }
         if row.state.status != GoalStatus::Active {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 format!("goal is {} and takes no rounds", row.state.status.as_str()),
             ));
         }
         if let Some(reason) = pending_cost_base_reason(&self.connection, &row)? {
-            return Err(Error::new("bad_state", reason));
+            return Err(Error::new(ErrorCode::BadState, reason));
         }
         if row.last_round_key.as_deref() == Some(&key.text()) {
             return Err(Error::new(
-                "stale_round",
+                ErrorCode::StaleRound,
                 "goal round was already committed",
             ));
         }
@@ -1802,7 +1814,7 @@ impl Store {
             .iter()
             .any(|marker| marker.is_live(&self.goal_holder))
         {
-            return Err(Error::new("busy", "goal round already in flight"));
+            return Err(Error::new(ErrorCode::Busy, "goal round already in flight"));
         }
         // A retained marker burns its key across revisions and separates key
         // forms. An explicit clear can remove it only after proven closure.
@@ -1812,14 +1824,17 @@ impl Store {
                 && marker.generation == row.generation
                 && !marker.is_live(&self.goal_holder)
         }) {
-            return Err(Error::new("stale_round", "goal round key was already used"));
+            return Err(Error::new(
+                ErrorCode::StaleRound,
+                "goal round key was already used",
+            ));
         }
         require_key_form(&row, key)?;
         match key {
             GoalRoundKey::Idle(idle_seq) => {
                 if !round_key_names_idle_event(&self.connection, &row, idle_seq)? {
                     return Err(Error::new(
-                        "stale_round",
+                        ErrorCode::StaleRound,
                         "round key does not name an idle event of this Agent generation",
                     ));
                 }
@@ -1831,7 +1846,7 @@ impl Store {
         let turn_count = count_turns(&self.connection, agent_num, agent_row.generation)?;
         if row.state.await_first_turn && turn_count <= row.state.counters.turns_at_set {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "the default project Goal awaits the Agent's first turn",
             ));
         }
@@ -2029,12 +2044,12 @@ impl Store {
             let [(generation, revision, custody_closed)] = matches.as_slice() else {
                 return Err(if matches.is_empty() {
                     Error::new(
-                        "not_found",
+                        ErrorCode::NotFound,
                         "no matching burned Goal round in an older generation",
                     )
                 } else {
                     Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "round matches multiple historical markers; specify generation and revision",
                     )
                 });
@@ -2057,7 +2072,10 @@ impl Store {
                 .map_err(sql_error)?;
             if let Some((event_seq, id)) = prior {
                 let id = id.ok_or_else(|| {
-                    Error::new("source_integrity", "Goal assertion lacks its write id")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Goal assertion lacks its write id",
+                    )
                 })?;
                 validate_ulid(&id)?;
                 let value = GoalRoundCloseResponse {
@@ -2077,7 +2095,7 @@ impl Store {
             }
             if *custody_closed {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Goal round custody is already closed",
                 ));
             }
@@ -2096,7 +2114,7 @@ impl Store {
                 .map_err(sql_error)?;
             if live {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "historical Goal generation still owns unexited processes",
                 ));
             }
@@ -2164,7 +2182,12 @@ impl Store {
                 "goal.round",
                 &goal_round_digest(request)?,
             )?
-            .ok_or_else(|| Error::new("unknown", "goal round reservation is no longer retained"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "goal round reservation is no longer retained",
+                )
+            })?;
             let mut events = Vec::new();
             if custody.is_quiescent() && record.holder == self.goal_holder {
                 // A later proven closure may release the marker without
@@ -2194,7 +2217,7 @@ impl Store {
                     &tx,
                     &record,
                     GoalRoundEventOutcome::Unknown,
-                    Some(retained.code.clone()),
+                    Some(retained.code.as_str().to_owned()),
                     None,
                     check_timeout_ms,
                     retry_timeout_ms,
@@ -2260,10 +2283,10 @@ impl Store {
         validate_id_age(id, now)?;
         let agent_num = parse_agent_id(agent)?;
         let agent_row = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "goal Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "goal Agent was not found"))?;
         if agent_row.observe_only {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "observe-only Agents take no Goals",
             ));
         }
@@ -2279,7 +2302,7 @@ impl Store {
         let encoded = encode_json(definition)?;
         if encoded.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "goal definition exceeds 64 KiB",
             ));
         }
@@ -2367,7 +2390,7 @@ impl Store {
                 ],
             ));
             let updated = load_goal_row(&tx, agent_num, mode)?
-                .ok_or_else(|| Error::new("internal", "goal disappeared after set"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "goal disappeared after set"))?;
             let view = goal_view_on(&tx, &goal_holder, updated)?;
             retain_goal_result(&tx, id, principal, "goal.set", &payload_digest, &view, now)?;
             commit_transaction(tx, &self.write_faulted)?;
@@ -2426,7 +2449,7 @@ impl Store {
             ],
         ));
         let inserted = load_goal_row(&tx, agent_num, mode)?
-            .ok_or_else(|| Error::new("internal", "goal disappeared after set"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "goal disappeared after set"))?;
         let view = goal_view_on(&tx, &goal_holder, inserted)?;
         retain_goal_result(&tx, id, principal, "goal.set", &payload_digest, &view, now)?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -2458,7 +2481,7 @@ impl Store {
             current.generation != 0 || current.workspace.as_deref() != Some(workspace)
         }) {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "launch or workspace changed before the Goal starting point was committed",
             ));
         }
@@ -2478,7 +2501,7 @@ impl Store {
         }
         if row.revision != revision {
             return Err(Error::new(
-                "stale_goal",
+                ErrorCode::StaleGoal,
                 "launch Goal changed before its starting point was committed",
             ));
         }
@@ -2521,7 +2544,7 @@ impl Store {
                     && (reason.trim().is_empty() || reason.len() > MAX_GOAL_OBSERVATION_BYTES)
                 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "goal pause reason must be nonempty and at most 4 KiB",
                     ));
                 }
@@ -2554,7 +2577,7 @@ impl Store {
         validate_id_age(id, now)?;
         let agent_num = parse_agent_id(agent)?;
         let Some(mut row) = load_goal_row(&tx, agent_num, mode)? else {
-            return Err(Error::new("not_found", "goal was not found"));
+            return Err(Error::new(ErrorCode::NotFound, "goal was not found"));
         };
         let audit_stop = if principal == "owner"
             && matches!(change, GoalStateChange::Pause(_) | GoalStateChange::Clear)
@@ -2570,7 +2593,7 @@ impl Store {
                     GoalStatus::Paused | GoalStatus::Active | GoalStatus::Blocked
                 ) {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         format!("goal is {} and cannot pause", row.state.status.as_str()),
                     ));
                 }
@@ -2617,24 +2640,25 @@ impl Store {
                 } else {
                     if row.state.status != GoalStatus::Paused {
                         return Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             format!(
                                 "goal is {} and resumes only via set",
                                 row.state.status.as_str()
                             ),
                         ));
                     }
-                    let agent_row = load_agent_by_num(&tx, agent_num)?
-                        .ok_or_else(|| Error::new("not_found", "goal Agent was not found"))?;
+                    let agent_row = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "goal Agent was not found")
+                    })?;
                     if agent_row.observe_only {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "observe-only Agents take no Goals",
                         ));
                     }
                     if agent_goal_pause_reason(agent_row.state).is_some() {
                         return Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             format!(
                                 "Agent is {}; resume the Agent, which continues its Goal",
                                 agent_state_name(agent_row.state)
@@ -2643,7 +2667,7 @@ impl Store {
                     }
                     if row.generation != agent_row.generation {
                         return Err(Error::new(
-                            "stale_generation",
+                            ErrorCode::StaleGeneration,
                             "goal binds a past Agent generation; set a new goal",
                         ));
                     }
@@ -2652,7 +2676,7 @@ impl Store {
                             || has_unresolved_goal_round(&tx, agent_num, &row.mode)?)
                     {
                         return Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "settle prior Agent work before resuming this Goal",
                         ));
                     }
@@ -2667,8 +2691,12 @@ impl Store {
         };
         if changed {
             update_goal_state_tx(&tx, agent_num, mode, row.revision, &row.state, now)?;
-            row = load_goal_row(&tx, agent_num, mode)?
-                .ok_or_else(|| Error::new("internal", format!("goal disappeared after {verb}")))?;
+            row = load_goal_row(&tx, agent_num, mode)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Internal,
+                    format!("goal disappeared after {verb}"),
+                )
+            })?;
         }
         let view = goal_view_on(&tx, &goal_holder, row)?;
         let audit_stop = audit_stop
@@ -2715,7 +2743,7 @@ impl Store {
         update_goal_state_tx(&tx, agent_num, &row.mode, row.revision, &state, now)?;
         commit_transaction(tx, &self.write_faulted)?;
         let row = load_goal_row(&self.connection, agent_num, &row.mode)?
-            .ok_or_else(|| Error::new("internal", "goal disappeared after pause"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "goal disappeared after pause"))?;
         self.goal_view(row)
     }
 
@@ -2745,17 +2773,17 @@ impl Store {
             return replay.map(|response| GoalRoundClaim::Replay(Box::new(response)));
         }
         let agent_row = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "goal Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "goal Agent was not found"))?;
         super::provider_holds::require_model_unheld(&tx, &agent_row)?;
         if agent_row.observe_only {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "observe-only Agents take no Goal rounds",
             ));
         }
         project_transfer::check_automation_target(&tx, &agent_row)?;
         let Some(row) = load_goal_row(&tx, agent_num, mode)? else {
-            return Err(Error::new("not_found", "goal was not found"));
+            return Err(Error::new(ErrorCode::NotFound, "goal was not found"));
         };
         if row.generation != agent_row.generation {
             if row.state.status == GoalStatus::Active {
@@ -2784,7 +2812,7 @@ impl Store {
                 commit_transaction(tx, &self.write_faulted)?;
             }
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 format!(
                     "goal binds generation {} but Agent {} is at generation {}",
                     row.generation, agent, agent_row.generation
@@ -2793,16 +2821,16 @@ impl Store {
         }
         if row.state.status != GoalStatus::Active {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 format!("goal is {} and takes no rounds", row.state.status.as_str()),
             ));
         }
         if let Some(reason) = pending_cost_base_reason(&tx, &row)? {
-            return Err(Error::new("bad_state", reason));
+            return Err(Error::new(ErrorCode::BadState, reason));
         }
         if row.revision != expected_revision {
             return Err(Error::new(
-                "stale_round",
+                ErrorCode::StaleRound,
                 "goal revision changed since the probe",
             ));
         }
@@ -2818,7 +2846,7 @@ impl Store {
             .iter()
             .any(|marker| marker.is_live(&self.goal_holder))
         {
-            return Err(Error::new("busy", "goal round already in flight"));
+            return Err(Error::new(ErrorCode::Busy, "goal round already in flight"));
         }
         // A marker burns its key across revisions until an explicit clear
         // and a custody proof have both occurred.
@@ -2829,7 +2857,10 @@ impl Store {
                     && marker.generation == row.generation
             })
         {
-            return Err(Error::new("stale_round", "goal round key was already used"));
+            return Err(Error::new(
+                ErrorCode::StaleRound,
+                "goal round key was already used",
+            ));
         }
         require_key_form(&row, key)?;
         if let Some(refusal) = idle_round_refusal(&tx, agent_num, &agent_row, row.generation, now)?
@@ -2852,7 +2883,7 @@ impl Store {
         )?;
         if live_spent != expected_spent {
             return Err(Error::new(
-                "stale_round",
+                ErrorCode::StaleRound,
                 "goal turn budget state changed since the probe",
             ));
         }
@@ -2861,13 +2892,13 @@ impl Store {
             GoalRoundKey::Idle(idle_seq) => {
                 if !round_key_names_idle_event(&tx, &row, idle_seq)? {
                     return Err(Error::new(
-                        "stale_round",
+                        ErrorCode::StaleRound,
                         "round key does not name an idle event of this Agent generation",
                     ));
                 }
                 if claim_seq != idle_seq {
                     return Err(Error::new(
-                        "stale_round",
+                        ErrorCode::StaleRound,
                         "round key is not the latest Agent event",
                     ));
                 }
@@ -2895,7 +2926,7 @@ impl Store {
         if command_binding(&tx, &continuation_id)?.is_some() || write_exists(&tx, &continuation_id)?
         {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "goal continuation id is already used",
             ));
         }
@@ -2913,7 +2944,7 @@ impl Store {
         recovery.outcome = StoredGoalRoundOutcome::Failed(unknown_goal_round_error());
         if encode_json(&recovery)?.len() > MAX_FRAME_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "goal.round recovery exceeds the frame bound",
             ));
         }
@@ -2956,7 +2987,7 @@ impl Store {
         require_key_range(commit.round_key)?;
         if commit.claim_seq < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal round claim seq must be nonnegative",
             ));
         }
@@ -2970,7 +3001,7 @@ impl Store {
         }
         if commit.check.is_none() && commit.continuation.is_some() {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "goal continuation requires a check result",
             ));
         }
@@ -2981,7 +3012,7 @@ impl Store {
                 .is_none_or(|check| check.exit_code != Some(0))
         {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "only a successful check may add Goal check history",
             ));
         }
@@ -3006,13 +3037,13 @@ impl Store {
                     .is_none_or(|check| check.exit_code != Some(0)))
         {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "deferred Goal completion requires a check pass without success effects",
             ));
         }
         if retry_check && commit.check.is_some() {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "a retryable check has no direct result",
             ));
         }
@@ -3024,7 +3055,7 @@ impl Store {
                     .is_some_and(|check| check.exit_code != Some(0)))
         {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "only a passing check may carry the Router's block, and no continuation",
             ));
         }
@@ -3034,7 +3065,7 @@ impl Store {
             .is_some_and(|check| check.exit_code.is_none())
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "goal check without an exit code has no committable outcome",
             ));
         }
@@ -3049,14 +3080,22 @@ impl Store {
             "goal.round",
             &goal_round_digest(&request)?,
         )?
-        .ok_or_else(|| Error::new("unknown", "goal round reservation is no longer retained"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "goal round reservation is no longer retained",
+            )
+        })?;
         if !matches!(record.outcome, StoredGoalRoundOutcome::Running)
             || record.holder != self.goal_holder
         {
             let replay =
                 replay_goal_round_tx(&tx, &commit.principal, &request, &self.goal_holder, now)?
                     .ok_or_else(|| {
-                        Error::new("unknown", "goal round reservation is no longer retained")
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "goal round reservation is no longer retained",
+                        )
                     })?;
             commit_transaction(tx, &self.write_faulted)?;
             return replay.and_then(GoalRoundCommitResult::replay);
@@ -3071,34 +3110,34 @@ impl Store {
                 .is_some_and(|c| c.id != record.continuation_id)
         {
             return Err(Error::new(
-                "stale_round",
+                ErrorCode::StaleRound,
                 "goal round commit does not match its reservation",
             ));
         }
         let Some(row) = load_goal_row(&tx, agent_num, &commit.mode)? else {
-            return Err(Error::new("not_found", "goal was not found"));
+            return Err(Error::new(ErrorCode::NotFound, "goal was not found"));
         };
         if row.generation != commit.expected_generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "goal generation no longer matches",
             ));
         }
         if row.revision != commit.expected_revision {
             return Err(Error::new(
-                "stale_round",
+                ErrorCode::StaleRound,
                 "goal revision changed during the round",
             ));
         }
         if row.state.status != GoalStatus::Active {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 format!("goal is {} and takes no rounds", row.state.status.as_str()),
             ));
         }
         if row.last_round_key.as_deref() == Some(&commit.round_key.text()) {
             return Err(Error::new(
-                "stale_round",
+                ErrorCode::StaleRound,
                 "goal round was already committed",
             ));
         }
@@ -3114,19 +3153,22 @@ impl Store {
             .as_ref()
             .is_none_or(|marker| !marker.is_live(&self.goal_holder))
         {
-            return Err(Error::new("stale_round", "goal round is not in flight"));
+            return Err(Error::new(
+                ErrorCode::StaleRound,
+                "goal round is not in flight",
+            ));
         }
         match commit.round_key {
             GoalRoundKey::Idle(idle_seq) => {
                 if !round_key_names_idle_event(&tx, &row, idle_seq)? {
                     return Err(Error::new(
-                        "stale_round",
+                        ErrorCode::StaleRound,
                         "round key does not name an idle event of this Agent generation",
                     ));
                 }
                 if max_agent_seq(&tx, &row)? != idle_seq {
                     return Err(Error::new(
-                        "stale_round",
+                        ErrorCode::StaleRound,
                         "Agent events advanced past the round key",
                     ));
                 }
@@ -3135,14 +3177,14 @@ impl Store {
                 require_slot_due(&row, slot, now)?;
                 if max_agent_seq(&tx, &row)? != commit.claim_seq {
                     return Err(Error::new(
-                        "stale_round",
+                        ErrorCode::StaleRound,
                         "Agent events advanced during the round",
                     ));
                 }
             }
         }
         let agent_row = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "goal Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "goal Agent was not found"))?;
         if let Some(history) = &commit.check_history
             && (history.duration_ms < 0
                 || history.project_id != agent_row.project
@@ -3153,13 +3195,13 @@ impl Store {
                     )?)
         {
             return Err(Error::new(
-                "stale_round",
+                ErrorCode::StaleRound,
                 "Goal check history does not match the frozen project and argv",
             ));
         }
         if let Some(refusal) = idle_round_refusal(&tx, agent_num, &agent_row, row.generation, now)?
         {
-            return Err(Error::new("stale_round", *refusal.message));
+            return Err(Error::new(ErrorCode::StaleRound, *refusal.message));
         }
         let turn_count = count_turns(&tx, agent_num, row.generation)?;
         let mut counters = row.state.counters.clone();
@@ -3290,7 +3332,7 @@ impl Store {
             } else if let Some(continuation) = &commit.continuation {
                 if continuation.stage != stage {
                     return Err(Error::new(
-                        "stale_round",
+                        ErrorCode::StaleRound,
                         "goal continuation stage no longer matches the round",
                     ));
                 }
@@ -3302,14 +3344,20 @@ impl Store {
                     }
                     GoalContinuationStage::Escalate => {
                         let escalation = row.definition.escalation.as_ref().ok_or_else(|| {
-                            Error::new("stale_round", "goal escalation is no longer defined")
+                            Error::new(
+                                ErrorCode::StaleRound,
+                                "goal escalation is no longer defined",
+                            )
                         })?;
                         let id = continuation.escalation_id.clone().ok_or_else(|| {
-                            Error::new("invalid", "goal escalation needs a configure command id")
+                            Error::new(
+                                ErrorCode::Invalid,
+                                "goal escalation needs a configure command id",
+                            )
                         })?;
                         if command_binding(&tx, &id)?.is_some() || write_exists(&tx, &id)? {
                             return Err(Error::new(
-                                "id_conflict",
+                                ErrorCode::IdConflict,
                                 "goal escalation id is already used",
                             ));
                         }
@@ -3352,7 +3400,7 @@ impl Store {
                 };
                 if command_binding(&tx, &request.id)?.is_some() || write_exists(&tx, &request.id)? {
                     return Err(Error::new(
-                        "id_conflict",
+                        ErrorCode::IdConflict,
                         "goal continuation id is already used",
                     ));
                 }
@@ -3373,7 +3421,7 @@ impl Store {
                 outcome
             } else {
                 return Err(Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "failed goal check needs a block reason or a continuation",
                 ));
             }
@@ -3395,7 +3443,7 @@ impl Store {
             }
         } else {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "goal round without a check requires a block or retry decision",
             ));
         };
@@ -3514,7 +3562,7 @@ impl Store {
             )?);
         }
         let row = load_goal_row(&tx, agent_num, &commit.mode)?
-            .ok_or_else(|| Error::new("internal", "goal disappeared after round"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "goal disappeared after round"))?;
         let view = goal_view_on(&tx, &self.goal_holder, row)?;
         let (wire_outcome, reason, command_id) = match &outcome {
             GoalCommitOutcome::Completed => (GoalRoundOutcome::Completed, None, None),
@@ -3634,8 +3682,12 @@ fn project_check_passed_event(
         "goal",
         Some(agent_num),
         Some(agent.generation),
-        serde_json::to_value(receipt)
-            .map_err(|_| Error::new("internal", "project check receipt could not be encoded"))?,
+        serde_json::to_value(receipt).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "project check receipt could not be encoded",
+            )
+        })?,
     )
     .map(Some)
 }
@@ -3816,7 +3868,7 @@ fn latest_session_usage(
     row.map(|(snapshot, observed_at)| {
         serde_json::from_value(decode_json(&snapshot)?)
             .map(|usage| (usage, observed_at))
-            .map_err(|_| Error::new("internal", "stored session usage is malformed"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "stored session usage is malformed"))
     })
     .transpose()
 }
@@ -3861,7 +3913,7 @@ fn goal_cost_base_tx(
             .filter(|value| !value.trim().is_empty())
         else {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "max_cost cannot bind its pending baseline to a native session",
             ));
         };
@@ -3876,7 +3928,7 @@ fn goal_cost_base_tx(
             .map_err(sql_error)?;
         if !active_turn_is_open {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "max_cost cannot bind its pending baseline to the active turn",
             ));
         }
@@ -3889,7 +3941,7 @@ fn goal_cost_base_tx(
     let last_completed = latest_completed_turn_at(tx, agent_num, generation)?;
     if turn_count > 0 && last_completed.is_none() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "no completed turn boundary is available for this Agent",
         ));
     }
@@ -3897,7 +3949,7 @@ fn goal_cost_base_tx(
         Some((usage, observed_at)) => {
             if last_completed.is_some_and(|completed_at| observed_at < completed_at) {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "no session cost was observed after the last completed turn",
                 ));
             }
@@ -3909,18 +3961,18 @@ fn goal_cost_base_tx(
                     ..GoalCostBase::default()
                 })),
                 Some(_) => Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "the Agent reports its session cost in another unit than max_cost",
                 )),
                 None => Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "the Agent's harness reports no session cost",
                 )),
             }
         }
         None if turn_count == 0 => Ok(Some(GoalCostBase::default())),
         None => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "no session cost was observed for this Agent's turns",
         )),
     }
@@ -4162,7 +4214,7 @@ fn goal_postcheck_block(definition: &GoalDefinition, counters: &GoalCounters) ->
 fn require_eliot_mode(mode: &str) -> Result<()> {
     if mode != "eliot" {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "native Goal mode is not supported by the installed harness plugins",
         ));
     }
@@ -4174,14 +4226,17 @@ fn require_key_range(key: GoalRoundKey) -> Result<()> {
         GoalRoundKey::Idle(seq) => {
             if seq < 0 {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "goal round idle_seq must be nonnegative",
                 ));
             }
         }
         GoalRoundKey::Slot(slot) => {
             if slot < 1 {
-                return Err(Error::new("invalid", "goal round slot must be at least 1"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "goal round slot must be at least 1",
+                ));
             }
         }
     }
@@ -4193,11 +4248,11 @@ fn require_key_range(key: GoalRoundKey) -> Result<()> {
 fn require_key_form(row: &GoalRow, key: GoalRoundKey) -> Result<()> {
     match (row.definition.cadence_ms, key) {
         (Some(_), GoalRoundKey::Idle(_)) => Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "cadenced goal rounds name cadence slots, not idle events",
         )),
         (None, GoalRoundKey::Slot(_)) => Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "goal without a cadence rounds on idle events, not slots",
         )),
         _ => Ok(()),
@@ -4208,8 +4263,12 @@ fn require_key_form(row: &GoalRow, key: GoalRoundKey) -> Result<()> {
 /// intervals, the first slot starts one period after the anchor.
 fn slot_start_ms(anchor_ms: i64, period_ms: i64, slot: i64) -> Result<i64> {
     let start = i128::from(anchor_ms) + i128::from(period_ms) * i128::from(slot);
-    i64::try_from(start)
-        .map_err(|_| Error::new("invalid", "goal cadence slot overflows epoch millis"))
+    i64::try_from(start).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "goal cadence slot overflows epoch millis",
+        )
+    })
 }
 
 /// A slot round names a due slot newer than the last committed one.
@@ -4222,18 +4281,21 @@ fn require_slot_due(row: &GoalRow, slot: i64, now: i64) -> Result<()> {
         .is_some_and(|committed| slot <= committed)
     {
         return Err(Error::new(
-            "stale_round",
+            ErrorCode::StaleRound,
             "goal cadence slot is not newer than the last committed slot",
         ));
     }
     let (Some(period_ms), Some(anchor_ms)) =
         (row.definition.cadence_ms, row.state.cadence_anchor_ms)
     else {
-        return Err(Error::new("internal", "cadenced goal lost its anchor"));
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "cadenced goal lost its anchor",
+        ));
     };
     if slot_start_ms(anchor_ms, period_ms, slot)? > now {
         return Err(Error::new(
-            "stale_round",
+            ErrorCode::StaleRound,
             "goal cadence slot is not due yet",
         ));
     }
@@ -4472,40 +4534,40 @@ fn idle_round_refusal(
 ) -> Result<Option<Error>> {
     if agent.state != AgentState::Idle {
         return Ok(Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "goal round needs an idle Agent",
         )));
     }
     if agent.active_turn.is_some() {
         return Ok(Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "goal round needs no active turn",
         )));
     }
     if !agent.pending.is_empty() {
         return Ok(Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "goal round needs no pending requests",
         )));
     }
     if let Some(source) = first_unhealthy_open_source(connection, agent_num, generation)? {
         return Ok(Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!("goal round needs healthy harness sources; {source} is not healthy"),
         )));
     }
     if count_agent_commands(connection, agent_num, generation, true)? > 0 {
         return Ok(Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "resolve unknown commands before the goal round",
         )));
     }
     if count_agent_commands(connection, agent_num, generation, false)? > 0 {
-        return Ok(Some(Error::new("busy", "Agent has open commands")));
+        return Ok(Some(Error::new(ErrorCode::Busy, "Agent has open commands")));
     }
     if !send_outcome_gate_open(connection, agent_num, generation)? {
         return Ok(Some(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "resolve unsettled turns before the goal round",
         )));
     }
@@ -4527,7 +4589,7 @@ fn idle_round_refusal(
         .map_err(sql_error)?;
     if native_followup_pending {
         return Ok(Some(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "the harness reported pending native follow-up work",
         )));
     }
@@ -4685,10 +4747,13 @@ fn load_goal_row(connection: &Connection, agent_num: i64, mode: &str) -> Result<
             |(agent, mode, generation, revision, definition, state, last_round_key, updated_at)| {
                 let definition: GoalDefinition =
                     serde_json::from_str(&definition).map_err(|error| {
-                        Error::new("internal", format!("invalid stored goal: {error}"))
+                        Error::new(ErrorCode::Internal, format!("invalid stored goal: {error}"))
                     })?;
                 let state: GoalStatePersist = serde_json::from_str(&state).map_err(|error| {
-                    Error::new("internal", format!("invalid stored goal state: {error}"))
+                    Error::new(
+                        ErrorCode::Internal,
+                        format!("invalid stored goal state: {error}"),
+                    )
                 })?;
                 Ok(GoalRow {
                     agent_num: agent,

@@ -13,6 +13,7 @@ use crate::{
     platform::OwnedChild,
     workspace_git::WorkspaceGit,
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::is_git_oid;
 use eliot_core::{
     CommandState, Error, FrozenSetupFile, Result,
@@ -64,7 +65,7 @@ pub(crate) fn validate_approved_endpoint(endpoint: &str) -> Result<()> {
     if Path::new(endpoint).is_absolute() {
         if endpoint.chars().any(char::is_control) || endpoint.contains("::") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "absolute local Git endpoint contains an unsupported delimiter",
             ));
         }
@@ -140,7 +141,7 @@ pub(crate) async fn prepare_fetch(
     registration.validate()?;
     if definition.repository != registration.id {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.fetch repository must match its saved registration",
         ));
     }
@@ -149,14 +150,21 @@ pub(crate) async fn prepare_fetch(
         &definition.source_ref,
         &definition.tracking_ref,
     )?;
-    let project_git = registration
-        .git
-        .as_ref()
-        .ok_or_else(|| Error::new("not_allowed", "repository has no Git fetch approval"))?;
+    let project_git = registration.git.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "repository has no Git fetch approval",
+        )
+    })?;
     let endpoint = project_git
         .fetch_remotes
         .get(&definition.remote)
-        .ok_or_else(|| Error::new("not_allowed", "remote is not approved for Git fetch"))?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "remote is not approved for Git fetch",
+            )
+        })?
         .clone();
     let timeout_ms = automation::git_fetch_timeout_ms(definition.timeout.as_deref())?;
     let advertisement_deadline = operation_deadline(timeout_ms)?;
@@ -190,7 +198,7 @@ pub(crate) async fn prepare_fetch(
         || current_binding.git_dir != binding.git_dir
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git repository identity changed during source advertisement",
         ));
     }
@@ -225,7 +233,7 @@ pub(crate) async fn execute(
     cancellation: watch::Receiver<bool>,
 ) -> GitFetchExecution {
     if let Err(error) = validate_frozen_registration(registration, frozen) {
-        return execution(CommandState::Rejected, &error.code, None);
+        return execution(CommandState::Rejected, error.code.as_str(), None);
     }
     if frozen.validate().is_err() {
         return execution(CommandState::Rejected, "native_not_dispatched", None);
@@ -235,7 +243,7 @@ pub(crate) async fn execute(
     }
     let effect_deadline = match operation_deadline(frozen.timeout_ms) {
         Ok(deadline) => deadline,
-        Err(error) => return execution(CommandState::Rejected, &error.code, None),
+        Err(error) => return execution(CommandState::Rejected, error.code.as_str(), None),
     };
     let view = match private_view_path(data_root, command_id) {
         Ok(view) => view,
@@ -249,7 +257,7 @@ pub(crate) async fn execute(
     }
     let protocol = match endpoint_protocol(&frozen.endpoint) {
         Ok(protocol) => protocol,
-        Err(error) => return execution(CommandState::Rejected, &error.code, Some(view)),
+        Err(error) => return execution(CommandState::Rejected, error.code.as_str(), Some(view)),
     };
     let repo = match repository_binding(&frozen.canonical_checkout, &frozen.common_dir).await {
         Ok(repo) => repo,
@@ -970,27 +978,40 @@ fn parse_remote_ref(bytes: &[u8], expected_ref: &str) -> Result<Option<String>> 
     if bytes.is_empty() {
         return Ok(None);
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| Error::new("source_integrity", "Git remote ref readback is not UTF-8"))?;
-    let records = text
-        .strip_suffix('\n')
-        .ok_or_else(|| Error::new("source_integrity", "Git remote ref readback is truncated"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git remote ref readback is not UTF-8",
+        )
+    })?;
+    let records = text.strip_suffix('\n').ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git remote ref readback is truncated",
+        )
+    })?;
     let mut lines = records.lines();
-    let line = lines
-        .next()
-        .ok_or_else(|| Error::new("source_integrity", "Git remote ref readback is empty"))?;
+    let line = lines.next().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git remote ref readback is empty",
+        )
+    })?;
     if lines.next().is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git remote ref readback has multiple refs",
         ));
     }
-    let (oid, found_ref) = line
-        .split_once('\t')
-        .ok_or_else(|| Error::new("source_integrity", "Git remote ref readback is malformed"))?;
+    let (oid, found_ref) = line.split_once('\t').ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git remote ref readback is malformed",
+        )
+    })?;
     if found_ref != expected_ref || !is_git_oid(oid) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git remote ref readback does not match its requested ref",
         ));
     }
@@ -1027,11 +1048,17 @@ pub(crate) async fn preview_conflicting_paths(
     deadline: Instant,
 ) -> Result<Vec<String>> {
     if !is_git_oid(upstream) || !is_git_oid(head) || upstream.len() != head.len() {
-        return Err(Error::new("invalid", "invalid Git merge preview commits"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid Git merge preview commits",
+        ));
     }
     let objects = git_path_argument(&shared_object_directory(common)?)?;
     if objects.contains(['\n', '\r']) {
-        return Err(Error::new("invalid", "invalid Git object directory"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid Git object directory",
+        ));
     }
     let view = private_view_path(data_root, &Ulid::new().to_string())?;
     create_private_environment_root(&view)?;
@@ -1148,11 +1175,14 @@ fn validate_refs(remote: &str, source_ref: &str, tracking_ref: &str) -> Result<(
         || remote.ends_with('.')
         || remote.contains("..")
     {
-        return Err(Error::new("invalid", "git.fetch remote name is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "git.fetch remote name is invalid",
+        ));
     }
     if !source_ref.starts_with("refs/") {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "git.fetch source ref must be a full ref",
         ));
     }
@@ -1161,7 +1191,7 @@ fn validate_refs(remote: &str, source_ref: &str, tracking_ref: &str) -> Result<(
         .is_none_or(str::is_empty)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "git.fetch tracking ref must be below refs/remotes/",
         ));
     }
@@ -1175,14 +1205,18 @@ fn endpoint_protocol(endpoint: &str) -> Result<&'static str> {
         let canonical = canonical_root(endpoint)?;
         if !canonical.is_dir() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "absolute local Git endpoint must be an existing repository directory",
             ));
         }
         return Ok("file");
     }
-    let url = reqwest::Url::parse(endpoint)
-        .map_err(|_| Error::new("invalid", "git.fetch endpoint is not a supported URL"))?;
+    let url = reqwest::Url::parse(endpoint).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "git.fetch endpoint is not a supported URL",
+        )
+    })?;
     if url.username() != ""
         || url.password().is_some()
         || url.query().is_some()
@@ -1190,7 +1224,7 @@ fn endpoint_protocol(endpoint: &str) -> Result<&'static str> {
         || url.as_str() != endpoint
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "git.fetch endpoint must be a canonical direct URL without credentials or query data",
         ));
     }
@@ -1206,7 +1240,7 @@ fn endpoint_protocol(endpoint: &str) -> Result<&'static str> {
             Ok("file")
         }
         _ => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "git.fetch supports only approved HTTPS and local file endpoints",
         )),
     }
@@ -1229,7 +1263,7 @@ async fn repository_binding(checkout: &str, common_dir: &str) -> Result<Reposito
         workspace_git.repository_identity(checkout).await?;
     if canonical_checkout != checkout || canonical_common != common_dir {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "git.fetch repository identity differs from its registration",
         ));
     }
@@ -1254,7 +1288,7 @@ async fn repository_binding(checkout: &str, common_dir: &str) -> Result<Reposito
     .await?;
     if canonical_root(&common_readback)? != common_path {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "git.fetch common directory changed during repository binding",
         ));
     }
@@ -1274,7 +1308,7 @@ async fn read_git_line(
     let output = git.workspace_command(root, args, deadline).await?;
     if output.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "local Git identity readback failed",
         ));
     }
@@ -1283,13 +1317,16 @@ async fn read_git_line(
 
 fn one_line(bytes: &[u8]) -> Result<String> {
     let value = std::str::from_utf8(bytes)
-        .map_err(|_| Error::new("source_integrity", "Git readback is not UTF-8"))?;
-    let value = value
-        .strip_suffix('\n')
-        .ok_or_else(|| Error::new("source_integrity", "Git readback omitted its terminator"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Git readback is not UTF-8"))?;
+    let value = value.strip_suffix('\n').ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git readback omitted its terminator",
+        )
+    })?;
     if value.contains('\n') || value.contains('\r') || value.contains('\0') {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git readback is not one record",
         ));
     }
@@ -1315,7 +1352,7 @@ async fn read_config_values(
     }
     if output.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "local Git remote config is unavailable",
         ));
     }
@@ -1328,17 +1365,21 @@ fn nul_values(bytes: &[u8]) -> Result<Vec<String>> {
     }
     if bytes.last() != Some(&0) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git config readback is truncated",
         ));
     }
     bytes[..bytes.len() - 1]
         .split(|byte| *byte == 0)
         .map(|record| {
-            let value = std::str::from_utf8(record)
-                .map_err(|_| Error::new("source_integrity", "Git config value is not UTF-8"))?;
+            let value = std::str::from_utf8(record).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "Git config value is not UTF-8")
+            })?;
             if value.chars().any(char::is_control) {
-                return Err(Error::new("invalid", "Git remote config contains controls"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "Git remote config contains controls",
+                ));
             }
             Ok(value.to_owned())
         })
@@ -1359,7 +1400,7 @@ async fn verify_remote_configuration(
     let _push_urls = read_config_values(git, repo, &push_key, deadline).await?;
     if fetch_urls.len() != 1 || fetch_urls[0] != approved_endpoint {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "raw fetch URL differs from its owner-approved direct endpoint",
         ));
     }
@@ -1377,14 +1418,14 @@ async fn verify_remote_configuration(
         .await?;
     if effective.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "effective fetch URL cannot be read",
         ));
     }
     let effective_urls = line_records(&effective.stdout)?;
     if effective_urls.len() != 1 || effective_urls[0] != approved_endpoint {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "fetch URL rewrite is not the approved direct endpoint",
         ));
     }
@@ -1397,15 +1438,15 @@ fn line_records(bytes: &[u8]) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| Error::new("source_integrity", "Git URL readback is not UTF-8"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Git URL readback is not UTF-8"))?;
     let text = text
         .strip_suffix('\n')
-        .ok_or_else(|| Error::new("source_integrity", "Git URL readback is truncated"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Git URL readback is truncated"))?;
     text.split('\n')
         .map(|line| {
             if line.is_empty() || line.contains('\r') || line.contains('\0') {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Git URL readback is malformed",
                 ));
             }
@@ -1434,13 +1475,13 @@ async fn read_tracking_ref(
         .await?;
     if symbolic.code == 0 {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "git.fetch tracking ref is symbolic",
         ));
     }
     if symbolic.code != 1 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "tracking ref symbolic readback failed",
         ));
     }
@@ -1457,14 +1498,17 @@ async fn read_tracking_ref(
             let oid = one_line(&output.stdout)?;
             if !is_git_oid(&oid) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "tracking ref OID is malformed",
                 ));
             }
             Ok(Some(oid))
         }
         1 if output.stdout.is_empty() => Ok(None),
-        _ => Err(Error::new("unavailable", "tracking ref readback failed")),
+        _ => Err(Error::new(
+            ErrorCode::Unavailable,
+            "tracking ref readback failed",
+        )),
     }
 }
 
@@ -1476,7 +1520,7 @@ async fn verify_tracking_ref_before_effect(
     let current = read_tracking_ref(git, repo, &frozen.tracking_ref).await?;
     if current != frozen.expected_old_oid {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "tracking ref changed after git.fetch intent was frozen",
         ));
     }
@@ -1504,8 +1548,12 @@ async fn resolve_manager_helper(
     } else if program_candidate.is_file() {
         program_candidate
     } else {
-        let path = env::var_os("PATH")
-            .ok_or_else(|| Error::new("unsupported", "approved manager helper is unavailable"))?;
+        let path = env::var_os("PATH").ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "approved manager helper is unavailable",
+            )
+        })?;
         let mut candidates = env::split_paths(&path)
             .filter(|directory| directory.is_absolute())
             .map(|directory| directory.join(helper_name))
@@ -1515,7 +1563,7 @@ async fn resolve_manager_helper(
         candidates.dedup();
         if candidates.len() != 1 {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "approved manager helper is absent or ambiguous in the selected Git installation",
             ));
         }
@@ -1544,7 +1592,7 @@ async fn verify_helper_receipt(
     let current = resolve_manager_helper(git, repo).await?;
     if &current != receipt {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "approved Git credential helper identity changed",
         ));
     }
@@ -1557,12 +1605,16 @@ fn freeze_helper_file(path: &Path) -> Result<FrozenSetupFile> {
 }
 
 fn private_view_path(data_root: &Path, command_id: &str) -> Result<PathBuf> {
-    Ulid::from_string(command_id)
-        .map_err(|_| Error::new("invalid", "git.fetch command id is not a canonical ULID"))?;
+    Ulid::from_string(command_id).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "git.fetch command id is not a canonical ULID",
+        )
+    })?;
     let root = canonical_root(
         data_root
             .to_str()
-            .ok_or_else(|| Error::new("invalid", "data directory path is not UTF-8"))?,
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "data directory path is not UTF-8"))?,
     )?;
     Ok(root.join("git-fetch").join(command_id))
 }
@@ -1582,10 +1634,15 @@ fn operation_deadline(timeout_ms: i64) -> Result<Instant> {
     let millis = u64::try_from(timeout_ms)
         .ok()
         .filter(|millis| *millis > 0)
-        .ok_or_else(|| Error::new("invalid", "git.fetch timeout_ms must be positive"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "git.fetch timeout_ms must be positive"))?;
     let deadline = std::time::Instant::now()
         .checked_add(Duration::from_millis(millis))
-        .ok_or_else(|| Error::new("invalid", "git.fetch timeout deadline is out of range"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "git.fetch timeout deadline is out of range",
+            )
+        })?;
     Ok(Instant::from_std(deadline))
 }
 
@@ -1614,7 +1671,7 @@ async fn advertise_ref(
     let result = run_owned_git(&process, &root, &args, &[], deadline, None).await?;
     if !result.quiescent {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Git advertisement process family did not settle",
         ));
     }
@@ -1633,16 +1690,19 @@ async fn advertise_ref(
 
 fn parse_advertisement(stdout: &[u8], source_ref: &str) -> Result<String> {
     let text = std::str::from_utf8(stdout)
-        .map_err(|_| Error::new("source_integrity", "Git advertisement is not UTF-8"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Git advertisement is not UTF-8"))?;
     let text = text
         .strip_suffix('\n')
-        .ok_or_else(|| Error::new("source_integrity", "Git advertisement is truncated"))?;
-    let (oid, reference) = text
-        .split_once('\t')
-        .ok_or_else(|| Error::new("source_integrity", "Git advertisement record is malformed"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Git advertisement is truncated"))?;
+    let (oid, reference) = text.split_once('\t').ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Git advertisement record is malformed",
+        )
+    })?;
     if reference != source_ref || !is_git_oid(oid) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git advertisement did not contain the exact requested ref and OID",
         ));
     }
@@ -1652,11 +1712,11 @@ fn parse_advertisement(stdout: &[u8], source_ref: &str) -> Result<String> {
 fn create_private_environment_root(root: &Path) -> Result<()> {
     let base = root
         .parent()
-        .ok_or_else(|| Error::new("invalid", "Git private view has no parent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Git private view has no parent"))?;
     ensure_private_root(base)?;
     if fs::symlink_metadata(root).is_ok() {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "Git private view already exists and will not be reused",
         ));
     }
@@ -1667,11 +1727,11 @@ fn create_private_environment_root(root: &Path) -> Result<()> {
 fn create_private_directory_new(path: &Path) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| Error::new("invalid", "private Git directory has no parent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "private Git directory has no parent"))?;
     validate_private_root(parent)?;
     if !crate::platform::windows::create_private_directory(path)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "private Git directory already exists and will not be reused",
         ));
     }
@@ -1683,7 +1743,7 @@ fn create_private_directory_new(path: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     let parent = path
         .parent()
-        .ok_or_else(|| Error::new("invalid", "private Git directory has no parent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "private Git directory has no parent"))?;
     validate_private_root(parent)?;
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
@@ -1697,7 +1757,7 @@ fn create_private_directory_new(path: &Path) -> Result<()> {
 fn create_private_directory_new(path: &Path) -> Result<()> {
     let _ = path;
     Err(Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         "private Git directories are unsupported on this platform",
     ))
 }
@@ -1770,7 +1830,7 @@ async fn ensure_transport_view(
         run_owned_git(&process, &view, &args, &[], deadline, Some(cancellation)).await?;
     if !initialized.quiescent {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Git private repository initialization did not settle",
         ));
     }
@@ -1822,7 +1882,7 @@ fn render_transport_config(
 fn config_quote(value: &str) -> Result<String> {
     if value.chars().any(char::is_control) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Git private configuration contains control characters",
         ));
     }
@@ -1850,13 +1910,13 @@ fn verify_transport_view(
     let config = read_private_file(&view.join("config"), eliot_core::limits::MAX_FRAME_BYTES)?;
     if config != expected_config.as_bytes() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private Git transport config differs from the frozen safe builder",
         ));
     }
     if !read_private_file(&environment.global_config, 1)?.is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private Git global config is not empty",
         ));
     }
@@ -1872,7 +1932,7 @@ fn ensure_empty_directory(path: &Path) -> Result<()> {
         fs::read_dir(path).map_err(|_| unavailable("private Git directory cannot be read"))?;
     if entries.next().is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private Git hook or template directory is not empty",
         ));
     }
@@ -1904,10 +1964,10 @@ fn ensure_no_reparse_tree(view: &Path) -> Result<()> {
 
 fn ensure_no_reparse_path(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)
-        .map_err(|_| Error::new("source_integrity", "private Git path disappeared"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "private Git path disappeared"))?;
     if metadata.file_type().is_symlink() || crate::platform::is_reparse_point(&metadata) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private Git path is a symbolic link or reparse point",
         ));
     }
@@ -1916,11 +1976,15 @@ fn ensure_no_reparse_path(path: &Path) -> Result<()> {
 
 fn ensure_private_directory(path: &Path) -> Result<()> {
     ensure_no_reparse_path(path)?;
-    let metadata = fs::metadata(path)
-        .map_err(|_| Error::new("source_integrity", "private Git directory is unavailable"))?;
+    let metadata = fs::metadata(path).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "private Git directory is unavailable",
+        )
+    })?;
     if !metadata.is_dir() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private Git path is not a directory",
         ));
     }
@@ -1931,7 +1995,7 @@ fn ensure_private_directory(path: &Path) -> Result<()> {
 fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
-        .ok_or_else(|| Error::new("invalid", "private Git file has no parent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "private Git file has no parent"))?;
     validate_private_root(parent)?;
     #[cfg(windows)]
     let mut file = crate::platform::windows::create_private_file_new(path)
@@ -1956,7 +2020,7 @@ fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<()> {
 fn write_private_file_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let _ = (path, bytes);
     Err(Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         "private Git files are unsupported on this platform",
     ))
 }
@@ -1966,7 +2030,7 @@ fn write_private_file_replace(view: &Path, path: &Path, bytes: &[u8]) -> Result<
     ensure_no_reparse_path(view)?;
     if path.parent() != Some(view) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git-generated config is outside its owned private view",
         ));
     }
@@ -1977,7 +2041,7 @@ fn write_private_file_replace(view: &Path, path: &Path, bytes: &[u8]) -> Result<
         || crate::platform::is_reparse_point(&metadata)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git-generated private config is not a regular file",
         ));
     }
@@ -1991,7 +2055,7 @@ fn read_private_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
         fs::metadata(path).map_err(|_| unavailable("private Git file is unavailable"))?;
     if !metadata.is_file() || metadata.len() > limit as u64 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private Git file is not a bounded regular file",
         ));
     }
@@ -2001,13 +2065,13 @@ fn read_private_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
 fn shared_object_directory(common_dir: &Path) -> Result<PathBuf> {
     let path = common_dir.join("objects");
     reject_links(&path)?;
-    let canonical = canonical_root(
-        path.to_str()
-            .ok_or_else(|| Error::new("invalid", "repository object path is not UTF-8"))?,
-    )?;
+    let canonical =
+        canonical_root(path.to_str().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "repository object path is not UTF-8")
+        })?)?;
     if !canonical.is_dir() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "registered Git common directory has no object database",
         ));
     }
@@ -2104,7 +2168,7 @@ async fn run_owned_git(
     }
     if !matches!(protocol, "https" | "http" | "git" | "file") {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Git transport protocol is unsupported",
         ));
     }
@@ -2154,14 +2218,16 @@ async fn run_owned_git(
         let helper_path = PathBuf::from(&helper.canonical_path);
         if !helper_path.is_absolute() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "frozen helper path is not absolute",
             ));
         }
         path_entries.push(
             helper_path
                 .parent()
-                .ok_or_else(|| Error::new("source_integrity", "frozen helper has no parent"))?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "frozen helper has no parent")
+                })?
                 .to_owned(),
         );
     }
@@ -2405,7 +2471,7 @@ async fn wait_owned_child(
     {
         let _ = child;
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "owned Git process custody is unavailable on this platform",
         ))
     }
@@ -2430,7 +2496,7 @@ async fn stop_owned_child(child: &mut OwnedChild) -> ProcessResult {
 }
 
 fn not_allowed(message: &str) -> Error {
-    Error::new("not_allowed", message)
+    Error::new(ErrorCode::NotAllowed, message)
 }
 
 fn ensure_private_root(path: &Path) -> Result<()> {
@@ -2446,7 +2512,7 @@ fn ensure_private_root(path: &Path) -> Result<()> {
     {
         let _ = path;
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "private Git directories are unsupported on this platform",
         ))
     }
@@ -2465,7 +2531,7 @@ fn validate_private_root(path: &Path) -> Result<()> {
     {
         let _ = path;
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "private Git directories are unsupported on this platform",
         ))
     }
@@ -2484,27 +2550,30 @@ fn ensure_private_file(path: &Path) -> Result<()> {
     {
         let _ = path;
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "private Git files are unsupported on this platform",
         ))
     }
 }
 
 fn unavailable(message: &str) -> Error {
-    Error::new("unavailable", message)
+    Error::new(ErrorCode::Unavailable, message)
 }
 
 fn read_private_ref(view: &Path, reference: &str) -> Result<String> {
     let suffix = reference
         .strip_prefix("refs/")
-        .ok_or_else(|| Error::new("invalid", "private fetch ref is not full"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "private fetch ref is not full"))?;
     let components = suffix.split('/').collect::<Vec<_>>();
     if components.is_empty()
         || components
             .iter()
             .any(|part| part.is_empty() || *part == "..")
     {
-        return Err(Error::new("invalid", "private fetch ref path is malformed"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "private fetch ref path is malformed",
+        ));
     }
     let mut path = view.join("refs");
     ensure_no_reparse_path(&path)?;
@@ -2515,7 +2584,7 @@ fn read_private_ref(view: &Path, reference: &str) -> Result<String> {
     let oid = one_line(&read_private_file(&path, eliot_core::MAX_STDERR_BYTES)?)?;
     if !is_git_oid(&oid) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "private fetched ref OID is malformed",
         ));
     }
@@ -2600,7 +2669,7 @@ pub(crate) async fn run_cleanup_transport(
 ) -> Result<ProcessResult> {
     if !valid_cleanup_remote(remote) {
         return Err(Error::new(
-            "invalid_remote",
+            ErrorCode::InvalidRemote,
             "cleanup remote name is not admissible",
         ));
     }
@@ -2608,7 +2677,7 @@ pub(crate) async fn run_cleanup_transport(
         && !valid_cleanup_branch(branch)
     {
         return Err(Error::new(
-            "invalid_branch",
+            ErrorCode::InvalidBranch,
             "branch name is not admissible",
         ));
     }
@@ -2681,7 +2750,8 @@ pub(crate) async fn run_cleanup_transport(
             argv.push(OsString::from("--heads"));
             argv.push(endpoint_arg);
             argv.push(
-                branch_arg.ok_or_else(|| Error::new("invalid", "cleanup list needs a branch"))?,
+                branch_arg
+                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "cleanup list needs a branch"))?,
             );
         }
         CleanupTransportOp::PushDelete => {
@@ -2689,7 +2759,9 @@ pub(crate) async fn run_cleanup_transport(
             argv.push(endpoint_arg);
             argv.push(OsString::from("--delete"));
             argv.push(
-                branch_arg.ok_or_else(|| Error::new("invalid", "cleanup delete needs a branch"))?,
+                branch_arg.ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "cleanup delete needs a branch")
+                })?,
             );
         }
     }

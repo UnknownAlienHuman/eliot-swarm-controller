@@ -1,6 +1,7 @@
 //! Explicit owner setup entry-file references. This module never spawns or writes Store state.
 
 use crate::platform::is_reparse_point;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, FrozenSetupFile, Result, WorkspaceSetup, WorkspaceSetupArg};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -354,13 +355,13 @@ fn verify_file(expected: &FrozenSetupFile, remaining: &mut u64) -> Result<()> {
     }
     let current = capture_file(path, None, remaining).map_err(|_| {
         Error::new(
-            "setup_input_changed",
+            ErrorCode::SetupInputChanged,
             "admitted setup reference is unavailable or changed",
         )
     })?;
     if current != *expected {
         return Err(Error::new(
-            "setup_input_changed",
+            ErrorCode::SetupInputChanged,
             "admitted setup reference no longer matches its path, size and SHA-256",
         ));
     }
@@ -385,7 +386,7 @@ pub(crate) fn file_argument(file: &FrozenSetupFile) -> Result<OsString> {
         let path = Path::new(&rendered);
         let changed = || {
             Error::new(
-                "setup_input_changed",
+                ErrorCode::SetupInputChanged,
                 "normal Windows setup argument does not resolve to the admitted canonical file",
             )
         };
@@ -582,5 +583,5 @@ fn check_metadata<T: Serialize + ?Sized>(value: &T) -> Result<()> {
 }
 
 fn invalid(message: &str) -> Error {
-    Error::new("profile_error", message)
+    Error::new(ErrorCode::ProfileError, message)
 }

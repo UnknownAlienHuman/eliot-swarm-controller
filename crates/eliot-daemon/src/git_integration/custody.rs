@@ -1,5 +1,6 @@
 use super::{GitProbe, WorkspaceGit, path_text, unavailable, worktree_registered};
 use crate::platform::{OwnedChild, custody::AgentSpawnError, script_file::Directory};
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_store::IntegrationCustody;
 use std::{
@@ -91,7 +92,7 @@ impl Scratch {
             .map_err(|_| unavailable("integration data root is unavailable"))?;
         if path_text(&root)? != record.data_root || Path::new(&record.common_dir).is_relative() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "integration custody belongs to another data root",
             ));
         }
@@ -245,7 +246,7 @@ pub(crate) async fn reconcile(
     let scratch = Scratch::paths(data_root, record)?;
     if !process_closed(record)? {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "integration process custody is still open",
         ));
     }
@@ -254,7 +255,7 @@ pub(crate) async fn reconcile(
         .await?;
     if checkout != record.checkout || common_dir != record.common_dir {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "integration repository changed before cleanup",
         ));
     }

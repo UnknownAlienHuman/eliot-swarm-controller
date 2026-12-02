@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::{is_attachment_verb, is_request_reply_verb, is_start_verb};
 
 fn require_expected_generation(expected: Option<i64>, current: i64) -> Result<()> {
@@ -6,7 +7,7 @@ fn require_expected_generation(expected: Option<i64>, current: i64) -> Result<()
         && expected != current
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             format!("expected generation {expected}, current is {current}"),
         ));
     }
@@ -42,7 +43,7 @@ pub(super) fn command_semantic_payload(request: &SubmitCommand, mut args: Value)
     }
     if encode_json(&payload)?.len() > MAX_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "command semantic request exceeds its bound",
         ));
     }
@@ -51,11 +52,14 @@ pub(super) fn command_semantic_payload(request: &SubmitCommand, mut args: Value)
 
 pub(super) fn command_payload_digest(request: &SubmitCommand) -> Result<Vec<u8>> {
     if !request.args.is_object() {
-        return Err(Error::new("invalid", "command args must be a JSON object"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "command args must be a JSON object",
+        ));
     }
     if request.verb != "attach" && encode_json(request)?.len() > MAX_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "command request exceeds 1 MiB",
         ));
     }
@@ -64,11 +68,16 @@ pub(super) fn command_payload_digest(request: &SubmitCommand) -> Result<Vec<u8>>
 
     let mut semantic_args = if request.verb == "git.fetch" {
         serde_json::from_value::<core::api::FrozenGitFetch>(request.args.clone())
-            .map_err(|_| Error::new("invalid", "git.fetch args must be a frozen intent"))?
+            .map_err(|_| Error::new(ErrorCode::Invalid, "git.fetch args must be a frozen intent"))?
             .binding_args()?
     } else if request.verb == "git.integrate" {
         serde_json::from_value::<core::api::FrozenGitIntegrate>(request.args.clone())
-            .map_err(|_| Error::new("invalid", "git.integrate args must be a frozen intent"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "git.integrate args must be a frozen intent",
+                )
+            })?
             .binding_args()?
     } else {
         request.args.clone()
@@ -76,13 +85,13 @@ pub(super) fn command_payload_digest(request: &SubmitCommand) -> Result<Vec<u8>>
     if request.verb == "attach" {
         semantic_args
             .as_object_mut()
-            .ok_or_else(|| Error::new("invalid", "attach args must be an object"))?
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "attach args must be an object"))?
             .remove("profile_snapshot");
     }
     if request.verb == "launch" {
         let args = semantic_args
             .as_object_mut()
-            .ok_or_else(|| Error::new("invalid", "launch args must be an object"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
         args.remove("instruction_sources");
         args.remove(LAUNCH_SOURCE_RULES_ARG);
         if args.get("admission_mode").and_then(Value::as_str) == Some("arbitrated_direct") {
@@ -99,7 +108,7 @@ pub(super) fn command_payload_digest(request: &SubmitCommand) -> Result<Vec<u8>>
     {
         let args = semantic_args
             .as_object_mut()
-            .ok_or_else(|| Error::new("invalid", "launch args must be an object"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
         args.remove("profile_choice");
         args.remove("profile");
     }
@@ -119,12 +128,16 @@ pub(super) fn replay_command_binding(
     };
     if old_principal != principal || old_method != COMMAND_METHOD || old_digest != payload_digest {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "command id is already bound to another principal, method, or payload",
         ));
     }
-    let command = load_command(connection, &request.id)?
-        .ok_or_else(|| Error::new("internal", "command binding exists without its command row"))?;
+    let command = load_command(connection, &request.id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "command binding exists without its command row",
+        )
+    })?;
     let linked_command = load_linked_command(connection, &request.id)?;
     Ok(Some(Admission {
         command,
@@ -149,12 +162,15 @@ fn submit_selector_tx(
     let selector = request.selector.as_deref().unwrap_or_default();
     if derived_rule {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "rule actions do not support selectors",
         ));
     }
     if request.target.is_some() {
-        return Err(Error::new("invalid", "a selector command takes no target"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "a selector command takes no target",
+        ));
     }
     if request.expected_generation.is_some()
         || request.expected_turn_id.is_some()
@@ -162,18 +178,18 @@ fn submit_selector_tx(
         || request.probe
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "a selector command takes no generation, turn, request, or probe binding",
         ));
     }
     if !matches!(request.verb.as_str(), "send" | "stop") {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "selectors are supported only for send and stop",
         ));
     }
     if selector.trim().is_empty() {
-        return Err(Error::new("invalid", "selector must not be empty"));
+        return Err(Error::new(ErrorCode::Invalid, "selector must not be empty"));
     }
     hierarchy::admit_selector_expansion(tx, principal, &request, payload_digest, limits, now)
 }
@@ -200,7 +216,7 @@ pub(super) fn check_native_effective(
     };
     if value.trim().is_empty() || value.len() > max_len || value.chars().any(char::is_control) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("configure native {field} violates its shape bound"),
         ));
     }
@@ -257,14 +273,14 @@ fn configure_value(
                 || value.chars().any(char::is_control)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("configure {field} must be a nonempty string within its bound"),
                 ));
             }
             Ok(Some(value.clone()))
         }
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("configure {field} must be a string"),
         )),
     }
@@ -293,17 +309,17 @@ pub(super) fn resolve_configure(
 ) -> Result<(Value, Value, &'static str)> {
     let args = args
         .as_object()
-        .ok_or_else(|| Error::new("invalid", "configure args must be a JSON object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "configure args must be a JSON object"))?;
     for key in args.keys() {
         if is_configure_authority_field(key) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!("configure cannot change {key}; authority fields are rejected outright"),
             ));
         }
         if !matches!(key.as_str(), "model" | "effort") {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("configure does not support {key}"),
             ));
         }
@@ -312,7 +328,7 @@ pub(super) fn resolve_configure(
     let effort = configure_value(args, "effort", MAX_CONFIGURE_EFFORT_LEN)?;
     if model.is_none() && effort.is_none() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "configure requires at least one of model or effort",
         ));
     }
@@ -326,7 +342,7 @@ pub(super) fn resolve_configure(
         _ => None,
     };
     if let Some(reason) = refusal {
-        return Err(Error::new("unsupported", reason));
+        return Err(Error::new(ErrorCode::Unsupported, reason));
     }
     if let Some(allowed) =
         eliot_core::api::HarnessCapabilities::of(harness).allowed_configure_efforts
@@ -334,7 +350,7 @@ pub(super) fn resolve_configure(
         && !allowed.contains(&effort)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             eliot_core::api::HarnessCapabilities::of(harness)
                 .configure_invalid_effort
                 .unwrap_or("effort is not a supported reasoning tier"),
@@ -371,7 +387,7 @@ pub(super) fn admit_send_member(
     let agent_num = parse_agent_id(&agent.id)?;
     if agent.archived {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "archived Agents cannot receive input; unarchive the Agent first",
         ));
     }
@@ -383,13 +399,13 @@ pub(super) fn admit_send_member(
     )?;
     if agent.generation == 0 || agent.state == AgentState::Created {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "dispatch launch before submitting Agent input",
         ));
     }
     if agent.is_terminal() {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "cannot send to terminal Agent {}; inspect `swarm why {}` and, if its native session is retained, run `swarm resume {} \"<text>\"`; Resume starts a new generation and does not replay the previous prompt",
                 agent.id, agent.id, agent.id
@@ -401,7 +417,7 @@ pub(super) fn admit_send_member(
     check_input(text)?;
     if request.args.get("context_items").is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "send context_items are reserved for Store-claimed system context",
         ));
     }
@@ -429,7 +445,7 @@ pub(super) fn admit_send_member(
     if open_notice.as_deref() == Some(request.id.as_str()) {
         if request.args["notice_kind"].as_str() != Some("mail") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "notice send requires notice_kind mail",
             ));
         }
@@ -438,7 +454,7 @@ pub(super) fn admit_send_member(
             || has_unknown_gate(tx, agent_num)?
         {
             return Err(Error::new(
-                "suppressed",
+                ErrorCode::Suppressed,
                 "notice deferred while recipient input is pending",
             ));
         }
@@ -523,7 +539,7 @@ fn submit_head_tx(
     require_nonempty(principal, "principal")?;
     if request.verb == "run" && !derived_rule {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "run commands must be admitted by an event-rule firing",
         ));
     }
@@ -535,16 +551,19 @@ fn submit_head_tx(
             .is_some()
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "brief inclusion requires an Owner timer run",
         ));
     }
     if !request.args.is_object() {
-        return Err(Error::new("invalid", "command args must be a JSON object"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "command args must be a JSON object",
+        ));
     }
     if request.probe && request.verb != "send" {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "provider probes are allowed only for SEND commands",
         ));
     }
@@ -556,7 +575,7 @@ fn submit_head_tx(
     }
     if write_exists(tx, &request.id)? {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "mutation id is already used by another write",
         ));
     }
@@ -568,7 +587,7 @@ fn submit_head_tx(
     // later delivery with `command_binding`.
     if digest_id_bound(tx, &request.id)? {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "command id is already used by a completion digest",
         ));
     }
@@ -581,7 +600,7 @@ fn submit_head_tx(
             && hierarchy::admission_allows_carried_parent_binding(tx, principal, &request.args)?)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "omit profile_snapshot with native_store_binding; the daemon freezes it at launch dispatch (Agent child launches omit profile_snapshot and name a parent or child_profiles profile)",
         ));
     }
@@ -611,7 +630,7 @@ fn submit_target_guards_tx(
     if let Some(input) = preparation {
         if !is_start_verb(request.verb.as_str()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace preparation requires launch or resume",
             ));
         }
@@ -623,7 +642,7 @@ fn submit_target_guards_tx(
             .is_some_and(|value| !value.is_null())
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "worktree launch requires frozen preparation",
         ));
     }
@@ -637,7 +656,7 @@ fn require_no_agent_bindings(
     message: &str,
 ) -> Result<()> {
     if preparation.is_some() {
-        return Err(Error::new("invalid", message));
+        return Err(Error::new(ErrorCode::Invalid, message));
     }
     request.validate_no_agent_bindings(message)
 }
@@ -709,7 +728,10 @@ fn admit_git_integrate_tx(
     events: &mut Vec<Event>,
 ) -> Result<Option<String>> {
     if request.selector.is_some() {
-        return Err(Error::new("invalid", "git.integrate cannot use a selector"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "git.integrate cannot use a selector",
+        ));
     }
     require_no_agent_bindings(
         request,
@@ -758,7 +780,7 @@ fn admit_rule_action_tx(
 ) -> Result<Option<String>> {
     if !derived_rule {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "mail.send/var.set commands must be admitted by an event-rule firing",
         ));
     }
@@ -770,7 +792,7 @@ fn admit_rule_action_tx(
     if request.verb == "mail.send" {
         let definition =
             serde_json::from_value::<core::api::MailDefinitionArgs>(request.args.clone())
-                .map_err(|_| Error::new("invalid", "mail.send definition is malformed"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "mail.send definition is malformed"))?;
         definition.validate().map_err(|error| {
             Error::new(
                 error.code.clone(),
@@ -786,7 +808,7 @@ fn admit_rule_action_tx(
     } else {
         let definition =
             serde_json::from_value::<core::api::VarDefinitionArgs>(request.args.clone())
-                .map_err(|_| Error::new("invalid", "var.set definition is malformed"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "var.set definition is malformed"))?;
         definition.validate().map_err(|error| {
             Error::new(
                 error.code.clone(),
@@ -821,11 +843,14 @@ fn admit_launch_tx(
     events: &mut Vec<Event>,
 ) -> Result<Option<String>> {
     if request.target.is_some() {
-        return Err(Error::new("invalid", "launch does not take a target"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "launch does not take a target",
+        ));
     }
     if request.request_id.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "launch does not take a native request id",
         ));
     }
@@ -835,7 +860,7 @@ fn admit_launch_tx(
             .is_some_and(|expected| expected != 0)
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "a new launch starts from generation 0",
         ));
     }
@@ -850,7 +875,7 @@ fn admit_launch_tx(
     let provider_probe = provider_probe_scope.is_some();
     if request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_some() && !provider_probe {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "provider probe launch marker must name its frozen provider scope",
         ));
     }
@@ -880,7 +905,7 @@ fn admit_launch_tx(
         LaunchCommandArgs::required_text(launch.harness.as_deref(), "harness")?.to_owned();
     if !eliot_core::api::is_supported_harness(&harness) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("unsupported launch harness {harness}"),
         ));
     }
@@ -890,13 +915,13 @@ fn admit_launch_tx(
         Some(Value::Object(_)) => request.args["profile_snapshot"].clone(),
         Some(_) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "args.profile_snapshot must be a JSON object",
             ));
         }
         None => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("the {harness} harness requires a frozen profile_snapshot"),
             ));
         }
@@ -914,7 +939,7 @@ fn admit_launch_tx(
                     != hierarchy::inherited_launch_snapshot(&parent.profile_snapshot, &launch)?
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "child launch selectors differ from its frozen delegated profile",
                 ));
             }
@@ -937,7 +962,7 @@ fn admit_launch_tx(
                 .is_some_and(|parent| parent.launched_by_agent))
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "saved launch selection requires a parentless Owner or an authorized Agent",
             ));
         }
@@ -950,7 +975,7 @@ fn admit_launch_tx(
                 .is_some_and(|effort| profile_snapshot["effort"].as_str() != Some(effort))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "launch selectors do not match the frozen profile",
             ));
         }
@@ -1008,7 +1033,7 @@ fn admit_launch_tx(
                         != core::workspace_path_key(&input.repo_common_dir)
                 }) {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "child worktree repository differs from the parent's retained repository",
                     ));
                 }
@@ -1019,7 +1044,7 @@ fn admit_launch_tx(
             }
             if !matches {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "workspace project differs from launch",
                 ));
             }
@@ -1031,7 +1056,7 @@ fn admit_launch_tx(
     };
     if preparation.is_some() && workspace::load_workspace_by_path(tx, &workspace)?.is_some() {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "worktree path is already managed",
         ));
     }
@@ -1048,7 +1073,7 @@ fn admit_launch_tx(
     }
     if request.args.get("prompt").is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "use args.text for the linked launch input",
         ));
     }
@@ -1081,7 +1106,7 @@ fn admit_launch_tx(
         Some(Value::Bool(true)) => true,
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project policy applied marker must be true",
             ));
         }
@@ -1092,19 +1117,19 @@ fn admit_launch_tx(
         && !core::api::valid_project_policy_opt_out_reason(reason)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "invalid project policy opt-out reason",
         ));
     }
     if policy_opt_out_reason.is_some() && principal != "owner" {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "only the Owner can grant a project policy opt-out",
         ));
     }
     if policy_applied && policy_opt_out_reason.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "a project launch cannot apply policy and opt out",
         ));
     }
@@ -1116,7 +1141,7 @@ fn admit_launch_tx(
         ))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "project policy requires a registered project",
         ));
     }
@@ -1149,7 +1174,7 @@ fn admit_launch_tx(
     if chat {
         if principal != "owner" || parent_link.is_some() || preparation.is_some() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "private chat launch is owner-only without a parent or worktree",
             ));
         }
@@ -1170,7 +1195,7 @@ fn admit_launch_tx(
     if let Some(choice) = &launch.profile_choice {
         if choice.profile.as_deref() != Some(profile.as_str()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "routing decision differs from launch profile",
             ));
         }
@@ -1220,7 +1245,7 @@ fn admit_launch_tx(
     ));
     let agent_id = format_agent_id(agent_num);
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("internal", "new launch Agent disappeared"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "new launch Agent disappeared"))?;
     let probe_linked_send = if provider_probe {
         let scope = core::frozen_provider_scope(&agent)?;
         if principal != "owner"
@@ -1235,7 +1260,7 @@ fn admit_launch_tx(
                 .is_some_and(|value| !value.is_null())
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "provider probes require an isolated daemon-owned chat launch",
             ));
         }
@@ -1251,7 +1276,7 @@ fn admit_launch_tx(
     {
         if principal != "owner" || parent_num.is_some() || chat {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "manager launch must be an Owner root launch",
             ));
         }
@@ -1356,17 +1381,17 @@ fn admit_send_stop_tx(
 ) -> Result<()> {
     if request.request_id.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "send and stop do not take a native request id",
         ));
     }
     let target = request
         .target
         .as_deref()
-        .ok_or_else(|| Error::new("invalid", "send and stop require an Agent target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "send and stop require an Agent target"))?;
     let agent_num = parse_agent_id(target)?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {target} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
     require_expected_generation(request.expected_generation, agent.generation)?;
     if let Some(expected_turn) = request.expected_turn_id.as_deref() {
         let turn = if principal == "owner" && request.verb == "stop" {
@@ -1376,7 +1401,7 @@ fn admit_send_stop_tx(
         };
         if turn.as_deref() != Some(expected_turn) {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "expected turn does not match the current Agent turn",
             ));
         }
@@ -1416,7 +1441,7 @@ fn prepare_implicit_resume_send_tx(
     if request.probe {
         return Err(implicit_resume_guidance(
             Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "provider probes cannot be combined with implicit resume",
             ),
             &agent.id,
@@ -1427,7 +1452,7 @@ fn prepare_implicit_resume_send_tx(
     {
         return Err(implicit_resume_guidance(
             Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "unresolved command or turn work blocks automatic resume",
             ),
             &agent.id,
@@ -1460,14 +1485,16 @@ fn admit_worktree_remove_tx(
     let target = request
         .target
         .as_deref()
-        .ok_or_else(|| Error::new("invalid", "worktree.remove requires an Agent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "worktree.remove requires an Agent"))?;
     let agent_num = parse_agent_id(target)?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "workspace owner was not found"))?;
-    let args = request
-        .args
-        .as_object()
-        .ok_or_else(|| Error::new("invalid", "worktree.remove arguments must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
+    let args = request.args.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "worktree.remove arguments must be an object",
+        )
+    })?;
     let expected_tip = args.get("expected_tip");
     let observe_missing = args.get("observe_missing");
     let refused_launch = args.get("refused_launch_command");
@@ -1500,12 +1527,12 @@ fn admit_worktree_remove_tx(
         })
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "invalid worktree.remove binding or arguments",
         ));
     }
     let workspace = workspace::load_workspace(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "Agent has no managed worktree"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Agent has no managed worktree"))?;
     if let Some(command_id) = refused_launch.and_then(Value::as_str) {
         super::launch_refusal::require_refused_launch_removal(
             tx,
@@ -1527,13 +1554,13 @@ fn admit_worktree_remove_tx(
             .map_err(sql_error)?
     {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "worktree removal is pending or missing-directory reconciliation was attempted recently",
         ));
     }
     if let Some(command_id) = workspace::workspace_removal_fence_tx(tx, agent_num, &workspace)? {
         return Err(Error::new(
-            "prior_cleanup_attempt",
+            ErrorCode::PriorCleanupAttempt,
             format!(
                 "worktree removal {command_id} is already pending or unresolved for this workspace scope"
             ),
@@ -1592,15 +1619,15 @@ fn admit_resume_tx(
     let target = request
         .target
         .as_deref()
-        .ok_or_else(|| Error::new("invalid", "resume requires an Agent target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "resume requires an Agent target"))?;
     let agent_num = parse_agent_id(target)?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {target} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
     super::native_session_failure::require_usable(tx, &agent)?;
     provider_holds::require_model_unheld(tx, &agent)?;
     if agent.archived && !explicit_owner_resume {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "archived Agents cannot be resumed; unarchive the Agent first",
         ));
     }
@@ -1614,20 +1641,20 @@ fn admit_resume_tx(
     }
     if !eliot_core::api::is_supported_harness(&agent.harness) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "resume is only supported for Codex, Muse, Claude, OpenCode, or Antigravity Agents with a retained native subject",
         ));
     }
     require_expected_generation(request.expected_generation, agent.generation)?;
     if request.expected_turn_id.is_some() {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "resume cannot target an active turn",
         ));
     }
     if request.request_id.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "resume does not take a native request id",
         ));
     }
@@ -1637,20 +1664,20 @@ fn admit_resume_tx(
     ) || agent.active_turn.is_some()
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "resume requires a stopped, failed, or lost Agent with no active turn",
         ));
     }
     require_resolved_start(tx, agent_num)?;
     if has_pending_resume_tx(tx, agent_num, agent.generation, &request.id)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "a pending resume already targets this Agent generation",
         ));
     }
     if stop_fences_resume_tx(tx, agent_num, agent.generation)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "a dispatched Stop, or an unknown Stop without proven owned exit, still targets this Agent generation",
         ));
     }
@@ -1659,7 +1686,7 @@ fn admit_resume_tx(
         .any(|value| value.as_deref().is_none_or(|value| value.trim().is_empty()))
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "resume requires a retained native_scope and native_ref",
         ));
     }
@@ -1670,21 +1697,21 @@ fn admit_resume_tx(
             .is_some_and(|args| args.keys().any(|key| key != "text"))
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "resume accepts only new linked input text; profile and subject are retained",
         ));
     }
     let (text, resume_args) = if let Some(text) = continuation_text {
         if principal != "owner" || request.expected_generation != Some(agent.generation) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "continuation Resume requires the Owner and exact generation",
             ));
         }
         let args = core::ResumeContinuationArgs::read(&request.args)?;
         if args.continue_from_stop.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "continue_from_stop must be a non-empty string",
             ));
         }
@@ -1716,10 +1743,12 @@ fn admit_resume_tx(
         request.expected_generation,
         text.is_some(),
     )?;
-    let next_generation = agent
-        .generation
-        .checked_add(1)
-        .ok_or_else(|| Error::new("bad_state", "Agent generation cannot be incremented"))?;
+    let next_generation = agent.generation.checked_add(1).ok_or_else(|| {
+        Error::new(
+            ErrorCode::BadState,
+            "Agent generation cannot be incremented",
+        )
+    })?;
     events.push(admit_command(
         tx,
         &CommandInsert {
@@ -1768,21 +1797,21 @@ fn admit_configure_tx(
         || request.probe
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "configure takes only a target and an optional generation binding",
         ));
     }
     let target = request
         .target
         .as_deref()
-        .ok_or_else(|| Error::new("invalid", "configure requires an Agent target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "configure requires an Agent target"))?;
     let agent_num = parse_agent_id(target)?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {target} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
     require_expected_generation(request.expected_generation, agent.generation)?;
     if principal != "owner" {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "configure requires the Owner principal",
         ));
     }
@@ -1794,7 +1823,7 @@ fn admit_configure_tx(
         )
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "configure requires a live Agent generation with a native session",
         ));
     }
@@ -1807,13 +1836,13 @@ fn admit_configure_tx(
             && agent.active_turn.is_some()
         {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "Agent already has an active turn; configure the model between turns",
             ));
         }
         if has_pending_send_input(tx, agent_num, agent.generation)? {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "native configure requires no pending input; retry between turns",
             ));
         }
@@ -1841,13 +1870,13 @@ pub(super) fn require_idle_compaction(
     observer::require_controlled(agent)?;
     if !eliot_core::api::HarnessCapabilities::of(&agent.harness).compact {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Agent harness has no native compaction",
         ));
     }
     if agent.generation < 1 || !send_gate_open(tx, agent_num, agent.generation)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "compact requires an idle Agent with settled input",
         ));
     }
@@ -1862,7 +1891,10 @@ pub(super) fn require_idle_compaction(
         )
         .map_err(sql_error)?;
     if pending {
-        return Err(Error::new("busy", "compact requires an idle command lane"));
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "compact requires an idle command lane",
+        ));
     }
     provider_holds::require_unheld_tx(tx, agent)
 }
@@ -1877,14 +1909,14 @@ fn admit_compact_tx(
 ) -> Result<()> {
     if principal != "owner" {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "compact requires the Owner principal",
         ));
     }
     let target = request
         .target
         .as_deref()
-        .ok_or_else(|| Error::new("invalid", "compact requires an Agent target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "compact requires an Agent target"))?;
     if request.expected_generation.is_none()
         || request.expected_turn_id.is_some()
         || request.request_id.is_some()
@@ -1893,16 +1925,16 @@ fn admit_compact_tx(
         || request.args != json!({})
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "compact requires an exact generation and no other arguments",
         ));
     }
     let agent_num = parse_agent_id(target)?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "compact Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "compact Agent was not found"))?;
     if request.expected_generation != Some(agent.generation) {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "compact Agent generation changed",
         ));
     }
@@ -1929,7 +1961,7 @@ pub(super) fn require_reply_authority(principal: &str, verb: &str, agent: &Agent
         && agent.profile_snapshot.get("access").and_then(Value::as_str) == Some("ask")
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "access=ask request replies require the Owner",
         ));
     }
@@ -2012,45 +2044,49 @@ pub(super) fn admit_control_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
-    let target = request
-        .target
-        .as_deref()
-        .ok_or_else(|| Error::new("invalid", "control command requires an Agent target"))?;
+    let target = request.target.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "control command requires an Agent target",
+        )
+    })?;
     let agent_num = parse_agent_id(target)?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {target} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {target} was not found")))?;
     require_reply_authority(principal, &request.verb, &agent)?;
     // Control-verb support is owned by the PluginHost manifest check;
     // Store admits every known control verb and retains the live
     // generation, state, turn, and request checks below.
     require_expected_generation(request.expected_generation, agent.generation)?;
-    let turn_id =
-        if principal == "owner" && request.verb == "interrupt" {
-            if agent.native_ref.is_none() || agent.is_terminal() {
-                return Err(Error::new(
-                    "bad_state",
-                    "interrupt requires a live controlled native session",
-                ));
-            }
-            owner_control_turn(tx, &agent)?
-        } else {
-            if !matches!(agent.state, AgentState::Busy | AgentState::Waiting) {
-                return Err(Error::new(
-                    "bad_state",
-                    "turn controls require a busy or waiting Agent",
-                ));
-            }
-            Some(agent.active_turn.clone().ok_or_else(|| {
-                Error::new("bad_state", "turn control requires an exact active turn")
-            })?)
-        };
+    let turn_id = if principal == "owner" && request.verb == "interrupt" {
+        if agent.native_ref.is_none() || agent.is_terminal() {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "interrupt requires a live controlled native session",
+            ));
+        }
+        owner_control_turn(tx, &agent)?
+    } else {
+        if !matches!(agent.state, AgentState::Busy | AgentState::Waiting) {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "turn controls require a busy or waiting Agent",
+            ));
+        }
+        Some(agent.active_turn.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "turn control requires an exact active turn",
+            )
+        })?)
+    };
     if request
         .expected_turn_id
         .as_deref()
         .is_some_and(|expected| turn_id.as_deref() != Some(expected))
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "expected turn does not match the current Agent turn",
         ));
     }
@@ -2060,7 +2096,7 @@ pub(super) fn admit_control_tx(
         && !context::turn_accepts_context_tx(tx, agent_num, agent.generation, turn_id)?
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "safe-point steer requires a running turn",
         ));
     }
@@ -2069,7 +2105,7 @@ pub(super) fn admit_control_tx(
         "steer" | "interrupt" => {
             if request.request_id.is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "steer and interrupt do not take a native request id",
                 ));
             }
@@ -2082,14 +2118,14 @@ pub(super) fn admit_control_tx(
                     load_pending_request(tx, agent_num, agent.generation, request_id)?.ok_or_else(
                         || {
                             Error::new(
-                                "not_found",
+                                ErrorCode::NotFound,
                                 "pending request was not found in this Agent generation",
                             )
                         },
                     )?;
                 if state != "pending" {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "native request is no longer pending",
                     ));
                 }
@@ -2104,13 +2140,13 @@ pub(super) fn admit_control_tx(
                     .is_some_and(|expected| expected != pending.turn_id.as_str())
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "pending request does not belong to the captured active turn",
                 ));
             }
             if !agent.pending.contains(&pending) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "pending request row does not match the Agent projection",
                 ));
             }
@@ -2122,19 +2158,19 @@ pub(super) fn admit_control_tx(
                     .is_some_and(|message| !message.trim().is_empty())
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "native permission request was refused by the project command guard",
                 ));
             }
             if request.verb == "answer" && contains_secret_marker(&pending.details) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "answer to a secret question is not permitted",
                 ));
             }
             if has_open_request_reply(tx, agent_num, agent.generation, &pending.id, None)? {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "a reply command is already unresolved for this native request",
                 ));
             }
@@ -2149,17 +2185,20 @@ pub(super) fn admit_control_tx(
         // take it is refused here. Direct-RPC steers settle from their plugin.
         if agent.steers_at_turn_safe_point() {
             if request.args.as_object().is_none_or(|args| args.len() != 1) {
-                return Err(Error::new("invalid", "steer accepts only args.text"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "steer accepts only args.text",
+                ));
             }
             if has_in_flight_stop_tx(tx, agent_num, agent.generation)? {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "steer cannot be accepted while a stop is in flight for this generation",
                 ));
             }
             if context::has_unhealthy_native_stream_tx(tx, agent_num, agent.generation)? {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Agent event stream is unhealthy; turn cannot take a steer",
                 ));
             }
@@ -2230,8 +2269,12 @@ fn admit_start_postlude_tx(
     if is_start_verb(request.verb.as_str()) {
         workspace::admit_workspace_preparation(tx, request, preparation.as_ref(), now, events)?;
     }
-    let command = load_command(tx, &request.id)?
-        .ok_or_else(|| Error::new("internal", "new command was not visible in its transaction"))?;
+    let command = load_command(tx, &request.id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "new command was not visible in its transaction",
+        )
+    })?;
     let linked_command = match linked.as_deref() {
         Some(linked_id) => load_command(tx, linked_id)?,
         None => None,
@@ -2242,16 +2285,16 @@ fn admit_start_postlude_tx(
             .as_deref()
             .map(parse_agent_id)
             .transpose()?
-            .ok_or_else(|| Error::new("internal", "start admission has no Agent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "start admission has no Agent"))?;
         let agent = load_agent_by_num(tx, agent_num)?
-            .ok_or_else(|| Error::new("internal", "start admission Agent disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "start admission Agent disappeared"))?;
         let generation = if request.verb == "launch" {
             1
         } else {
             agent
                 .generation
                 .checked_add(1)
-                .ok_or_else(|| Error::new("bad_state", "generation overflow"))?
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "generation overflow"))?
         };
         capacity::reserve_tx(tx, &agent, generation, policy)?;
     }
@@ -2302,7 +2345,7 @@ pub(super) fn submit_switch_launch_tx(
 ) -> Result<Admission> {
     if request.verb != "launch" {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "switch launch admission requires a launch command",
         ));
     }
@@ -2370,13 +2413,13 @@ fn submit_tx_mode(
     } = submission;
     if linked_switch_launch && request.verb != "launch" {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "switch launch admission requires a launch command",
         ));
     }
     if request.trusted_review_labels.is_some() && !derived_rule {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "trusted review labels are reserved for linked rule results",
         ));
     }
@@ -2396,9 +2439,12 @@ fn submit_tx_mode(
         let target = request
             .target
             .as_deref()
-            .ok_or_else(|| Error::new("invalid", "restart Resume has no Agent target"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "restart Resume has no Agent target"))?;
         let generation = request.expected_generation.ok_or_else(|| {
-            Error::new("invalid", "restart Resume has no captured Agent generation")
+            Error::new(
+                ErrorCode::Invalid,
+                "restart Resume has no captured Agent generation",
+            )
         })?;
         let resume_text = request.args.get("text").and_then(Value::as_str);
         capacity::require_restart_resume_candidate_tx(tx, target, generation, resume_text)?;
@@ -2431,7 +2477,7 @@ fn submit_tx_mode(
     {
         let caller = hierarchy::parse_caller(tx, principal)?;
         let agent = load_agent_by_num(tx, parse_agent_id(target)?)?
-            .ok_or_else(|| Error::new("not_found", "command target was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "command target was not found"))?;
         hierarchy::caller_may_command(tx, &caller, &agent)?;
     }
 
@@ -2493,7 +2539,7 @@ fn submit_tx_mode(
                 core::api::UserEventCommand::decode(&request.verb, request.args.clone())
                     .map_err(|_| {
                         Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             format!("{} definition is malformed", request.verb),
                         )
                     })?
@@ -2610,7 +2656,7 @@ fn submit_tx_mode(
         }
         verb => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("Store does not admit the {} verb", verb.as_str()),
             ));
         }
@@ -2714,7 +2760,7 @@ pub(super) fn submit_manager_worktree_cleanup_tx(
         Some(binding),
     )?;
     let command = load_command(tx, &request.id)?
-        .ok_or_else(|| Error::new("internal", "new cleanup command was not visible"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "new cleanup command was not visible"))?;
     Ok(Admission {
         command,
         linked_command: None,

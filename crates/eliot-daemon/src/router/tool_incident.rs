@@ -6,6 +6,7 @@
 
 use super::{MODE_OPEN, Router};
 use crate::daemon::workers::WorkerReporter;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, AttentionStep, CommandState, Error, Event, Result, SecretPolicy,
     api::{ATTENTION_TOPIC, EmitDefinitionArgs},
@@ -58,7 +59,7 @@ pub(crate) async fn run_tool_failure_attention(
                     replay_recent(&router, &mut cursor).await?;
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    return Err(Error::new("internal", "committed event bus closed"));
+                    return Err(Error::new(ErrorCode::Internal, "committed event bus closed"));
                 }
             }
         }
@@ -192,7 +193,7 @@ async fn process_event(router: &Router, event: &Event) -> Result<()> {
         data: report,
         key: None,
     })
-    .map_err(|_| Error::new("internal", "attention report could not be encoded"))?;
+    .map_err(|_| Error::new(ErrorCode::Internal, "attention report could not be encoded"))?;
     router
         .submit_attention_event(&serde_json::json!({
             "id": attention_id,
@@ -299,7 +300,7 @@ async fn wait_for_attention_report(router: &Router, command_id: &str) -> Result<
             };
             let Some(command) = command else {
                 return Err(Error::new(
-                    "not_found",
+                    ErrorCode::NotFound,
                     "attention report command was not retained",
                 ));
             };
@@ -310,7 +311,7 @@ async fn wait_for_attention_report(router: &Router, command_id: &str) -> Result<
                 | CommandState::Cancelled
                 | CommandState::Unknown => {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "attention report did not reach a committed state",
                     ));
                 }
@@ -319,9 +320,14 @@ async fn wait_for_attention_report(router: &Router, command_id: &str) -> Result<
             progress
                 .changed()
                 .await
-                .map_err(|_| Error::new("unknown", "attention report worker stopped"))?;
+                .map_err(|_| Error::new(ErrorCode::Unknown, "attention report worker stopped"))?;
         }
     })
     .await
-    .map_err(|_| Error::new("busy", "attention report settlement deadline elapsed"))?
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Busy,
+            "attention report settlement deadline elapsed",
+        )
+    })?
 }

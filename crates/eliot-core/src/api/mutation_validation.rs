@@ -3,6 +3,7 @@ use super::{
     CommandSubmitRequest, CommandSubmitResponse, DaemonShutdownRequest, DaemonShutdownResponse,
     ShutdownMode,
 };
+use crate::ErrorCode;
 use crate::{CommandState, Error, Result, is_start_verb};
 
 impl CommandSubmitRequest {
@@ -129,7 +130,7 @@ impl DaemonShutdownRequest {
 
 fn binding_mismatch() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "mutation response does not match the requested binding",
     )
 }

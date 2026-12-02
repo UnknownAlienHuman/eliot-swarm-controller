@@ -1,6 +1,7 @@
 //! Archive quiet, unbound Agents without changing their generation or history.
 use super::*;
 use context::{UNDISPATCHED_SWARM_NOTE_SQL, withdraw_swarm_notes_tx};
+use eliot_core::ErrorCode;
 
 const PAGE: i64 = 64;
 
@@ -31,7 +32,7 @@ impl AgentRetirementPolicy {
             .any(|seconds| !(1..=i64::MAX / 1_000).contains(&seconds))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Agent retirement thresholds must fit positive milliseconds",
             ));
         }

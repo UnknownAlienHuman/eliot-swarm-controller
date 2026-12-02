@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{SettingsHistoryEntry, SettingsHistoryStatus, SettingsSection};
 
 pub const SETTINGS_HISTORY_LIMIT: usize = 100;
@@ -24,12 +25,12 @@ impl Store {
             || created_at < 0
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings history metadata is invalid",
             ));
         }
         let changed_sections_json = serde_json::to_string(changed_sections)
-            .map_err(|_| Error::new("invalid", "settings history sections are invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "settings history sections are invalid"))?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -50,7 +51,7 @@ impl Store {
             .map_err(sql_error)?;
         if total >= SETTINGS_HISTORY_LIMIT as i64 {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "settings history has unresolved pending entries; reconcile before saving",
             ));
         }
@@ -82,7 +83,7 @@ impl Store {
         let value = history_status(status);
         if status == SettingsHistoryStatus::Pending || revision <= 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings history settlement is invalid",
             ));
         }
@@ -107,7 +108,7 @@ impl Store {
                 .map_err(sql_error)?;
             if existing.as_deref() != Some(value) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "settings history row is not pending",
                 ));
             }
@@ -119,7 +120,10 @@ impl Store {
     pub fn reconcile_settings_history(&mut self, current_revision: Option<&str>) -> Result<()> {
         self.ensure_writer_healthy()?;
         if current_revision.is_some_and(|revision| !valid_revision(revision)) {
-            return Err(Error::new("invalid", "settings revision is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "settings revision is invalid",
+            ));
         }
         let tx = self
             .connection
@@ -164,7 +168,7 @@ impl Store {
     pub fn list_settings_history(&self, limit: usize) -> Result<Vec<SettingsHistoryEntry>> {
         if limit == 0 || limit > SETTINGS_HISTORY_LIMIT {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings history limit is out of range",
             ));
         }
@@ -201,7 +205,7 @@ impl Store {
             ) = row.map_err(sql_error)?;
             let changed_sections = serde_json::from_str(&sections).map_err(|_| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "stored settings history sections are invalid",
                 )
             })?;
@@ -239,7 +243,7 @@ fn parse_history_status(status: &str) -> Result<SettingsHistoryStatus> {
         "not_applied" => Ok(SettingsHistoryStatus::NotApplied),
         "unknown" => Ok(SettingsHistoryStatus::Unknown),
         _ => Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored settings history status is invalid",
         )),
     }

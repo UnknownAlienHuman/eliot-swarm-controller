@@ -5,6 +5,7 @@
 //! Ingress writes ordinary project variables, then counts the committed journal
 //! rows for this run. Native work can run concurrently, but is reported separately.
 use eliot_client::{CallTimings, client_call_measured};
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, api::EventsReadResponse};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -78,8 +79,8 @@ impl Samples {
 
 async fn bounds(path: &Path) -> Result<i64> {
     let (value, _) = client_call_measured(path, "events.bounds", json!({})).await?;
-    let bounds: eliot_core::api::EventsBoundsResponse =
-        serde_json::from_value(value).map_err(|_| Error::new("unknown", "invalid bounds"))?;
+    let bounds: eliot_core::api::EventsBoundsResponse = serde_json::from_value(value)
+        .map_err(|_| Error::new(ErrorCode::Unknown, "invalid bounds"))?;
     bounds.validate()?;
     Ok(bounds.hi)
 }
@@ -112,11 +113,11 @@ async fn replay(
         samples.add(timing, call_started.elapsed());
         let consume_started = Instant::now();
         let page: EventsReadResponse = serde_json::from_value(value)
-            .map_err(|_| Error::new("unknown", "invalid events page"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "invalid events page"))?;
         page.validate(cursor)?;
         if page.next <= cursor {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "journal did not advance to captured high water",
             ));
         }
@@ -152,7 +153,7 @@ async fn replay(
 async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
     if !(1..=300).contains(&seconds) || !(1..=128).contains(&workers) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "seconds must be 1..300; workers 1..128",
         ));
     }
@@ -160,7 +161,7 @@ async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
     let before = bounds(path).await?;
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::new("internal", "clock precedes epoch"))?
+        .map_err(|_| Error::new(ErrorCode::Internal, "clock precedes epoch"))?
         .as_millis();
     let started = Instant::now();
     let until = started + Duration::from_secs(seconds);
@@ -189,19 +190,21 @@ async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
                         let consume_started = Instant::now();
                         let validated =
                             serde_json::from_value::<eliot_core::api::VarSetResponse>(value)
-                                .map_err(|_| Error::new("unknown", "invalid variable reply"))
+                                .map_err(|_| {
+                                    Error::new(ErrorCode::Unknown, "invalid variable reply")
+                                })
                                 .and_then(|response| request.validate_response(&response));
                         samples.consumer_ns += consume_started.elapsed().as_nanos() as u64;
                         if let Err(error) = validated {
-                            *errors.entry(error.code).or_default() += 1;
+                            *errors.entry(error.code.as_str().to_owned()).or_default() += 1;
                             break;
                         }
                         samples.add(timing, call_elapsed);
                     }
                     Err(error) => {
-                        *errors.entry(error.code.clone()).or_default() += 1;
+                        *errors.entry(error.code.as_str().to_owned()).or_default() += 1;
                         // Never retry an uncertain write under a fresh identity.
-                        if error.code == "unknown" {
+                        if error.code == ErrorCode::Unknown {
                             break;
                         }
                     }
@@ -215,7 +218,7 @@ async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
     let mut errors = BTreeMap::<String, usize>::new();
     while let Some(result) = tasks.join_next().await {
         let (sample, failures) =
-            result.map_err(|_| Error::new("internal", "measurement worker failed"))?;
+            result.map_err(|_| Error::new(ErrorCode::Internal, "measurement worker failed"))?;
         samples.merge(sample);
         for (code, count) in failures {
             *errors.entry(code).or_default() += count;
@@ -225,7 +228,7 @@ async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
     let elapsed = started.elapsed().as_secs_f64();
     let finished_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::new("internal", "clock precedes epoch"))?
+        .map_err(|_| Error::new(ErrorCode::Internal, "clock precedes epoch"))?
         .as_millis();
     let journal = replay(path, before, after, usize::MAX, Some(&prefix)).await?;
     let committed = journal["own_committed_events"].as_u64().unwrap_or_default();
@@ -244,7 +247,7 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let usage = || {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "usage: throughput <data-dir> replay <limit> | ingress <seconds> <workers> | call <method> <params-json>",
         )
     };
@@ -286,7 +289,7 @@ async fn main() -> Result<()> {
     println!(
         "{}",
         serde_json::to_string(&result)
-            .map_err(|_| Error::new("internal", "encode measurements"))?
+            .map_err(|_| Error::new(ErrorCode::Internal, "encode measurements"))?
     );
     Ok(())
 }

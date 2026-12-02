@@ -1,4 +1,5 @@
 use crate::usage::{RoleUsage, manager_at_sql};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AutonomyOptOut, AutonomyOwnerWaiting, AutonomyProject, AutonomyProjectPolicy, AutonomyRow,
     AutonomyUsage, AutonomyWaitingItem,
@@ -45,7 +46,7 @@ pub(super) fn read(
 ) -> eliot_core::Result<Fleet> {
     if since > until {
         return Err(crate::Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "autonomy fleet window starts after it ends",
         ));
     }
@@ -346,17 +347,23 @@ fn read_usage(
         if let Some(context) = usage.first_call_input_tokens {
             let context = u64::try_from(context).map_err(|_| {
                 crate::Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "negative first-call context token count",
                 )
             })?;
             context_sum = context_sum
                 .checked_add(u128::from(context))
                 .ok_or_else(|| {
-                    crate::Error::new("source_integrity", "autonomy context token sum overflow")
+                    crate::Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "autonomy context token sum overflow",
+                    )
                 })?;
             counts.observed_calls = counts.observed_calls.checked_add(1).ok_or_else(|| {
-                crate::Error::new("source_integrity", "autonomy observed call count overflow")
+                crate::Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "autonomy observed call count overflow",
+                )
             })?;
         } else {
             missing_context = true;

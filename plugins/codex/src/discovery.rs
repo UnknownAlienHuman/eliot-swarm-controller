@@ -17,6 +17,7 @@ use crate::{
     },
     route::CodexRoute,
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::harness::{
     QuotaEvidence, QuotaWindowBounds, QuotaWindowFacts, TieredQuotaWindows,
 };
@@ -220,7 +221,7 @@ pub(crate) fn minimal_frozen_surface(
             )
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!(
                     "mcp_allow cannot include the owner Swarm MCP server {:?}",
                     server.name
@@ -270,12 +271,16 @@ pub(crate) fn frozen_mcp_surface(
         .and_then(|metadata| metadata.get("data"))
         .ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex launch requires its exact frozen MCP surface",
             )
         })?;
-    serde_json::from_value(metadata.clone())
-        .map_err(|_| Error::new("profile_error", "Codex frozen MCP surface is malformed"))
+    serde_json::from_value(metadata.clone()).map_err(|_| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "Codex frozen MCP surface is malformed",
+        )
+    })
 }
 
 /// Enumerate the worker-visible native MCP surface (servers plus plugin
@@ -305,7 +310,7 @@ pub(crate) async fn read_effective_mcp_surface(
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Codex MCP server enumeration reader is outside the frozen native store",
             )
         })?;
@@ -319,7 +324,7 @@ pub(crate) async fn read_effective_mcp_surface(
             .map_err(|error| {
                 contextual_error(
                     error,
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Codex MCP server enumeration failed before worker spawn",
                 )
             })?;
@@ -428,14 +433,14 @@ pub(crate) async fn list_models(
             |error| {
                 contextual_error(
                     error,
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Codex model/list did not return a catalogue page",
                 )
             },
             invalid_page,
             || {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Codex model/list returned a repeated or invalid cursor",
                 )
             },
@@ -454,13 +459,13 @@ pub(crate) async fn list_models(
 
 fn quota_read_error(error: Error) -> Error {
     if error.failure_where.as_deref() == Some("plugin.codex.native.response.method_not_found") {
-        error.with_code("unsupported").with_message(
+        error.with_code(ErrorCode::Unsupported).with_message(
             "Codex account/rateLimits/read is not supported by the installed app-server",
         )
     } else {
         contextual_error(
             error,
-            "native_readback",
+            ErrorCode::NativeReadback,
             "Codex account/rateLimits/read did not return quota",
         )
     }
@@ -505,7 +510,7 @@ pub(crate) async fn read_quota(
             > 8192
         {
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex account quota readback exceeds 8192 encoded bytes",
             ));
         }
@@ -532,7 +537,7 @@ pub(crate) async fn archive_thread(
 ) -> Result<()> {
     if thread_id.is_empty() || thread_id.len() > 512 || thread_id.chars().any(char::is_control) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Codex thread archive reference is invalid",
         ));
     }
@@ -585,13 +590,13 @@ pub(crate) async fn archive_thread(
 fn archive_acknowledgement(response: &Value, metadata_secrets: &[String]) -> Result<()> {
     reject_secrets(response, metadata_secrets).map_err(|_| {
         Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Codex thread/archive acknowledgement cannot be validated; no replay",
         )
     })?;
     if !response.as_object().is_some_and(|object| object.is_empty()) {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Codex thread/archive acknowledgement is malformed; no replay",
         ));
     }
@@ -918,7 +923,7 @@ fn mcp_server_entries(config_response: &Value) -> Result<Vec<crate::mcp::Effecti
         .filter(|config| config.is_object())
         .ok_or_else(|| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex MCP server enumeration failed before worker spawn",
             )
         })?;
@@ -932,13 +937,13 @@ fn mcp_server_entries(config_response: &Value) -> Result<Vec<crate::mcp::Effecti
             for (name, entry) in servers {
                 check_text(name, MAX_ENUMERATED_NAME_BYTES, true).map_err(|_| {
                     Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "Codex MCP server enumeration failed before worker spawn",
                     )
                 })?;
                 let table = entry.as_object().ok_or_else(|| {
                     Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "Codex MCP server enumeration failed before worker spawn",
                     )
                 })?;
@@ -948,7 +953,7 @@ fn mcp_server_entries(config_response: &Value) -> Result<Vec<crate::mcp::Effecti
                         .is_some_and(|value| !value.is_null() && !value.is_string())
                     {
                         return Err(Error::new(
-                            "native_readback",
+                            ErrorCode::NativeReadback,
                             "Codex MCP server enumeration failed before worker spawn",
                         ));
                     }
@@ -967,7 +972,7 @@ fn mcp_server_entries(config_response: &Value) -> Result<Vec<crate::mcp::Effecti
             Ok(entries)
         }
         Some(_) => Err(Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "Codex MCP server enumeration failed before worker spawn",
         )),
     }
@@ -1015,7 +1020,7 @@ fn mcp_plugin_states(config_response: &Value) -> Result<Vec<crate::mcp::Effectiv
         .filter(|config| config.is_object())
         .ok_or_else(|| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex MCP plugin enumeration failed before worker spawn",
             )
         })?;
@@ -1029,13 +1034,13 @@ fn mcp_plugin_states(config_response: &Value) -> Result<Vec<crate::mcp::Effectiv
             for (id, entry) in plugins {
                 check_text(id, MAX_ENUMERATED_PLUGIN_ID_BYTES, true).map_err(|_| {
                     Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "Codex MCP plugin enumeration failed before worker spawn",
                     )
                 })?;
                 let table = entry.as_object().ok_or_else(|| {
                     Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "Codex MCP plugin enumeration failed before worker spawn",
                     )
                 })?;
@@ -1044,7 +1049,7 @@ fn mcp_plugin_states(config_response: &Value) -> Result<Vec<crate::mcp::Effectiv
                     Some(Value::Bool(enabled)) => *enabled,
                     Some(_) => {
                         return Err(Error::new(
-                            "native_readback",
+                            ErrorCode::NativeReadback,
                             "Codex MCP plugin enumeration failed before worker spawn",
                         ));
                     }
@@ -1058,7 +1063,7 @@ fn mcp_plugin_states(config_response: &Value) -> Result<Vec<crate::mcp::Effectiv
             Ok(states)
         }
         Some(_) => Err(Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "Codex MCP plugin enumeration failed before worker spawn",
         )),
     }
@@ -1133,7 +1138,7 @@ pub(crate) fn verify_archive_scope(binding: &NativeStoreBinding) -> Result<()> {
         return Ok(());
     }
     Err(Error::new(
-        "native_scope_unverified",
+        ErrorCode::NativeScopeUnverified,
         "Codex archive scope does not match the frozen home and store. Only a new launch can capture a verified binding. This retained session remains ineligible for Swarm archive.",
     ))
 }
@@ -1159,7 +1164,10 @@ pub(crate) async fn discover(
 ) -> Result<Value> {
     let deadline = Instant::now() + READ_TIMEOUT;
     if !(1..=MAX_DISCOVER_PAGE_ENTRIES).contains(&params.limit) {
-        return Err(Error::new("invalid", "discovery limit must be 1..1000"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "discovery limit must be 1..1000",
+        ));
     }
     if encoded_len(&params.profile)? > MAX_PROFILE_BYTES {
         return Err(too_large());
@@ -1347,7 +1355,7 @@ async fn initialize_reader_attempt(
         finish_reader(&mut native, Some(drainer)).await?;
         if native_frame_seen.load(Ordering::Acquire) {
             return Err(client.diagnostic_error(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex native startup emitted an unexpected native frame",
             )));
         }
@@ -1375,7 +1383,7 @@ async fn spawn_reader(
     )
     .await
     .map_err(|error| {
-        if error.code == "native_spawn_refused" {
+        if error.code == ErrorCode::NativeSpawnRefused {
             native_start_failed()
         } else {
             error
@@ -1432,7 +1440,7 @@ pub(crate) async fn finish_reader(
     let notifications_drained = finish_drainer(drainer, cleanup_deadline).await;
     if reaped.is_err() || output_drained.is_err() || !notifications_drained {
         return Err(native.client().diagnostic_error(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Codex discovery reader cleanup is unconfirmed",
         )));
     }
@@ -1461,7 +1469,7 @@ async fn initialize_reader(
             *request_failed = true;
             return Err(contextual_error(
                 error,
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex discovery initialize failed",
             ));
         }
@@ -1487,7 +1495,7 @@ async fn notify_initialized(client: &NativeClient, deadline: Instant) -> Result<
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex discovery initialized failed",
             )
         })
@@ -1526,7 +1534,7 @@ async fn read_store_config(
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Codex native store selection could not be verified",
             )
         })?;
@@ -1536,7 +1544,7 @@ async fn read_store_config(
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Codex native store selection could not be verified",
             )
         })?;
@@ -1618,7 +1626,7 @@ async fn read_page(
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex discovery thread/list failed",
             )
         })?;
@@ -1633,7 +1641,7 @@ async fn read_page(
     for thread in page.data {
         if !ids.insert(thread.id.clone()) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex discovery page repeats a native reference",
             ));
         }
@@ -1648,7 +1656,7 @@ async fn read_page(
         check_text(&next, MAX_NATIVE_CURSOR_BYTES, true)?;
         if cursor.is_some_and(|cursor| cursor.native_cursor == next) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Codex discovery cursor did not advance",
             ));
         }
@@ -1963,7 +1971,7 @@ pub(crate) fn milliseconds(seconds: i64) -> Result<i64> {
 pub(crate) fn reject_secrets(value: &Value, secrets: &[String]) -> Result<()> {
     if SecretPolicy::new(secrets.iter().cloned()).contains_value(value) {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "Codex discovery response contains a known secret",
         ));
     }
@@ -2003,28 +2011,28 @@ fn encoded_len(value: &impl Serialize) -> Result<usize> {
 
 fn cursor_mismatch() -> Error {
     Error::new(
-        "cursor_mismatch",
+        ErrorCode::CursorMismatch,
         "Codex discovery cursor does not match its profile, environment, store, scope or query",
     )
 }
 
 fn unverified_store() -> Error {
     Error::new(
-        "native_scope_unverified",
+        ErrorCode::NativeScopeUnverified,
         "Codex discovery could not verify its effective home and SQLite store",
     )
 }
 
 fn invalid_page() -> Error {
     Error::new(
-        "source_integrity",
+        ErrorCode::SourceIntegrity,
         "Codex discovery metadata does not match the installed schema",
     )
 }
 
 fn too_large() -> Error {
     Error::new(
-        "frame_too_large",
+        ErrorCode::FrameTooLarge,
         "Codex discovery metadata exceeds its bound",
     )
 }

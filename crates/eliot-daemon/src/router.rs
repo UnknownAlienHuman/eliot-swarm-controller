@@ -4,6 +4,7 @@ mod attribution;
 mod auth;
 mod auth_login;
 pub(crate) use auth_login::is_interactive_desktop_refusal;
+use eliot_core::ErrorCode;
 mod background_wake;
 mod catalog;
 mod checkpoint_reads;
@@ -203,13 +204,24 @@ impl RestartLease {
     }
 }
 
-const DAEMON_UPDATE_IN_PROGRESS: &str = "daemon_update_in_progress";
-
 fn update_launch_refusal() -> Error {
     Error::new(
-        DAEMON_UPDATE_IN_PROGRESS,
+        ErrorCode::DaemonUpdateInProgress,
         "daemon update in progress, retry after the update finishes",
     )
+}
+
+/// Build an error from a code read back from retained or peer supplied data.
+/// Unknown bounded codes remain forward compatible; an overlong value is a
+/// protocol error and is never truncated into a recognized code.
+fn error_from_wire_code(code: &str, message: &str) -> Error {
+    match ErrorCode::decode_wire(code) {
+        Some(code) => Error::new(code, message),
+        None => Error::new(
+            ErrorCode::InvalidReply,
+            "error code exceeds supported length",
+        ),
+    }
 }
 
 #[derive(Clone)]
@@ -562,7 +574,7 @@ impl LongPoll {
                 Ok(Ok(event)) if !wakes(&event) => continue,
                 Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => return Ok(true),
                 Ok(Err(broadcast::error::RecvError::Closed)) => {
-                    return Err(Error::new("unavailable", "event bus is closed"));
+                    return Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
                 }
                 Err(_) => return Ok(false),
             }
@@ -660,8 +672,9 @@ impl<T> RpcReply<T> {
     where
         T: serde::de::DeserializeOwned,
     {
-        T::deserialize(&value)
-            .map_err(|_| Error::new("source_integrity", "stored RPC response is invalid"))?;
+        T::deserialize(&value).map_err(|_| {
+            Error::new(ErrorCode::SourceIntegrity, "stored RPC response is invalid")
+        })?;
         Ok(Self {
             value,
             response: std::marker::PhantomData,
@@ -895,12 +908,12 @@ impl Router {
         let remote: Option<eliot_core::RemoteCallContext> = remote
             .map(serde_json::from_value)
             .transpose()
-            .map_err(|_| Error::new("not_allowed", "invalid remote context"))?;
+            .map_err(|_| Error::new(ErrorCode::NotAllowed, "invalid remote context"))?;
         let mcp_trace = if let Some(call_id) = mcp_call_id.as_ref() {
             let call_id = call_id
                 .as_str()
                 .filter(|id| ulid::Ulid::from_string(id).is_ok())
-                .ok_or_else(|| Error::new("invalid", "Swarm MCP call id is invalid"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "Swarm MCP call id is invalid"))?;
             self.begin_swarm_mcp_tool_call(&principal, remote.as_ref(), call_id, method)
                 .await
         } else {
@@ -967,7 +980,7 @@ impl Router {
         let request = params.decode()?;
         let response = self.restart_status(&request.restart_id)?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "restart status could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "restart status could not be encoded"))
     }
 
     #[cfg(debug_assertions)]
@@ -980,7 +993,12 @@ impl Router {
         RpcReply::encode(eliot_core::api::DaemonPanicTestResponse {
             state: "panicking".to_owned(),
         })
-        .map_err(|_| Error::new("internal", "panic acknowledgement could not be encoded"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "panic acknowledgement could not be encoded",
+            )
+        })
     }
 
     async fn rpc_agent_archive(
@@ -994,7 +1012,7 @@ impl Router {
             store.archive_agent_tree(&request.id, &request.agent, request.archived, now_ms())?;
         self.publish_locked(&change.events);
         RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "Agent tree result encoding failed"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "Agent tree result encoding failed"))
     }
 
     async fn rpc_command_submit(
@@ -1071,7 +1089,7 @@ impl Router {
                     return Err(update_launch_refusal());
                 }
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "the Store is sealed for replacement",
                 ));
             }
@@ -1079,7 +1097,7 @@ impl Router {
             // Store writer. Other mutations must not enter behind the fence.
             if self.lossless_quiescing() && method != "command.submit" {
                 return Err(Error::new(
-                    "daemon_update_in_progress",
+                    ErrorCode::DaemonUpdateInProgress,
                     "daemon is waiting for admitted work to finish before update",
                 ));
             }
@@ -1119,7 +1137,7 @@ impl Router {
             .dispatch_registered(operation, &params, &principal, context)
             .await;
         let result = result.map_err(|mut error| {
-            if error.code == "invalid" && method == "agent.get" {
+            if error.code == ErrorCode::Invalid && method == "agent.get" {
                 let id = match &principal {
                     Principal::Agent { id, .. } => id.as_str(),
                     _ => "a1",
@@ -1168,7 +1186,7 @@ impl Router {
             && remote.get("call_id") != Some(&request.id)
         {
             Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "remote call does not match its RPC request",
             ))
         } else {
@@ -1306,7 +1324,7 @@ impl Router {
             })
             .map_err(|error| {
                 Error::new(
-                    "restart_watchdog",
+                    ErrorCode::RestartWatchdog,
                     format!("start restart exit watchdog: {error}"),
                 )
             })?;
@@ -1529,7 +1547,7 @@ impl Router {
             if task.await.is_err() {
                 first_error.get_or_insert_with(|| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "restart Resume command worker ended unexpectedly",
                     )
                 });
@@ -1551,8 +1569,7 @@ impl Router {
                         let code = outcome
                             .get("code")
                             .or_else(|| outcome.get("reason"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("resume_rejected");
+                            .and_then(Value::as_str);
                         let message = outcome
                             .get("message")
                             .and_then(Value::as_str)
@@ -1560,7 +1577,10 @@ impl Router {
                         self.report_restart_resume_blocked(
                             &agent,
                             command.generation.unwrap_or(source_generation),
-                            Error::new(code, message),
+                            code.map_or_else(
+                                || Error::new(ErrorCode::ResumeRejected, message),
+                                |code| error_from_wire_code(code, message),
+                            ),
                         )
                         .await;
                     }
@@ -1570,7 +1590,7 @@ impl Router {
                 Ok(_) => {
                     first_error.get_or_insert_with(|| {
                         Error::new(
-                            "unknown",
+                            ErrorCode::Unknown,
                             "restart Resume command worker ended before settlement",
                         )
                     });
@@ -1592,7 +1612,7 @@ impl Router {
                 &candidate.agent,
                 candidate.generation,
                 Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "restart has both an interrupted turn and an undelivered launch input",
                 ),
             )
@@ -1649,7 +1669,7 @@ impl Router {
         let PreparedSubmission { request, workspace } = prepared;
         if workspace.is_some() {
             let error = Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "automatic restart Resume cannot prepare a workspace",
             );
             self.report_restart_resume_blocked(&candidate.agent, candidate.generation, error)
@@ -1693,7 +1713,7 @@ impl Router {
             "Automatic resume for {} generation {} was blocked ({}). {}. When resolved, run swarm resume {}.",
             agent,
             generation,
-            eliot_core::bound_chars(&error.code, 128),
+            eliot_core::bound_chars(error.code.as_str(), 128),
             eliot_core::bound_chars(&error.message, 360).trim_end_matches('.'),
             agent
         );
@@ -1881,20 +1901,24 @@ impl Router {
         if details.get("guard_refusal").is_none() {
             return Ok(());
         }
-        let approval: ApprovalRequest = serde_json::from_value(details.clone())
-            .map_err(|_| Error::new("source_integrity", "guarded approval details are invalid"))?;
+        let approval: ApprovalRequest = serde_json::from_value(details.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "guarded approval details are invalid",
+            )
+        })?;
         let Some(message) = approval.guard_refusal else {
             return Ok(());
         };
         let Some(agent) = &event.agent else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "guarded request has no Agent",
             ));
         };
         let Some(generation) = event.generation else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "guarded request has no generation",
             ));
         };
@@ -1904,14 +1928,17 @@ impl Router {
             .choices
             .into_iter()
             .filter(|choice| choice.decision == ApprovalDecision::Deny);
-        let first = approvals
-            .next()
-            .ok_or_else(|| Error::new("unsupported", "guarded request offers no refusal option"))?;
+        let first = approvals.next().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "guarded request offers no refusal option",
+            )
+        })?;
         let choice_id = if let Some(message) =
             HarnessCapabilities::of(&subject.harness).guard_refusal_choice_error
         {
             if approvals.next().is_some() {
-                return Err(Error::new("unsupported", message));
+                return Err(Error::new(ErrorCode::Unsupported, message));
             }
             Some(first.id)
         } else {
@@ -1926,7 +1953,7 @@ impl Router {
             choice_id,
             feedback: None,
         })
-        .map_err(|_| Error::new("internal", "guard reply could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "guard reply could not be encoded"))?;
         self.submit(&json!(deny), &Principal::Owner, "command.submit")
             .await?;
 
@@ -2004,7 +2031,7 @@ impl Router {
                 || request.probe)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "remote managers may send, interrupt, or stop one Agent",
             ));
         }
@@ -2019,7 +2046,7 @@ impl Router {
         // `submit_attention_event`; the public path never carries it.
         if request.verb == "attention.emit" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "attention.emit is reserved for the internal attention producer",
             ));
         }
@@ -2028,7 +2055,7 @@ impl Router {
             require_owner(principal)?;
             if flag != &Value::Bool(true) || request.verb != "launch" {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "owner_override is an explicit Owner launch flag",
                 ));
             }
@@ -2062,11 +2089,14 @@ impl Router {
                 self.check_command_admission_mode("resume")?;
                 self.reject_secret_command_args(&request)?;
                 let agent = request.target.as_deref().ok_or_else(|| {
-                    Error::new("invalid", "continuation Resume requires an Agent target")
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "continuation Resume requires an Agent target",
+                    )
                 })?;
                 let generation = request.expected_generation.ok_or_else(|| {
                     Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "continuation Resume requires an exact generation",
                     )
                 })?;
@@ -2164,7 +2194,12 @@ impl Router {
             &admission.command,
             admission.linked_command.as_ref(),
         ))
-        .map_err(|_| Error::new("internal", "command admission result could not be encoded"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "command admission result could not be encoded",
+            )
+        })
     }
 
     // Caller holds the writer used by shutdown to change mode. Retained reads
@@ -2226,19 +2261,22 @@ impl Router {
             return Err(update_launch_refusal());
         }
         if matches!(mode, MODE_FORCE | MODE_RESTART) {
-            return Err(Error::new("unavailable", "daemon is shutting down"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "daemon is shutting down",
+            ));
         }
         if self.lossless_quiescing()
             && !matches!(verb, "stop" | "interrupt" | "approve" | "deny" | "answer")
         {
             return Err(Error::new(
-                "daemon_update_in_progress",
+                ErrorCode::DaemonUpdateInProgress,
                 "daemon is waiting for admitted work to finish before update",
             ));
         }
         if matches!(verb, "launch" | "resume" | "send" | "attach") && mode != MODE_OPEN {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon is draining and rejects new launch, resume, send, or attach commands",
             ));
         }
@@ -2283,7 +2321,7 @@ impl Router {
         .any(|key| request.args.get(key).is_some())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "source delivery metadata is daemon-owned",
             ));
         }
@@ -2349,8 +2387,12 @@ impl Router {
         self.note_unknown_command(&command);
         self.signal_progress();
         self.adjust_command_for_read(&mut command);
-        serde_json::to_value(submit_result(&command, linked_command.as_ref()))
-            .map_err(|_| Error::new("internal", "retained command result could not be encoded"))
+        serde_json::to_value(submit_result(&command, linked_command.as_ref())).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "retained command result could not be encoded",
+            )
+        })
     }
 
     async fn submit_git_integrate(
@@ -2362,7 +2404,7 @@ impl Router {
         request.validate()?;
         if request.verb != "git.integrate" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Git integration requires git.integrate",
             ));
         }
@@ -2425,7 +2467,7 @@ impl Router {
         ))
         .map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "git.integrate admission result could not be encoded",
             )
         })
@@ -2456,7 +2498,7 @@ impl Router {
         .map(Some)
         .map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "retained git.integrate result could not be encoded",
             )
         })
@@ -2473,14 +2515,14 @@ impl Router {
             || request.has_agent_bindings()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.integrate must be targetless and have no Agent command bindings",
             ));
         }
         authorize_command(principal, &mut request)?;
         if contains_known_secret(&request.args, &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "git.integrate request contains a known credential",
             ));
         }
@@ -2499,7 +2541,7 @@ impl Router {
                     || expected_registration.is_some_and(|expected| expected != saved.as_ref())
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project git.integrate repository differs from its saved principal",
                     ));
                 }
@@ -2509,10 +2551,12 @@ impl Router {
                     .lock()
                     .await
                     .get_project_registration("owner", &saved.id)?
-                    .ok_or_else(|| Error::new("not_allowed", "project registration was removed"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "project registration was removed")
+                    })?;
                 if registration != **saved {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project git.integrate registration changed before preparation",
                     ));
                 }
@@ -2521,13 +2565,16 @@ impl Router {
             Principal::Agent { id, generation } => {
                 let (agent, registration) = {
                     let store = self.inner.store.lock().await;
-                    let agent = store
-                        .get_agent(id)?
-                        .ok_or_else(|| Error::new("stale_generation", "manager Agent is absent"))?;
+                    let agent = store.get_agent(id)?.ok_or_else(|| {
+                        Error::new(ErrorCode::StaleGeneration, "manager Agent is absent")
+                    })?;
                     let registration = store
                         .get_project_registration("owner", &definition.repository)?
                         .ok_or_else(|| {
-                            Error::new("not_allowed", "git.integrate repository is not registered")
+                            Error::new(
+                                ErrorCode::NotAllowed,
+                                "git.integrate repository is not registered",
+                            )
                         })?;
                     (agent, registration)
                 };
@@ -2545,19 +2592,19 @@ impl Router {
                         .any(|action| action == "git.integrate")
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "git.integrate requires a current manager in its approved registered project",
                     ));
                 }
                 let retained_workspace = agent.workspace.as_deref().ok_or_else(|| {
-                    Error::new("not_allowed", "manager has no retained workspace")
+                    Error::new(ErrorCode::NotAllowed, "manager has no retained workspace")
                 })?;
                 let (canonical, common_dir) = crate::workspace_git::WorkspaceGit::new()?
                     .repository_identity(retained_workspace)
                     .await?;
                 if canonical != retained_workspace || common_dir != registration.repo_common_dir {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "manager workspace is outside the registered Git repository",
                     ));
                 }
@@ -2565,7 +2612,7 @@ impl Router {
                     && agent.branch.as_deref() != Some(target.as_str())
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "git.integrate fast-forward target must be the manager's own branch",
                     ));
                 }
@@ -2579,7 +2626,7 @@ impl Router {
             }
             _ => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "git.integrate requires Owner, project-rule, or manager authority",
                 ));
             }
@@ -2593,7 +2640,10 @@ impl Router {
                 .await
                 .get_project_registration("owner", &definition.repository)?
                 .ok_or_else(|| {
-                    Error::new("not_found", "Git integration repository is not registered")
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "Git integration repository is not registered",
+                    )
                 })?,
             Principal::ProjectRule { registration } => registration.as_ref().clone(),
             Principal::Agent { .. } => self
@@ -2602,12 +2652,17 @@ impl Router {
                 .lock()
                 .await
                 .get_project_registration("owner", &definition.repository)?
-                .ok_or_else(|| Error::new("not_allowed", "git.integrate repository was removed"))?,
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotAllowed,
+                        "git.integrate repository was removed",
+                    )
+                })?,
             _ => unreachable!(),
         };
         if expected_registration.is_some_and(|expected| expected != &registration) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.integrate registration differs from its saved project principal",
             ));
         }
@@ -2618,8 +2673,12 @@ impl Router {
             .await?;
         let frozen =
             crate::git_integration::freeze(&registration, &definition, caller, timeout_ms).await?;
-        request.args = serde_json::to_value(frozen)
-            .map_err(|_| Error::new("internal", "frozen git.integrate intent cannot be encoded"))?;
+        request.args = serde_json::to_value(frozen).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "frozen git.integrate intent cannot be encoded",
+            )
+        })?;
         self.prepare_submission_after_authorization(request, principal, true, false)
             .await
     }
@@ -2695,7 +2754,7 @@ impl Router {
         ))
         .map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "git.fetch admission result could not be encoded",
             )
         })
@@ -2709,7 +2768,7 @@ impl Router {
             eliot_core::api::discovery::decode_params(params.clone())?;
         if request.verb != "attention.emit" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "attention submission requires the attention.emit verb",
             ));
         }
@@ -2747,7 +2806,12 @@ impl Router {
             &admission.command,
             admission.linked_command.as_ref(),
         ))
-        .map_err(|_| Error::new("internal", "command admission result could not be encoded"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "command admission result could not be encoded",
+            )
+        })
     }
 
     async fn retained_git_fetch_submit(
@@ -2772,7 +2836,12 @@ impl Router {
             admission.linked_command.as_ref(),
         ))
         .map(Some)
-        .map_err(|_| Error::new("internal", "retained git.fetch result could not be encoded"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "retained git.fetch result could not be encoded",
+            )
+        })
     }
 
     pub(crate) async fn issue_run_credential(
@@ -2786,13 +2855,16 @@ impl Router {
             || command.request_id.is_some()
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Run credentials require a dispatched targetless run command",
             ));
         }
         let saved_principal = if let Some(project_id) = command.principal.strip_prefix("project:") {
             if project_id.trim().is_empty() {
-                return Err(Error::new("not_allowed", "stored Run principal is invalid"));
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "stored Run principal is invalid",
+                ));
             }
             let registration = self
                 .inner
@@ -2800,9 +2872,14 @@ impl Router {
                 .lock()
                 .await
                 .get_project_registration("owner", project_id)?
-                .ok_or_else(|| Error::new("not_allowed", "Run project registration is absent"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotAllowed, "Run project registration is absent")
+                })?;
             if registration.id != project_id {
-                return Err(Error::new("source_integrity", "Run project scope changed"));
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Run project scope changed",
+                ));
             }
             registration.validate()?;
             SavedRunPrincipal::ProjectRule {
@@ -2812,7 +2889,7 @@ impl Router {
             SavedRunPrincipal::Owner
         } else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "stored Run principal is unsupported",
             ));
         };
@@ -2831,14 +2908,14 @@ impl Router {
     ) -> Result<PreparedSubmission> {
         if request.verb != "git.fetch" || request.has_agent_bindings() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.fetch must be targetless and have no Agent or request bindings",
             ));
         }
         authorize_command(principal, &mut request)?;
         if contains_known_secret(&request.args, &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "git.fetch request contains a known credential",
             ));
         }
@@ -2858,20 +2935,25 @@ impl Router {
                 .lock()
                 .await
                 .get_project_registration("owner", &definition.repository)?
-                .ok_or_else(|| Error::new("not_found", "Git fetch repository is not registered"))?,
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NotFound,
+                        "Git fetch repository is not registered",
+                    )
+                })?,
             Principal::ProjectRule {
                 registration: saved,
             } => {
                 let saved = saved.as_ref();
                 if definition.repository != saved.id {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project git.fetch repository differs from its saved principal",
                     ));
                 }
                 if expected_registration.is_some_and(|expected| expected != saved) {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project git.fetch registration differs from its saved principal",
                     ));
                 }
@@ -2881,10 +2963,12 @@ impl Router {
                     .lock()
                     .await
                     .get_project_registration("owner", &saved.id)?
-                    .ok_or_else(|| Error::new("not_allowed", "project registration was removed"))?;
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::NotAllowed, "project registration was removed")
+                    })?;
                 if current != *saved {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project registration changed before git.fetch preparation",
                     ));
                 }
@@ -2892,22 +2976,26 @@ impl Router {
             }
             _ => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "git.fetch requires the Owner or saved project principal",
                 ));
             }
         };
         if expected_registration.is_some_and(|expected| expected != &registration) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.fetch registration changed before preparation",
             ));
         }
         let frozen =
             crate::git_actions::prepare_fetch(&self.inner.data_root, &registration, &definition)
                 .await?;
-        request.args = serde_json::to_value(frozen)
-            .map_err(|_| Error::new("internal", "frozen git.fetch intent could not be encoded"))?;
+        request.args = serde_json::to_value(frozen).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "frozen git.fetch intent could not be encoded",
+            )
+        })?;
         self.prepare_submission_after_authorization(request, principal, true, false)
             .await
     }
@@ -2920,14 +3008,14 @@ impl Router {
     ) -> Result<PreparedSubmission> {
         if request.verb != "git.publish" || request.has_agent_bindings() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.publish must be a targetless project-check action",
             ));
         }
         authorize_command(principal, &mut request)?;
         if contains_known_secret(&request.args, &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "git.publish request contains a known credential",
             ));
         }
@@ -2939,7 +3027,7 @@ impl Router {
         } = principal
         else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.publish requires a project rule principal",
             ));
         };
@@ -2947,7 +3035,7 @@ impl Router {
             || expected_registration.is_some_and(|expected| expected != saved.as_ref())
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.publish project differs from its saved rule principal",
             ));
         }
@@ -2971,15 +3059,19 @@ impl Router {
                 != Some(trigger.workspace.as_str())
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.publish no longer matches its successful project check event",
             ));
         }
         Self::verify_git_publish_check(event.data, &trigger.check)?;
         let frozen: FrozenGitPublish =
             crate::publication::freeze(&registration, &agent, &workspace, trigger).await?;
-        request.args = serde_json::to_value(frozen)
-            .map_err(|_| Error::new("internal", "frozen git.publish intent cannot be encoded"))?;
+        request.args = serde_json::to_value(frozen).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "frozen git.publish intent cannot be encoded",
+            )
+        })?;
         self.prepare_submission_after_authorization(request, principal, true, false)
             .await
     }
@@ -3010,7 +3102,7 @@ impl Router {
                 != Some(frozen.workspace.as_str())
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.publish project-check state changed before its effect",
             ));
         }
@@ -3027,27 +3119,44 @@ impl Router {
         let store = self.inner.store.lock().await;
         let registration = store
             .get_project_registration("owner", repository)?
-            .ok_or_else(|| Error::new("not_allowed", "git.publish project is not registered"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "git.publish project is not registered",
+                )
+            })?;
         let agent_record = store
             .get_agent(agent)?
-            .ok_or_else(|| Error::new("not_allowed", missing_agent))?;
-        let workspace = store
-            .get_workspace(agent)?
-            .ok_or_else(|| Error::new("not_allowed", "git.publish managed workspace is absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, missing_agent))?;
+        let workspace = store.get_workspace(agent)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "git.publish managed workspace is absent",
+            )
+        })?;
         let event = store
             .read_events(event_seq - 1, 1, Some(event_seq))?
             .pop()
             .filter(|event| event.seq == event_seq)
-            .ok_or_else(|| Error::new("not_found", "git.publish check event is not retained"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "git.publish check event is not retained",
+                )
+            })?;
         Ok((registration, agent_record, workspace, event))
     }
 
     fn verify_git_publish_check(data: Value, expected: &ProjectCheckPassed) -> Result<()> {
-        let check: ProjectCheckPassed = serde_json::from_value(data)
-            .map_err(|_| Error::new("source_integrity", "project check event data is invalid"))?;
+        let check: ProjectCheckPassed = serde_json::from_value(data).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "project check event data is invalid",
+            )
+        })?;
         if &check != expected {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.publish check evidence differs from its retained event",
             ));
         }
@@ -3098,7 +3207,7 @@ impl Router {
     ) -> Result<PreparedSubmission> {
         if request.verb != "run" || !request.id.is_empty() || request.has_agent_bindings() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Owner event Run must be targetless and unbound",
             ));
         }
@@ -3113,8 +3222,9 @@ impl Router {
             context,
             policy.as_ref(),
         )?;
-        request.args = serde_json::to_value(frozen)
-            .map_err(|_| Error::new("internal", "frozen Owner Run could not be encoded"))?;
+        request.args = serde_json::to_value(frozen).map_err(|_| {
+            Error::new(ErrorCode::Internal, "frozen Owner Run could not be encoded")
+        })?;
         self.prepare_submission_after_authorization(request, &Principal::Owner, false, false)
             .await
     }
@@ -3132,7 +3242,7 @@ impl Router {
             || context.timer().is_none()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "timer Run must be targetless, unbound, and carry timer context",
             ));
         }
@@ -3151,7 +3261,10 @@ impl Router {
                     policy.as_ref(),
                 )?;
                 request.args = serde_json::to_value(frozen).map_err(|_| {
-                    Error::new("internal", "frozen project Run could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "frozen project Run could not be encoded",
+                    )
                 })?;
                 self.prepare_project_rule_submission(request, registration)
                     .await
@@ -3171,7 +3284,12 @@ impl Router {
         self.prepare_project_rule_submissions(vec![request], registration)
             .await?
             .pop()
-            .ok_or_else(|| Error::new("internal", "project preparation omitted its command"))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "project preparation omitted its command",
+                )
+            })
     }
 
     pub(crate) async fn prepare_project_rule_submissions(
@@ -3298,7 +3416,7 @@ impl Router {
             .await?
         else {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "project action generation is stale",
             ));
         };
@@ -3322,7 +3440,7 @@ impl Router {
             .await?
         else {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "project resume generation is stale",
             ));
         };
@@ -3345,16 +3463,19 @@ impl Router {
         let target = command
             .target
             .as_deref()
-            .ok_or_else(|| Error::new("invalid", "project resume has no Agent target"))?;
-        let retained_generation = command
-            .generation
-            .ok_or_else(|| Error::new("invalid", "project resume has no retained generation"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "project resume has no Agent target"))?;
+        let retained_generation = command.generation.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "project resume has no retained generation",
+            )
+        })?;
         let Some((agent, workspace)) = self
             .project_rule_target_snapshot(target, retained_generation)
             .await?
         else {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "project resume no longer targets its retained Agent generation",
             ));
         };
@@ -3411,7 +3532,7 @@ impl Router {
         let store = self.inner.store.lock().await;
         let agent = store
             .get_agent(target)?
-            .ok_or_else(|| Error::new("not_found", "project action Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "project action Agent was not found"))?;
         if expected_generation != agent.generation {
             return Ok(None);
         }
@@ -3426,10 +3547,12 @@ impl Router {
         workspace: Option<&eliot_core::WorkspacePreparation>,
         generation: i64,
     ) -> Result<()> {
-        let target_workspace = agent
-            .workspace
-            .as_deref()
-            .ok_or_else(|| Error::new("not_allowed", "project action Agent has no workspace"))?;
+        let target_workspace = agent.workspace.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "project action Agent has no workspace",
+            )
+        })?;
         if let Some(workspace) = workspace {
             crate::automation::verify_managed_project_workspace(
                 registration,
@@ -3443,7 +3566,7 @@ impl Router {
                 .await
         } else {
             Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project action workspace is not the registered checkout",
             ))
         }
@@ -3456,23 +3579,26 @@ impl Router {
         let target = request
             .target
             .as_deref()
-            .ok_or_else(|| Error::new("invalid", "project action has no Agent target"))?;
-        let expected_generation = request
-            .expected_generation
-            .ok_or_else(|| Error::new("invalid", "project action has no expected generation"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "project action has no Agent target"))?;
+        let expected_generation = request.expected_generation.ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "project action has no expected generation",
+            )
+        })?;
         let store = self.inner.store.lock().await;
         let agent = store
             .get_agent(target)?
-            .ok_or_else(|| Error::new("not_found", "project action Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "project action Agent was not found"))?;
         if agent.generation != expected_generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "project action generation is stale",
             ));
         }
         if agent.observe_only {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "native control is unavailable for an observe-only Agent",
             ));
         }
@@ -3503,10 +3629,12 @@ impl Router {
         let store = self.inner.store.lock().await;
         store.ensure_committed_reads()?;
         if let Principal::RemoteManager(grant) = principal {
-            let target = request
-                .target
-                .as_deref()
-                .ok_or_else(|| Error::new("invalid", "remote command requires an Agent target"))?;
+            let target = request.target.as_deref().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "remote command requires an Agent target",
+                )
+            })?;
             return store.require_remote_manager_member(grant, target);
         }
         hierarchy::authorize_agent_submit_scope(&store, principal, request)
@@ -3553,13 +3681,13 @@ impl Router {
             .is_some()
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "provider probe launch metadata is daemon-owned",
             ));
         }
         if request.probe && request.verb != "send" {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "only an explicit send may probe a provider hold",
             ));
         }
@@ -3595,7 +3723,12 @@ impl Router {
                     let chat = match request.args.get("chat") {
                         None => false,
                         Some(Value::Bool(value)) => *value,
-                        _ => return Err(Error::new("invalid", "launch chat must be a boolean")),
+                        _ => {
+                            return Err(Error::new(
+                                ErrorCode::Invalid,
+                                "launch chat must be a boolean",
+                            ));
+                        }
                     };
                     if chat {
                         require_owner(principal)?;
@@ -3604,7 +3737,7 @@ impl Router {
                             .any(|key| request.args.get(*key).is_some())
                         {
                             return Err(Error::new(
-                                "invalid",
+                                ErrorCode::Invalid,
                                 "chat launch omits workspace, project, parent and worktree",
                             ));
                         }
@@ -3614,11 +3747,12 @@ impl Router {
                             configured.chats_root.as_deref(),
                         )?;
                         let root = cleanup::private_chat_root(&root)?;
-                        let data = std::fs::canonicalize(&self.inner.data_root)
-                            .map_err(|_| Error::new("unavailable", "data root unavailable"))?;
+                        let data = std::fs::canonicalize(&self.inner.data_root).map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "data root unavailable")
+                        })?;
                         if root.starts_with(&data) || data.starts_with(&root) {
                             return Err(Error::new(
-                                "invalid",
+                                ErrorCode::Invalid,
                                 "chats_root must be outside the daemon data directory",
                             ));
                         }
@@ -3693,11 +3827,12 @@ impl Router {
         }
         self.reject_secret_command_args(&request)?;
         if let Some(input) = &workspace {
-            let metadata = serde_json::to_value(input)
-                .map_err(|_| Error::new("internal", "workspace input could not be encoded"))?;
+            let metadata = serde_json::to_value(input).map_err(|_| {
+                Error::new(ErrorCode::Internal, "workspace input could not be encoded")
+            })?;
             if contains_known_secret(&metadata, &self.inner.secrets) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "workspace input contains a known credential",
                 ));
             }
@@ -3708,7 +3843,7 @@ impl Router {
             contains_known_secret(&Value::String(value.to_owned()), &self.inner.secrets)
         }) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "durable command binding contains a known credential",
             ));
         }
@@ -3720,7 +3855,7 @@ impl Router {
                 .is_some_and(|text| text.len() > MAX_EVENT_BYTES)
         {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "command text exceeds the 64 KiB persisted-text limit",
             ));
         }
@@ -3733,7 +3868,7 @@ impl Router {
     fn reject_secret_command_args(&self, request: &SubmitCommand) -> Result<()> {
         if contains_known_secret_including_keys(&request.args, &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "durable command text contains a known credential",
             ));
         }
@@ -3749,11 +3884,11 @@ impl Router {
             // transactionally after resolving an existing command binding.
             if store.get_command(&request.id)?.is_none() {
                 let agent = store.get_agent(target)?.ok_or_else(|| {
-                    Error::new("not_found", format!("Agent {target} was not found"))
+                    Error::new(ErrorCode::NotFound, format!("Agent {target} was not found"))
                 })?;
                 if agent.observe_only {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "native control is unavailable for an observe-only Agent",
                     ));
                 }
@@ -3838,7 +3973,7 @@ impl Router {
         if let Some(command) = store.get_command(&request.id)? {
             if command.verb != "detach" {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "mutation id is already bound to another command",
                 ));
             }
@@ -3851,10 +3986,10 @@ impl Router {
             let target = request
                 .target
                 .as_deref()
-                .ok_or_else(|| Error::new("invalid", "detach requires an Agent target"))?;
-            let agent = store
-                .get_agent(target)?
-                .ok_or_else(|| Error::new("not_found", format!("Agent {target} was not found")))?;
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "detach requires an Agent target"))?;
+            let agent = store.get_agent(target)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {target} was not found"))
+            })?;
             request.expected_generation = Some(agent.generation);
         }
         Ok(())
@@ -3918,7 +4053,7 @@ impl Router {
             && request.args.get("base").is_some()
             && request.args.get("worktree").is_none()
         {
-            return Err(Error::new("invalid", "base requires worktree"));
+            return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
         }
         if self
             .freeze_launch_profile(principal, request, routing)
@@ -4013,7 +4148,7 @@ impl Router {
                     .is_some_and(|setup| !setup.is_empty())
             {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "profile setup requires --worktree",
                 ));
             }
@@ -4022,14 +4157,14 @@ impl Router {
         let (project_slug, task_slug) = generated_naming(&self.inner.data_root, request).await?;
         if contains_known_secret(&request.args, &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "durable launch contains a known credential",
             ));
         }
         let snapshot = request
             .args
             .get("profile_snapshot")
-            .ok_or_else(|| Error::new("internal", "launch profile was not frozen"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "launch profile was not frozen"))?;
         let base = launch.base.as_deref();
         // When launching or switching from a retained linked worktree of a
         // registered project, resolve the base commit from that worktree while
@@ -4066,11 +4201,11 @@ impl Router {
             )
             .await?;
         let metadata = serde_json::to_value(&input)
-            .map_err(|_| Error::new("internal", "workspace input could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "workspace input could not be encoded"))?;
         request
             .args
             .as_object_mut()
-            .ok_or_else(|| Error::new("invalid", "launch args must be an object"))?
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?
             .insert("workspace_preparation".to_owned(), metadata);
         Ok(Some(input))
     }
@@ -4155,17 +4290,21 @@ impl Router {
                 .find(|registration| registration.id == project_id)
                 .ok_or_else(|| {
                     Error::new(
-                        "not_found",
+                        ErrorCode::NotFound,
                         "registered project command guard policy is unavailable",
                     )
                 })?;
-            serde_json::to_value(&registration.command_guards)
-                .map_err(|_| Error::new("internal", "project command guards could not be frozen"))?
+            serde_json::to_value(&registration.command_guards).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "project command guards could not be frozen",
+                )
+            })?
         } else if let Some(parent_id) = request.args.get("parent").and_then(Value::as_str) {
             let store = self.inner.store.lock().await;
             let parent = store
                 .get_agent(parent_id)?
-                .ok_or_else(|| Error::new("not_found", "launch parent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch parent was not found"))?;
             parent
                 .profile_snapshot
                 .get(crate::command_guard::SNAPSHOT_FIELD)
@@ -4183,7 +4322,12 @@ impl Router {
             .args
             .get_mut("profile_snapshot")
             .and_then(Value::as_object_mut)
-            .ok_or_else(|| Error::new("internal", "launch profile snapshot is not an object"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "launch profile snapshot is not an object",
+                )
+            })?;
         if guards.as_array().is_some_and(|guards| !guards.is_empty()) {
             snapshot.insert(crate::command_guard::SNAPSHOT_FIELD.to_owned(), guards);
         }
@@ -4209,12 +4353,15 @@ impl Router {
         if request.args.get("harness").is_some() {
             if !matches!(principal, Principal::Owner) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "ad-hoc launch requires the Owner principal",
                 ));
             }
             let harness = launch.harness.as_deref().ok_or_else(|| {
-                Error::new("invalid", "launch harness must be a non-empty string")
+                Error::new(
+                    ErrorCode::Invalid,
+                    "launch harness must be a non-empty string",
+                )
             })?;
             let harness = crate::adhoc::validate_adhoc_harness(harness)?;
             let profile_name = crate::adhoc::adhoc_profile_name(&harness);
@@ -4246,7 +4393,7 @@ impl Router {
                 ),
             ] {
                 if parsed.is_none() && request.args.get(field).is_some() {
-                    return Err(Error::new("invalid", message));
+                    return Err(Error::new(ErrorCode::Invalid, message));
                 }
             }
             let auth = launch.auth;
@@ -4311,7 +4458,9 @@ impl Router {
                 .get("harness")
                 .and_then(Value::as_str)
                 .filter(|harness| !harness.trim().is_empty())
-                .ok_or_else(|| Error::new("invalid", "resolved profile must name its harness"))?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "resolved profile must name its harness")
+                })?
                 .to_owned();
             if let Some(version) = selected_version {
                 snapshot["cmd_version"] = Value::String(version);
@@ -4371,26 +4520,28 @@ impl Router {
         let agent_child_snapshot = if matches!(principal, Principal::Agent { .. })
             && request.args.get("parent").is_some()
         {
-            let parent_id = launch
-                .parent
-                .as_deref()
-                .ok_or_else(|| Error::new("invalid", "launch parent must be an Agent id"))?;
+            let parent_id = launch.parent.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "launch parent must be an Agent id")
+            })?;
             let parent = {
                 let store = self.inner.store.lock().await;
                 store.get_agent(parent_id)?.ok_or_else(|| {
-                    Error::new("not_found", format!("Agent {parent_id} was not found"))
+                    Error::new(
+                        ErrorCode::NotFound,
+                        format!("Agent {parent_id} was not found"),
+                    )
                 })?
             };
             if !parent.profile_snapshot.is_object() {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "retained parent profile snapshot is malformed",
                 ));
             }
             let requested = launch.profile.as_deref();
             if requested.is_some_and(|name| name != parent.profile) {
-                let name =
-                    requested.ok_or_else(|| Error::new("internal", "launch profile vanished"))?;
+                let name = requested
+                    .ok_or_else(|| Error::new(ErrorCode::Internal, "launch profile vanished"))?;
                 let allowed = parent
                     .profile_snapshot
                     .get("child_profiles")
@@ -4400,7 +4551,7 @@ impl Router {
                     });
                 if !allowed {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         format!(
                             "Agent children of {parent_id} may only use the parent profile or its frozen child_profiles"
                         ),
@@ -4416,7 +4567,9 @@ impl Router {
                     .get("harness")
                     .and_then(Value::as_str)
                     .filter(|harness| !harness.trim().is_empty())
-                    .ok_or_else(|| Error::new("invalid", "resolved profile must name its harness"))?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "resolved profile must name its harness")
+                    })?
                     .to_owned();
                 hierarchy::inherit_child_launch_bounds(&mut snapshot, &parent)?;
                 let command_bound = harness == parent.harness;
@@ -4441,10 +4594,9 @@ impl Router {
         let (name, mut snapshot, harness, command_bound, reused) = match agent_child_snapshot {
             Some(selected) => selected,
             None => {
-                let profile_name = launch
-                    .profile
-                    .as_deref()
-                    .ok_or_else(|| Error::new("invalid", "profile must be a non-empty string"))?;
+                let profile_name = launch.profile.as_deref().ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "profile must be a non-empty string")
+                })?;
                 let mut snapshot = self.resolve_profile_cached(profile_name)?;
                 crate::config::capture_native_store_inputs(
                     &mut snapshot,
@@ -4455,7 +4607,9 @@ impl Router {
                     .get("harness")
                     .and_then(Value::as_str)
                     .filter(|harness| !harness.trim().is_empty())
-                    .ok_or_else(|| Error::new("invalid", "resolved profile must name its harness"))?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "resolved profile must name its harness")
+                    })?
                     .to_owned();
                 let command_bound = if let Some(source) = routing.provider_source {
                     crate::adhoc::inherit_profile_command(&mut snapshot, source, &harness)?;
@@ -4467,7 +4621,7 @@ impl Router {
                     };
                     if !authority_matches {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "profile authority differs from the source generation",
                         ));
                     }
@@ -4504,7 +4658,7 @@ impl Router {
             let cmd = crate::adhoc::explicit_profile_command(&snapshot, &harness);
             if crate::adhoc::has_ranked_install_candidates(&harness) && cmd.is_none() {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "inherited Claude snapshot has no frozen executable path",
                 ));
             }
@@ -4517,13 +4671,12 @@ impl Router {
             }
         } else {
             let candidate = if let Some(candidate) = routing.harness_check_candidate {
-                let version = candidate
-                    .version
-                    .as_deref()
-                    .ok_or_else(|| Error::new("unavailable", "installed version is unavailable"))?;
+                let version = candidate.version.as_deref().ok_or_else(|| {
+                    Error::new(ErrorCode::Unavailable, "installed version is unavailable")
+                })?;
                 if harness_check::check_model_rank(&snapshot).is_none() {
                     return Err(Error::new(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         "the check profile has no cheap model",
                     ));
                 }
@@ -4576,8 +4729,12 @@ impl Router {
             .lock()
             .await
             .list_provider_holds(request.after.as_deref(), request.effective_limit())?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "provider hold page could not be encoded"))
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "provider hold page could not be encoded",
+            )
+        })
     }
 
     async fn provider_clear_hold(
@@ -4588,7 +4745,7 @@ impl Router {
         require_owner(principal)?;
         if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "provider correction contains a known credential",
             ));
         }
@@ -4603,8 +4760,12 @@ impl Router {
         };
         self.signal_progress();
         self.signal_launch_arbitration();
-        RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "provider correction could not be encoded"))
+        RpcReply::encode(change.value).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "provider correction could not be encoded",
+            )
+        })
     }
 
     async fn project_get(
@@ -4619,7 +4780,9 @@ impl Router {
             let store = self.inner.store.lock().await;
             let mut registration = store
                 .get_project_registration("owner", &request.id)?
-                .ok_or_else(|| Error::new("not_found", "project registration was not found"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "project registration was not found")
+                })?;
             registration.policy_usage = store.project_policy_usage(&registration.id, now_ms())?;
             registration
         };
@@ -4629,8 +4792,12 @@ impl Router {
         display_project_registration(&mut registrations[0]);
         let [registration] = registrations;
         registration.validate()?;
-        RpcReply::encode(registration)
-            .map_err(|_| Error::new("internal", "project registration could not be encoded"))
+        RpcReply::encode(registration).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "project registration could not be encoded",
+            )
+        })
     }
 
     async fn project_list(
@@ -4662,8 +4829,12 @@ impl Router {
         for registration in &registrations {
             registration.validate()?;
         }
-        RpcReply::encode(registrations)
-            .map_err(|_| Error::new("internal", "project registrations could not be encoded"))
+        RpcReply::encode(registrations).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "project registrations could not be encoded",
+            )
+        })
     }
 
     async fn project_git_readbacks(
@@ -4718,7 +4889,7 @@ impl Router {
         };
         request.validate_response(&response)?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "workspace.list could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "workspace.list could not be encoded"))
     }
 
     async fn project_discover(
@@ -4738,8 +4909,12 @@ impl Router {
         )
         .await?;
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "project discovery could not be encoded"))
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "project discovery could not be encoded",
+            )
+        })
     }
 
     async fn rule_get(
@@ -4757,22 +4932,22 @@ impl Router {
                 Some(show) => show,
                 None if request.project.is_none() && store.rule_project_exists(&request.id)? => {
                     return Err(Error::new(
-                        "not_found",
+                        ErrorCode::NotFound,
                         "rule is defined in a project. Use --project PROJECT",
                     ));
                 }
-                None => return Err(Error::new("not_found", "rule was not found")),
+                None => return Err(Error::new(ErrorCode::NotFound, "rule was not found")),
             }
         };
         let state = &show.state;
         if state.validate().is_err() || state.id != request.id || state.project != request.project {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stored rule namespace differs from the request",
             ));
         }
         let mut result = RpcReply::encode(show)
-            .map_err(|_| Error::new("internal", "rule state could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "rule state could not be encoded"))?;
         self.redact_native_value(result.as_value_mut());
         Ok(result)
     }
@@ -4788,10 +4963,10 @@ impl Router {
         let rule_principal = rule_principal(request.project.as_deref());
         let store = self.inner.store.lock().await;
         let state = rules::timer_readback(&store, &rule_principal, &request.id)?
-            .ok_or_else(|| Error::new("not_found", "timer was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "timer was not found"))?;
         request.validate_response(&state)?;
         RpcReply::encode(state)
-            .map_err(|_| Error::new("internal", "timer state could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "timer state could not be encoded"))
     }
 
     pub(crate) fn install_rule_definitions(
@@ -4917,7 +5092,7 @@ impl Router {
             let value = definition.validated_value()?;
             if contains_known_secret_including_keys(&value, &self.inner.secrets) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "rule definition contains a known credential",
                 ));
             }
@@ -4927,11 +5102,14 @@ impl Router {
                 std::iter::once(&state.current_definition).chain(state.retiring_definition.iter())
             {
                 let value: Value = serde_json::from_str(canonical).map_err(|_| {
-                    Error::new("source_integrity", "stored rule definition is invalid")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "stored rule definition is invalid",
+                    )
                 })?;
                 if contains_known_secret_including_keys(&value, &self.inner.secrets) {
                     return Err(Error::new(
-                        "secret_in_payload",
+                        ErrorCode::SecretInPayload,
                         "stored rule definition contains a known credential",
                     ));
                 }
@@ -4951,7 +5129,7 @@ impl Router {
                 != expected_revision
             {
                 return Err(Error::new(
-                    "conflict",
+                    ErrorCode::Conflict,
                     "project settings changed during reconciliation",
                 ));
             }
@@ -5074,11 +5252,11 @@ impl Router {
                     let current = store
                         .get_project_registration("owner", &expected.id)?
                         .ok_or_else(|| {
-                            Error::new("not_allowed", "project registration was removed")
+                            Error::new(ErrorCode::NotAllowed, "project registration was removed")
                         })?;
                     if &current != expected {
                         return Err(Error::new(
-                            "not_allowed",
+                            ErrorCode::NotAllowed,
                             "project registration changed before timer admission",
                         ));
                     }
@@ -5191,16 +5369,16 @@ impl Router {
             && request.id.as_str() != run_command_id.as_str()
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Run credentials are scoped to their own command",
             ));
         }
         let id = request.id.as_str();
         let mut command = {
             let store = self.inner.store.lock().await;
-            let mut command = store
-                .get_command(id)?
-                .ok_or_else(|| Error::new("not_found", format!("command {id} was not found")))?;
+            let mut command = store.get_command(id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
+            })?;
             hierarchy::authorize_command_read(&store, principal, &command)?;
             // Historical configuration from the command's exact retained
             // generation and revision, never the current overlay.
@@ -5209,7 +5387,7 @@ impl Router {
         };
         self.adjust_command_for_read(&mut command);
         RpcReply::encode(command)
-            .map_err(|error| Error::new("internal", format!("encode command: {error}")))
+            .map_err(|error| Error::new(ErrorCode::Internal, format!("encode command: {error}")))
     }
 
     fn adjust_command_for_read(&self, command: &mut Command) {
@@ -5250,7 +5428,7 @@ impl Router {
         request.validate()?;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon is shutting down and rejects new discovery",
             ));
         }
@@ -5258,14 +5436,16 @@ impl Router {
         let harness = profile
             .get("harness")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::new("profile_error", "resolved profile has no harness"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::ProfileError, "resolved profile has no harness")
+            })?;
         if request
             .harness
             .as_deref()
             .is_some_and(|name| name != harness)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "harness does not match the selected profile",
             ));
         }
@@ -5282,7 +5462,7 @@ impl Router {
         )?;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon is shutting down and rejects new discovery",
             ));
         }
@@ -5299,12 +5479,12 @@ impl Router {
             .await?;
         let page: DiscoverPage = serde_json::from_value(raw).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "plugin returned an invalid discovery page",
             )
         })?;
         RpcReply::encode(page)
-            .map_err(|_| Error::new("internal", "discovery page could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "discovery page could not be encoded"))
     }
 
     /// Fleet heavy-work readback over a window: closed `activity.heavy`
@@ -5335,7 +5515,7 @@ impl Router {
             | Principal::MemoryInference { .. }
             | Principal::Swarm(_) => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "heavy work needs the owner or an Agent principal",
                 ));
             }
@@ -5357,7 +5537,10 @@ impl Router {
             match HeavyEpisodeView::from_record(&row.agent, row.generation, &row.data) {
                 Ok(view) => by_agent.entry(row.agent).or_default().push(view),
                 Err(_) => {
-                    return Err(Error::new("internal", "heavy episode journal is malformed"));
+                    return Err(Error::new(
+                        ErrorCode::Internal,
+                        "heavy episode journal is malformed",
+                    ));
                 }
             }
         }
@@ -5396,9 +5579,9 @@ impl Router {
         };
         request
             .validate_response(&response)
-            .map_err(|_| Error::new("internal", "heavy work is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "heavy work is invalid"))?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "heavy work could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "heavy work could not be encoded"))
     }
 
     /// Read-only harness installation and self-check report per harness: the
@@ -5543,9 +5726,9 @@ impl Router {
         };
         request
             .validate_response(&response)
-            .map_err(|_| Error::new("internal", "harness doctor is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "harness doctor is invalid"))?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "harness doctor could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "harness doctor could not be encoded"))
     }
 
     async fn agent_history(
@@ -5569,19 +5752,19 @@ impl Router {
 
         let agent = {
             let store = self.inner.store.lock().await;
-            store
-                .get_agent(id)?
-                .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?
+            store.get_agent(id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+            })?
         };
         if generation.is_some_and(|generation| generation != agent.generation) {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "native history is bound to the current observer generation",
             ));
         }
         if !agent.observe_only || agent.own_identity {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "native history requires an external observer without control identity",
             ));
         }
@@ -5589,18 +5772,18 @@ impl Router {
             .native_scope
             .as_deref()
             .filter(|scope| !scope.is_empty())
-            .ok_or_else(|| Error::new("bad_state", "Agent has no native scope"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Agent has no native scope"))?;
         let native_ref = agent
             .native_ref
             .as_deref()
             .filter(|native_ref| !native_ref.is_empty())
-            .ok_or_else(|| Error::new("bad_state", "Agent has no native reference"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "Agent has no native reference"))?;
 
         if agent.origin == AgentOrigin::Native
             && let Some(message) =
                 HarnessCapabilities::of(&agent.harness).native_child_history_refusal
         {
-            return Err(Error::new("unsupported", message));
+            return Err(Error::new(ErrorCode::Unsupported, message));
         }
 
         // This is a private native read. It is deliberately not reduced, stored,
@@ -5617,7 +5800,10 @@ impl Router {
             .snapshot_observer(
                 &agent,
                 serde_json::to_value(&query).map_err(|_| {
-                    Error::new("internal", "observation query could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "observation query could not be encoded",
+                    )
                 })?,
             )
             .await
@@ -5636,9 +5822,12 @@ impl Router {
             }
             Err(error) => return Err(error),
         };
-        let object = raw
-            .as_object()
-            .ok_or_else(|| Error::new("source_integrity", "observation page is not an object"))?;
+        let object = raw.as_object().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "observation page is not an object",
+            )
+        })?;
         const PAGE_FIELDS: &[&str] = &[
             "agent_id",
             "generation",
@@ -5655,13 +5844,13 @@ impl Router {
             .any(|key| !PAGE_FIELDS.contains(&key.as_str()))
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "observation page contains unexpected fields",
             ));
         }
         let page: ObservationPage = serde_json::from_value(raw).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "plugin returned an invalid observation page",
             )
         })?;
@@ -5680,22 +5869,23 @@ impl Router {
                 .is_some_and(|cursor| query.cursor.as_deref() == Some(cursor))
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "observation page does not match its subject or query",
             ));
         }
         if serde_json::to_vec(&page)
-            .map_err(|_| Error::new("internal", "observation page could not be encoded"))?
+            .map_err(|_| Error::new(ErrorCode::Internal, "observation page could not be encoded"))?
             .len()
             > MAX_OBSERVATION_PAGE_BYTES
         {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "observation page exceeds its byte bound",
             ));
         }
-        let mut value = RpcReply::encode(page)
-            .map_err(|_| Error::new("internal", "observation page could not be encoded"))?;
+        let mut value = RpcReply::encode(page).map_err(|_| {
+            Error::new(ErrorCode::Internal, "observation page could not be encoded")
+        })?;
         self.redact_native_value(value.as_value_mut());
         Ok(value)
     }
@@ -5726,7 +5916,12 @@ impl Router {
         };
         page.validate()?;
         serde_json::to_value(page)
-            .map_err(|_| Error::new("internal", "retained observation page could not be encoded"))
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "retained observation page could not be encoded",
+                )
+            })
             .map(Some)
     }
 
@@ -5753,16 +5948,16 @@ impl Router {
         ) = {
             let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_read(&store, principal, id, None)?;
-            let agent = store
-                .get_agent(id)?
-                .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?;
+            let agent = store.get_agent(id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+            })?;
             let last_control_failure = match store.latest_owner_control_failure(&agent)? {
                 Some(command) => {
                     match hierarchy::authorize_command_read(&store, principal, &command) {
                         Ok(()) => Some(eliot_core::api::AgentControlFailure::from_command(
                             &command,
                         )?),
-                        Err(error) if error.code == "not_allowed" => None,
+                        Err(error) if error.code == ErrorCode::NotAllowed => None,
                         Err(error) => return Err(error),
                     }
                 }
@@ -5774,7 +5969,7 @@ impl Router {
                         Ok(()) => {
                             Some(eliot_core::api::AgentResumeFailure::from_command(&command)?)
                         }
-                        Err(error) if error.code == "not_allowed" => None,
+                        Err(error) if error.code == ErrorCode::NotAllowed => None,
                         Err(error) => return Err(error),
                     }
                 }
@@ -5786,7 +5981,7 @@ impl Router {
                         Ok(()) => {
                             eliot_store::input_before_owner_rules(&command).map(str::to_owned)
                         }
-                        Err(error) if error.code == "not_allowed" => None,
+                        Err(error) if error.code == ErrorCode::NotAllowed => None,
                         Err(error) => return Err(error),
                     }
                 }
@@ -5836,7 +6031,7 @@ impl Router {
             ) || (agent.observe_only && agent.state == AgentState::Unknown && observer_active);
         if state_requires_presence && !live_presence {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "persisted Agent state has no live source owner",
             ));
         }
@@ -5845,7 +6040,7 @@ impl Router {
             .into_iter()
             .map(|value| {
                 serde_json::from_value::<SourceState>(value)
-                    .map_err(|_| Error::new("internal", "source state view is invalid"))
+                    .map_err(|_| Error::new(ErrorCode::Internal, "source state view is invalid"))
             })
             .collect::<Result<Vec<_>>>()?;
         let session_usage = self.session_usage(&agent).await?;
@@ -5915,7 +6110,7 @@ impl Router {
         };
         display_agent_get_response(&mut response);
         let mut value = RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "Agent view could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "Agent view could not be encoded"))?;
         if let Some(message) = value.as_value_mut().get_mut("first_owner_message") {
             self.redact_native_value(message);
         }
@@ -5967,7 +6162,7 @@ impl Router {
     async fn observation_view(&self, agent: &Agent) -> ObservationView {
         match self.inner.monitoring.view(agent).await {
             Ok(value) => value,
-            Err(error) => ObservationView::unavailable(error.code),
+            Err(error) => ObservationView::unavailable(error.code.as_str().to_owned()),
         }
     }
 
@@ -5986,9 +6181,9 @@ impl Router {
         let (generation, mut processes, child_counts) = {
             let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_read(&store, principal, id, generation)?;
-            let agent = store
-                .get_agent(id)?
-                .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?;
+            let agent = store.get_agent(id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+            })?;
             let workspace = if scope == "workspace" {
                 store.get_workspace(id)?
             } else {
@@ -5999,7 +6194,9 @@ impl Router {
                 None if scope == "workspace" => {
                     workspace
                         .as_ref()
-                        .ok_or_else(|| Error::new("not_found", "Agent has no managed workspace"))?
+                        .ok_or_else(|| {
+                            Error::new(ErrorCode::NotFound, "Agent has no managed workspace")
+                        })?
                         .target_generation
                 }
                 None => agent.generation,
@@ -6009,7 +6206,7 @@ impl Router {
                     || workspace.as_ref().map(|row| row.target_generation) != Some(generation))
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "process generation does not exist",
                 ));
             }
@@ -6053,7 +6250,7 @@ impl Router {
             scope: (scope == "workspace").then(|| scope.to_owned()),
             child_counts: Some(child_counts),
         })
-        .map_err(|_| Error::new("internal", "process page could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "process page could not be encoded"))
     }
 
     async fn agent_git(
@@ -6070,23 +6267,23 @@ impl Router {
             hierarchy::authorize_agent_read(&store, principal, id, expected)?;
             store.get_agent(id)?
         }
-        .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {id} was not found")))?;
         if expected.is_some_and(|generation| generation != agent.generation) {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "Git view requires the current Agent generation",
             ));
         }
         let git = match self.inner.monitoring.git_view(&agent).await {
             Ok(value) => value,
-            Err(error) => GitView::unavailable(error.code),
+            Err(error) => GitView::unavailable(error.code.as_str().to_owned()),
         };
         RpcReply::encode(AgentGitResponse {
             agent: agent.id,
             generation: agent.generation,
             git,
         })
-        .map_err(|_| Error::new("internal", "Git view could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "Git view could not be encoded"))
     }
 
     async fn agent_edits(
@@ -6103,13 +6300,13 @@ impl Router {
         let (generation, edits) = {
             let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_read(&store, principal, id, generation)?;
-            let agent = store
-                .get_agent(id)?
-                .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?;
+            let agent = store.get_agent(id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+            })?;
             let generation = generation.unwrap_or(agent.generation);
             if generation > agent.generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "edit generation does not exist",
                 ));
             }
@@ -6125,7 +6322,7 @@ impl Router {
             edits,
             next,
         })
-        .map_err(|_| Error::new("internal", "edit page could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "edit page could not be encoded"))
     }
 
     async fn agent_stats(
@@ -6142,10 +6339,10 @@ impl Router {
             hierarchy::authorize_agent_read(&store, principal, id, expected)?;
             store.get_agent(id)?
         }
-        .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {id} was not found")))?;
         if expected.is_some_and(|generation| generation != agent.generation) {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "stats require the current Agent generation",
             ));
         }
@@ -6161,7 +6358,7 @@ impl Router {
             session_growth,
             work,
         })
-        .map_err(|_| Error::new("internal", "stats view could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "stats view could not be encoded"))
     }
 
     /// Bounded usage totals with explicit coverage over one Agent, project
@@ -6196,7 +6393,7 @@ impl Router {
                         hierarchy::authorize_agent_read(&store, principal, root, None)?;
                     }
                     let caller = store.get_agent(id)?.ok_or_else(|| {
-                        Error::new("not_found", format!("Agent {id} was not found"))
+                        Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
                     })?;
                     let mut pairs = Vec::new();
                     let mut agents = HashSet::new();
@@ -6215,7 +6412,7 @@ impl Router {
                 | Principal::MemoryInference { .. }
                 | Principal::Swarm(_) => {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "usage summary needs the owner or an Agent principal",
                     ));
                 }
@@ -6251,7 +6448,7 @@ impl Router {
                 )?;
                 request
                     .validate_response(&response)
-                    .map_err(|_| Error::new("internal", "usage summary is invalid"))?;
+                    .map_err(|_| Error::new(ErrorCode::Internal, "usage summary is invalid"))?;
                 let after = store.usage_revision()?;
                 if after == revision {
                     self.inner.usage_summary_cache.lock_recover().insert(
@@ -6265,9 +6462,9 @@ impl Router {
         };
         request
             .validate_response(&response)
-            .map_err(|_| Error::new("internal", "usage summary is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "usage summary is invalid"))?;
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "usage summary could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "usage summary could not be encoded"))
     }
 
     fn read_agent_list_page_from_store(
@@ -6282,9 +6479,9 @@ impl Router {
         match agent_caller {
             None => store.list_agent_summaries(filter, after, limit, now, growth),
             Some(id) => {
-                let caller = store
-                    .get_agent(id)?
-                    .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?;
+                let caller = store.get_agent(id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+                })?;
                 store.list_agent_summaries_scoped(&caller, filter, after, limit, now, growth)
             }
         }
@@ -6305,13 +6502,13 @@ impl Router {
             | Principal::RemoteManager(_)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "this principal cannot list Agents",
                 ));
             }
             Principal::ProjectRule { .. } => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project rule authority cannot list Agents",
                 ));
             }
@@ -6339,7 +6536,7 @@ impl Router {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|_| Error::new("unavailable", "agent list readers are closed"))?;
+                .map_err(|_| Error::new(ErrorCode::Unavailable, "agent list readers are closed"))?;
             let readers = Arc::clone(&self.inner.projection_readers);
             let filter_clone = filter.clone();
             tokio::task::spawn_blocking(move || {
@@ -6357,7 +6554,7 @@ impl Router {
                 })
             })
             .await
-            .map_err(|_| Error::new("internal", "agent list reader failed"))??
+            .map_err(|_| Error::new(ErrorCode::Internal, "agent list reader failed"))??
         } else {
             let store = self.inner.store.lock().await;
             Self::read_agent_list_page_from_store(
@@ -6386,7 +6583,7 @@ impl Router {
                 total: page.total,
                 truncated: page.truncated,
             })
-            .map_err(|_| Error::new("internal", "Agent list could not be encoded"));
+            .map_err(|_| Error::new(ErrorCode::Internal, "Agent list could not be encoded"));
         }
         let revision = if request.states.is_some() && matches!(principal, Principal::Owner) {
             self.inner.store.lock().await.projection_revision().ok()
@@ -6437,7 +6634,7 @@ impl Router {
             total: page.total,
             truncated: observed.truncated,
         })
-        .map_err(|_| Error::new("internal", "Agent list could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "Agent list could not be encoded"))?;
         response.as_value_mut()["agents"] = Value::Array(observed.rows);
         Ok(response)
     }
@@ -6469,7 +6666,9 @@ impl Router {
                         .clone()
                         .acquire_owned()
                         .await
-                        .map_err(|_| Error::new("unavailable", "agent list readers are closed"))?;
+                        .map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "agent list readers are closed")
+                        })?;
                     let readers = Arc::clone(&self.inner.projection_readers);
                     let monitoring = self.inner.monitoring.clone();
                     let mut read = tokio::task::JoinSet::new();
@@ -6501,7 +6700,9 @@ impl Router {
                     read.join_next()
                         .await
                         .and_then(std::result::Result::ok)
-                        .ok_or_else(|| Error::new("internal", "agent list reader failed"))?
+                        .ok_or_else(|| {
+                            Error::new(ErrorCode::Internal, "agent list reader failed")
+                        })?
                 }
             })
             .buffered(4);
@@ -6526,7 +6727,7 @@ impl Router {
                 {
                     if page.rows.is_empty() {
                         return Err(Error::new(
-                            "frame_too_large",
+                            ErrorCode::FrameTooLarge,
                             "Agent observation exceeds the page byte limit",
                         ));
                     }
@@ -6564,20 +6765,26 @@ impl Router {
         let facts = if let Some(facts) = fleet_observation(cached, &summary) {
             Ok(Arc::clone(facts))
         } else {
-            let store =
-                store.ok_or_else(|| Error::new("internal", "missing Agent list snapshot"))?;
+            let store = store
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "missing Agent list snapshot"))?;
             let agent = store.get_agent(&summary.id)?.ok_or_else(|| {
-                Error::new("not_found", format!("Agent {} was not found", summary.id))
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!("Agent {} was not found", summary.id),
+                )
             })?;
             if agent.generation != summary.generation {
-                Err(Error::new("stale_generation", "Agent generation changed"))
+                Err(Error::new(
+                    ErrorCode::StaleGeneration,
+                    "Agent generation changed",
+                ))
             } else {
                 Monitoring::read_observation_facts(store, &agent).map(Arc::new)
             }
         };
         let mut observation = match &facts {
             Ok(facts) => monitoring.render_observation(facts),
-            Err(error) => ObservationView::unavailable(error.code.clone()),
+            Err(error) => ObservationView::unavailable(error.code.as_str().to_owned()),
         };
         let retained = facts.ok().filter(|facts| facts.cacheable(&observation));
         display_observation(&mut observation);
@@ -6586,7 +6793,7 @@ impl Router {
             observation: Some(observation),
         };
         let bytes = serde_json::to_vec(&row)
-            .map_err(|_| Error::new("internal", "cannot encode Agent observation"))?
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode Agent observation"))?
             .len();
         let cursor = match order {
             eliot_core::api::AgentListOrder::Id => row.summary.id.clone(),
@@ -6595,7 +6802,7 @@ impl Router {
             }
         };
         let value = serde_json::to_value(row)
-            .map_err(|_| Error::new("internal", "Agent list could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "Agent list could not be encoded"))?;
         Ok(EncodedFleetRow {
             value,
             bytes,
@@ -6615,9 +6822,9 @@ impl Router {
         let mut response = {
             let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_read(&store, principal, id, request.generation)?;
-            let agent = store
-                .get_agent(id)?
-                .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))?;
+            let agent = store.get_agent(id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
+            })?;
             let self_generation = match principal {
                 Principal::Agent {
                     id: caller_id,
@@ -6632,7 +6839,7 @@ impl Router {
                     || generation_filter.is_some_and(|filter| before.generation != filter))
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "result cursor generation is outside the requested generation scope",
                 ));
             }
@@ -6641,15 +6848,19 @@ impl Router {
         self.mask_unknown_turns(id, &mut response.turns).await?;
         request
             .validate_response(&response)
-            .map_err(|_| Error::new("internal", "agent.result response is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "agent.result response is invalid"))?;
         if let Some(turn) = response.turns.first()
             && turn.state == eliot_core::TurnState::Completed
         {
             self.note_child_result_read(principal, id, turn.generation, &turn.turn_id)
                 .await;
         }
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "agent.result response could not be encoded"))
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "agent.result response could not be encoded",
+            )
+        })
     }
 
     async fn turn_get(
@@ -6665,12 +6876,12 @@ impl Router {
         let mut turn = {
             let store = self.inner.store.lock().await;
             hierarchy::authorize_agent_read(&store, principal, agent, Some(generation))?;
-            let agent_row = store
-                .get_agent(agent)?
-                .ok_or_else(|| Error::new("not_found", format!("Agent {agent} was not found")))?;
-            let mut turn = store
-                .get_turn(agent, generation, turn_id)?
-                .ok_or_else(|| Error::new("not_found", format!("turn {turn_id} was not found")))?;
+            let agent_row = store.get_agent(agent)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+            })?;
+            let mut turn = store.get_turn(agent, generation, turn_id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("turn {turn_id} was not found"))
+            })?;
             // Historical configuration from the turn's exact retained
             // generation and revision, never the current overlay.
             store.fill_turn_readback(&agent_row, &mut turn)?;
@@ -6679,7 +6890,7 @@ impl Router {
         self.mask_unknown_turns(agent, std::slice::from_mut(&mut turn))
             .await?;
         RpcReply::encode(turn)
-            .map_err(|error| Error::new("internal", format!("encode turn: {error}")))
+            .map_err(|error| Error::new(ErrorCode::Internal, format!("encode turn: {error}")))
     }
 
     /// Variable scopes an Agent can read (global plus its own project), so
@@ -6715,7 +6926,7 @@ impl Router {
         };
         bounds.validate()?;
         RpcReply::encode(bounds)
-            .map_err(|_| Error::new("internal", "event bounds could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "event bounds could not be encoded"))
     }
 
     async fn events_read(
@@ -6742,7 +6953,12 @@ impl Router {
             high_water,
             truncated,
         })
-        .map_err(|_| Error::new("internal", "events.read response could not be encoded"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "events.read response could not be encoded",
+            )
+        })
     }
 
     async fn events_subscribe(
@@ -6811,7 +7027,7 @@ impl Router {
                         break;
                     }
                     Ok(Err(broadcast::error::RecvError::Closed)) => {
-                        return Err(Error::new("unavailable", "event bus is closed"));
+                        return Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
                     }
                     Err(_) => break,
                 }
@@ -6824,7 +7040,12 @@ impl Router {
             lagged,
             truncated,
         })
-        .map_err(|_| Error::new("internal", "events.subscribe response could not be encoded"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "events.subscribe response could not be encoded",
+            )
+        })
     }
 
     async fn swarm_wait(
@@ -6841,20 +7062,20 @@ impl Router {
             | Principal::RemoteManager(_)
             | Principal::Swarm(_) => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "this principal cannot wait on tasks",
                 ));
             }
             Principal::ProjectRule { .. } => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project rule authority cannot wait on tasks",
                 ));
             }
         }
         if request.total() > MAX_SWARM_WAIT_TARGETS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait requires 1..=256 captured entries",
             ));
         }
@@ -6864,7 +7085,10 @@ impl Router {
             (false, _) => None,
             (true, Principal::Agent { id, .. }) => Some(id.as_str()),
             (true, _) => {
-                return Err(Error::new("invalid", "mailbox wait needs an Agent caller"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "mailbox wait needs an Agent caller",
+                ));
             }
         };
         let mode = request.mode.as_str();
@@ -6927,9 +7151,13 @@ impl Router {
         };
         request
             .validate_response(&response)
-            .map_err(|_| Error::new("internal", "swarm.wait response is invalid"))?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "swarm.wait response could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "swarm.wait response is invalid"))?;
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "swarm.wait response could not be encoded",
+            )
+        })
     }
 
     /// Snapshot every frozen entry under one Store lock: authorize and read
@@ -7026,7 +7254,7 @@ impl Router {
             if let Err(error) =
                 crate::router::hierarchy::authorize_command_read(store, principal, &command)
             {
-                if error.code == "not_allowed" {
+                if error.code == ErrorCode::NotAllowed {
                     pending.push(leaf_entry("command", id.clone(), "not_visible".to_owned()));
                     continue;
                 }
@@ -7057,7 +7285,7 @@ impl Router {
                     target,
                     Some(generation),
                 ) {
-                    if error.code == "not_allowed" {
+                    if error.code == ErrorCode::NotAllowed {
                         pending.push(leaf_entry(
                             "command",
                             id.clone(),
@@ -7157,7 +7385,7 @@ impl Router {
                 &turn_ref.agent,
                 Some(turn_ref.generation),
             ) {
-                if error.code == "not_allowed" {
+                if error.code == ErrorCode::NotAllowed {
                     pending.push(leaf_entry("turn", id, "not_visible".to_owned()));
                     continue;
                 }
@@ -7323,7 +7551,7 @@ impl Router {
         filter: &EventFilter,
     ) -> Result<(Vec<Event>, i64, i64, bool, usize)> {
         if after < 0 || limit == 0 || limit > PAGE_MAX {
-            return Err(Error::new("invalid", "invalid event query bounds"));
+            return Err(Error::new(ErrorCode::Invalid, "invalid event query bounds"));
         }
         let byte_budget = byte_budget.min(EVENT_RESPONSE_ENTRIES_MAX_BYTES);
         let (events, cursor, high_water, encoded_bytes) = {
@@ -7334,7 +7562,7 @@ impl Router {
             };
             if high_water < after {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "event cursor is above the high-water mark",
                 ));
             }
@@ -7467,8 +7695,12 @@ impl Router {
             processes_deleted: report.processes_deleted,
         };
         request.validate_response(&response)?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "maintenance.run result could not be encoded"))
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "maintenance.run result could not be encoded",
+            )
+        })
     }
 
     /// Preview or explicitly purge owner-sent legacy advisory-attention mail.
@@ -7494,7 +7726,7 @@ impl Router {
         request.validate_response(&response)?;
         RpcReply::encode(response).map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "legacy attention advisory purge result could not be encoded",
             )
         })
@@ -7546,7 +7778,7 @@ impl Router {
             }
         };
         let result = serde_json::to_value(result)
-            .map_err(|_| Error::new("internal", "shutdown result could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "shutdown result could not be encoded"))?;
         let write = {
             let mut store = self.inner.store.lock().await;
             if matches!(
@@ -7554,7 +7786,7 @@ impl Router {
                 MODE_QUIESCE | MODE_RESTART
             ) {
                 return Err(Error::new(
-                    "operator_busy",
+                    ErrorCode::OperatorBusy,
                     "a planned restart owns daemon admission",
                 ));
             }
@@ -7606,8 +7838,9 @@ impl Router {
         // Decode the retained receipt, never replace it with the newly computed
         // candidate. A bad receipt must not undo an already admitted shutdown.
         let response = match write {
-            Some(value) => serde_json::from_value::<DaemonShutdownResponse>(value)
-                .map_err(|_| Error::new("internal", "retained shutdown result is invalid")),
+            Some(value) => serde_json::from_value::<DaemonShutdownResponse>(value).map_err(|_| {
+                Error::new(ErrorCode::Internal, "retained shutdown result is invalid")
+            }),
             None => Ok(DaemonShutdownResponse {
                 state: CommandState::Dispatched,
                 mode: ShutdownMode::Force,
@@ -7620,7 +7853,7 @@ impl Router {
         self.finish_var_writes().await;
         self.signal_progress();
         RpcReply::encode(response?)
-            .map_err(|_| Error::new("internal", "shutdown result could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "shutdown result could not be encoded"))
     }
 
     fn restart_status(
@@ -7638,7 +7871,10 @@ impl Router {
                         && now < lease.expires
                 })
                 .ok_or_else(|| {
-                    Error::new("bad_state", "the update admission fence is no longer held")
+                    Error::new(
+                        ErrorCode::BadState,
+                        "the update admission fence is no longer held",
+                    )
                 })?;
             lease.refresh(now);
             lease.lossless
@@ -7705,7 +7941,7 @@ impl Router {
                 self.inner
                     .restart_writes
                     .try_write()
-                    .map_err(|_| Error::new("restart_busy", RESTART_WRITES_BUSY))?,
+                    .map_err(|_| Error::new(ErrorCode::RestartBusy, RESTART_WRITES_BUSY))?,
             )
         } else {
             None
@@ -7720,7 +7956,7 @@ impl Router {
                     && lease.as_ref().is_some_and(|lease| lease.id == request.id))
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "daemon admission is already closed",
                 ));
             }
@@ -7732,7 +7968,7 @@ impl Router {
             })
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "the update admission fence is no longer held",
             ));
         }
@@ -7740,7 +7976,7 @@ impl Router {
         if action == ShutdownMode::Restart
             && let Some(blocker) = self.restart_blocker(&store, lossless)?
         {
-            return Err(Error::new("restart_busy", blocker));
+            return Err(Error::new(ErrorCode::RestartBusy, blocker));
         }
         let watchdog = if action == ShutdownMode::Restart {
             Some(self.prepare_restart_exit_watchdog()?)
@@ -7950,7 +8186,7 @@ impl Router {
             let mut store = self.inner.store.lock().await;
             let result = if self.inner.mode.load(Ordering::SeqCst) == MODE_FORCE {
                 Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "force shutdown prevents script output admission",
                 ))
             } else {
@@ -7971,11 +8207,11 @@ impl Router {
                 self.signal_progress();
                 Ok(admission)
             }
-            Err(error) if write_faulted || error.code == "unknown" => {
+            Err(error) if write_faulted || error.code == ErrorCode::Unknown => {
                 self.note_unknown_if_uncertain(run_id, "script_output_commit_unknown")
                     .await;
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "script output admission outcome is unknown",
                 ))
             }
@@ -8002,10 +8238,12 @@ impl Router {
             .lock()
             .await
             .get_project_registration("owner", &registration.id)?
-            .ok_or_else(|| Error::new("not_allowed", "Run project registration is absent"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::NotAllowed, "Run project registration is absent")
+            })?;
         if &current != registration.as_ref() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project registration changed during script execution",
             ));
         }
@@ -8330,7 +8568,7 @@ impl EventFilter {
         let floor = self.replay_floor(store)?;
         if after < floor {
             return Err(Error::new(
-                "history_gap",
+                ErrorCode::HistoryGap,
                 format!(
                     "requested event history is no longer fully retained. Earliest resume cursor is {floor}."
                 ),
@@ -8356,13 +8594,13 @@ impl EventFilter {
 fn normalize_attach(request: &SubmitCommand) -> Result<()> {
     if request.target.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "attach does not take an Agent target",
         ));
     }
     if request.request_id.is_some() || request.expected_turn_id.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "observe attach does not take a native request or turn binding",
         ));
     }
@@ -8380,7 +8618,7 @@ fn normalize_attach(request: &SubmitCommand) -> Result<()> {
     )?;
     if required_text(&request.args, "mode")? != "observe" {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "attach supports observe mode only",
         ));
     }
@@ -8388,7 +8626,7 @@ fn normalize_attach(request: &SubmitCommand) -> Result<()> {
         let value = required_text(&request.args, field)?;
         if value.chars().any(char::is_control) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("attach {field} contains a control character"),
             ));
         }
@@ -8418,7 +8656,7 @@ async fn freeze_attach_profile(
     let mut snapshot = crate::config::resolve_profile_cached(cache, data_root, profile_name)?;
     if snapshot.get("harness").and_then(Value::as_str) != Some(harness.as_str()) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "attach harness does not match the selected profile",
         ));
     }
@@ -8476,8 +8714,12 @@ fn rule_admission_dispatch_plan(
 }
 
 fn encoded_event_cost(event: &Event) -> Result<usize> {
-    let encoded = serde_json::to_vec(event)
-        .map_err(|error| Error::new("internal", format!("encode event page entry: {error}")))?;
+    let encoded = serde_json::to_vec(event).map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("encode event page entry: {error}"),
+        )
+    })?;
     Ok(encoded.len().saturating_add(1))
 }
 
@@ -8517,14 +8759,14 @@ fn validate_rule_launch_action(
         || request.probe
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule launch must be targetless, generation 0, and unbound",
         ));
     }
     let args = request
         .args
         .as_object()
-        .ok_or_else(|| Error::new("invalid", "rule launch args must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "rule launch args must be an object"))?;
     if args.keys().any(|key| {
         !matches!(
             key.as_str(),
@@ -8532,7 +8774,7 @@ fn validate_rule_launch_action(
         )
     }) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule launch accepts profile or role, workspace, text, assignment, goal and no_policy",
         ));
     }
@@ -8547,21 +8789,31 @@ fn validate_rule_launch_action(
                         && name.trim() == *name
                         && !name.contains(concat!("$", "{"))
                 })
-                .ok_or_else(|| Error::new("invalid", "rule launch profile must be a literal name"))
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "rule launch profile must be a literal name",
+                    )
+                })
         })
         .transpose()?;
     if let Some(role) = args.get("role") {
-        crate::config::validate_routing_role(
-            role.as_str()
-                .ok_or_else(|| Error::new("invalid", "rule launch role must be a literal name"))?,
-        )?;
+        crate::config::validate_routing_role(role.as_str().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "rule launch role must be a literal name",
+            )
+        })?)?;
         if profile.is_some() {
-            return Err(Error::new("invalid", "rule launch uses profile or role"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule launch uses profile or role",
+            ));
         }
     }
     if args.contains_key("assignment") && project.is_some() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "folder assignment requires Owner automation",
         ));
     }
@@ -8573,21 +8825,28 @@ fn validate_rule_launch_action(
                 && workspace.trim() == *workspace
                 && !workspace.contains(concat!("$", "{"))
         })
-        .ok_or_else(|| Error::new("invalid", "rule launch workspace must be a literal path"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "rule launch workspace must be a literal path",
+            )
+        })?;
     let text = match args.get("text") {
         None => None,
         Some(value) => Some(
             value
                 .as_str()
                 .filter(|text| !text.trim().is_empty())
-                .ok_or_else(|| Error::new("invalid", "rule launch text must be nonempty"))?,
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "rule launch text must be nonempty")
+                })?,
         ),
     };
     if let Some(registration) = project {
         registration.validate()?;
         if !registration.actions.iter().any(|action| action == "launch") {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project rule is not approved for launch",
             ));
         }
@@ -8598,7 +8857,7 @@ fn validate_rule_launch_action(
                 .any(|approved| approved == profile)
         }) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project registration does not approve the launch profile",
             ));
         }
@@ -8607,19 +8866,19 @@ fn validate_rule_launch_action(
         let canonical = crate::setup::canonical_directory(std::path::Path::new(workspace))
             .map_err(|_| {
                 Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project launch workspace is unavailable or unsafe",
                 )
             })?;
         if canonical != std::path::Path::new(&registration.checkout) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project launch must use the registered checkout",
             ));
         }
         if text.is_some() && !registration.actions.iter().any(|action| action == "send") {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project launch text requires the send action grant",
             ));
         }
@@ -8649,14 +8908,16 @@ fn validate_prepared_rule_launch_command(request: &SubmitCommand) -> Result<()> 
         || request.probe
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule launch must be targetless, generation 0, and unbound",
         ));
     }
-    let args = request
-        .args
-        .as_object()
-        .ok_or_else(|| Error::new("invalid", "prepared rule launch args must be an object"))?;
+    let args = request.args.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "prepared rule launch args must be an object",
+        )
+    })?;
     if args.contains_key("worktree")
         || args.contains_key("base")
         || args
@@ -8666,17 +8927,17 @@ fn validate_prepared_rule_launch_command(request: &SubmitCommand) -> Result<()> 
             .is_some_and(|setup| !setup.is_empty())
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "rule launch cannot name a worktree or base or run profile setup",
         ));
     }
     let workspace = args
         .get("workspace")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("invalid", "prepared rule launch has no workspace"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "prepared rule launch has no workspace"))?;
     if args.get("project").and_then(Value::as_str) != Some(workspace) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "prepared rule launch project and workspace differ",
         ));
     }
@@ -8693,7 +8954,7 @@ fn validate_project_rule_launch_command(
     registration.validate()?;
     if !registration.actions.iter().any(|action| action == "launch") {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration no longer approves launch",
         ));
     }
@@ -8701,14 +8962,19 @@ fn validate_project_rule_launch_command(
         .args
         .get("profile")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "project launch has no frozen profile"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "project launch has no frozen profile",
+            )
+        })?;
     if !registration
         .profiles
         .iter()
         .any(|approved| approved == profile)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration no longer approves the launch profile",
         ));
     }
@@ -8716,12 +8982,17 @@ fn validate_project_rule_launch_command(
         .args
         .get("workspace")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "project launch has no workspace"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "project launch has no workspace",
+            )
+        })?;
     if workspace != registration.checkout.as_str()
         || command.args.get("project").and_then(Value::as_str) != Some(workspace)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project launch workspace differs from the registered checkout",
         ));
     }
@@ -8736,7 +9007,7 @@ fn validate_project_rule_launch_command(
             .is_some_and(|setup| !setup.is_empty())
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "project rule launch cannot prepare a worktree or run profile setup",
         ));
     }
@@ -8744,7 +9015,7 @@ fn validate_project_rule_launch_command(
         && !registration.actions.iter().any(|action| action == "send")
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project launch text requires the send action grant",
         ));
     }
@@ -8771,17 +9042,17 @@ fn validate_rule_resume_action(
         || request.probe
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule resume must bind the captured Agent and generation without turn or request fields",
         ));
     }
     let args = request
         .args
         .as_object()
-        .ok_or_else(|| Error::new("invalid", "rule resume args must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "rule resume args must be an object"))?;
     if args.keys().any(|key| key != "text") {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "rule resume accepts only optional new text; profile, subject and workspace are retained",
         ));
     }
@@ -8790,14 +9061,14 @@ fn validate_rule_resume_action(
         Some(Value::String(text)) if !text.trim().is_empty() => Some(text),
         Some(_) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule resume text must be a nonempty string when supplied",
             ));
         }
     };
     if text.is_some_and(|text| text.len() > MAX_EVENT_BYTES) {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "rule resume text exceeds the 64 KiB persisted-text limit",
         ));
     }
@@ -8805,13 +9076,13 @@ fn validate_rule_resume_action(
         registration.validate()?;
         if !registration.actions.iter().any(|action| action == "resume") {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project rule is not approved for resume",
             ));
         }
         if text.is_some() && !registration.actions.iter().any(|action| action == "send") {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project resume text requires the send action grant",
             ));
         }
@@ -8829,7 +9100,7 @@ fn validate_rule_resume_preparation(
     validate_rule_resume_action(&prepared.request, project)?;
     if prepared.workspace.is_some() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "rule resume cannot create or prepare a workspace",
         ));
     }
@@ -8838,11 +9109,11 @@ fn validate_rule_resume_preparation(
 
 fn validate_retained_resume_agent(agent: &Agent, command: &Command) -> Result<i64> {
     if command.verb != "resume" {
-        return Err(Error::new("bad_state", "command is not a resume"));
+        return Err(Error::new(ErrorCode::BadState, "command is not a resume"));
     }
     if !matches!(command.state, CommandState::Accepted | CommandState::Queued) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "resume source state must be captured before dispatch",
         ));
     }
@@ -8850,16 +9121,16 @@ fn validate_retained_resume_agent(agent: &Agent, command: &Command) -> Result<i6
         .target
         .as_deref()
         .filter(|target| eliot_core::parse_agent_id(target).is_ok())
-        .ok_or_else(|| Error::new("not_found", "resume target Agent is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume target Agent is missing"))?;
     if target != agent.id {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume command target differs from its retained Agent",
         ));
     }
     if agent.observe_only || agent.state == eliot_core::AgentState::Unknown {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "observe-only or unknown Agents cannot resume",
         ));
     }
@@ -8868,13 +9139,13 @@ fn validate_retained_resume_agent(agent: &Agent, command: &Command) -> Result<i6
         .or(command.generation)
         .ok_or_else(|| {
             Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "resume did not capture its old generation",
             )
         })?;
     if agent.generation != generation || command.generation != Some(generation) {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "resume target no longer matches its retained generation",
         ));
     }
@@ -8886,7 +9157,7 @@ fn validate_retained_resume_agent(agent: &Agent, command: &Command) -> Result<i6
     ) || agent.active_turn.is_some()
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "resume requires a terminal Agent without an active turn",
         ));
     }
@@ -8899,20 +9170,25 @@ fn validate_retained_resume_subject(agent: &Agent) -> Result<()> {
         .native_scope
         .as_deref()
         .filter(|scope| !scope.trim().is_empty())
-        .ok_or_else(|| Error::new("unsupported", "resume has no retained native scope"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "resume has no retained native scope",
+            )
+        })?;
     if agent
         .native_ref
         .as_deref()
         .is_none_or(|native_ref| native_ref.trim().is_empty())
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "resume has no retained native subject",
         ));
     }
     let capabilities = HarnessCapabilities::for_harness(&agent.harness).ok_or_else(|| {
         Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("resume is not supported for the {} harness", agent.harness),
         )
     })?;
@@ -8923,27 +9199,27 @@ fn validate_retained_resume_subject(agent: &Agent) -> Result<()> {
             .cloned()
             .ok_or_else(|| {
                 Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "Codex resume requires a retained native store binding",
                 )
             })
             .and_then(|value| {
                 serde_json::from_value(value).map_err(|_| {
                     Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "retained native store binding is malformed",
                     )
                 })
             })?;
         if native_scope != binding.native_scope {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "resume native scope differs from its retained store binding",
             ));
         }
     } else if agent.profile_snapshot.get("native_store_binding").is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "non-Codex resume cannot use a Codex native store binding",
         ));
     }
@@ -8960,7 +9236,7 @@ fn validate_project_rule_resume_profile(
         .any(|approved| approved == &agent.profile)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration does not approve the retained Agent profile",
         ));
     }
@@ -8978,19 +9254,19 @@ fn validate_project_rule_resume_command(
     registration.validate()?;
     if !registration.actions.iter().any(|action| action == "resume") {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration no longer approves resume",
         ));
     }
     if linked_input_pending && !registration.actions.iter().any(|action| action == "send") {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration no longer approves the linked resume input",
         ));
     }
     if !command.args.as_object().is_some_and(|args| args.is_empty()) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "project resume command must retain its input in the linked send",
         ));
     }
@@ -9169,7 +9445,7 @@ async fn project_logical_name(
     }
     workspace_folder_name(workspace)
         .filter(|folder| !folder.trim().is_empty())
-        .ok_or_else(|| Error::new("invalid", "launch workspace has no project name"))
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch workspace has no project name"))
 }
 
 /// Naming parts for a standard worktree directory: the project's logical
@@ -9186,7 +9462,7 @@ async fn generated_naming(
             .get("project")
             .and_then(Value::as_str)
             .filter(|project| !project.trim().is_empty())
-            .ok_or_else(|| Error::new("internal", "auto worktree hint has no project"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "auto worktree hint has no project"))?;
         let task = hint
             .get("task")
             .and_then(Value::as_str)
@@ -9236,26 +9512,32 @@ fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Resul
         let role = launch
             .role
             .as_deref()
-            .ok_or_else(|| Error::new("invalid", "launch role must be a name"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch role must be a name"))?;
         crate::config::validate_routing_role(role)?;
         if request.args.get("profile").is_some() || request.args.get("harness").is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "launch role requires an omitted profile and harness",
             ));
         }
     }
     if request.args.get("worktree").is_some() {
         let Some(branch) = launch.worktree.as_deref() else {
-            return Err(Error::new("invalid", "worktree must name a new branch"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "worktree must name a new branch",
+            ));
         };
         // A bare `--worktree` carries an empty value and means "generate the
         // standard branch". Any other blank value is rejected.
         if !branch.is_empty() && branch.trim().is_empty() {
-            return Err(Error::new("invalid", "worktree must name a new branch"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "worktree must name a new branch",
+            ));
         }
     } else if request.args.get("base").is_some() {
-        return Err(Error::new("invalid", "base requires worktree"));
+        return Err(Error::new(ErrorCode::Invalid, "base requires worktree"));
     }
     if request.args.get("base").is_some()
         && launch
@@ -9263,29 +9545,36 @@ fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Resul
             .as_deref()
             .is_none_or(|base| base.trim().is_empty())
     {
-        return Err(Error::new("invalid", "base must be a nonempty local ref"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "base must be a nonempty local ref",
+        ));
     }
     let workspace = launch
         .workspace
         .as_deref()
         .filter(|workspace| !workspace.trim().is_empty())
-        .ok_or_else(|| Error::new("invalid", "launch requires a workspace path"))?;
-    let workspace = std::fs::canonicalize(workspace)
-        .map_err(|_| Error::new("invalid", "launch workspace must be an existing directory"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch requires a workspace path"))?;
+    let workspace = std::fs::canonicalize(workspace).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "launch workspace must be an existing directory",
+        )
+    })?;
     if !workspace.is_dir() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "launch workspace must be a directory",
         ));
     }
     let workspace = workspace
         .to_str()
-        .ok_or_else(|| Error::new("invalid", "workspace path is not valid UTF-8"))?
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "workspace path is not valid UTF-8"))?
         .to_owned();
     let args = request
         .args
         .as_object_mut()
-        .ok_or_else(|| Error::new("invalid", "launch args must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
     // Owner launches without a harness may omit the profile; the freeze step
     // resolves their single configured routing.default candidate. Agent
     // children may also omit it to inherit the parent's frozen profile.
@@ -9297,19 +9586,22 @@ fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Resul
             .filter(|name| !name.trim().is_empty())
         else {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "launch harness must be a non-empty string",
             ));
         };
         crate::adhoc::validate_adhoc_harness(name)?;
         if args.get("profile").is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "launch profile and harness are mutually exclusive",
             ));
         }
         if args.get("parent").is_some() {
-            return Err(Error::new("invalid", "ad-hoc launch cannot have a parent"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "ad-hoc launch cannot have a parent",
+            ));
         }
         for (field, value) in [
             ("model", launch.model.as_deref()),
@@ -9319,7 +9611,7 @@ fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Resul
         ] {
             if args.contains_key(field) && value.is_none_or(|text| text.trim().is_empty()) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("launch {field} must be a non-empty string"),
                 ));
             }
@@ -9331,7 +9623,7 @@ fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Resul
         for field in ["auth", "access"] {
             if args.get(field).is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("launch {field} requires a harness for ad-hoc launch"),
                 ));
             }
@@ -9342,7 +9634,7 @@ fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Resul
                 .find(|field| args.contains_key(**field))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("launch {field} requires an ad-hoc harness or saved role profile"),
             ));
         }
@@ -9353,7 +9645,7 @@ fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Resul
                 .is_none_or(|name| name.trim().is_empty())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "launch profile must be a non-empty string",
             ));
         }
@@ -9388,7 +9680,7 @@ fn check_named_launch_selectors(
         || matches!(principal, Principal::Owner) && args.get("parent").is_none())
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "model and effort selection requires a parentless Owner or an authorized Agent",
         ));
     }
@@ -9400,13 +9692,13 @@ fn check_named_launch_selectors(
             .is_none_or(|profile| profile.trim().is_empty())
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "named launch model and effort selection requires an explicit profile",
         ));
     }
     if args.get("model").is_some() && launch.profile_model.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "model and profile_model are mutually exclusive",
         ));
     }
@@ -9450,7 +9742,7 @@ fn normalize_resume(request: &mut SubmitCommand) -> Result<()> {
     let args = request
         .args
         .as_object()
-        .ok_or_else(|| Error::new("invalid", "resume args must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "resume args must be an object"))?;
     for reserved in [
         "profile",
         "harness",
@@ -9475,7 +9767,7 @@ fn normalize_resume(request: &mut SubmitCommand) -> Result<()> {
     ] {
         if args.contains_key(reserved) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("resume field {reserved} is retained by the Agent or Store"),
             ));
         }
@@ -9487,11 +9779,11 @@ fn validate_plugin_command_args(request: &SubmitCommand) -> Result<()> {
     let args = request
         .args
         .as_object()
-        .ok_or_else(|| Error::new("invalid", "command args must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "command args must be an object"))?;
     for reserved in ["expected_turn_id", "turn_id", "request_id", "context_items"] {
         if args.contains_key(reserved) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("command field {reserved} is captured by the daemon or Store"),
             ));
         }
@@ -9531,7 +9823,7 @@ fn validate_answer_request(store: &eliot_store::Store, request: &SubmitCommand) 
         Err(error) if matches!(error.code.as_str(), "invalid" | "not_found") => return Ok(()),
         Err(_) => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "pending request details are unavailable before answer admission",
             ));
         }
@@ -9563,7 +9855,7 @@ fn validate_answer_request(store: &eliot_store::Store, request: &SubmitCommand) 
     }
     if contains_secret_question(&pending.details) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "secret native request answers are not supported",
         ));
     }
@@ -9593,7 +9885,7 @@ fn install_retained_attach_profile(
     };
     if command.verb != "attach" {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "mutation id is already bound to another command",
         ));
     }
@@ -9613,13 +9905,16 @@ fn install_retained_attach_profile(
             .map(|agent| agent.profile_snapshot)
             .filter(Value::is_object)
             .ok_or_else(|| {
-                Error::new("bad_state", "retained observe attach has no frozen profile")
+                Error::new(
+                    ErrorCode::BadState,
+                    "retained observe attach has no frozen profile",
+                )
             })?,
     };
     request
         .args
         .as_object_mut()
-        .ok_or_else(|| Error::new("invalid", "attach args must be an object"))?
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "attach args must be an object"))?
         .insert("profile_snapshot".to_owned(), snapshot);
     Ok(true)
 }
@@ -9633,7 +9928,7 @@ fn retained_launch_profile(
     };
     if command.verb != "launch" {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "mutation id is bound to another command",
         ));
     }
@@ -9672,7 +9967,7 @@ fn retained_launch_profile(
         // legacy shape to repair from the Agent row.
         let profile = stored_profile.ok_or_else(|| {
             Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "retained launch profile field is missing or malformed",
             )
         })?;
@@ -9699,7 +9994,7 @@ fn retained_launch_profile(
     {
         let profile = stored_profile.ok_or_else(|| {
             Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "retained launch profile field is missing or malformed",
             )
         })?;
@@ -9719,7 +10014,7 @@ fn retained_launch_profile(
     }
 
     Err(Error::new(
-        "bad_state",
+        ErrorCode::BadState,
         "retained launch has no frozen profile on its Agent row",
     ))
 }
@@ -9732,26 +10027,26 @@ fn install_frozen_profile(
 ) -> Result<()> {
     if !is_supported_harness(harness) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("unsupported launch harness {harness}"),
         ));
     }
     let Some(snapshot_object) = snapshot.as_object() else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "resolved profile snapshot must be a JSON object",
         ));
     };
     match snapshot_object.get("harness").and_then(Value::as_str) {
         Some(snapshot_harness) if snapshot_harness != harness => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "resolved profile harness does not match its snapshot",
             ));
         }
         None if require_snapshot_harness => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "resolved profile snapshot must include its harness",
             ));
         }
@@ -9761,7 +10056,7 @@ fn install_frozen_profile(
     let args = request
         .args
         .as_object_mut()
-        .ok_or_else(|| Error::new("invalid", "launch args must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
     args.insert("harness".to_owned(), Value::String(harness.to_owned()));
     args.insert("profile_snapshot".to_owned(), snapshot);
     Ok(())
@@ -9801,7 +10096,7 @@ fn install_retained_profile(
     let args = request
         .args
         .as_object_mut()
-        .ok_or_else(|| Error::new("invalid", "launch args must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
     if command_has_harness {
         args.insert("harness".to_owned(), Value::String(harness));
     } else {
@@ -9850,7 +10145,7 @@ fn retained_preparation(args: &Value) -> Result<Option<WorkspacePreparationInput
     args.get("workspace_preparation")
         .map(|input| {
             serde_json::from_value(input.clone())
-                .map_err(|_| Error::new("internal", "retained workspace input is invalid"))
+                .map_err(|_| Error::new(ErrorCode::Internal, "retained workspace input is invalid"))
         })
         .transpose()
 }
@@ -9925,10 +10220,10 @@ fn align_retained_workspace_alias(request: &mut SubmitCommand, stored: Option<&V
 fn reject_launch_derived_keys(args: &Value) -> Result<()> {
     let args = args
         .as_object()
-        .ok_or_else(|| Error::new("invalid", "launch args must be an object"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch args must be an object"))?;
     if args.contains_key("profile_snapshot") {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "omit profile_snapshot for launch; the daemon freezes it from the named profile (Agent children reuse the parent snapshot or name a child_profiles entry)",
         ));
     }
@@ -9963,7 +10258,7 @@ fn reject_launch_derived_keys(args: &Value) -> Result<()> {
     ] {
         if args.contains_key(reserved) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("launch field {reserved} is resolved by the daemon"),
             ));
         }
@@ -9978,28 +10273,31 @@ fn validate_pass_env_references(
     let Some(value) = snapshot.get("pass_env") else {
         if required {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "resolved profile must store pass_env references",
             ));
         }
         return Ok(());
     };
-    let names = value
-        .as_array()
-        .ok_or_else(|| Error::new("invalid", "profile pass_env must be an array of names"))?;
+    let names = value.as_array().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "profile pass_env must be an array of names",
+        )
+    })?;
     for name in names {
         let name = name
             .as_str()
             .filter(|name| valid_environment_name(name))
             .ok_or_else(|| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "profile pass_env entries must be environment variable names",
                 )
             })?;
         if crate::config::reserved_eliot_environment_name(name) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "profile pass_env cannot include reserved ELIOT_* names",
             ));
         }
@@ -10032,7 +10330,7 @@ fn require_owner(principal: &Principal) -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "method requires the owner principal",
         ))
     }
@@ -10092,7 +10390,7 @@ fn authorize_event_filter(raw: EventsFilter, principal: &Principal) -> Result<Ev
         && !filter.agents.contains(id)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "event filter is outside the caller's scope",
         ));
     }
@@ -10145,7 +10443,12 @@ fn required_text<'a>(params: &'a Value, field: &str) -> Result<&'a str> {
         .get(field)
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| Error::new("invalid", format!("{field} must be a non-empty string")))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                format!("{field} must be a non-empty string"),
+            )
+        })
 }
 
 fn optional_text<'a>(params: &'a Value, field: &str) -> Result<Option<&'a str>> {
@@ -10153,16 +10456,19 @@ fn optional_text<'a>(params: &'a Value, field: &str) -> Result<Option<&'a str>> 
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if !text.trim().is_empty() => Ok(Some(text)),
         _ => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{field} must be a non-empty string"),
         )),
     }
 }
 
 fn reject_unknown_keys(params: &Value, allowed: &[&str], method: &str) -> Result<()> {
-    let object = params
-        .as_object()
-        .ok_or_else(|| Error::new("invalid", format!("{method} params must be an object")))?;
+    let object = params.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            format!("{method} params must be an object"),
+        )
+    })?;
     reject_unknown_map_keys(object, allowed, method)
 }
 
@@ -10173,7 +10479,7 @@ fn reject_unknown_map_keys(
 ) -> Result<()> {
     if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("{method} field {key} is unsupported"),
         ))
     } else {

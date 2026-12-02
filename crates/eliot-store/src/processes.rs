@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::process_state_name;
 
 /// The role of an enumerated descendant inside Agent custody.
@@ -38,8 +39,12 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "process observation Agent was not found"))?;
+        let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "process observation Agent was not found",
+            )
+        })?;
         validate_process_generation(&tx, &current, generation, scope, false)?;
         let source = require_process_source(&tx, agent_num, generation, scope)?;
         let mut events = Vec::new();
@@ -60,7 +65,7 @@ impl Store {
             merge_process_record(old.as_ref(), &mut next, scope, &expected_owner)?;
             if source.state == "closed" && next.state != ProcessState::Exited {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "a closed OS source cannot admit a non-exited process",
                 ));
             }
@@ -152,7 +157,7 @@ impl Store {
 fn validate_process_observation(records: &[ProcessRecord], expected_owner: &str) -> Result<()> {
     if records.len() > MAX_PAGE_ENTRIES || encode_json(&records)?.len() > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "process observation exceeds its bound",
         ));
     }
@@ -162,19 +167,19 @@ fn validate_process_observation(records: &[ProcessRecord], expected_owner: &str)
         require_nonempty(&record.role, "process role")?;
         if record.owner != expected_owner || !identities.insert(&record.identity) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "process observation has another owner or a repeated identity",
             ));
         }
         if record.state != ProcessState::Exited && record.exit_code.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "only an exited process can have an exit code",
             ));
         }
         if encode_json(record)?.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "process record exceeds 64 KiB",
             ));
         }
@@ -191,7 +196,7 @@ fn merge_process_record(
     if let Some(old) = old {
         if old.owner != expected_owner {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "process identity already has another owner",
             ));
         }
@@ -202,7 +207,7 @@ fn merge_process_record(
                 (_, CHILD_ROLE) => next.role = old.role.clone(),
                 _ => {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "process role can only be promoted from child to harness",
                     ));
                 }
@@ -212,7 +217,7 @@ fn merge_process_record(
         if old.state == ProcessState::Exited {
             if next.state == ProcessState::Running {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "an exited process identity cannot run again",
                 ));
             }
@@ -220,7 +225,10 @@ fn merge_process_record(
                 && next.exit_code.is_some()
                 && old.exit_code != next.exit_code
             {
-                return Err(Error::new("source_integrity", "process exit code changed"));
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "process exit code changed",
+                ));
             }
             next.state = ProcessState::Exited;
             next.exit_code = next.exit_code.or(old.exit_code);

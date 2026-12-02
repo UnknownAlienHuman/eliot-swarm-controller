@@ -35,6 +35,7 @@
 //! spend share of its dollar limit. Entries without usable numbers are
 //! skipped, never zero-filled.
 
+use eliot_core::ErrorCode;
 use std::{ffi::OsStr, time::Duration};
 
 use eliot_core::{Error, Result};
@@ -144,13 +145,13 @@ pub(crate) async fn run_usage_limits(
 pub(crate) fn parse_usage_limits_output(text: &str) -> Result<Option<UsageInfo>> {
     let value: Value = serde_json::from_str(text).map_err(|_| {
         Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode usage.limits output was unreadable",
         )
     })?;
     let Some(data) = value.get("data") else {
         return Err(Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode usage.limits output was unreadable",
         ));
     };
@@ -159,7 +160,7 @@ pub(crate) fn parse_usage_limits_output(text: &str) -> Result<Option<UsageInfo>>
     }
     let info = data.as_object().ok_or_else(|| {
         Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode usage.limits output was unreadable",
         )
     })?;
@@ -172,7 +173,7 @@ pub(crate) fn parse_usage_limits_output(text: &str) -> Result<Option<UsageInfo>>
     if let Some(budgets) = info.get("budgets").and_then(Value::as_array) {
         if budgets.len() > 64 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "OpenCode usage.limits reports too many budgets",
             ));
         }

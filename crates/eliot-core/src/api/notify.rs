@@ -5,6 +5,7 @@
 //! local `x.user.*` event and a standard command readback; neither sends an
 //! external message or webhook.
 
+use crate::ErrorCode;
 use crate::limits::MAX_EVENT_BYTES;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -237,5 +238,5 @@ fn validate_text(value: &str, what: &str) -> Result<()> {
 }
 
 fn invalid(message: impl Into<String>) -> Error {
-    Error::new("invalid", message)
+    Error::new(ErrorCode::Invalid, message)
 }

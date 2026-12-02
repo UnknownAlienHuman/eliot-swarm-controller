@@ -1,3 +1,4 @@
+use crate::ErrorCode;
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ impl TurnPreviewWatchRequest {
         crate::parse_agent_id(&self.agent)?;
         if self.generation <= 0 || !valid_preview_id(&self.turn_id) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "preview requires an exact live turn binding",
             ));
         }
@@ -48,7 +49,7 @@ impl TurnPreviewWatchRequest {
             Ok(())
         } else {
             Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "turn preview reply does not match its request",
             ))
         }

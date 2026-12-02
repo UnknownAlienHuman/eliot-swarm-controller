@@ -3,6 +3,7 @@
 //! Store records the selected name in the launch admission transaction.
 
 use super::Router;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, SubmitCommand, limits::MAX_EVENT_BYTES};
 use serde_json::Value;
 use std::{
@@ -89,23 +90,23 @@ pub(crate) async fn prepare(
     };
     if request.verb != "launch" {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "assignment metadata is only valid for launch",
         ));
     }
     let key = assignment
         .get("key")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("invalid", "assignment key is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment key is missing"))?;
     let folder = assignment
         .get("folder")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("invalid", "assignment folder is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment folder is missing"))?;
     let max_busy = assignment
         .get("max_busy")
         .and_then(Value::as_u64)
         .filter(|limit| *limit > 0)
-        .ok_or_else(|| Error::new("invalid", "assignment max_busy must be positive"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment max_busy must be positive"))?;
 
     router.require_assignment_slot(key, max_busy).await?;
     let root = canonical_directory(Path::new(folder))?;
@@ -114,14 +115,14 @@ pub(crate) async fn prepare(
         Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => Some(ready_root),
         Ok(_) => {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "assignment .ready must be a regular directory",
             ));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(_) => {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "cannot inspect assignment .ready directory",
             ));
         }
@@ -137,7 +138,12 @@ pub(crate) async fn prepare(
             }
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(_) => return Err(Error::new("unavailable", "cannot inspect assignment brief")),
+            Err(_) => {
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "cannot inspect assignment brief",
+                ));
+            }
         }
     }
     let stable = router.stable_assignment_briefs(key, &root, &versions);
@@ -161,12 +167,15 @@ pub(crate) async fn prepare(
     }
     let (brief, text) =
         selected.ok_or_else(|| match (settling, requires_include && include.is_none()) {
-            (true, _) => Error::new("brief_settling", "assignment briefs are still settling"),
+            (true, _) => Error::new(
+                ErrorCode::BriefSettling,
+                "assignment briefs are still settling",
+            ),
             (false, true) => Error::new(
-                "brief_requires_include",
+                ErrorCode::BriefRequiresInclude,
                 "an older brief requires explicit Owner inclusion",
             ),
-            (false, false) => Error::new("not_found", "assignment folder has no new brief")
+            (false, false) => Error::new(ErrorCode::NotFound, "assignment folder has no new brief")
                 .with_where(EMPTY_FOLDER),
         })?;
 
@@ -176,7 +185,7 @@ pub(crate) async fn prepare(
         .get("goal")
         .map(|goal| {
             serde_json::from_value::<eliot_core::api::AssignmentGoal>(goal.clone())
-                .map_err(|_| Error::new("invalid", "assignment goal is invalid"))
+                .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal is invalid"))
         })
         .transpose()?;
     request.args["text"] = Value::String(text);
@@ -192,7 +201,7 @@ pub(crate) async fn prepare(
         goal.validate()?;
         let text = goal.definition(&brief).text;
         let mut fields = serde_json::to_value(goal)
-            .map_err(|_| Error::new("invalid", "assignment goal cannot be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal cannot be encoded"))?;
         fields["text"] = Value::String(text);
         request.args["assignment"]["goal"] = fields;
     }
@@ -203,30 +212,34 @@ pub(crate) async fn prepare(
 fn canonical_directory(path: &Path) -> eliot_core::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "assignment folder must be an absolute path",
         ));
     }
     let metadata = fs::symlink_metadata(path)
-        .map_err(|_| Error::new("unavailable", "assignment folder is unavailable"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "assignment folder is unavailable"))?;
     if !metadata.is_dir() || is_link(&metadata) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "assignment folder must be a regular directory",
         ));
     }
     fs::canonicalize(path)
-        .map_err(|_| Error::new("unavailable", "assignment folder is unavailable"))
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "assignment folder is unavailable"))
 }
 
 fn brief_names(root: &Path) -> eliot_core::Result<Vec<String>> {
     let entries = fs::read_dir(root)
-        .map_err(|_| Error::new("unavailable", "cannot enumerate assignment folder"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot enumerate assignment folder"))?;
     let mut candidates = Vec::new();
     let mut count = 0;
     for entry in entries {
-        let entry =
-            entry.map_err(|_| Error::new("unavailable", "cannot read assignment folder entry"))?;
+        let entry = entry.map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "cannot read assignment folder entry",
+            )
+        })?;
         let name = entry.file_name();
         if name == READY_DIRECTORY {
             continue;
@@ -234,7 +247,7 @@ fn brief_names(root: &Path) -> eliot_core::Result<Vec<String>> {
         count += 1;
         if count > MAX_BRIEF_ENTRIES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "assignment folder exceeds the 500-entry scan bound",
             ));
         }
@@ -246,7 +259,7 @@ fn brief_names(root: &Path) -> eliot_core::Result<Vec<String>> {
         }
         let file_type = entry
             .file_type()
-            .map_err(|_| Error::new("unavailable", "cannot inspect assignment brief"))?;
+            .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot inspect assignment brief"))?;
         if file_type.is_file() {
             candidates.push(name);
         }
@@ -263,7 +276,7 @@ fn marker_is_ready(path: &Path, version: BriefVersion) -> eliot_core::Result<boo
         Ok(_) => Ok(false),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(_) => Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "cannot inspect brief ready marker",
         )),
     }
@@ -275,7 +288,7 @@ fn read_unchanged_brief(path: &Path, version: BriefVersion) -> eliot_core::Resul
     };
     let before = file
         .metadata()
-        .map_err(|_| Error::new("unavailable", "cannot inspect assignment brief"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot inspect assignment brief"))?;
     if !before.is_file() || is_link(&before) || BriefVersion::read(&before)? != version {
         return Ok(None);
     }
@@ -283,23 +296,23 @@ fn read_unchanged_brief(path: &Path, version: BriefVersion) -> eliot_core::Resul
     (&mut file)
         .take((MAX_EVENT_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::new("unavailable", "cannot read assignment brief"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot read assignment brief"))?;
     let after = file
         .metadata()
-        .map_err(|_| Error::new("unavailable", "cannot inspect assignment brief"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "cannot inspect assignment brief"))?;
     if BriefVersion::read(&after)? != version {
         return Ok(None);
     }
     if bytes.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "assignment brief exceeds the persisted launch text bound",
         ));
     }
     let text = String::from_utf8(bytes)
-        .map_err(|_| Error::new("invalid", "assignment brief is not UTF-8"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "assignment brief is not UTF-8"))?;
     if text.trim().is_empty() {
-        return Err(Error::new("invalid", "assignment brief is empty"));
+        return Err(Error::new(ErrorCode::Invalid, "assignment brief is empty"));
     }
     Ok(Some(text))
 }
@@ -332,14 +345,17 @@ fn open_brief(path: &Path) -> eliot_core::Result<Option<File>> {
         {
             Ok(None)
         }
-        Err(_) => Err(Error::new("unavailable", "cannot open assignment brief")),
+        Err(_) => Err(Error::new(
+            ErrorCode::Unavailable,
+            "cannot open assignment brief",
+        )),
     }
 }
 
 fn modified(metadata: &Metadata) -> eliot_core::Result<SystemTime> {
     metadata.modified().map_err(|_| {
         Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "cannot read assignment file modification time",
         )
     })

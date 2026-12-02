@@ -1,5 +1,6 @@
 //! Read the selected CLI's authentication state before starting a session.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::native_cli::{BoundedReadError, read_bounded_stdout};
 use serde_json::Value;
@@ -32,9 +33,12 @@ pub(crate) async fn require_auth(
 fn check_auth_status(status: &Value) -> Result<()> {
     match status.get("loggedIn").and_then(Value::as_bool) {
         Some(true) => Ok(()),
-        Some(false) => Err(Error::new("auth_required", "Claude CLI is signed out.")),
+        Some(false) => Err(Error::new(
+            ErrorCode::AuthRequired,
+            "Claude CLI is signed out.",
+        )),
         None => Err(Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "Claude CLI auth status did not report a boolean loggedIn field",
         )),
     }
@@ -63,7 +67,7 @@ pub(crate) async fn auth_status(
             // The profile's `cmd` names no executable: say so, rather than
             // blaming authentication for a file that does not exist.
             Error::new(
-                "native_spawn_refused",
+                ErrorCode::NativeSpawnRefused,
                 format!(
                     "Claude CLI was not found at {}; set cmd in the profile to an installed Claude Code executable",
                     program.to_string_lossy()
@@ -71,21 +75,21 @@ pub(crate) async fn auth_status(
             )
         }
         BoundedReadError::Spawn(_) => Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "Claude CLI auth status could not run",
         ),
         BoundedReadError::Deadline => Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "Claude CLI auth status timed out",
         ),
         BoundedReadError::Unreadable | BoundedReadError::Status => Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "Claude CLI auth status did not print its JSON status",
         ),
     })?;
     serde_json::from_slice(&bytes).map_err(|_| {
         Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             "Claude CLI auth status did not print its JSON status",
         )
     })

@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::{
     FailureOrigin,
     api::{
@@ -34,25 +35,28 @@ impl<'a> PreparedRuleCoordination<'a> {
     pub fn decode(command: &'a Command) -> Result<Self> {
         if command.target.is_some() || command.generation.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "coordination command must be targetless",
             ));
         }
         let (subject, definition) = match command.verb.as_str() {
             "mail.send" => {
-                let definition: MailDefinitionArgs =
-                    serde_json::from_value(command.args.clone())
-                        .map_err(|_| Error::new("invalid", "mail.send definition is malformed"))?;
+                let definition: MailDefinitionArgs = serde_json::from_value(command.args.clone())
+                    .map_err(|_| {
+                    Error::new(ErrorCode::Invalid, "mail.send definition is malformed")
+                })?;
                 definition.validate()?;
                 ("mail", RuleCoordinationDefinition::Mail(definition))
             }
             "var.set" => {
                 let definition: VarDefinitionArgs = serde_json::from_value(command.args.clone())
-                    .map_err(|_| Error::new("invalid", "var.set definition is malformed"))?;
+                    .map_err(|_| {
+                        Error::new(ErrorCode::Invalid, "var.set definition is malformed")
+                    })?;
                 definition.validate()?;
                 ("variable", RuleCoordinationDefinition::Variable(definition))
             }
-            _ => return Err(Error::new("invalid", "not a coordination command")),
+            _ => return Err(Error::new(ErrorCode::Invalid, "not a coordination command")),
         };
         Ok(Self {
             command,
@@ -89,8 +93,9 @@ impl Store {
         start_not_spawned: bool,
     ) -> Result<Change<Command>> {
         validate_settle_outcome(state, &outcome)?;
-        let mut record = load_command_record(tx, id)?
-            .ok_or_else(|| Error::new("not_found", format!("command {id} was not found")))?;
+        let mut record = load_command_record(tx, id)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
+        })?;
         check_settle_verb_guards(tx, &record, state, &outcome, id)?;
         if record.command.verb == "inject" {
             let args = context::decode_inject_args(&record.command.args)?;
@@ -114,8 +119,9 @@ impl Store {
                     id,
                     json!({"command_id": id, "outcome": outcome}),
                 )?;
-                let value = load_command(tx, id)?
-                    .ok_or_else(|| Error::new("source_integrity", "moved context disappeared"))?;
+                let value = load_command(tx, id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "moved context disappeared")
+                })?;
                 return Ok(Change {
                     value,
                     events: vec![event],
@@ -140,20 +146,19 @@ impl Store {
         }
         if !core::command_transition_allowed(record.state, state) {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "command state transition is not allowed for ordinary settlement",
             ));
         }
         if start_not_spawned {
             let agent_num = record
                 .target
-                .ok_or_else(|| Error::new("bad_state", "unspawned start has no Agent"))?;
-            let generation = record
-                .command
-                .generation
-                .ok_or_else(|| Error::new("bad_state", "unspawned start has no generation"))?;
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "unspawned start has no Agent"))?;
+            let generation = record.command.generation.ok_or_else(|| {
+                Error::new(ErrorCode::BadState, "unspawned start has no generation")
+            })?;
             let agent = load_agent_by_num(tx, agent_num)?
-                .ok_or_else(|| Error::new("not_found", "unspawned Agent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "unspawned Agent was not found"))?;
             let has_processes: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM processes WHERE owner=?1)",
@@ -169,7 +174,7 @@ impl Store {
                 || has_processes
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "unspawned start proof does not match the current starting generation",
                 ));
             }
@@ -193,7 +198,7 @@ impl Store {
             && record.command.turn_id.is_none()
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "send is applied only after exact turn association is committed",
             ));
         }
@@ -335,7 +340,7 @@ impl Store {
         }
 
         record = load_command_record(tx, id)?
-            .ok_or_else(|| Error::new("internal", "settled command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "settled command disappeared"))?;
         Ok(Change {
             value: record.command,
             events,
@@ -391,7 +396,7 @@ impl Store {
             kind,
             core::ACTIVITY_HEAVY_KIND | core::SESSION_GROWTH_KIND | "agent.restart_resume_blocked"
         ) {
-            return Err(Error::new("invalid", "unknown observe event kind"));
+            return Err(Error::new(ErrorCode::Invalid, "unknown observe event kind"));
         }
         self.ensure_writer_healthy()?;
         let result = (|| {
@@ -403,11 +408,11 @@ impl Store {
                 (Some(id), Some(bound)) => {
                     let num = core::parse_agent_id(id)?;
                     let current = load_agent_by_num(&tx, num)?.ok_or_else(|| {
-                        Error::new("not_found", "observe event Agent was not found")
+                        Error::new(ErrorCode::NotFound, "observe event Agent was not found")
                     })?;
                     if current.generation != bound {
                         return Err(Error::new(
-                            "stale_generation",
+                            ErrorCode::StaleGeneration,
                             "observe event generation is no longer current",
                         ));
                     }
@@ -416,7 +421,7 @@ impl Store {
                 (None, None) => (None, None),
                 _ => {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "observe event needs both agent and generation or neither",
                     ));
                 }
@@ -445,8 +450,9 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
-            let record = load_command_record(&tx, command_id)?
-                .ok_or_else(|| Error::new("not_found", "user-event command was not found"))?;
+            let record = load_command_record(&tx, command_id)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "user-event command was not found")
+            })?;
             let (kind, mut data, attention) =
                 match UserEventCommand::decode(&record.command.verb, record.command.args.clone())
                     .and_then(|event| {
@@ -465,7 +471,7 @@ impl Store {
                 (false, ATTENTION_EVENT_KIND) => {
                     return Ok(UserEventDispatch::Rejected(
                         Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "the reserved attention topic is never bound through emit",
                         )
                         .with_origin(
@@ -475,13 +481,16 @@ impl Store {
                     ));
                 }
                 (true, kind) if kind != ATTENTION_EVENT_KIND => {
-                    return Err(Error::new("invalid", "not an attention user-event command"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "not an attention user-event command",
+                    ));
                 }
                 _ => {}
             }
             if record.target.is_some() || record.command.generation.is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "user-event command must be targetless",
                 ));
             }
@@ -491,7 +500,7 @@ impl Store {
             }
             if record.state != CommandState::Dispatched {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "user-event command is not dispatched",
                 ));
             }
@@ -536,11 +545,14 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let record = load_command_record(&tx, command_id)?.ok_or_else(|| {
-                Error::new("not_found", format!("{subject} command was not found"))
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!("{subject} command was not found"),
+                )
             })?;
             if record.command.verb != command.verb {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("not a rule {subject} command"),
                 ));
             }
@@ -548,14 +560,14 @@ impl Store {
                 || record.command.generation != command.generation
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("{subject} command must be targetless"),
                 ));
             }
             let principal = &record.command.principal;
             if principal != &command.principal || record.command.args != command.args {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "rule coordination command binding changed after dispatch",
                 ));
             }
@@ -577,7 +589,7 @@ impl Store {
             }
             if record.state != CommandState::Dispatched {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     format!("{subject} command is not dispatched"),
                 ));
             }
@@ -595,7 +607,10 @@ impl Store {
                         now,
                     )?;
                     if response.deliveries.len() != definition.to.len() {
-                        return Err(Error::new("internal", "mail effect did not fan out"));
+                        return Err(Error::new(
+                            ErrorCode::Internal,
+                            "mail effect did not fan out",
+                        ));
                     }
                     let outcome = json!({"deliveries": response.deliveries});
                     let recipients = response
@@ -609,7 +624,7 @@ impl Store {
                     let encoded_value = encode_json(&definition.value)?;
                     if encoded_value.len() > core::api::MAX_VAR_VALUE_BYTES {
                         return Err(Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "variable value exceeds the 16 KiB bound",
                         ));
                     }
@@ -623,7 +638,7 @@ impl Store {
                         now,
                     )?;
                     let outcome = serde_json::to_value(&response).map_err(|_| {
-                        Error::new("internal", "variable outcome cannot be encoded")
+                        Error::new(ErrorCode::Internal, "variable outcome cannot be encoded")
                     })?;
                     (outcome, vec![event], Vec::new())
                 }
@@ -644,7 +659,12 @@ fn rule_mail_delivery_prefix(command: &Command) -> Result<String> {
     let admitted_at = u64::try_from(command.created_at)
         .ok()
         .filter(|timestamp| *timestamp < (1_u64 << 48))
-        .ok_or_else(|| Error::new("source_integrity", "mail admission timestamp is invalid"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "mail admission timestamp is invalid",
+            )
+        })?;
     let digest = canonical::digest(&json!({
         "domain": "rule-mail-delivery-v1",
         "command_id": command.id,
@@ -673,10 +693,10 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let record = load_command_record(&tx, id)?
-                .ok_or_else(|| Error::new("not_found", "stop command was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop command was not found"))?;
             if record.command.verb != "stop" {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "process/source proof settlement only applies to stop",
                 ));
             }
@@ -692,14 +712,14 @@ impl Store {
                 CommandState::Dispatched | CommandState::Unknown
             ) {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "only a dispatched or unknown stop can use process/source proof settlement",
                 ));
             }
             let (Some(agent_num), Some(generation)) = (record.target, record.command.generation)
             else {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "stop has no exact generation binding",
                 ));
             };
@@ -708,7 +728,7 @@ impl Store {
                 super::failed_custody::failed_generation_exit_basis_tx(&tx, agent_num, generation)?;
             if !proof.is_complete() && failed_basis.is_none() {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "stop cannot apply: {}",
                         proof
@@ -726,7 +746,10 @@ impl Store {
                 )
                 .map_err(sql_error)?;
             let fields = outcome.as_object_mut().ok_or_else(|| {
-                Error::new("source_integrity", "applied stop outcome is not an object")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "applied stop outcome is not an object",
+                )
             })?;
             let verified_job = failed_basis.as_deref() == Some(super::failed_custody::JOB_VERIFIED);
             let never_spawned =
@@ -783,7 +806,7 @@ impl Store {
                 && !core::command_transition_allowed(record.state, CommandState::Applied)
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "dispatched stop cannot transition to Applied",
                 ));
             }
@@ -826,8 +849,9 @@ impl Store {
                 now,
                 &mut events,
             )?;
-            let command = load_command(&tx, id)?
-                .ok_or_else(|| Error::new("source_integrity", "settled stop disappeared"))?;
+            let command = load_command(&tx, id)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "settled stop disappeared")
+            })?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
                 value: command,
@@ -857,7 +881,7 @@ fn settle_applied_tx(
     check_settle_verb_guards(tx, record, CommandState::Applied, &outcome, command_id)?;
     if !core::command_transition_allowed(record.state, CommandState::Applied) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "command state transition is not allowed for ordinary settlement",
         ));
     }
@@ -908,7 +932,7 @@ fn validate_settle_outcome(state: CommandState, outcome: &Option<Value>) -> Resu
             | CommandState::Unknown
     ) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "settlement state is not a result state",
         ));
     }
@@ -916,7 +940,7 @@ fn validate_settle_outcome(state: CommandState, outcome: &Option<Value>) -> Resu
         && encode_json(outcome)?.len() > MAX_EVENT_BYTES
     {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "command outcome exceeds 64 KiB",
         ));
     }
@@ -939,19 +963,19 @@ fn check_settle_verb_guards(
         let frozen = projects::decode_frozen_git_integrate(&record.command.args)?;
         let value = outcome.as_ref().ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "git.integrate settlement requires its typed result",
             )
         })?;
         let result = <core::api::GitIntegrateSettlement as serde::Deserialize>::deserialize(value)
-            .map_err(|_| Error::new("invalid", "git.integrate result is malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "git.integrate result is malformed"))?;
         result.validate_for(&frozen)?;
         if state == CommandState::Applied
             && (result.status != core::api::GitIntegrateStatus::Merged
                 || result.integration_oid.is_none())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "applied git.integrate requires a merged integration OID",
             ));
         }
@@ -960,23 +984,28 @@ fn check_settle_verb_guards(
         let frozen = projects::decode_frozen_git_fetch(&record.command.args)?;
         let value = outcome.as_ref().ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "applied git.fetch requires verified ref readback",
             )
         })?;
-        let outcome = serde_json::from_value::<core::api::GitFetchOutcome>(value.clone())
-            .map_err(|_| Error::new("invalid", "applied git.fetch readback is malformed"))?;
+        let outcome =
+            serde_json::from_value::<core::api::GitFetchOutcome>(value.clone()).map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "applied git.fetch readback is malformed",
+                )
+            })?;
         outcome.validate_for(&frozen)?;
     }
     if is_attachment_verb(record.command.verb.as_str()) && state == CommandState::Applied {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "observer commands require exact observer settlement",
         ));
     }
     if record.command.verb == "worktree.remove" {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "use typed workspace removal settlement",
         ));
     }
@@ -1021,7 +1050,7 @@ fn check_settle_verb_guards(
                     == Some(id)))
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "use workspace-bound preparation/cancellation settlement",
         ));
     }
@@ -1048,7 +1077,7 @@ fn check_settle_idempotent(
                     .is_some_and(|turn_id| record.command.turn_id.as_deref() != Some(turn_id))
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "settlement turn id conflicts with the committed send association",
                     ));
                 }
@@ -1066,7 +1095,7 @@ fn check_settle_idempotent(
                 | CommandState::Cancelled
         ) {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 format!(
                     "command {} already has terminal state {:?}",
                     record.command.id, record.state
@@ -1102,14 +1131,14 @@ fn release_settle_capacity(
     {
         capacity::release_unstarted_tx(
             tx,
-            target.ok_or_else(|| Error::new("internal", "launch has no Agent"))?,
+            target.ok_or_else(|| Error::new(ErrorCode::Internal, "launch has no Agent"))?,
             1,
             id,
         )?;
     } else if unstarted_resume_failure {
         cancel_unstarted_resume_input_tx(
             tx,
-            target.ok_or_else(|| Error::new("internal", "resume has no Agent"))?,
+            target.ok_or_else(|| Error::new(ErrorCode::Internal, "resume has no Agent"))?,
             id,
             "resume_not_dispatched",
             now,
@@ -1129,21 +1158,23 @@ fn release_settle_capacity(
         if state == CommandState::Failed
             && !capacity::has_owned_exit_and_reader_drain_tx(
                 tx,
-                target.ok_or_else(|| Error::new("internal", "start has no Agent"))?,
-                generation.ok_or_else(|| Error::new("internal", "start has no generation"))?,
+                target.ok_or_else(|| Error::new(ErrorCode::Internal, "start has no Agent"))?,
+                generation
+                    .ok_or_else(|| Error::new(ErrorCode::Internal, "start has no generation"))?,
             )?
         {
             return Ok(());
         }
-        let agent = target.ok_or_else(|| Error::new("internal", "rejected start has no Agent"))?;
-        let command_generation =
-            generation.ok_or_else(|| Error::new("internal", "rejected start has no generation"))?;
+        let agent =
+            target.ok_or_else(|| Error::new(ErrorCode::Internal, "rejected start has no Agent"))?;
+        let command_generation = generation
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "rejected start has no generation"))?;
         let capacity_generation = if record.command.verb == "launch" {
             1
         } else if matches!(record.state, CommandState::Accepted | CommandState::Queued) {
             command_generation
                 .checked_add(1)
-                .ok_or_else(|| Error::new("bad_state", "capacity generation overflow"))?
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "capacity generation overflow"))?
         } else {
             command_generation
         };
@@ -1169,7 +1200,8 @@ pub(super) fn apply_settle_agent_transition(
     let target = record.target;
     let generation = record.command.generation;
     if initial_launch_never_dispatched {
-        let agent_num = target.ok_or_else(|| Error::new("internal", "launch has no Agent"))?;
+        let agent_num =
+            target.ok_or_else(|| Error::new(ErrorCode::Internal, "launch has no Agent"))?;
         fail_unstarted_launch_tx(tx, agent_num, id, now, events)?;
         if let Some(agent) = load_agent_by_num(tx, agent_num)? {
             project_assignment::clear_failed_preparation(tx, &agent, id)?;
@@ -1204,7 +1236,7 @@ pub(super) fn apply_settle_agent_transition(
         && let (Some(agent_num), Some(generation)) = (target, generation)
     {
         let agent = load_agent_by_num(tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "stop target Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop target Agent was not found"))?;
         if agent.state == AgentState::Lost {
             settle_lost_stop_after_owned_exit_inner(tx, id, now, events, true)?;
         } else {
@@ -1223,18 +1255,24 @@ fn restore_resume_workspace_marker_tx(
     now: i64,
     allow_workspace_cancel: bool,
 ) -> Result<WorkspacePreparation> {
-    let next_generation = old_generation
-        .checked_add(1)
-        .ok_or_else(|| Error::new("source_integrity", "resume workspace generation overflow"))?;
+    let next_generation = old_generation.checked_add(1).ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "resume workspace generation overflow",
+        )
+    })?;
     let current_outcome = current.outcome.as_ref().ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume workspace marker has no prior Ready state",
         )
     })?;
-    let current_previous = current_outcome
-        .get("resume_previous")
-        .ok_or_else(|| Error::new("source_integrity", "resume workspace lost its prior marker"))?;
+    let current_previous = current_outcome.get("resume_previous").ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "resume workspace lost its prior marker",
+        )
+    })?;
     let current_reuse = current_outcome.get("reuse").and_then(Value::as_bool) == Some(true);
     let unknown_no_write_cancel = allow_workspace_cancel
         && current.phase == WorkspacePhase::Unknown
@@ -1255,26 +1293,31 @@ fn restore_resume_workspace_marker_tx(
         || workspace::workspace_cancel_requested(current) && !allow_workspace_cancel
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume withdrawal is not bound to its exact retained workspace marker",
         ));
     }
     let previous_start_id = current_previous
         .get("start_command_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "resume prior marker has no start id"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "resume prior marker has no start id",
+            )
+        })?;
     if current_previous
         .get("target_generation")
         .and_then(Value::as_i64)
         != Some(old_generation)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume prior marker belongs to another generation",
         ));
     }
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "resume workspace Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume workspace Agent was not found"))?;
     if parse_agent_id(&current.agent)? != agent_num
         || agent.generation != old_generation
         || !matches!(
@@ -1293,12 +1336,16 @@ fn restore_resume_workspace_marker_tx(
             .is_none_or(|value| value.trim().is_empty())
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume withdrawal cannot restore a changed old Agent or workspace",
         ));
     }
-    let previous_start = load_command_record(tx, previous_start_id)?
-        .ok_or_else(|| Error::new("source_integrity", "resume prior start command is missing"))?;
+    let previous_start = load_command_record(tx, previous_start_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "resume prior start command is missing",
+        )
+    })?;
     if previous_start.target != Some(agent_num)
         || !is_start_verb(previous_start.command.verb.as_str())
         || previous_start.command.generation != Some(old_generation)
@@ -1312,7 +1359,7 @@ fn restore_resume_workspace_marker_tx(
             .is_some_and(|expected| expected.checked_add(1) != Some(old_generation))
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume prior start command does not own the retained workspace generation",
         ));
     }
@@ -1339,12 +1386,17 @@ pub(super) fn cancel_unstarted_resume_input_tx(
     allow_workspace_cancel: bool,
 ) -> Result<Option<WorkspacePreparation>> {
     let resume = load_command_record(tx, command_id)?
-        .ok_or_else(|| Error::new("source_integrity", "resume command row disappeared"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "resume command row disappeared"))?;
     let old_generation = resume
         .command
         .expected_generation
         .or(resume.command.generation)
-        .ok_or_else(|| Error::new("source_integrity", "resume has no retained old generation"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "resume has no retained old generation",
+            )
+        })?;
     if resume.target != Some(agent_num)
         || resume.command.verb != "resume"
         || resume.command.generation != Some(old_generation)
@@ -1358,12 +1410,12 @@ pub(super) fn cancel_unstarted_resume_input_tx(
         )
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume cleanup is not bound to its exact undispatched old generation",
         ));
     }
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "resume target Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "resume target Agent was not found"))?;
     if agent.generation != old_generation
         || !matches!(
             agent.state,
@@ -1380,14 +1432,17 @@ pub(super) fn cancel_unstarted_resume_input_tx(
             .is_none_or(|value| value.trim().is_empty())
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume cleanup cannot alter a changed or nonterminal old Agent",
         ));
     }
 
-    let next_generation = old_generation
-        .checked_add(1)
-        .ok_or_else(|| Error::new("source_integrity", "resume capacity generation overflow"))?;
+    let next_generation = old_generation.checked_add(1).ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "resume capacity generation overflow",
+        )
+    })?;
     let workspace_restore = match workspace::load_workspace(tx, agent_num)? {
         Some(current) => {
             let restored = restore_resume_workspace_marker_tx(
@@ -1439,14 +1494,24 @@ fn cancel_resume_linked_input_tx(
             .as_deref()
             .map(parse_agent_id)
             .transpose()?
-            .ok_or_else(|| Error::new("source_integrity", "resume input has no Agent target"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "resume input has no Agent target",
+                )
+            })?;
         let input_generation = input
             .generation
             .or(input.expected_generation)
-            .ok_or_else(|| Error::new("source_integrity", "resume input has no next generation"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "resume input has no next generation",
+                )
+            })?;
         if input_target != agent_num || input_generation != next_generation {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "resume input no longer targets its exact next generation",
             ));
         }
@@ -1466,7 +1531,7 @@ fn cancel_resume_linked_input_tx(
             | CommandState::Applied
             | CommandState::Failed => {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "resume input has an external outcome; its reservation remains held",
                 ));
             }
@@ -1486,7 +1551,7 @@ fn validate_control_applied_outcome(
 ) -> Result<()> {
     let Some(outcome) = outcome else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "control command cannot be applied without its exact native result",
         ));
     };
@@ -1499,7 +1564,7 @@ fn validate_control_applied_outcome(
         || reported_request != command.request_id.as_deref()
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "control result does not match its exact command, turn, and request binding",
         ));
     }
@@ -1514,14 +1579,18 @@ pub(super) fn settle_interrupt_after_fallback_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
-    let interrupt = load_command_record(tx, interrupt_id)?
-        .ok_or_else(|| Error::new("source_integrity", "stop's linked interrupt disappeared"))?;
+    let interrupt = load_command_record(tx, interrupt_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stop's linked interrupt disappeared",
+        )
+    })?;
     if !interrupt.command.is_owner_interrupt()
         || interrupt.target != Some(agent)
         || interrupt.command.generation != Some(generation)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stop's linked interrupt binding changed",
         ));
     }
@@ -1653,12 +1722,12 @@ pub(super) fn transition_lost_tx(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     let Some(agent) = load_agent_by_num(tx, agent_num)? else {
-        return Err(Error::new("not_found", "Agent was not found"));
+        return Err(Error::new(ErrorCode::NotFound, "Agent was not found"));
     };
     observer::require_controlled(&agent)?;
     if agent.generation != generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "loss transition targets a stale generation",
         ));
     }
@@ -1687,8 +1756,9 @@ pub(super) fn transition_lost_tx(
 
     let dispatched = command_ids_in_state(tx, agent_num, generation, "dispatched")?;
     for command_id in dispatched {
-        let record = load_command_record(tx, &command_id)?
-            .ok_or_else(|| Error::new("source_integrity", "dispatched command disappeared"))?;
+        let record = load_command_record(tx, &command_id)?.ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "dispatched command disappeared")
+        })?;
         // The live stop worker owns this command's bounded custody and reader
         // settlement. Loss can commit before the worker sees both proofs.
         if record.command.verb == "stop"
@@ -1900,7 +1970,10 @@ fn fail_start_tx(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     let Some(agent) = load_agent_by_num(tx, agent_num)? else {
-        return Err(Error::new("not_found", "launch target Agent was not found"));
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "launch target Agent was not found",
+        ));
     };
     observer::require_controlled(&agent)?;
     if agent.generation != generation || agent.state != AgentState::Starting {
@@ -1977,28 +2050,31 @@ fn settle_lost_stop_after_owned_exit_inner(
     interrupt_owner_turn: bool,
 ) -> Result<()> {
     let stop = load_command_record(tx, command_id)?
-        .ok_or_else(|| Error::new("not_found", "proven stop command was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "proven stop command was not found"))?;
     if stop.command.verb != "stop" || stop.state != CommandState::Applied {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "Lost-to-Stopped requires an Applied stop command",
         ));
     }
     let (Some(agent_num), Some(generation)) = (stop.target, stop.command.generation) else {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "proven stop has no generation binding",
         ));
     };
     let Some(agent) = load_agent_by_num(tx, agent_num)? else {
-        return Err(Error::new("not_found", "proven stop Agent was not found"));
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "proven stop Agent was not found",
+        ));
     };
     if agent.generation != generation || agent.state != AgentState::Lost {
         return Ok(());
     }
     if !capacity::has_owned_exit_and_reader_drain_tx(tx, agent_num, generation)? {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Lost Agent stop is missing committed process custody exit or native source drain proof",
         ));
     }
@@ -2023,7 +2099,10 @@ fn stop_agent_tx(
     interrupt_owner_turn: bool,
 ) -> Result<()> {
     let Some(agent) = load_agent_by_num(tx, agent_num)? else {
-        return Err(Error::new("not_found", "stop target Agent was not found"));
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "stop target Agent was not found",
+        ));
     };
     observer::require_controlled(&agent)?;
     if agent.generation != generation {
@@ -2033,12 +2112,16 @@ fn stop_agent_tx(
         && !capacity::has_owned_exit_and_reader_drain_tx(tx, agent_num, generation)?
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Lost Agent cannot become Stopped without committed process custody exit and native source drain proof",
         ));
     }
-    let stop = load_command_record(tx, command_id)?
-        .ok_or_else(|| Error::new("not_found", "stop command disappeared during settlement"))?;
+    let stop = load_command_record(tx, command_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotFound,
+            "stop command disappeared during settlement",
+        )
+    })?;
     let owner_stop = interrupt_owner_turn && stop.command.principal == "owner";
     let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
     if let Some(turn_id) = agent.active_turn.as_deref() {
@@ -2067,8 +2150,9 @@ fn stop_agent_tx(
         if dispatched_id == command_id {
             continue;
         }
-        let record = load_command_record(tx, &dispatched_id)?
-            .ok_or_else(|| Error::new("source_integrity", "dispatched command disappeared"))?;
+        let record = load_command_record(tx, &dispatched_id)?.ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "dispatched command disappeared")
+        })?;
         if record.command.verb == "stop" {
             continue;
         }
@@ -2192,7 +2276,7 @@ fn settle_owner_interrupted_turn_tx(
     ));
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "captured Owner-stopped turn changed before stop settlement",
         ));
     }
@@ -2278,20 +2362,27 @@ fn settle_stopped_turn_unknown_tx(
 
 /// Bind the report to its current subject in the event transaction.
 fn bind_attention_event_tx(tx: &Transaction<'_>, data: &mut Value) -> Result<(i64, i64)> {
-    let report = AttentionEventBinding::from_event_data(data)
-        .ok_or_else(|| Error::new("invalid", "attention event data must carry its report"))?;
+    let report = AttentionEventBinding::from_event_data(data).ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "attention event data must carry its report",
+        )
+    })?;
     let agent_id = report
         .agent_id
         .as_deref()
-        .ok_or_else(|| Error::new("invalid", "attention report must carry its agent"))?;
-    let generation = report
-        .generation
-        .ok_or_else(|| Error::new("invalid", "attention report must carry its generation"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "attention report must carry its agent"))?;
+    let generation = report.generation.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "attention report must carry its generation",
+        )
+    })?;
     let agent_num = parse_agent_id(agent_id)?;
     let current = load_agent_by_num(tx, agent_num)?;
     let Some(current) = current else {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "attention subject Agent is no longer present",
         ));
     };
@@ -2301,7 +2392,7 @@ fn bind_attention_event_tx(tx: &Transaction<'_>, data: &mut Value) -> Result<(i6
             && report.phase.as_deref() == Some("incident"))
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "attention evidence targets a stale generation",
         ));
     }

@@ -429,7 +429,7 @@ target = "cli-mcp.md"
 take = "Discovery DTOs and a single operation registry with typed bindings, request and response schemas, mutation flags, principals, remote eligibility, deadlines and examples."
 why = "All RPC frontends share the registry and read-only and caller-retained mutation-ID queries."
 src = "checked"
-edits = [{ stage = 1, what = "Derive is_read_only and is_mutation_id_method from METHODS and the request schema. Expand the same declarations into typed daemon dispatch bindings.", symbols = ["is_read_only", "is_mutation_id_method"] }]
+edits = [{ stage = 1, what = "Derive is_read_only and is_mutation_id_method from METHODS and the request schema. Expand the same declarations into typed daemon dispatch bindings.", symbols = ["is_read_only", "is_mutation_id_method"] }, { stage = 1, what = "Own the shared Checked trait and request and response validators used by desktop RPC." }]
 
 [[entry]]
 path = "crates/eliot-core/src/api/agent_lifecycle.rs"
@@ -822,9 +822,9 @@ path = "crates/eliot-core/src/lib.rs"
 fate = "keep"
 stage = 1
 target = "core.md"
-take = "Error.code строка переводится в enum: 263 различных литеральных кода в Error::new(...) и 125 вызовов с нелитеральным кодом (DEC-37, 01.12.2026), строки на проводе те же; METHODS и is_read_only переезжают в ядро на этапе 1 (сейчас router/discovery.rs:40, DEC-35)"
-why = "коды ошибок переводятся шагами на этапе 1; файл велик, но судьба одна"
-src = "reuse-map"
+take = "Define the stable ErrorCode vocabulary, preserve the error DTO, and decode only bounded unknown wire codes."
+why = "Core owns error construction and the shared wire representation without I/O."
+src = "checked"
 edits = [{ stage = 12, what = "pub use api::{...scripts...} (lib.rs:8) убирается на этапе 12 вместе с api/scripts.rs" }]
 
 [[entry]]

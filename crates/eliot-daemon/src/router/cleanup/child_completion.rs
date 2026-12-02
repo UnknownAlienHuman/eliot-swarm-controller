@@ -1,6 +1,7 @@
 //! Direct-child completion handling in the existing K69 sweep.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_store::{ChildCleanupJob, ChildCleanupOutcome, ChildCleanupState};
 
 const CHILD_CLEANUP_PAGE: usize = 4;
@@ -35,10 +36,10 @@ impl Router {
                         )?;
                         continue;
                     }
-                    Err(error) if error.code == "interrupted" => return Err(error),
-                    Err(error) if error.code == "child_cleanup_rebound" => continue,
+                    Err(error) if error.code == ErrorCode::Interrupted => return Err(error),
+                    Err(error) if error.code == ErrorCode::ChildCleanupRebound => continue,
                     Err(error)
-                        if error.code == "busy"
+                        if error.code == ErrorCode::Busy
                             && error.message.as_ref()
                                 == "worktree has not been quiet for the required removal period" =>
                     {
@@ -46,7 +47,7 @@ impl Router {
                         continue;
                     }
                     Err(error) => {
-                        job.reason = error.code;
+                        job.reason = error.code.as_str().to_owned();
                         job.detail = Some(
                             self.secret_policy_snapshot()
                                 .redact_bounded(&error.message, 512),
@@ -62,7 +63,7 @@ impl Router {
                 }
             }
             if let Err(error) = self.send_child_cleanup_notice(&job).await {
-                self.defer_child_cleanup(&job, &error.code).await?;
+                self.defer_child_cleanup(&job, error.code.as_str()).await?;
             }
         }
         Ok(())
@@ -72,7 +73,10 @@ impl Router {
         self.check_cleanup_worker_shutdown()?;
         if crate::config::load_automation_config(&self.inner.data_root)?.auto_cleanup == Some(false)
         {
-            return Err(Error::new("interrupted", "Owner paused automatic cleanup"));
+            return Err(Error::new(
+                ErrorCode::Interrupted,
+                "Owner paused automatic cleanup",
+            ));
         }
         Ok(())
     }
@@ -92,30 +96,30 @@ impl Router {
             store.verify_child_cleanup_manager(job)?;
             let child = store
                 .get_agent(&job.child)?
-                .ok_or_else(|| Error::new("not_found", "child missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "child missing"))?;
             let parent = store
                 .get_agent(&job.parent)?
-                .ok_or_else(|| Error::new("not_found", "manager missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "manager missing"))?;
             if child.generation != job.child_generation
                 || child.parent.as_deref() != Some(&job.parent)
                 || parent.generation != job.parent_generation
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "child or manager binding changed",
                 ));
             }
             if child.archived {
-                return Err(Error::new("owner_hold", "the child is archived"));
+                return Err(Error::new(ErrorCode::OwnerHold, "the child is archived"));
             }
             let workspace = store
                 .get_workspace(&job.child)?
-                .ok_or_else(|| Error::new("not_found", "managed worktree missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "managed worktree missing"))?;
             (child, workspace)
         };
         if workspace.target_generation != job.child_generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "worktree generation changed",
             ));
         }
@@ -124,7 +128,7 @@ impl Router {
         }
         if child.state != AgentState::Stopped {
             return Err(Error::new(
-                "child_not_quiescent",
+                ErrorCode::ChildNotQuiescent,
                 "child is no longer stopped",
             ));
         }
@@ -145,7 +149,7 @@ impl Router {
         }
         let artifact = artifact.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "worktree artifact ownership is unavailable",
             )
         })?;
@@ -154,13 +158,13 @@ impl Router {
             || artifact.agent != job.child
         {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "worktree artifact owner changed",
             ));
         }
         if artifact.state != "registered" {
-            return Err(Error::new(
-                artifact.state,
+            return Err(super::super::error_from_wire_code(
+                &artifact.state,
                 "worktree artifact is not registered",
             ));
         }
@@ -169,7 +173,7 @@ impl Router {
             .is_some_and(|expires| expires > now_ms())
         {
             return Err(Error::new(
-                "not_expired",
+                ErrorCode::NotExpired,
                 "worktree is held until its recorded expiry",
             ));
         }
@@ -203,12 +207,12 @@ impl Router {
         let existing = self.inner.store.lock().await.cleanup_plan("owner", plan_id);
         match existing {
             Ok(_) => {}
-            Err(error) if error.code == "not_found" => {
+            Err(error) if error.code == ErrorCode::NotFound => {
                 let tip = self
                     .worktree_cleanup_preflight(&artifact, true, false)
                     .await?
                     .ok_or_else(|| {
-                        Error::new("merge_proof_unavailable", "no current worktree tip")
+                        Error::new(ErrorCode::MergeProofUnavailable, "no current worktree tip")
                     })?;
                 self.automatic_cleanup_worktree_merged(&artifact, &tip)
                     .await?;
@@ -253,7 +257,7 @@ impl Router {
         }
         let outcome = response.items.first().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "cleanup apply returned no worktree result",
             )
         })?;
@@ -264,7 +268,7 @@ impl Router {
             .reason
             .as_deref()
             .unwrap_or(outcome.outcome.as_str());
-        Err(Error::new(
+        Err(super::super::error_from_wire_code(
             code,
             outcome
                 .detail
@@ -284,7 +288,7 @@ impl Router {
             || artifact.generation != job.child_generation
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "cleanup plan does not match the completed child",
             ));
         }
@@ -292,7 +296,7 @@ impl Router {
             let store = self.inner.store.lock().await;
             let child = store
                 .get_agent(&job.child)?
-                .ok_or_else(|| Error::new("not_found", "child missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "child missing"))?;
             let parent = store.get_agent(&job.parent)?;
             if child.generation != job.child_generation
                 || child.parent.as_deref() != Some(&job.parent)
@@ -300,7 +304,7 @@ impl Router {
                 || child.state != AgentState::Stopped
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "child cleanup binding changed",
                 ));
             }
@@ -309,7 +313,7 @@ impl Router {
                     .expires_at
                     .is_some_and(|expires| expires > now_ms())
             {
-                return Err(Error::new("owner_hold", "worktree is held"));
+                return Err(Error::new(ErrorCode::OwnerHold, "worktree is held"));
             }
         }
         Ok(())
@@ -351,7 +355,7 @@ impl Router {
                 });
             if !in_scope {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "child cleanup parent binding changed before notice submission",
                 ));
             }
@@ -367,6 +371,10 @@ impl Router {
 }
 
 fn child_cleanup_id(id: &Option<String>) -> Result<&str> {
-    id.as_deref()
-        .ok_or_else(|| Error::new("source_integrity", "child cleanup action ID missing"))
+    id.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "child cleanup action ID missing",
+        )
+    })
 }

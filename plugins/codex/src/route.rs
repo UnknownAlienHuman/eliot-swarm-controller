@@ -3,6 +3,7 @@
 //! Route credentials are referenced by environment-variable name and captured
 //! only into the runtime redaction policies.
 use crate::native::NativeClient;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, RouteBinding, SecretPolicy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -307,7 +308,7 @@ impl CodexRoute {
             .await
             .map_err(|error| {
                 error
-                    .with_code("profile_error")
+                    .with_code(ErrorCode::ProfileError)
                     .with_message("Codex config/read could not verify the per-process route")
             })?;
         let config = response
@@ -321,7 +322,7 @@ impl CodexRoute {
                     return Ok(true);
                 }
                 return Err(Error::new(
-                    "model_catalogue_changed",
+                    ErrorCode::ModelCatalogueChanged,
                     format!(
                         "Codex model catalogue digest changed during launch (old {old}, new {new}). Submit a new launch against the current catalogue."
                     ),
@@ -570,7 +571,7 @@ fn catalogue_io_error(error: io::Error) -> Error {
 
 fn catalogue_read_error(reason: &str) -> Error {
     Error::new(
-        "profile_error",
+        ErrorCode::ProfileError,
         format!("Codex model catalogue identity could not be read: {reason}"),
     )
     .with_where("plugin.codex.route.model_catalog_json")
@@ -581,5 +582,5 @@ fn format_digest(bytes: &[u8]) -> String {
 }
 
 fn route_error(message: &'static str) -> Error {
-    Error::new("profile_error", message)
+    Error::new(ErrorCode::ProfileError, message)
 }

@@ -10,6 +10,7 @@ use super::support::{
     validate_limit, wait_deadline,
 };
 use super::waits::{WaitClient, unsettled, wait_read};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AgentEditsRequest, AgentEditsResponse, AgentGetRequest, AgentGetResponse, AgentGitRequest,
     AgentGitResponse, AgentHistoryRequest, AgentListRequest, AgentListResponse, AgentListRow,
@@ -1352,7 +1353,7 @@ enum WatchAttempt<T> {
 /// closing the live event bus while draining.
 pub(crate) fn is_transient_watch_error(error: &CoreError) -> bool {
     error.failure_where.as_deref() == Some("client.rpc.read_deadline")
-        || error.code == "unavailable"
+        || error.code == ErrorCode::Unavailable
             && (error.failure_where.as_deref() == Some("client.ipc")
                 || error.message.contains("event bus is closed"))
 }
@@ -1543,7 +1544,7 @@ pub(crate) async fn watch(
         {
             WatchAttempt::Ready(response) => response,
             WatchAttempt::Cancelled => return Ok(0),
-            WatchAttempt::Fatal(error) if error.code == "history_gap" => {
+            WatchAttempt::Fatal(error) if error.code == ErrorCode::HistoryGap => {
                 return Err(watch_gap_failure(&data_dir, after, error).await);
             }
             WatchAttempt::Fatal(error) if is_watch_unreachable(&error) => {

@@ -5,6 +5,7 @@
 //! page or Settings) and the optional right pane (the fleet view, the Inbox
 //! or the open Agent's details).
 
+use eliot_core::ErrorCode;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
 use super::sidebar_ui::{
@@ -911,7 +912,7 @@ impl DesktopApp {
                         }
                     }
                     // Only a deleted Agent leaves the history.
-                    Err(error) if error.code == "not_found" => {
+                    Err(error) if error.code == ErrorCode::NotFound => {
                         self.nav.history.forget(&place);
                         self.walk(forward, step.more, context);
                     }
@@ -2074,7 +2075,7 @@ impl DesktopApp {
             let cancelled = || cancel.is_cancelled();
             let stopped = || {
                 Err(eliot_core::Error::new(
-                    "cancelled",
+                    ErrorCode::Cancelled,
                     "the start was cancelled before Swarm answered",
                 ))
             };

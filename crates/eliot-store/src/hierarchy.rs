@@ -10,6 +10,7 @@
 //! means expansion, not children finished.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{HierarchyLimits, parse_tree_selector, selector_child_id};
 
 pub(super) const SELECTOR_LINK_KIND: &str = "selector";
@@ -34,7 +35,7 @@ impl Caller {
             && !matches!(control, AgentControl::Tree | AgentControl::Project)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!(
                     "{id} has control={} and cannot launch children. Ask its manager.",
                     control.as_str()
@@ -55,34 +56,40 @@ pub(super) fn parse_caller(connection: &Connection, principal: &str) -> Result<C
     if let Some(rest) = principal.strip_prefix("agent:") {
         let Some((id, generation)) = rest.split_once(':') else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "hierarchy needs the owner or an Agent principal",
             ));
         };
         let num = parse_agent_id(id)?;
         let generation = generation.parse::<i64>().map_err(|_| {
             Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "hierarchy needs the owner or an Agent principal",
             )
         })?;
         if generation < 0 {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "hierarchy needs the owner or an Agent principal",
             ));
         }
         let agent = load_agent_by_num(connection, num)?.ok_or_else(|| {
-            Error::new("stale_generation", "caller generation is no longer current")
+            Error::new(
+                ErrorCode::StaleGeneration,
+                "caller generation is no longer current",
+            )
         })?;
         if agent.generation != generation || agent.is_terminal() {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "caller generation is no longer live and current",
             ));
         }
         if !agent.own_identity {
-            return Err(Error::new("not_allowed", "caller identity was revoked"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "caller identity was revoked",
+            ));
         }
         return Ok(Caller::Agent {
             num,
@@ -92,7 +99,7 @@ pub(super) fn parse_caller(connection: &Connection, principal: &str) -> Result<C
         });
     }
     Err(Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         "hierarchy needs the owner or an Agent principal",
     ))
 }
@@ -271,7 +278,7 @@ pub(super) fn caller_may_command(
         Ok(())
     } else {
         Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "command is outside the caller's scope",
         ))
     }
@@ -306,22 +313,30 @@ pub(super) fn resolve_launch_parent(
     }
     let caller = parse_caller(tx, principal)?;
     caller.require_child_launch_control()?;
-    let parent =
-        parent.ok_or_else(|| Error::new("not_allowed", "Agents launch only their own children"))?;
+    let parent = parent.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "Agents launch only their own children",
+        )
+    })?;
     let parent_id = parent
         .as_str()
-        .ok_or_else(|| Error::new("invalid", "launch parent must be an Agent id"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch parent must be an Agent id"))?;
     let parent_num = parse_agent_id(parent_id)?;
     if let Caller::Agent { id, .. } = &caller
         && id != parent_id
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Agents launch only their own children",
         ));
     }
-    let parent_agent = load_agent_by_num(tx, parent_num)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {parent_id} was not found")))?;
+    let parent_agent = load_agent_by_num(tx, parent_num)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotFound,
+            format!("Agent {parent_id} was not found"),
+        )
+    })?;
     // A child needs a controlled parent: observe-only and unknown Agents
     // have no native control authority to parent new work.
     observer::require_controlled(&parent_agent)?;
@@ -351,19 +366,19 @@ pub(super) fn check_child_fanout(
 ) -> Result<()> {
     if parent.depth.saturating_add(1) > limits.max_depth {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "child depth exceeds the hierarchy fanout limit",
         ));
     }
     if count_children_tx(tx, parent.num)? >= limits.max_children_per_agent {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "Agent children exceed the hierarchy fanout limit",
         ));
     }
     if count_tree_tx(tx, parent.root_num)? >= limits.max_tree_agents {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "tree Agents exceed the hierarchy fanout limit",
         ));
     }
@@ -379,12 +394,12 @@ pub(super) fn control_from_snapshot(snapshot: &Value) -> Result<String> {
             .map(|_| control.clone())
             .map_err(|_| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "profile_snapshot.control must be self, tree, or project",
                 )
             }),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "profile_snapshot.control must be self, tree, or project",
         )),
     }
@@ -496,19 +511,26 @@ pub(super) fn snapshot_selector_members(
     let root_num = parse_tree_selector(selector)?;
     let caller = parse_caller(tx, principal)?;
     let root_id = format_agent_id(root_num);
-    load_agent_by_num(tx, root_num)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {root_id} was not found")))?;
+    load_agent_by_num(tx, root_num)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotFound,
+            format!("Agent {root_id} was not found"),
+        )
+    })?;
     let member_nums = subtree_member_nums(tx, root_num, limits.max_selector_targets)?;
     if member_nums.len() as i64 > limits.max_selector_targets {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "selector expansion exceeds the hierarchy fanout limit",
         ));
     }
     let mut members = Vec::with_capacity(member_nums.len());
     for num in member_nums {
         let member = load_agent_by_num(tx, num)?.ok_or_else(|| {
-            Error::new("internal", "selector member disappeared in its transaction")
+            Error::new(
+                ErrorCode::Internal,
+                "selector member disappeared in its transaction",
+            )
         })?;
         caller_may_command(tx, &caller, &member)?;
         members.push(member);
@@ -532,7 +554,7 @@ pub(super) fn admit_selector_expansion(
     let selector = request
         .selector
         .as_deref()
-        .ok_or_else(|| Error::new("internal", "selector expansion has no selector"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "selector expansion has no selector"))?;
     let members = snapshot_selector_members(tx, principal, selector, limits)?;
     let mut events = Vec::new();
     let mut child_ids = Vec::with_capacity(members.len());
@@ -583,7 +605,7 @@ pub(super) fn admit_selector_expansion(
             )?,
             _ => {
                 return Err(Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "selector expansion reached an unexpanded verb",
                 ));
             }
@@ -620,8 +642,12 @@ pub(super) fn admit_selector_expansion(
         json!({"command_id": request.id, "verb": request.verb}),
     )?);
     for (ordinal, child_id) in child_ids.iter().enumerate() {
-        let ordinal = i64::try_from(ordinal)
-            .map_err(|_| Error::new("internal", "selector expansion exceeds its ordinal bound"))?;
+        let ordinal = i64::try_from(ordinal).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "selector expansion exceeds its ordinal bound",
+            )
+        })?;
         let linked = tx
             .execute(
                 "UPDATE commands
@@ -633,7 +659,7 @@ pub(super) fn admit_selector_expansion(
             .map_err(sql_error)?;
         if linked != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "new selector child could not be bound to its parent",
             ));
         }
@@ -643,7 +669,7 @@ pub(super) fn admit_selector_expansion(
     }
     let command = load_command(tx, &request.id)?.ok_or_else(|| {
         Error::new(
-            "internal",
+            ErrorCode::Internal,
             "new selector parent was not visible in its transaction",
         )
     })?;

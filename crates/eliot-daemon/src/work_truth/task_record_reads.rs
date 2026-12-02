@@ -1,5 +1,6 @@
 //! Bounded reads of allow-listed sections from pinned Git task commits.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     MAX_TASK_SOURCES, TASK_RECORD_TEXT_PAGE_BYTES, TaskGetRequest, TaskSnapshotManifest,
     TaskSnapshotOrigin, TaskSnapshotSource, inference::sha256_hex, is_git_oid, task_source_index,
@@ -21,14 +22,19 @@ pub(crate) async fn read_task_record_section(
     let _read_lane = crate::work_truth_repo::read_lane(deadline).await?;
     let commit = task_commit(&git, &root, task_ref, deadline)
         .await
-        .ok_or_else(|| Error::new("unavailable", "bound Git task record is unreadable"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "bound Git task record is unreadable",
+            )
+        })?;
     if request
         .revision
         .as_ref()
         .is_some_and(|expected| expected != &commit)
     {
         return Err(Error::new(
-            "stale_revision",
+            ErrorCode::StaleRevision,
             "Git task record revision changed",
         ));
     }
@@ -38,7 +44,7 @@ pub(crate) async fn read_task_record_section(
         if let Some((_, kind, tree, _)) = files.iter().find(|(_, _, _, name)| name == "sources") {
             if kind != "tree" || !is_git_oid(tree) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "saved task sources are not a Git tree",
                 ));
             }
@@ -53,14 +59,17 @@ pub(crate) async fn read_task_record_section(
                 })
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "saved task sources exceed their inventory bounds",
                 ));
             }
         }
         if let Some(index) = task_source_index(section) {
             let (_, _, oid, _) = sources.get(index).ok_or_else(|| {
-                Error::new("not_found", "saved task source is not in this revision")
+                Error::new(
+                    ErrorCode::NotFound,
+                    "saved task source is not in this revision",
+                )
             })?;
             redact_record(&read_blob(&git, &root, oid, deadline).await?, policy)
         } else {
@@ -69,7 +78,9 @@ pub(crate) async fn read_task_record_section(
                 let card: Value = serde_json::from_str(
                     &read_blob(&git, &root, &format!("{commit}:card.json"), deadline).await?,
                 )
-                .map_err(|_| Error::new("source_integrity", "saved task card is malformed"))?;
+                .map_err(|_| {
+                    Error::new(ErrorCode::SourceIntegrity, "saved task card is malformed")
+                })?;
                 card.get("referenced_files")
                     .and_then(Value::as_array)
                     .map(|files| {
@@ -129,7 +140,7 @@ pub(crate) async fn read_task_record_section(
                     .collect(),
             };
             let mut rendered = serde_json::to_value(&manifest)
-                .map_err(|_| Error::new("internal", "task manifest encoding failed"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "task manifest encoding failed"))?;
             redact_record_value(&mut rendered, policy);
             rendered.to_string()
         }
@@ -143,13 +154,13 @@ pub(crate) async fn read_task_record_section(
         != Some(commit.as_str())
     {
         return Err(Error::new(
-            "stale_revision",
+            ErrorCode::StaleRevision,
             "Git task record moved during read",
         ));
     }
     if text.len() > MAX_TASK_SECTION_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "rendered task section exceeds the read limit",
         ));
     }
@@ -160,7 +171,7 @@ pub(crate) async fn read_task_record_section(
         .is_some_and(|expected| expected != &digest)
     {
         return Err(Error::new(
-            "stale_revision",
+            ErrorCode::StaleRevision,
             "rendered task section changed",
         ));
     }
@@ -185,15 +196,23 @@ async fn read_blob(git: &GitProbe, root: &Path, spec: &str, deadline: Instant) -
         .workspace_command(root, &["cat-file", "-s", spec], deadline)
         .await?;
     if size.code != 0 {
-        return Err(Error::new("unavailable", "saved task entry is unreadable"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "saved task entry is unreadable",
+        ));
     }
     let size = std::str::from_utf8(&size.stdout)
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .ok_or_else(|| Error::new("source_integrity", "saved task entry size is invalid"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "saved task entry size is invalid",
+            )
+        })?;
     if size > MAX_TASK_SECTION_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "saved task section exceeds the read limit",
         ));
     }
@@ -201,8 +220,15 @@ async fn read_blob(git: &GitProbe, root: &Path, spec: &str, deadline: Instant) -
         .workspace_command(root, &["cat-file", "blob", spec], deadline)
         .await?;
     if output.code != 0 || output.stdout.len() != size {
-        return Err(Error::new("unavailable", "saved task entry is unreadable"));
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "saved task entry is unreadable",
+        ));
     }
-    String::from_utf8(output.stdout)
-        .map_err(|_| Error::new("source_integrity", "saved task entry is not valid UTF-8"))
+    String::from_utf8(output.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "saved task entry is not valid UTF-8",
+        )
+    })
 }

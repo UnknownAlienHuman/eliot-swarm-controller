@@ -20,6 +20,7 @@ pub(crate) mod context;
 mod role;
 
 pub(super) use assignment::send_assignment_usage;
+use eliot_core::ErrorCode;
 pub(crate) use role::{RoleUsage, manager_at_sql};
 
 use super::*;
@@ -542,7 +543,7 @@ impl Store {
         for row in rows {
             let (parent, generation, turn_id, child_count) = row.map_err(sql_error)?;
             let child_count = usize::try_from(child_count)
-                .map_err(|_| Error::new("internal", "native-child count is invalid"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "native-child count is invalid"))?;
             if let Some(turn_id) = turn_id {
                 bindings
                     .by_turn
@@ -586,8 +587,9 @@ impl Store {
         let bound = self.hierarchy_limits.max_selector_targets;
         if let Some(agent) = request.agent.as_deref() {
             let num = parse_agent_id(agent)?;
-            let row = load_agent_by_num(&self.connection, num)?
-                .ok_or_else(|| Error::new("not_found", format!("Agent {agent} was not found")))?;
+            let row = load_agent_by_num(&self.connection, num)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+            })?;
             let mut pairs = if let Some(generation) = request.generation {
                 vec![(num, generation)]
             } else {
@@ -610,14 +612,14 @@ impl Store {
         }
         let root = request.root.as_deref().ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "usage summary needs exactly one of agent, project or root",
             )
         })?;
         let root_num = parse_agent_id(root)?;
         if load_agent_by_num(&self.connection, root_num)?.is_none() {
             return Err(Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("Agent {root} was not found"),
             ));
         }
@@ -627,7 +629,10 @@ impl Store {
         let mut agents = Vec::with_capacity(member_nums.len());
         for num in member_nums {
             let row = load_agent_by_num(&self.connection, num)?.ok_or_else(|| {
-                Error::new("internal", "usage scope member disappeared in its read")
+                Error::new(
+                    ErrorCode::Internal,
+                    "usage scope member disappeared in its read",
+                )
             })?;
             agents.push((num, row.generation));
         }
@@ -817,7 +822,7 @@ impl Store {
         self.ensure_committed_reads()?;
         if windows.len() > MAX_QUOTA_USAGE_WINDOWS {
             return Err(eliot_core::Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "quota usage window count exceeds its bound",
             ));
         }
@@ -1270,7 +1275,10 @@ impl Store {
         while let Some(row) = rows.next().map_err(sql_error)? {
             if let Some(error) = row.get::<_, Option<String>>(1).map_err(sql_error)? {
                 return Err(serde_json::from_str(&error).map_err(|_| {
-                    Error::new("source_integrity", "invalid context projection error")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "invalid context projection error",
+                    )
                 })?);
             }
             role_usage.observe_context(

@@ -1,5 +1,6 @@
 use super::{WRITE_LANE, existing, repository_path};
 use crate::git_monitor::GitProbe;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_store::CheckpointRetentionGeneration;
 use std::{collections::HashSet, fmt::Write as _, path::Path, time::Duration};
@@ -85,7 +86,7 @@ async fn sweep_generation(
         .await?;
     if output.code != 0 {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "private checkpoint refs could not be listed",
         ));
     }
@@ -93,7 +94,7 @@ async fn sweep_generation(
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let Some((reference, oid)) = line.split_once(' ') else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "invalid private Git ref inventory",
             ));
         };
@@ -106,8 +107,12 @@ async fn sweep_generation(
                     && ulid::Ulid::from_string(id).is_ok()
             });
         if old && eliot_core::api::is_git_oid(oid) && !protected.contains(reference) {
-            writeln!(&mut writes, "delete {reference} {oid}")
-                .map_err(|_| Error::new("internal", "checkpoint deletion could not be encoded"))?;
+            writeln!(&mut writes, "delete {reference} {oid}").map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "checkpoint deletion could not be encoded",
+                )
+            })?;
         }
     }
     if !writes.is_empty() {
@@ -121,7 +126,7 @@ async fn sweep_generation(
             .await?;
         if result.code != 0 {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "expired checkpoint refs could not be pruned",
             ));
         }

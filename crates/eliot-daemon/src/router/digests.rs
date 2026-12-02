@@ -13,6 +13,7 @@ use super::{
 };
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{
@@ -126,7 +127,12 @@ fn digest_results_locked(
             Router::wait_snapshot_locked(store, &request, &Principal::Owner, None, scope, marks)?
                 .results
                 .pop()
-                .ok_or_else(|| Error::new("internal", "restart digest input result is missing"))?;
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "restart digest input result is missing",
+                    )
+                })?;
         next.id.clone_from(original);
         let advanced = next.generation.is_some_and(|next| next > generation);
         *entry = next;
@@ -194,19 +200,19 @@ impl Router {
             Principal::Owner | Principal::Agent { .. } => {}
             Principal::Run { .. } | Principal::MemoryInference { .. } => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "Run credentials may call only command.get",
                 ));
             }
             Principal::ProjectRule { .. } | Principal::RemoteManager(_) => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "this principal cannot register a digest",
                 ));
             }
             Principal::Swarm(_) => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "internal Swarm principals cannot register a digest",
                 ));
             }
@@ -215,7 +221,7 @@ impl Router {
             && request.to != *id
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Agent digest recipient must be its own mailbox",
             ));
         }
@@ -269,7 +275,10 @@ impl Router {
                 };
                 request.validate_response(&response)?;
                 return RpcReply::encode(response).map_err(|_| {
-                    Error::new("internal", "swarm.digest response could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "swarm.digest response could not be encoded",
+                    )
                 });
             }
             if let Some(mail_id) = row.delivered_mail_id.clone() {
@@ -277,7 +286,10 @@ impl Router {
                 let response = delivered_response(&row, mail_id, results)?;
                 request.validate_response(&response)?;
                 return RpcReply::encode(response).map_err(|_| {
-                    Error::new("internal", "swarm.digest response could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "swarm.digest response could not be encoded",
+                    )
                 });
             }
             (row, snapshot)
@@ -287,24 +299,35 @@ impl Router {
                 Ok(Some(response)) => {
                     request.validate_response(&response)?;
                     return RpcReply::encode(response).map_err(|_| {
-                        Error::new("internal", "swarm.digest response could not be encoded")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "swarm.digest response could not be encoded",
+                        )
                     });
                 }
                 Ok(None) => {}
-                Err(error) if error.code == "mailbox_full" => {}
+                Err(error) if error.code == ErrorCode::MailboxFull => {}
                 Err(error) => return Err(error),
             }
             // Completed but delivery deferred (mailbox full): report pending
             // with the settled snapshot; the driver retries.
             let pending = pending_response(&request, snapshot)?;
             request.validate_response(&pending)?;
-            return RpcReply::encode(pending)
-                .map_err(|_| Error::new("internal", "swarm.digest response could not be encoded"));
+            return RpcReply::encode(pending).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "swarm.digest response could not be encoded",
+                )
+            });
         }
         let pending = pending_response(&request, snapshot)?;
         request.validate_response(&pending)?;
-        RpcReply::encode(pending)
-            .map_err(|_| Error::new("internal", "swarm.digest response could not be encoded"))
+        RpcReply::encode(pending).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "swarm.digest response could not be encoded",
+            )
+        })
     }
 
     /// Deliver one pending digest when its mode condition holds. Returns
@@ -323,9 +346,9 @@ impl Router {
         let marks = self.wait_unknown_marks().await;
         let (row, results, mail, change) = {
             let mut store = self.inner.store.lock().await;
-            let row = store
-                .get_completion_digest(digest_id)?
-                .ok_or_else(|| Error::new("internal", "digest registration disappeared"))?;
+            let row = store.get_completion_digest(digest_id)?.ok_or_else(|| {
+                Error::new(ErrorCode::Internal, "digest registration disappeared")
+            })?;
             let results = digest_results_locked(&store, &row, &marks)?;
             if let Some(mail_id) = row.delivered_mail_id.clone() {
                 return Ok(Some(delivered_response(&row, mail_id, results)?));
@@ -343,8 +366,9 @@ impl Router {
                 reply_to_delivery: None,
             };
             let mail: MailSendRequest = decode_coordination_request(
-                &serde_json::to_value(&mail)
-                    .map_err(|_| Error::new("internal", "digest mail could not be encoded"))?,
+                &serde_json::to_value(&mail).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "digest mail could not be encoded")
+                })?,
                 &self.inner.secrets,
                 "mail.send",
                 MailSendRequest::validate,
@@ -358,7 +382,7 @@ impl Router {
             .deliveries
             .first()
             .map(|delivery| delivery.delivery_id.clone())
-            .ok_or_else(|| Error::new("internal", "digest mail delivered nothing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "digest mail delivered nothing"))?;
         self.signal_progress();
         Ok(Some(delivered_response(&row, delivery_id, results)?))
     }
@@ -418,7 +442,7 @@ impl Router {
             match self.deliver_digest(&row.id).await {
                 Ok(Some(_)) => delivered += 1,
                 Ok(None) => {}
-                Err(error) if error.code == "mailbox_full" => {}
+                Err(error) if error.code == ErrorCode::MailboxFull => {}
                 Err(error) => {
                     crate::logging::record(
                         &eliot_core::SecretPolicy::default(),
@@ -450,7 +474,7 @@ pub(crate) async fn run_completion_digest(
     tokio::select! {
         ready = restart_ready.wait_for(|ready| *ready) => {
             if ready.is_err() {
-                return Err(Error::new("internal", "initial restart recovery did not finish"));
+                return Err(Error::new(ErrorCode::Internal, "initial restart recovery did not finish"));
             }
         },
         _ = shutdown.changed() => return Ok(()),

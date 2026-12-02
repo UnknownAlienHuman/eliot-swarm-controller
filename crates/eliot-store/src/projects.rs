@@ -1,6 +1,7 @@
 //! Owner-registered project rule authority and dispatch fences.
 
 use super::*;
+use eliot_core::ErrorCode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -74,7 +75,7 @@ impl Store {
             require_project_owner(principal)?;
             if inputs.len() > MAX_PAGE_ENTRIES {
                 return Err(Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "project registration count exceeds its bound",
                 ));
             }
@@ -85,7 +86,7 @@ impl Store {
             let mut ids = HashSet::with_capacity(inputs.len());
             if inputs.iter().any(|input| !ids.insert(input.id.as_str())) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "project registrations contain duplicate IDs",
                 ));
             }
@@ -169,7 +170,7 @@ impl Store {
     ) -> Result<core::api::ProjectPolicyUsageView> {
         self.project_policy_usage_for_projects(&[project], now)?
             .pop()
-            .ok_or_else(|| Error::new("internal", "project policy usage was not returned"))
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "project policy usage was not returned"))
     }
 
     /// Read usage in the caller's project order using two bounded page queries.
@@ -191,7 +192,7 @@ impl Store {
             .collect();
         if indexes.len() != projects.len() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project policy page contains duplicate IDs",
             ));
         }
@@ -201,12 +202,16 @@ impl Store {
         let mut usage = vec![core::api::ProjectPolicyUsageView::default(); projects.len()];
         let index = |project: &str| {
             indexes.get(project).copied().ok_or_else(|| {
-                Error::new("source_integrity", "project policy query escaped its page")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "project policy query escaped its page",
+                )
             })
         };
         let count = |value: i64| {
-            u64::try_from(value)
-                .map_err(|_| Error::new("source_integrity", "negative project policy count"))
+            u64::try_from(value).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "negative project policy count")
+            })
         };
         {
             let mut statement = self
@@ -304,7 +309,7 @@ pub(super) fn validate_project_rule_admission_tx(
         return Ok(None);
     };
     let registration = load_project_registration(tx, &project_id)?
-        .ok_or_else(|| Error::new("not_allowed", "project registration is absent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project registration is absent"))?;
     project_binding_for_agent_tx(tx, &registration, target_agent, generation, action)?;
     Ok(Some(registration))
 }
@@ -318,7 +323,7 @@ pub(super) fn validate_project_rule_launch_action_tx(
         return Ok(None);
     };
     let registration = load_project_registration(tx, &project_id)?
-        .ok_or_else(|| Error::new("not_allowed", "project registration is absent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project registration is absent"))?;
     validate_project_launch_args(&registration, args)?;
     Ok(Some(registration))
 }
@@ -336,12 +341,12 @@ pub(super) fn validate_project_resume_action_tx(
     };
     if expected_generation.is_some_and(|expected| expected != generation) {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "project resume expected generation does not match the current Agent",
         ));
     }
     let registration = load_project_registration(tx, &project_id)?
-        .ok_or_else(|| Error::new("not_allowed", "project registration is absent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project registration is absent"))?;
     if has_linked_input {
         require_project_registration_action(&registration, "send")?;
     }
@@ -351,14 +356,19 @@ pub(super) fn validate_project_resume_action_tx(
 
 pub(super) fn decode_frozen_git_fetch(args: &Value) -> Result<core::api::FrozenGitFetch> {
     let frozen = serde_json::from_value::<core::api::FrozenGitFetch>(args.clone())
-        .map_err(|_| Error::new("invalid", "git.fetch args must be a frozen intent"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "git.fetch args must be a frozen intent"))?;
     frozen.validate()?;
     Ok(frozen)
 }
 
 pub(super) fn decode_frozen_git_integrate(args: &Value) -> Result<core::api::FrozenGitIntegrate> {
-    let frozen = serde_json::from_value::<core::api::FrozenGitIntegrate>(args.clone())
-        .map_err(|_| Error::new("invalid", "git.integrate args must be a frozen intent"))?;
+    let frozen =
+        serde_json::from_value::<core::api::FrozenGitIntegrate>(args.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "git.integrate args must be a frozen intent",
+            )
+        })?;
     frozen.validate()?;
     Ok(frozen)
 }
@@ -375,12 +385,16 @@ pub(super) fn validate_git_integrate_intent_tx(
         .is_some_and(|project_id| project_id != frozen.repository)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Project git.integrate repository must match its saved principal",
         ));
     }
-    let registration = load_project_registration(tx, &frozen.repository)?
-        .ok_or_else(|| Error::new("not_allowed", "git.integrate repository is not registered"))?;
+    let registration = load_project_registration(tx, &frozen.repository)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "git.integrate repository is not registered",
+        )
+    })?;
     registration.validate()?;
     if registration.id != frozen.repository
         || registration.revision != frozen.registration_revision
@@ -388,7 +402,7 @@ pub(super) fn validate_git_integrate_intent_tx(
         || registration.repo_common_dir != frozen.common_dir
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.integrate frozen registration binding is stale",
         ));
     }
@@ -424,13 +438,16 @@ pub(super) fn validate_git_integrate_intent_tx(
                 || frozen_caller.project_scope != project_scope
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "git.integrate manager generation or scope differs from its frozen binding",
                 ));
             }
             require_project_registration_action(&registration, "git.integrate")?;
             let manager = super::load_agent_by_num(tx, num)?.ok_or_else(|| {
-                Error::new("stale_generation", "git.integrate manager disappeared")
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "git.integrate manager disappeared",
+                )
             })?;
             if manager.id != id
                 || manager.generation != frozen_caller.generation
@@ -440,7 +457,7 @@ pub(super) fn validate_git_integrate_intent_tx(
                 || manager.observe_only
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "git.integrate manager workspace, generation, or scope changed",
                 ));
             }
@@ -448,14 +465,14 @@ pub(super) fn validate_git_integrate_intent_tx(
                 && manager.branch.as_deref() != Some(target.branch.as_str())
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "git.integrate fast-forward target must be the manager's own branch",
                 ));
             }
         }
         _ => {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.integrate requires Owner, approved project-rule, or current manager authority",
             ));
         }
@@ -463,8 +480,13 @@ pub(super) fn validate_git_integrate_intent_tx(
     Ok(registration)
 }
 pub(super) fn decode_frozen_git_publish(args: &Value) -> Result<core::api::FrozenGitPublish> {
-    let frozen = serde_json::from_value::<core::api::FrozenGitPublish>(args.clone())
-        .map_err(|_| Error::new("invalid", "git.publish args must be a frozen intent"))?;
+    let frozen =
+        serde_json::from_value::<core::api::FrozenGitPublish>(args.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "git.publish args must be a frozen intent",
+            )
+        })?;
     frozen.validate()?;
     Ok(frozen)
 }
@@ -474,19 +496,30 @@ pub(super) fn validate_git_publish_intent_tx(
     principal: &str,
     frozen: &core::api::FrozenGitPublish,
 ) -> Result<core::api::ProjectRegistrationView> {
-    let project_id = project_id_from_principal(principal)?
-        .ok_or_else(|| Error::new("not_allowed", "git.publish requires project authority"))?;
+    let project_id = project_id_from_principal(principal)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "git.publish requires project authority",
+        )
+    })?;
     if project_id != frozen.repository {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Project git.publish repository must match its saved principal",
         ));
     }
-    let registration = load_project_registration(tx, &project_id)?
-        .ok_or_else(|| Error::new("not_allowed", "git.publish project is not registered"))?;
-    registration
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "stored project registration is invalid"))?;
+    let registration = load_project_registration(tx, &project_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "git.publish project is not registered",
+        )
+    })?;
+    registration.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored project registration is invalid",
+        )
+    })?;
     if !frozen.matches_registration(&registration)
         || !registration
             .actions
@@ -494,18 +527,22 @@ pub(super) fn validate_git_publish_intent_tx(
             .any(|action| action == "git.publish")
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish registration or action approval is stale",
         ));
     }
     let agent_num = parse_agent_id(&frozen.agent)?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_allowed", "git.publish Agent is not retained"))?;
-    let workspace = workspace::load_workspace(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_allowed", "git.publish managed workspace is absent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "git.publish Agent is not retained"))?;
+    let workspace = workspace::load_workspace(tx, agent_num)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "git.publish managed workspace is absent",
+        )
+    })?;
     if !frozen.matches_managed_workspace(&registration, &agent, &workspace) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish Agent or managed worktree state changed",
         ));
     }
@@ -520,7 +557,7 @@ pub(super) fn validate_git_publish_intent_tx(
         (None, None) if !frozen.create_pr => {}
         _ => {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.publish endpoint does not match Owner approval",
             ));
         }
@@ -528,7 +565,7 @@ pub(super) fn validate_git_publish_intent_tx(
     let registered_gh = publication.and_then(|publication| publication.github_cli.as_ref());
     if frozen.create_pr && frozen.github_cli.as_ref() != registered_gh {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish GitHub integration does not match Owner approval",
         ));
     }
@@ -540,7 +577,7 @@ pub(super) fn validate_git_publish_intent_tx(
             == Some(core::api::GitCredentialHelper::Manager);
     if helper_approved != frozen.credential_helper.is_some() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish helper receipt does not match Owner approval",
         ));
     }
@@ -566,16 +603,36 @@ pub(super) fn validate_git_publish_intent_tx(
         )
         .optional()
         .map_err(sql_error)?
-        .ok_or_else(|| Error::new("not_found", "git.publish check event was not retained"))?;
-    let data: Value = serde_json::from_str(&encoded_data)
-        .map_err(|_| Error::new("source_integrity", "project check event data is invalid"))?;
-    let check = serde_json::from_value::<core::api::ProjectCheckPassed>(data)
-        .map_err(|_| Error::new("source_integrity", "project check event data is invalid"))?;
-    let subject: core::EventSubject = serde_json::from_str(&encoded_subject)
-        .map_err(|_| Error::new("source_integrity", "project check event subject is invalid"))?;
-    check
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "project check event data is invalid"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "git.publish check event was not retained",
+            )
+        })?;
+    let data: Value = serde_json::from_str(&encoded_data).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "project check event data is invalid",
+        )
+    })?;
+    let check = serde_json::from_value::<core::api::ProjectCheckPassed>(data).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "project check event data is invalid",
+        )
+    })?;
+    let subject: core::EventSubject = serde_json::from_str(&encoded_subject).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "project check event subject is invalid",
+        )
+    })?;
+    check.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "project check event data is invalid",
+        )
+    })?;
     if kind != "project.check.passed"
         || check != frozen.check
         || check.project != frozen.repository
@@ -584,7 +641,7 @@ pub(super) fn validate_git_publish_intent_tx(
         || subject.workspace.as_deref() != Some(frozen.workspace.as_str())
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.publish does not match its successful project check event",
         ));
     }
@@ -600,49 +657,57 @@ pub(super) fn validate_git_fetch_intent_tx(
     let project_id = if principal == "owner" {
         None
     } else {
-        Some(
-            project_id_from_principal(principal)?
-                .ok_or_else(|| Error::new("not_allowed", "git.fetch principal is unauthorized"))?,
-        )
+        Some(project_id_from_principal(principal)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotAllowed, "git.fetch principal is unauthorized")
+        })?)
     };
     if project_id
         .as_deref()
         .is_some_and(|project_id| project_id != frozen.repository)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Project git.fetch repository must match its saved principal",
         ));
     }
-    let registration = load_project_registration(tx, &frozen.repository)?
-        .ok_or_else(|| Error::new("not_allowed", "git.fetch repository is not registered"))?;
-    registration
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "stored project registration is invalid"))?;
+    let registration = load_project_registration(tx, &frozen.repository)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "git.fetch repository is not registered",
+        )
+    })?;
+    registration.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored project registration is invalid",
+        )
+    })?;
     if registration.id != frozen.repository
         || registration.revision != frozen.registration_revision
         || registration.checkout != frozen.canonical_checkout
         || registration.repo_common_dir != frozen.common_dir
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.fetch frozen registration binding is stale",
         ));
     }
-    let git = registration
-        .git
-        .as_ref()
-        .ok_or_else(|| Error::new("not_allowed", "repository has no Git fetch approval"))?;
+    let git = registration.git.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "repository has no Git fetch approval",
+        )
+    })?;
     if git.fetch_remotes.get(&frozen.remote) != Some(&frozen.endpoint) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.fetch endpoint does not match the approved direct remote",
         ));
     }
     let helper_approved = git.credential_helper == Some(core::api::GitCredentialHelper::Manager);
     if helper_approved != frozen.credential_helper.is_some() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "git.fetch helper receipt does not match the registered helper policy",
         ));
     }
@@ -682,13 +747,13 @@ pub(super) fn capture_project_command_binding_tx(
             .flatten();
         return binding.map(Some).ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stop interrupt has no parent project binding",
             )
         });
     }
     let registration = load_project_registration(tx, &project_id)?
-        .ok_or_else(|| Error::new("not_allowed", "project registration is absent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project registration is absent"))?;
     let binding = if let Some(target) = command.target {
         if command.verb == "launch" {
             validate_project_launch_args(&registration, command.args)?;
@@ -697,7 +762,10 @@ pub(super) fn capture_project_command_binding_tx(
             project_start_input_binding_tx(tx, &registration, command, target)?
         } else {
             let generation = command.generation.ok_or_else(|| {
-                Error::new("not_allowed", "project command has no frozen generation")
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "project command has no frozen generation",
+                )
             })?;
             project_binding_for_agent_tx(
                 tx,
@@ -724,7 +792,7 @@ pub(super) fn capture_project_command_binding_tx(
     } else {
         if !matches!(command.verb, "rule" | "timer.run" | "rule.catch_up") {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project principals may only create rule and catch-up parents",
             ));
         }
@@ -752,12 +820,17 @@ pub(super) fn validate_project_command_dispatch_tx(
     let binding = encoded
         .as_deref()
         .and_then(|encoded| serde_json::from_str::<ProjectCommandBinding>(encoded).ok())
-        .ok_or_else(|| Error::new("not_allowed", "project command has no valid frozen binding"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "project command has no valid frozen binding",
+            )
+        })?;
     let registration = load_project_registration(tx, &project_id)?
-        .ok_or_else(|| Error::new("not_allowed", "project registration was removed"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project registration was removed"))?;
     if binding.registration_revision != registration.revision {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration changed after command admission",
         ));
     }
@@ -765,17 +838,25 @@ pub(super) fn validate_project_command_dispatch_tx(
         validate_project_launch_args(&registration, &command.command.args)?;
     }
     if command.command.verb == "resume" {
-        let target = command
-            .target
-            .ok_or_else(|| Error::new("not_allowed", "project resume has no Agent target"))?;
+        let target = command.target.ok_or_else(|| {
+            Error::new(ErrorCode::NotAllowed, "project resume has no Agent target")
+        })?;
         let generation = command
             .command
             .expected_generation
             .or(command.command.generation)
-            .ok_or_else(|| Error::new("not_allowed", "project resume has no old generation"))?;
-        let next_generation = generation
-            .checked_add(1)
-            .ok_or_else(|| Error::new("bad_state", "Agent generation cannot be incremented"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "project resume has no old generation",
+                )
+            })?;
+        let next_generation = generation.checked_add(1).ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "Agent generation cannot be incremented",
+            )
+        })?;
         let current = project_resume_binding_for_dispatch_tx(
             tx,
             &registration,
@@ -786,7 +867,7 @@ pub(super) fn validate_project_command_dispatch_tx(
         )?;
         if current != binding {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project resume Agent, workspace or repository binding changed",
             ));
         }
@@ -798,7 +879,7 @@ pub(super) fn validate_project_command_dispatch_tx(
         require_project_registration_action(&registration, "git.integrate")?;
         if binding != targetless_project_command_binding(registration.revision) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Project git.integrate binding does not match its saved registration",
             ));
         }
@@ -810,7 +891,7 @@ pub(super) fn validate_project_command_dispatch_tx(
         require_project_registration_action(&registration, "git.fetch")?;
         if binding != targetless_project_command_binding(registration.revision) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Project git.fetch binding does not match its saved registration",
             ));
         }
@@ -821,7 +902,7 @@ pub(super) fn validate_project_command_dispatch_tx(
         validate_git_publish_intent_tx(tx, &command.command.principal, &frozen)?;
         if binding != targetless_project_command_binding(registration.revision) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Project git.publish binding does not match its saved registration",
             ));
         }
@@ -831,7 +912,7 @@ pub(super) fn validate_project_command_dispatch_tx(
         require_project_registration_action(&registration, "run")?;
         if binding != targetless_project_command_binding(registration.revision) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project run binding does not match its saved registration",
             ));
         }
@@ -846,7 +927,7 @@ pub(super) fn validate_project_command_dispatch_tx(
         require_project_registration_action(&registration, &command.command.verb)?;
         if binding != targetless_project_command_binding(registration.revision) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project targetless action binding does not match its saved registration",
             ));
         }
@@ -854,11 +935,11 @@ pub(super) fn validate_project_command_dispatch_tx(
     }
     let target = command
         .target
-        .ok_or_else(|| Error::new("not_allowed", "project command has no Agent target"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project command has no Agent target"))?;
     let generation = command
         .command
         .generation
-        .ok_or_else(|| Error::new("not_allowed", "project command has no generation"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project command has no generation"))?;
     let current = project_binding_for_agent_tx(
         tx,
         &registration,
@@ -868,7 +949,7 @@ pub(super) fn validate_project_command_dispatch_tx(
     )?;
     if current != binding {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project Agent, workspace, profile or repository binding changed",
         ));
     }
@@ -885,10 +966,10 @@ fn project_resume_binding_for_dispatch_tx(
 ) -> Result<ProjectCommandBinding> {
     require_project_registration_action(registration, "resume")?;
     let agent = load_agent_by_num(tx, target)?
-        .ok_or_else(|| Error::new("not_found", "project resume Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project resume Agent was not found"))?;
     if agent.generation != old_generation || !agent.is_terminal() || agent.active_turn.is_some() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project resume no longer targets its retained terminal generation",
         ));
     }
@@ -898,14 +979,16 @@ fn project_resume_binding_for_dispatch_tx(
         .any(|approved| approved == &agent.profile)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration does not approve the retained profile",
         ));
     }
-    let workspace_path = agent
-        .workspace
-        .as_deref()
-        .ok_or_else(|| Error::new("not_allowed", "project Agent has no frozen workspace"))?;
+    let workspace_path = agent.workspace.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "project Agent has no frozen workspace",
+        )
+    })?;
     let (repo_path, repo_common_dir, workspace_phase, workspace_target_generation) =
         match workspace::load_workspace(tx, target)? {
             Some(workspace)
@@ -927,7 +1010,7 @@ fn project_resume_binding_for_dispatch_tx(
             }
             Some(_) => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "managed resume workspace is not ready at its exact next generation",
                 ));
             }
@@ -951,7 +1034,7 @@ fn registered_checkout_binding(
 ) -> Result<(String, String, Option<WorkspacePhase>, Option<i64>)> {
     if workspace_path != registration.checkout {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project Agent workspace is not the registered checkout",
         ));
     }
@@ -981,7 +1064,7 @@ fn require_project_registration_action(
 ) -> Result<()> {
     if !is_supported_project_registration_action(action) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "project registration action is not implemented",
         ));
     }
@@ -991,7 +1074,7 @@ fn require_project_registration_action(
         .any(|approved| approved == action)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration does not approve this action",
         ));
     }
@@ -1010,14 +1093,14 @@ fn validate_project_launch_args(
         .any(|approved| approved == &profile)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration does not approve the launch profile",
         ));
     }
     let workspace = required_string(args, "workspace")?;
     if workspace != registration.checkout {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project launch workspace is not the registered checkout",
         ));
     }
@@ -1026,7 +1109,7 @@ fn validate_project_launch_args(
         .is_some_and(|worktree| !worktree.is_null())
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "project rule launch does not admit managed workspace preparation",
         ));
     }
@@ -1044,17 +1127,21 @@ fn project_start_input_binding_tx(
 ) -> Result<ProjectCommandBinding> {
     let parent_id = command.parent_command.ok_or_else(|| {
         Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project launch input must be linked to its admitted launch",
         )
     })?;
-    let parent = load_command_record(tx, parent_id)?
-        .ok_or_else(|| Error::new("source_integrity", "project launch input parent is missing"))?;
+    let parent = load_command_record(tx, parent_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "project launch input parent is missing",
+        )
+    })?;
     let is_launch = parent.command.verb == "launch";
     let is_resume = parent.command.verb == "resume";
     if !is_launch && !is_resume {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "project linked input parent is not a launch or resume",
         ));
     }
@@ -1067,14 +1154,17 @@ fn project_start_input_binding_tx(
             .or(parent.command.generation)
             .ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "project resume has no retained old generation",
                 )
             })?
     };
-    let next_generation = old_generation
-        .checked_add(1)
-        .ok_or_else(|| Error::new("source_integrity", "project start generation overflow"))?;
+    let next_generation = old_generation.checked_add(1).ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "project start generation overflow",
+        )
+    })?;
     let target_id = format_agent_id(target);
     let linked_text = command.args.get("text").and_then(Value::as_str);
     let launch_text = parent.command.args.get("text").and_then(Value::as_str);
@@ -1111,14 +1201,14 @@ fn project_start_input_binding_tx(
                 .is_some_and(|generation| generation != old_generation))
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "project linked input does not match its exact queued start and next generation",
         ));
     }
     if is_launch {
         if launch_text.is_none() || linked_text != launch_text {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "project launch input differs from its retained launch text",
             ));
         }
@@ -1126,7 +1216,7 @@ fn project_start_input_binding_tx(
     } else {
         if !super::resume_parent_payload_matches(tx, &parent.command, command.args)? {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "project resume input differs from its retained resume request",
             ));
         }
@@ -1134,7 +1224,7 @@ fn project_start_input_binding_tx(
     }
     require_project_registration_action(registration, "send")?;
     let agent = load_agent_by_num(tx, target)?
-        .ok_or_else(|| Error::new("not_found", "project start Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project start Agent was not found"))?;
     let target_is_ready = if is_launch {
         agent.generation == 0 && agent.state == AgentState::Created
     } else {
@@ -1153,7 +1243,7 @@ fn project_start_input_binding_tx(
     };
     if !target_is_ready {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project linked input is not bound to the next generation of its retained Agent",
         ));
     }
@@ -1172,10 +1262,15 @@ fn project_start_input_binding_tx(
     let saved = encoded
         .as_deref()
         .and_then(|value| serde_json::from_str::<ProjectCommandBinding>(value).ok())
-        .ok_or_else(|| Error::new("source_integrity", "project launch has no saved binding"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "project launch has no saved binding",
+            )
+        })?;
     if saved != binding {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "project linked input differs from its start registration binding",
         ));
     }
@@ -1194,7 +1289,7 @@ fn project_binding_for_agent_tx(
 ) -> Result<ProjectCommandBinding> {
     if !is_supported_project_action(action) {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "project action is not implemented",
         ));
     }
@@ -1204,16 +1299,20 @@ fn project_binding_for_agent_tx(
         .any(|approved| approved == action)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration does not approve this action",
         ));
     }
     let agent_num = parse_agent_id(target_agent)?;
-    let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "project action target Agent was not found"))?;
+    let agent = load_agent_by_num(tx, agent_num)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotFound,
+            "project action target Agent was not found",
+        )
+    })?;
     if agent.generation != generation {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project action target generation does not match",
         ));
     }
@@ -1223,14 +1322,16 @@ fn project_binding_for_agent_tx(
         .any(|approved| approved == &agent.profile)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration does not approve the target profile",
         ));
     }
-    let workspace_path = agent
-        .workspace
-        .as_deref()
-        .ok_or_else(|| Error::new("not_allowed", "project Agent has no frozen workspace"))?;
+    let workspace_path = agent.workspace.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "project Agent has no frozen workspace",
+        )
+    })?;
     // L3 stores the canonical checkout path in WorkspacePreparation.project,
     // independently of the Agent.project label.
     let (repo_path, repo_common_dir, workspace_phase, workspace_target_generation) =
@@ -1252,7 +1353,7 @@ fn project_binding_for_agent_tx(
             }
             Some(_) => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "managed Agent workspace is not ready at this generation or its repository identity changed",
                 ));
             }
@@ -1274,7 +1375,10 @@ fn project_id_from_principal(principal: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     if project_id.is_empty() || project_id.trim() != project_id {
-        return Err(Error::new("not_allowed", "project principal is invalid"));
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "project principal is invalid",
+        ));
     }
     Ok(Some(project_id.to_owned()))
 }
@@ -1283,7 +1387,7 @@ fn require_project_owner(principal: &str) -> Result<()> {
     require_nonempty(principal, "principal")?;
     if principal != "owner" {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project registration requires the owner principal",
         ));
     }
@@ -1303,7 +1407,7 @@ fn normalize_registration(input: &ProjectRegistrationInput) -> Result<ProjectReg
         require_nonempty(reference, "project interpreter reference")?;
         if reference.trim() != reference || reference.contains('\0') {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project interpreter reference is malformed",
             ));
         }
@@ -1314,7 +1418,7 @@ fn normalize_registration(input: &ProjectRegistrationInput) -> Result<ProjectReg
         .any(|action| !is_supported_project_registration_action(action))
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "project registration contains an unimplemented action",
         ));
     }
@@ -1381,7 +1485,7 @@ fn normalize_allowset(values: &mut [String], name: &str) -> Result<()> {
         require_nonempty(value, name)?;
         if value.trim() != value || !seen.insert(value.as_str()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{name} are invalid or duplicated"),
             ));
         }
@@ -1413,7 +1517,7 @@ fn upsert_project_registration_tx(
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "project registration changed before its update",
             ));
         }
@@ -1439,8 +1543,12 @@ fn upsert_project_registration_tx(
         ],
     )
     .map_err(sql_error)?;
-    load_project_registration(tx, &input.id)?
-        .ok_or_else(|| Error::new("internal", "upserted project registration disappeared"))
+    load_project_registration(tx, &input.id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "upserted project registration disappeared",
+        )
+    })
 }
 
 fn project_registration_ids_tx(connection: &Connection) -> Result<Vec<String>> {
@@ -1500,7 +1608,7 @@ fn ensure_project_registration_bytes(
 ) -> Result<()> {
     if encode_json(&registrations)?.len() > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "project registration result exceeds 900 KiB",
         ));
     }

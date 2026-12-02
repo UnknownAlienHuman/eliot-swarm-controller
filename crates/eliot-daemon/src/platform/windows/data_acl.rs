@@ -8,6 +8,7 @@ use eliot_client::platform::windows::{
     acl_repair_failed, check_no_reparse_components, inspect_current_user_acl, open_security_handle,
     security_handle_identity,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, display_path};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -35,7 +36,7 @@ pub(crate) fn repair_managed_dir_acl(path: &Path) -> Result<Vec<ForeignDataDirAc
     if reopened_identity != original_identity {
         let path_text = display_path(&path.to_string_lossy());
         let error = Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             format!(
                 "private data directory identity changed before ACL repair on {path_text} (original volume {:08x}, file index {:016x}; reopened volume {:08x}, file index {:016x})",
                 original_identity.volume_serial,
@@ -76,7 +77,7 @@ pub(crate) fn repair_managed_dir_acl(path: &Path) -> Result<Vec<ForeignDataDirAc
             .any(|retained| retained.sid == entry.sid)
         {
             let error = Error::new(
-                "platform_acl",
+                ErrorCode::PlatformAcl,
                 format!(
                     "retained traversal rights 0x{:08x} for SID {} could not be verified",
                     FILE_TRAVERSE | SYNCHRONIZE,

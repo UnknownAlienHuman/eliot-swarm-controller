@@ -1,6 +1,7 @@
 //! One durable switch worker composes normal launch and H2 transfer.
 use super::routing::HandoffRoute;
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     HandoffReason, SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, SwitchLaunch,
     SwitchRequest, SwitchResponse,
@@ -26,7 +27,8 @@ fn canonical_directory_or_input(path: &str) -> String {
 }
 
 fn log_refusal(policy: &eliot_core::SecretPolicy, id: &str, code: &str, reason: &str) {
-    let error = Error::new(code, reason).with_origin(eliot_core::FailureOrigin::Swarm, reason);
+    let error = super::error_from_wire_code(code, reason)
+        .with_origin(eliot_core::FailureOrigin::Swarm, reason);
     crate::logging::record(policy, "switch.refused", &[("command", id)], Some(&error));
 }
 
@@ -92,7 +94,7 @@ impl Router {
             Ok(change) => {
                 self.publish_locked(&change.events);
                 if change.value.state == CommandState::Rejected && !change.events.is_empty() {
-                    log_refusal(&policy, id, &error.code, &error.message);
+                    log_refusal(&policy, id, error.code.as_str(), &error.message);
                 }
             }
             Err(error) => crate::logging::record(
@@ -125,12 +127,12 @@ impl Router {
         let id = manager
             .strip_prefix("agent:")
             .and_then(|rest| rest.split(':').next())
-            .ok_or_else(|| Error::new("not_allowed", "switch caller is not a manager"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "switch caller is not a manager"))?;
         let row = {
             let store = self.inner.store.lock().await;
             store.get_agent(id)?
         }
-        .ok_or_else(|| Error::new("stale_generation", "switch caller is gone"))?;
+        .ok_or_else(|| Error::new(ErrorCode::StaleGeneration, "switch caller is gone"))?;
         let mut allowed = vec![source.profile.clone()];
         allowed.extend(
             row.profile_snapshot["child_profiles"]
@@ -197,7 +199,9 @@ impl Router {
             .await
             .get_agent(&source.id)?
             .filter(|current| current.generation == source.generation)
-            .ok_or_else(|| Error::new("stale_generation", "audit source generation moved"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::StaleGeneration, "audit source generation moved")
+            })?;
         let role = source
             .profile_choice
             .as_ref()
@@ -228,7 +232,7 @@ impl Router {
     ) -> Result<RpcReply<SwitchResponse>> {
         if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "only the Owner or a manager may switch Agents",
             ));
         }
@@ -247,7 +251,7 @@ impl Router {
     ) -> Result<RpcReply<SwitchResponse>> {
         if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "only the Owner or a manager may switch Agents",
             ));
         }
@@ -258,16 +262,19 @@ impl Router {
         };
         if let Some(value) = replay {
             return RpcReply::encode(value)
-                .map_err(|_| Error::new("internal", "cannot encode switch replay"));
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch replay"));
         }
         let source = {
             let store = self.inner.store.lock().await;
             store
                 .get_agent(&request.from)?
-                .ok_or_else(|| Error::new("not_found", "source Agent missing"))?
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?
         };
         if source.generation != request.from_generation {
-            return Err(Error::new("stale_generation", "source generation moved"));
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "source generation moved",
+            ));
         }
         let source_identity = match source.workspace.as_deref() {
             Some(workspace) => Some(canonical_checkout_identity(workspace).await),
@@ -279,10 +286,13 @@ impl Router {
             let mut store = self.inner.store.lock().await;
             if let Some(value) = store.replay_switch(&principal_name(principal), request)? {
                 return RpcReply::encode(value)
-                    .map_err(|_| Error::new("internal", "cannot encode switch replay"));
+                    .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch replay"));
             }
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Err(Error::new("unavailable", "drain prevents new switches"));
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "drain prevents new switches",
+                ));
             }
             let change = store
                 .reserve_switch(
@@ -301,7 +311,7 @@ impl Router {
                     now_ms(),
                 )
                 .inspect_err(|error| {
-                    log_refusal(&policy, &request.id, &error.code, &error.message);
+                    log_refusal(&policy, &request.id, error.code.as_str(), &error.message);
                 })?;
             self.publish_locked(&change.events);
             // A disconnected caller cannot cancel the independently scheduled operation.
@@ -312,7 +322,8 @@ impl Router {
         };
         self.signal_progress();
         self.signal_launch_arbitration();
-        RpcReply::encode(change.value).map_err(|_| Error::new("internal", "cannot encode switch"))
+        RpcReply::encode(change.value)
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch"))
     }
 
     pub(super) async fn process_switch(&self, id: &str) {
@@ -360,7 +371,7 @@ impl Router {
                 }
         }) else {
             let error = Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "source generation or canonical checkout changed after reservation",
             );
             let policy = self.secret_policy_snapshot();
@@ -374,7 +385,7 @@ impl Router {
         };
         let Some(source_stop_command) = source_stop_command else {
             let error = Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "switch has no reserved source stop command",
             );
             let policy = self.secret_policy_snapshot();
@@ -436,12 +447,15 @@ impl Router {
                     if eliot_core::provider_switch_authority(&source.profile_snapshot)? != authority
                     {
                         return Err(Error::new(
-                            "source_integrity",
+                            ErrorCode::SourceIntegrity,
                             "session growth switch source authority changed after reservation",
                         ));
                     }
                     let candidate = request.launch.profile.as_deref().ok_or_else(|| {
-                        Error::new("invalid", "session growth switch requires a named preset")
+                        Error::new(
+                            ErrorCode::Invalid,
+                            "session growth switch requires a named preset",
+                        )
                     })?;
                     self.check_growth_switch_route(&source, candidate).await?;
                 }
@@ -516,7 +530,7 @@ impl Router {
         let source_exit_error = match source_exit_proven {
             Ok(true) => None,
             Ok(false) => Some(Error::new(
-                "process_custody_unproven",
+                ErrorCode::ProcessCustodyUnproven,
                 "source process-family exit and native source drain are unproven",
             )),
             Err(error) => Some(error),
@@ -572,7 +586,7 @@ impl Router {
                         .get_project_registration("owner", project)?
                         .ok_or_else(|| {
                             Error::new(
-                                "not_found",
+                                ErrorCode::NotFound,
                                 format!("switch target project {project} was not found"),
                             )
                         })?
@@ -591,7 +605,7 @@ impl Router {
                     .or(retained)
                     .ok_or_else(|| {
                         Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "switch requires a workspace when A has no retained workspace",
                         )
                     })?
@@ -623,7 +637,7 @@ impl Router {
                 let (checkout, common_dir) = git.repository_identity(workspace.as_str()).await?;
                 if checkout != registration.checkout || common_dir != registration.repo_common_dir {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "switch workspace is outside the target project repository",
                     ));
                 }
@@ -655,7 +669,7 @@ impl Router {
                     != identity
                 {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "provider switch account changed during launch preparation",
                     ));
                 }
@@ -681,7 +695,7 @@ impl Router {
                         .args
                         .get("workspace")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| Error::new("invalid", "switch launch has no checkout"))?;
+                        .ok_or_else(|| Error::new(ErrorCode::Invalid, "switch launch has no checkout"))?;
                     canonical_checkout_identity(workspace).await
                 }
             };
@@ -690,7 +704,7 @@ impl Router {
                 .is_some_and(|key| key == target_checkout_key);
             if !same_checkout && !enters_assignment && source_clean != Some(true) {
                 return Err(Error::new(
-                    "dirty",
+                    ErrorCode::Dirty,
                     "switch to a different checkout requires a fully verified clean source worktree",
                 ));
             }
@@ -708,7 +722,7 @@ impl Router {
                     != Some(target.id.as_str())
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "switch target project differs from prepared registration",
                     ));
                 }
@@ -720,7 +734,7 @@ impl Router {
                     != Some(target.checkout.as_str())
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "switch workspace differs from its target registration",
                     ));
                 }
@@ -730,7 +744,7 @@ impl Router {
                         || workspace.project != target.checkout)
                 {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "switch workspace preparation differs from its target registration",
                     ));
                 }
@@ -740,14 +754,14 @@ impl Router {
                         .get_project_registration("owner", &target.id)?
                         .ok_or_else(|| {
                             Error::new(
-                                "not_found",
+                                ErrorCode::NotFound,
                                 format!("switch target project {} was not found", target.id),
                             )
                         })?
                 };
                 if current.revision != target.revision {
                     return Err(Error::new(
-                        "stale_assignment",
+                        ErrorCode::StaleAssignment,
                         "switch target registration changed",
                     ));
                 }
@@ -777,7 +791,7 @@ impl Router {
             let policy = self.secret_policy_snapshot();
             if policy.contains_value(&prepared.request.args) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "switch launch contains a known secret",
                 ));
             }

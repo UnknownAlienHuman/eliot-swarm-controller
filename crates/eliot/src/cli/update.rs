@@ -1,6 +1,7 @@
 //! Replace a running daemon without replaying an Agent input.
 
 use eliot_client::{DaemonInfo, daemon_alive};
+use eliot_core::ErrorCode;
 mod health;
 
 use super::daemon::shutdown_daemon;
@@ -735,7 +736,7 @@ async fn retire_failed_candidate(path: &Path, candidate: &DaemonInfo) -> Result<
             Preparation::Exited | Preparation::Restarting => {}
             Preparation::Open | Preparation::Unconfirmed => {
                 return Err(Failure::from_core(
-                    eliot_core::Error::new("rollback_held", error.message),
+                    eliot_core::Error::new(ErrorCode::RollbackHeld, error.message),
                     false,
                 ));
             }
@@ -874,7 +875,7 @@ async fn drain_prepared(
             .map_err(|_| Failure::timeout())?;
             match progress {
                 Ok(response) => response.blocker,
-                Err(error) if error.code == "unsupported" => {
+                Err(error) if error.code == ErrorCode::Unsupported => {
                     // An older daemon still needs a bound Restart attempt
                     // to extend its lease, so pace the compatibility path.
                     supports_progress = false;
@@ -942,7 +943,7 @@ async fn require_lossless_restart_drain(path: &Path) -> Result<(), Failure> {
             .is_some();
     if !supports_drain {
         return Err(Failure::for_read(eliot_core::Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "daemon does not advertise lossless restart drains",
         )));
     }

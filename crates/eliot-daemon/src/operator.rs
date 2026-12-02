@@ -1,6 +1,7 @@
 //! Local process and directory custody used by the operator CLI.
 
 use crate::platform::data_dir::{DataDir, sync_directory, validate_private_file};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AgentListRequest, AgentListResponse, AgentListRow, ArtifactKind, SWARM_STAND_ARTIFACT_PURPOSE,
 };
@@ -81,7 +82,7 @@ pub fn stand_prune_parent() -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     Err(Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         "stand prune requires the local Owner or a bound Agent principal",
     ))
 }
@@ -94,7 +95,7 @@ pub fn verify_stand_registrant(
 ) -> Result<()> {
     let missing = || {
         Error::new(
-            "stand_owner_unknown",
+            ErrorCode::StandOwnerUnknown,
             "stand lacks a matching artifact ownership record",
         )
     };
@@ -106,7 +107,7 @@ pub fn verify_stand_registrant(
     let identity = registration.root_identity.as_deref().ok_or_else(missing)?;
     let not_owned = || {
         Error::new(
-            "stand_not_owned",
+            ErrorCode::StandNotOwned,
             "stand was registered by another principal",
         )
     };
@@ -168,7 +169,7 @@ pub fn refuse_issuing_root(
         .is_some_and(|parent| same_root(target, parent))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "a stand operation cannot target the stand's issuing daemon",
         ));
     }
@@ -188,7 +189,7 @@ pub fn verify_stand_target(
 ) -> Result<Option<String>> {
     if target_is_protected_from_stand_owner_auth(root) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "a stand operation cannot target a daemon root this process resolves as its own",
         ));
     }
@@ -208,7 +209,7 @@ pub fn verify_stand_target(
     match crate::stand_cleanup::verify_stand_owner_binding(root, registration) {
         Ok(token) => Ok(Some(token)),
         Err(error) if live => Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             format!(
                 "target runs a live daemon that is not a stand created by this registry: {}",
                 error.message
@@ -256,7 +257,7 @@ pub fn create_stand_root(path: &Path) -> Result<()> {
     {
         if !crate::platform::windows::create_private_directory(path)? {
             return Err(Error::new(
-                "stand_exists",
+                ErrorCode::StandExists,
                 "stand root must be a fresh directory",
             ));
         }
@@ -268,13 +269,18 @@ pub fn create_stand_root(path: &Path) -> Result<()> {
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(path)
-            .map_err(|error| Error::new("platform_io", format!("create private stand: {error}")))
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    format!("create private stand: {error}"),
+                )
+            })
     }
     #[cfg(not(any(windows, unix)))]
     {
         let _ = path;
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "private stands are unsupported on this platform",
         ))
     }
@@ -283,7 +289,7 @@ pub fn create_stand_root(path: &Path) -> Result<()> {
 pub fn validate_stand_profiles(source: &[u8]) -> Result<()> {
     let format_error = || {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "stand profile file must contain a TOML [profiles] table and at most [proxies] and [routing] tables",
         )
     };
@@ -301,7 +307,7 @@ pub fn validate_stand_profiles(source: &[u8]) -> Result<()> {
 pub fn select_stand_profiles(source: &[u8], names: &[String]) -> Result<Vec<u8>> {
     let invalid = || {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "stand settings must be a UTF-8 TOML file with a [profiles] table",
         )
     };
@@ -322,13 +328,13 @@ pub fn select_stand_profiles(source: &[u8], names: &[String]) -> Result<Vec<u8>>
     for name in names {
         if selected.contains_key(name) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("duplicate stand profile {name:?}"),
             ));
         }
         let profile = profiles.remove(name).ok_or_else(|| {
             Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("settings profile {name:?} was not found"),
             )
         })?;
@@ -337,7 +343,7 @@ pub fn select_stand_profiles(source: &[u8], names: &[String]) -> Result<Vec<u8>>
         {
             let entry = proxies.get(proxy).ok_or_else(|| {
                 Error::new(
-                    "not_found",
+                    ErrorCode::NotFound,
                     format!("settings proxy {proxy:?} was not found"),
                 )
             })?;
@@ -358,7 +364,10 @@ pub fn select_stand_profiles(source: &[u8], names: &[String]) -> Result<Vec<u8>>
 pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
     let target = stand.join(READ_ONLY_STAND_STORE);
     if read_only_stand_exists(stand)? {
-        return Err(Error::new("invalid", "read-only stand copy already exists"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "read-only stand copy already exists",
+        ));
     }
     // Keep the same external registry and owner binding as a live stand.
     DataDir::open(stand)?;
@@ -366,7 +375,7 @@ pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
     let copy = crate::update_backup::copy_store_to_private_root(source, stand, &id)?;
     fs::rename(copy, target).map_err(|error| {
         Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!("install read-only Store copy: {error}"),
         )
     })?;
@@ -468,15 +477,23 @@ pub fn running_binary(info: &DaemonInfo) -> Result<PathBuf> {
         birth_time(info, "windows-creation-filetime:")?,
     )?
     .canonicalize()
-    .map_err(|error| Error::new("platform_io", format!("resolve previous release: {error}")));
+    .map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("resolve previous release: {error}"),
+        )
+    });
     #[cfg(target_os = "linux")]
     {
         let path = std::fs::read_link(format!("/proc/{}/exe", info.pid)).map_err(|error| {
-            Error::new("platform_io", format!("resolve previous release: {error}"))
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("resolve previous release: {error}"),
+            )
         })?;
         if !daemon_alive(info)? || !path.is_file() {
             return Err(Error::new(
-                "process_identity",
+                ErrorCode::ProcessIdentity,
                 "previous release is unavailable",
             ));
         }
@@ -486,7 +503,7 @@ pub fn running_binary(info: &DaemonInfo) -> Result<PathBuf> {
     {
         let _ = info;
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "cannot identify the previous release",
         ))
     }
@@ -530,14 +547,14 @@ pub fn replacement_data_dir(path: &Path, info: &DaemonInfo) -> Result<PathBuf> {
             let canonical = |path: &Path| {
                 path.canonicalize().map_err(|error| {
                     Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("resolve daemon data directory: {error}"),
                     )
                 })
             };
             if !eliot_client::identity_data_dirs_equal(&canonical(path)?, &canonical(reported)?) {
                 return Err(Error::new(
-                    "process_identity",
+                    ErrorCode::ProcessIdentity,
                     "running daemon names another data directory",
                 ));
             }
@@ -550,8 +567,12 @@ pub fn replacement_data_dir(path: &Path, info: &DaemonInfo) -> Result<PathBuf> {
 }
 
 pub fn binary_sha256(path: &Path) -> Result<String> {
-    let file = std::fs::File::open(path)
-        .map_err(|error| Error::new("platform_io", format!("open release binary: {error}")))?;
+    let file = std::fs::File::open(path).map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("open release binary: {error}"),
+        )
+    })?;
     binary_reader_sha256(file)
 }
 
@@ -561,9 +582,12 @@ pub(crate) fn binary_reader_sha256(file: impl std::io::Read) -> Result<String> {
     let mut reader = BufReader::new(file);
     let mut hash = Sha256::new();
     loop {
-        let bytes = reader
-            .fill_buf()
-            .map_err(|error| Error::new("platform_io", format!("hash release binary: {error}")))?;
+        let bytes = reader.fill_buf().map_err(|error| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("hash release binary: {error}"),
+            )
+        })?;
         if bytes.is_empty() {
             break;
         }
@@ -592,7 +616,10 @@ impl UpdateImagesDirectory {
             .and_then(|name| name.to_str())
             .filter(|_| path.parent() == Some(self.path()))
             .ok_or_else(|| {
-                Error::new("not_allowed", "update image is outside its owned directory")
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "update image is outside its owned directory",
+                )
             })?;
         self.0.remove_update_image(name, expected_digest)
     }
@@ -610,14 +637,18 @@ pub fn update_images_directory(path: &Path) -> Result<UpdateImagesDirectory> {
 /// Refuse updater image paths that are not regular files or traverse a
 /// platform reparse point.
 pub fn validate_update_image(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|error| Error::new("platform_io", format!("inspect staged image: {error}")))?;
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("inspect staged image: {error}"),
+        )
+    })?;
     if !metadata.is_file()
         || metadata.file_type().is_symlink()
         || crate::platform::is_reparse_point(&metadata)
     {
         return Err(Error::new(
-            "unsafe_private_file",
+            ErrorCode::UnsafePrivateFile,
             "staged image must be a regular file without a reparse point",
         ));
     }
@@ -652,15 +683,23 @@ fn desktop_record(path: &Path) -> Result<Option<DesktopRecord>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 format!("inspect desktop ownership: {error}"),
             ));
         }
     }
-    let bytes = std::fs::read(file)
-        .map_err(|error| Error::new("platform_io", format!("read desktop ownership: {error}")))?;
-    let record = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::new("process_identity", "desktop ownership record is invalid"))?;
+    let bytes = std::fs::read(file).map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("read desktop ownership: {error}"),
+        )
+    })?;
+    let record = serde_json::from_slice(&bytes).map_err(|_| {
+        Error::new(
+            ErrorCode::ProcessIdentity,
+            "desktop ownership record is invalid",
+        )
+    })?;
     Ok(Some(record))
 }
 
@@ -669,7 +708,7 @@ fn desktop_record(path: &Path) -> Result<Option<DesktopRecord>> {
 pub fn stop_desktop(path: &Path) -> Result<()> {
     match desktop_record(path)? {
         Some(DesktopRecord::Starting) => Err(Error::new(
-            "process_identity",
+            ErrorCode::ProcessIdentity,
             "previous desktop startup has unresolved process custody",
         )),
         Some(DesktopRecord::Started(process)) => close_desktop(&process),
@@ -689,7 +728,7 @@ pub fn recorded_desktop_sha256(path: &Path) -> Result<Option<String>> {
             Ok(Some(record.sha256))
         }
         Some(DesktopRecord::Started(_)) => Err(Error::new(
-            "process_identity",
+            ErrorCode::ProcessIdentity,
             "desktop ownership record has an invalid image digest",
         )),
         Some(DesktopRecord::Starting) | None => Ok(None),
@@ -714,7 +753,7 @@ if (!$process.CloseMainWindow() -or !$process.WaitForExit(5000)) { exit 1 }
     powershell(CLOSE, record)?;
     if eliot_client::platform::windows::recorded_process_alive(record.pid, record.start_time)? {
         return Err(Error::new(
-            "desktop_busy",
+            ErrorCode::DesktopBusy,
             format!(
                 "desktop PID {} did not close; finish its pending interaction and retry",
                 record.pid
@@ -754,7 +793,7 @@ pub fn start_desktop_in_directory(
         }
         std::fs::remove_file(path.join(DESKTOP_RECORD)).map_err(|error| {
             Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 format!("clear desktop startup marker: {error}"),
             )
         })?;
@@ -767,7 +806,7 @@ pub fn start_desktop_in_directory(
 fn write_desktop_record(path: &Path, record: &DesktopRecord) -> Result<()> {
     let bytes = serde_json::to_vec(record).map_err(|_| {
         Error::new(
-            "process_identity",
+            ErrorCode::ProcessIdentity,
             "desktop ownership record cannot be encoded",
         )
     })?;
@@ -801,17 +840,23 @@ if ($created.ReturnValue -ne 0) {
 }
 [Console]::Out.WriteLine([string]$created.ProcessId)
 "#;
-    let executable =
-        eliot_core::display_path(executable.to_str().ok_or_else(|| {
-            Error::new("invalid", "release binary path contains invalid Unicode")
-        })?);
+    let executable = eliot_core::display_path(executable.to_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "release binary path contains invalid Unicode",
+        )
+    })?);
     let executable = Path::new(&executable);
     let mut argv = vec![executable.as_os_str()];
     argv.extend_from_slice(args);
     let mut line = eliot_client::platform::windows::windows_command_line(&argv)?;
     line.pop();
-    let line = String::from_utf16(&line)
-        .map_err(|_| Error::new("invalid", "release command contains invalid Unicode"))?;
+    let line = String::from_utf16(&line).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "release command contains invalid Unicode",
+        )
+    })?;
     let mut environment: Vec<_> = std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
@@ -836,7 +881,7 @@ if ($created.ReturnValue -ne 0) {
             .parse::<u32>();
         let detail = code.map_or_else(|_| String::new(), |code| format!(" (WMI result {code})"));
         return Err(Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!("WMI could not start the release process{detail}"),
         ));
     }
@@ -845,7 +890,12 @@ if ($created.ReturnValue -ne 0) {
         .parse::<u32>()
         .ok()
         .filter(|pid| *pid != 0)
-        .ok_or_else(|| Error::new("process_identity", "WMI did not return a process ID"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProcessIdentity,
+                "WMI did not return a process ID",
+            )
+        })
 }
 
 #[cfg(windows)]
@@ -858,10 +908,18 @@ fn powershell(script: &str, request: &impl serde::Serialize) -> Result<std::proc
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    let request = serde_json::to_vec(request)
-        .map_err(|_| Error::new("invalid", "operator process request could not be encoded"))?;
-    let system_root = std::env::var_os("SystemRoot")
-        .ok_or_else(|| Error::new("platform_io", "Windows system directory is unavailable"))?;
+    let request = serde_json::to_vec(request).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "operator process request could not be encoded",
+        )
+    })?;
+    let system_root = std::env::var_os("SystemRoot").ok_or_else(|| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            "Windows system directory is unavailable",
+        )
+    })?;
     let powershell =
         Path::new(&system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     #[expect(
@@ -875,25 +933,36 @@ fn powershell(script: &str, request: &impl serde::Serialize) -> Result<std::proc
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| Error::new("platform_io", format!("start WMI helper: {error}")))?;
+        .map_err(|error| Error::new(ErrorCode::PlatformIo, format!("start WMI helper: {error}")))?;
     let sent = helper
         .stdin
         .take()
         .expect("WMI helper has piped stdin")
         .write_all(&request);
-    let output = helper
-        .wait_with_output()
-        .map_err(|error| Error::new("platform_io", format!("wait for WMI launch: {error}")))?;
-    sent.map_err(|error| Error::new("platform_io", format!("write WMI launch request: {error}")))?;
+    let output = helper.wait_with_output().map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("wait for WMI launch: {error}"),
+        )
+    })?;
+    sent.map_err(|error| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            format!("write WMI launch request: {error}"),
+        )
+    })?;
     Ok(output)
 }
 
 fn update_health_decision_name(restart_id: &str) -> Result<String> {
     let id: ulid::Ulid = restart_id
         .parse()
-        .map_err(|_| Error::new("invalid", "restart id must be a ULID"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "restart id must be a ULID"))?;
     if id.to_string() != restart_id {
-        return Err(Error::new("invalid", "restart id must be a canonical ULID"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "restart id must be a canonical ULID",
+        ));
     }
     Ok(format!("update-health-{id}.json"))
 }
@@ -914,10 +983,10 @@ pub fn record_update_health_decision(
     let name = update_health_decision_name(restart_id)?;
     let dir = DataDir::open_existing(path)?;
     let bytes = serde_json::to_vec(decision)
-        .map_err(|_| Error::new("internal", "encode update health decision"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "encode update health decision"))?;
     if bytes.len() > eliot_client::MAX_RPC_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "update health decision exceeds its read limit",
         ));
     }
@@ -967,5 +1036,5 @@ pub fn read_update_health_decision(path: &Path, restart_id: &str) -> Result<serd
         eliot_client::MAX_RPC_FRAME_BYTES,
     )?;
     serde_json::from_slice(&bytes)
-        .map_err(|_| Error::new("source_integrity", "invalid update health decision"))
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid update health decision"))
 }

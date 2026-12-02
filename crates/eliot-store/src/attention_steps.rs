@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{AttentionStepReadback, MAX_DIAGNOSE_ATTENTION_STEPS};
 use eliot_core::{ATTENTION_STEP_KIND, AttentionStep};
 
@@ -71,12 +72,17 @@ impl Store {
         after_question: Option<i64>,
         now: i64,
     ) -> Result<Option<Event>> {
-        let turn = reaction
-            .turn_id
-            .as_deref()
-            .ok_or_else(|| Error::new("invalid", "timed attention step requires an exact turn"))?;
+        let turn = reaction.turn_id.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "timed attention step requires an exact turn",
+            )
+        })?;
         if generation < 1 || !reaction.is_bounded() {
-            return Err(Error::new("invalid", "invalid timed attention step"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid timed attention step",
+            ));
         }
         let agent = parse_agent_id(agent)?;
         self.ensure_writer_healthy()?;
@@ -145,8 +151,9 @@ impl Store {
         let Some((seq, data)) = latest else {
             return Ok(None);
         };
-        let data: Value = serde_json::from_str(&data)
-            .map_err(|_| Error::new("internal", "invalid retained session growth event"))?;
+        let data: Value = serde_json::from_str(&data).map_err(|_| {
+            Error::new(ErrorCode::Internal, "invalid retained session growth event")
+        })?;
         if data
             .get("warn")
             .is_some_and(|warn| warn.as_bool() != Some(true))
@@ -182,7 +189,10 @@ impl Store {
         now: i64,
     ) -> Result<Option<Event>> {
         if generation < 1 || !reaction.is_bounded() {
-            return Err(Error::new("invalid", "invalid monitoring reaction"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid monitoring reaction",
+            ));
         }
         self.ensure_writer_healthy()?;
         let result = (|| {
@@ -240,7 +250,10 @@ impl Store {
             || reason.len() > 64
             || step.is_some_and(|step| step.is_empty() || step.len() > 64)
         {
-            return Err(Error::new("invalid", "invalid generation attention step"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid generation attention step",
+            ));
         }
         let agent = parse_agent_id(agent)?;
         let exists: bool = self
@@ -285,7 +298,10 @@ impl Store {
         now: i64,
     ) -> Result<Option<Event>> {
         if generation < 1 || reason.is_empty() || reason.len() > 64 || !reaction.is_bounded() {
-            return Err(Error::new("invalid", "invalid generation attention step"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid generation attention step",
+            ));
         }
         self.ensure_writer_healthy()?;
         let result = (|| {

@@ -1,6 +1,7 @@
 //! Harness-neutral discovery and private-history pages shared with plugins.
 //! Vendor records remain opaque; native transport types stay in their plugins.
 
+use crate::ErrorCode;
 pub use crate::limits::{
     MAX_DISCOVER_PAGE_BYTES, MAX_DISCOVER_PAGE_ENTRIES, MAX_OBSERVATION_CURSOR_BYTES,
     MAX_OBSERVATION_PAGE_BYTES, MAX_OBSERVATION_PAGE_ENTRIES,
@@ -59,7 +60,7 @@ impl ObservationQuery {
                 cursor.is_empty() || cursor.len() > MAX_OBSERVATION_CURSOR_BYTES
             })
         {
-            return Err(Error::new("invalid", "invalid observation query"));
+            return Err(Error::new(ErrorCode::Invalid, "invalid observation query"));
         }
         Ok(())
     }
@@ -85,7 +86,7 @@ impl ObservationPage {
             || !matches!(self.view.as_str(), "subject" | "turns" | "items")
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid observation page source or view",
             ));
         }
@@ -95,15 +96,15 @@ impl ObservationPage {
             })
         {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "observation page exceeds entry or cursor bounds",
             ));
         }
         let bytes = serde_json::to_vec(self)
-            .map_err(|_| Error::new("internal", "cannot encode observation page"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode observation page"))?;
         if bytes.len() > MAX_OBSERVATION_PAGE_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "observation page exceeds 900 KiB",
             ));
         }

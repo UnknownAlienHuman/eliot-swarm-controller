@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 impl Router {
     pub(super) async fn reconcile_launch_refusal(&self, event: &Event) -> Result<()> {
@@ -47,7 +48,7 @@ impl Router {
                     &self.secret_policy_snapshot(),
                     "daemon.launch_refused",
                     &[("agent", id), ("turn_id", turn)],
-                    Some(&Error::new("model_unavailable", reason)),
+                    Some(&Error::new(ErrorCode::ModelUnavailable, reason)),
                 );
                 let mut stop = SubmitCommand::new(ulid::Ulid::new().to_string(), "stop");
                 stop.args = json!({"refused_launch_turn": turn});
@@ -62,8 +63,10 @@ impl Router {
                         .as_str()
                         .or_else(|| outcome["reason"].as_str())
                         .unwrap_or("Native start refused before work");
-                    let code = outcome["code"].as_str().unwrap_or("start_refused");
-                    let mut error = Error::new(code, reason);
+                    let mut error = outcome["code"].as_str().map_or_else(
+                        || Error::new(ErrorCode::StartRefused, reason),
+                        |code| super::error_from_wire_code(code, reason),
+                    );
                     if let Some(location) = outcome["where"].as_str() {
                         error = error.with_where(location);
                     }

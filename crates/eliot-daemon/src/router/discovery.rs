@@ -1,6 +1,7 @@
 //! Authenticated discovery over the Core operation registry.
 use super::{Principal, Router};
 use super::{RpcParams, RpcReply};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{ProfileCommandIssue, discovery::*},
@@ -39,7 +40,7 @@ pub(super) fn unavailable_method(requested: &str, principal: &Principal) -> Erro
             suggestions.join(", ")
         )
     };
-    Error::new("unsupported", message)
+    Error::new(ErrorCode::Unsupported, message)
 }
 
 fn edit_distance(left: &str, right: &str) -> usize {
@@ -157,14 +158,14 @@ impl Router {
             }),
             Principal::Agent { id, generation } => {
                 let agent = self.inner.store.lock().await.get_agent(id)?
-                    .ok_or_else(|| Error::new("not_found", "authenticated Agent no longer exists"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "authenticated Agent no longer exists"))?;
                 Ok(IdentityResponse {
                     principal:"agent".to_owned(), agent_id:Some(id.clone()), generation:Some(*generation),
                     allowed_scopes:vec!["global".to_owned(), format!("project:{}", agent.project_scope()), format!("mailbox:{id}")],
                     limits:"Variables default to your project. Global variables are read-only for Agents; other-project variables reject. agent.list follows your frozen control scope (self, subtree, or project); event visibility is self-scoped. Mail send addresses concrete Agents; mailbox reads/acks are self-only. Agent control/read visibility and approved child profiles remain checked at the existing authority boundaries.".to_owned(),
                 })
             }
-            _ => Err(Error::new("not_allowed", "principal has no discovery authority")),
+            _ => Err(Error::new(ErrorCode::NotAllowed, "principal has no discovery authority")),
         }
     }
 
@@ -684,11 +685,15 @@ fn method_limits(name: &str) -> &'static str {
 }
 
 fn encode<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
-    let value = RpcReply::encode(value)
-        .map_err(|_| Error::new("internal", "discovery response could not be encoded"))?;
+    let value = RpcReply::encode(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "discovery response could not be encoded",
+        )
+    })?;
     if serde_json::to_vec(value.as_value()).map_or(true, |b| b.len() > MAX_METHOD_SCHEMA_BYTES) {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "method help exceeds its 256 KiB response bound",
         ));
     }

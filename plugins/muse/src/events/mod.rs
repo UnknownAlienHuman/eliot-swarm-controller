@@ -2,6 +2,7 @@ mod provider;
 #[path = "../workflow_child.rs"]
 mod workflow_child;
 
+use eliot_core::ErrorCode;
 use eliot_core::{
     ContextItem, Error, PendingRequest, ProviderRestriction, Result, SecretPolicy, SessionUsage,
     SourceHealthUpdate,
@@ -1007,7 +1008,7 @@ impl EventProcessor {
                         || self.status.view_unavailable
                     {
                         Err(Error::new(
-                            "unknown",
+                            ErrorCode::Unknown,
                             "Muse native observation is unresolved",
                         ))
                     } else {
@@ -1107,7 +1108,7 @@ impl EventProcessor {
             Control::EndStop { reply } => {
                 if let StopRequest::Ready(receipt) = self.stop_drain.request(
                     reply,
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Muse stop is already waiting for native output drain",
                 ) {
                     receipt.finish(self.finish_stop().await);
@@ -1172,7 +1173,7 @@ impl EventProcessor {
                 .is_some_and(|owned| owned != session_id)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse view-health readback named another session",
             ));
         }
@@ -1183,7 +1184,7 @@ impl EventProcessor {
     fn reestablish_idle(&mut self, session_id: &str) -> Result<bool> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse idle readback named another session",
             ));
         }
@@ -1217,7 +1218,7 @@ impl EventProcessor {
     ) -> Result<()> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse view-health readback named another session",
             ));
         }
@@ -1399,7 +1400,7 @@ impl EventProcessor {
             || self.uncertain_native_starts.contains(&native_command_id)
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Muse could not fence the exact native turn/start before dispatch",
             ));
         }
@@ -1438,7 +1439,7 @@ impl EventProcessor {
             .is_some();
         if !expected && !self.uncertain_native_starts.contains(native_command_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse uncertain turn/start did not match its registered native command",
             ));
         }
@@ -1500,7 +1501,7 @@ impl EventProcessor {
     ) -> Result<()> {
         if self.status.ready || session_id.trim().is_empty() || !effective.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Muse readiness requires one exact session and effective settings",
             ));
         }
@@ -1513,13 +1514,13 @@ impl EventProcessor {
             self.record_gap("Muse start response disagreed with session/started")
                 .await?;
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse session identity did not match its start notification",
             ));
         }
         if self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Muse event source acknowledgement is unresolved",
             ));
         }
@@ -1528,7 +1529,7 @@ impl EventProcessor {
         self.flush_buffered_health().await?;
         if self.status.view_unavailable {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Muse native view is unavailable before readiness",
             ));
         }
@@ -1554,14 +1555,14 @@ impl EventProcessor {
         self.status.ready = true;
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Muse event source is incomplete before readiness",
             ));
         }
         self.flush_buffer().await?;
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Muse event stream has an unresolved gap",
             ));
         }
@@ -1578,7 +1579,7 @@ impl EventProcessor {
                 || self.pending_native_starts.get(&send.native_command_id) != Some(&send.command_id)
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Muse queue acknowledgement did not match the pending send",
                 ));
             }
@@ -1606,10 +1607,12 @@ impl EventProcessor {
         if !started {
             return Ok(false);
         }
-        let send = self
-            .queued_send
-            .take()
-            .ok_or_else(|| Error::new("internal", "Muse queued send association disappeared"))?;
+        let send = self.queued_send.take().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Internal,
+                "Muse queued send association disappeared",
+            )
+        })?;
         self.associate_turn(send).await?;
         Ok(true)
     }
@@ -1629,25 +1632,25 @@ impl EventProcessor {
             || turn_id.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Muse turn association requires a ready exact session and turn",
             ));
         }
         if self.status.active_turn_id.is_some() {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "Muse already has an associated active turn",
             ));
         }
         if self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Muse event source acknowledgement is unresolved",
             ));
         }
         if self.pending_native_starts.get(&native_command_id) != Some(&command_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse turn association did not match its registered native command",
             ));
         }
@@ -1812,11 +1815,10 @@ impl EventProcessor {
     /// reply, and gap the source: the native turn may be waiting on a request
     /// this slice cannot present.
     async fn process_request(&mut self, id: Value, method: String, params: Value) -> Result<()> {
-        let session_id = self
-            .status
-            .session_id
-            .as_deref()
-            .ok_or_else(|| Error::new("unknown", "Muse request has no owned session"))?;
+        let session_id =
+            self.status.session_id.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::Unknown, "Muse request has no owned session")
+            })?;
         if retained_unknown_exempt(&self.status, &params) {
             // Re-issued request for the retained unknown turn: receipt it
             // and drop it as an orphan. Never answered; the turn stays
@@ -1830,15 +1832,14 @@ impl EventProcessor {
                 .await;
             return Ok(());
         }
-        let turn_id = self
-            .status
-            .active_turn_id
-            .as_deref()
-            .ok_or_else(|| Error::new("unknown", "Muse request has no associated turn"))?;
+        let turn_id =
+            self.status.active_turn_id.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::Unknown, "Muse request has no associated turn")
+            })?;
         let session_id_owned = session_id.to_owned();
         let request = match describe_request(&method, &params, session_id, turn_id) {
             Ok(request) => request,
-            Err(error) if error.code == "source_integrity" => {
+            Err(error) if error.code == ErrorCode::SourceIntegrity => {
                 // A scope mismatch for a resume-expected id is a routine
                 // orphan (the dead generation's turn): receipt it and drop it
                 // instead of gapping the source for another generation's past.
@@ -1856,7 +1857,7 @@ impl EventProcessor {
                 }
                 let gap_reason = native_request_gap_reason(
                     &method,
-                    &error.code,
+                    error.code.as_str(),
                     &params,
                     session_id,
                     turn_id,
@@ -1869,7 +1870,7 @@ impl EventProcessor {
             Err(error) => {
                 let gap_reason = native_request_gap_reason(
                     &method,
-                    &error.code,
+                    error.code.as_str(),
                     &params,
                     session_id,
                     turn_id,
@@ -2067,7 +2068,7 @@ impl EventProcessor {
             .native
             .reject_unsupported_request(id, method, params, Instant::now() + EVENT_DEADLINE)
             .await;
-        if error.code == "unsupported" {
+        if error.code == ErrorCode::Unsupported {
             // Unknown request family: rejected with a typed error, and the
             // source gaps — the native turn may be waiting on a request this
             // slice cannot present.
@@ -2238,7 +2239,7 @@ impl EventProcessor {
         if command_id.trim().is_empty() || request_id.trim().is_empty() || turn_id.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Muse request reply requires exact command, request, and turn ids",
             ));
         }
@@ -2339,7 +2340,10 @@ impl EventProcessor {
         let deadline = Instant::now() + EVENT_DEADLINE;
         let acknowledged = match self.native.call(reply.method, params, deadline).await {
             Ok(ack) => ack,
-            Err(error) if native_no_write(&error.code) || error.code == "native_rejected" => {
+            Err(error)
+                if native_no_write(error.code.as_str())
+                    || error.code == ErrorCode::NativeRejected =>
+            {
                 // Proven not admitted (transport never wrote, or a
                 // schema-documented pre-admission/validation error): the
                 // request stays available for a later reply.
@@ -2865,7 +2869,7 @@ impl EventProcessor {
                 let notification: NativeSessionViewHealthChangedNotification =
                     serde_json::from_value(params).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Muse view-health notification did not match its schema",
                         )
                     })?;
@@ -2903,7 +2907,7 @@ impl EventProcessor {
                 let notification: NativeTurnStartedNotification = serde_json::from_value(params)
                     .map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Muse turn/started did not match the 1.4 schema",
                         )
                     })?;
@@ -2953,7 +2957,7 @@ impl EventProcessor {
                 let notification: NativeTurnModelAttemptStartedNotification =
                     serde_json::from_value(params).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Muse model attempt had no exact turn binding",
                         )
                     })?;
@@ -2987,7 +2991,7 @@ impl EventProcessor {
                 let notification: NativeItemStartedNotification = serde_json::from_value(params)
                     .map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Muse item/started did not match the 1.4 schema",
                         )
                     })?;
@@ -3012,7 +3016,7 @@ impl EventProcessor {
                 let notification: NativeItemCompletedNotification = serde_json::from_value(params)
                     .map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Muse item/updated did not match the 1.4 schema",
                         )
                     })?;
@@ -3024,7 +3028,7 @@ impl EventProcessor {
                 // and still commits every tool fact.
                 if self.status.session_id.as_deref() != Some(notification.session_id.as_str()) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Muse notification did not belong to the owned native session",
                     ));
                 }
@@ -3039,7 +3043,7 @@ impl EventProcessor {
                 let notification: NativeItemCompletedNotification =
                     serde_json::from_value(params.clone()).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Muse item/completed did not match the 1.4 schema",
                         )
                     })?;
@@ -3053,7 +3057,10 @@ impl EventProcessor {
                     )?;
                     if notification.item.kind == "agentMessage" {
                         let text = notification.item.text.as_deref().ok_or_else(|| {
-                            Error::new("native_protocol", "Muse agentMessage omitted its text")
+                            Error::new(
+                                ErrorCode::NativeProtocol,
+                                "Muse agentMessage omitted its text",
+                            )
                         })?;
                         if self.status.model_mismatch.is_none() {
                             let bytes = self.messages.awaiting_bytes.saturating_add(text.len());
@@ -3159,7 +3166,7 @@ impl EventProcessor {
                 let notification: NativeSessionClosedNotification = serde_json::from_value(params)
                     .map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Muse session/closed did not match the 1.4 schema",
                         )
                     })?;
@@ -3175,7 +3182,7 @@ impl EventProcessor {
                 let notification: crate::native::types::NativeViewGapNotification =
                     serde_json::from_value(params).map_err(|_| {
                         Error::new(
-                            "native_protocol",
+                            ErrorCode::NativeProtocol,
                             "Muse view/gap did not match the 1.4 schema",
                         )
                     })?;
@@ -3211,20 +3218,20 @@ impl EventProcessor {
     fn validate_item_turn(&self, session_id: &str, turn_id: Option<&String>) -> Result<()> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse notification did not belong to the owned native session",
             ));
         }
         match turn_id.map(String::as_str) {
             None => Ok(()),
             Some(turn_id) if turn_id.trim().is_empty() => Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse notification did not belong to the owned native session",
             )),
             Some(turn_id) => {
                 if self.status.active_turn_id.as_deref() != Some(turn_id) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Muse item was outside the exact active turn",
                     ));
                 }
@@ -3243,7 +3250,7 @@ impl EventProcessor {
     ) -> Result<bool> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse compaction item did not belong to the owned native session",
             ));
         }
@@ -3252,7 +3259,7 @@ impl EventProcessor {
         };
         if native_turn_id.trim().is_empty() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse compaction item carried an empty native turn id",
             ));
         }
@@ -3268,7 +3275,7 @@ impl EventProcessor {
             return Ok(false);
         }
         Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Muse compaction item did not match the active or latest completed native turn",
         ))
     }
@@ -3474,7 +3481,7 @@ impl EventProcessor {
         let notification: NativeSessionTokenUsageNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse session/tokenUsage did not match the 1.4 schema",
                 )
             })?;
@@ -3535,7 +3542,7 @@ impl EventProcessor {
         let notification: NativeSessionContextUsageNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse session/contextUsage did not match the 1.4 schema",
                 )
             })?;
@@ -3554,7 +3561,7 @@ impl EventProcessor {
     fn check_session_signal(&self, session_id: &str) -> Result<()> {
         if self.status.session_id.as_deref() != Some(session_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse session signal named another native session",
             ));
         }
@@ -3694,7 +3701,10 @@ impl EventProcessor {
             data["changed_paths_truncated"] = Value::Bool(false);
             let mut metadata_bytes = serde_json::to_vec(&data)
                 .map_err(|_| {
-                    Error::new("internal", "Muse fileChange metadata could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Muse fileChange metadata could not be encoded",
+                    )
                 })?
                 .len();
             let mut changed_paths = Vec::new();
@@ -3706,7 +3716,10 @@ impl EventProcessor {
              -> Result<bool> {
                 let path_bytes = serde_json::to_vec(&path)
                     .map_err(|_| {
-                        Error::new("internal", "Muse fileChange path could not be encoded")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Muse fileChange path could not be encoded",
+                        )
                     })?
                     .len()
                     + usize::from(!changed_paths.is_empty());
@@ -3816,13 +3829,13 @@ impl EventProcessor {
                 return Ok(None);
             }
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse toolCall omitted its turn binding",
             ));
         };
         if self.status.active_turn_id.as_deref() != Some(turn_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Muse tool item was outside the exact active turn",
             ));
         }
@@ -3841,7 +3854,7 @@ impl EventProcessor {
         let notification: NativeTurnCompletedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse turn/completed did not match the 1.4 schema",
                 )
             })?;
@@ -3872,7 +3885,7 @@ impl EventProcessor {
             // Leave the cursor and active turn in place until the daemon has
             // command-plane evidence. A projection can synthesize this frame.
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Muse native view is unavailable; terminal requires command-plane confirmation",
             ));
         }
@@ -4066,12 +4079,15 @@ impl EventProcessor {
         let notification: NativeApprovalResolvedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse approval/resolved did not match the 1.4 schema",
                 )
             })?;
         let session_id = self.status.session_id.as_deref().ok_or_else(|| {
-            Error::new("unknown", "Muse approval resolution has no owned session")
+            Error::new(
+                ErrorCode::Unknown,
+                "Muse approval resolution has no owned session",
+            )
         })?;
         if notification.session_id != session_id {
             return self
@@ -4197,14 +4213,16 @@ impl EventProcessor {
         let notification: NativeApprovalUpdatedNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse approval/updated did not match the 1.4 schema",
                 )
             })?;
-        let session_id =
-            self.status.session_id.as_deref().ok_or_else(|| {
-                Error::new("unknown", "Muse approval update has no owned session")
-            })?;
+        let session_id = self.status.session_id.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Muse approval update has no owned session",
+            )
+        })?;
         if notification.session_id != session_id {
             return self
                 .record_gap("Muse approval update named another native session")
@@ -4282,14 +4300,16 @@ impl EventProcessor {
         let notification: NativeUserInputSettledNotification = serde_json::from_value(params)
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse userInput/settled did not match the 1.4 schema",
                 )
             })?;
-        let session_id =
-            self.status.session_id.as_deref().ok_or_else(|| {
-                Error::new("unknown", "Muse prompt settlement has no owned session")
-            })?;
+        let session_id = self.status.session_id.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Muse prompt settlement has no owned session",
+            )
+        })?;
         if notification.session_id != session_id {
             return self
                 .record_gap("Muse prompt settlement named another native session")
@@ -4352,13 +4372,13 @@ impl EventProcessor {
         let notification: NativeSessionStartedNotification = serde_json::from_value(params.clone())
             .map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse session/started omitted its exact session id",
                 )
             })?;
         if notification.session.session_id.trim().is_empty() {
             return Err(Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "Muse session/started omitted its exact session id",
             ));
         }
@@ -4412,7 +4432,7 @@ impl EventProcessor {
         let notification: NativeWorkflowItemNotification =
             serde_json::from_value(params).map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "Muse workflow item did not match the installed schema",
                 )
             })?;
@@ -5043,7 +5063,7 @@ async fn run(
 fn validate_session_and_turn(status: &EventStatus, session_id: &str, turn_id: &str) -> Result<()> {
     if status.session_id.as_deref() != Some(session_id) || turn_id.trim().is_empty() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Muse notification did not belong to the owned native session",
         ));
     }

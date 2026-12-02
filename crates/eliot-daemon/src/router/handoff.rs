@@ -1,5 +1,6 @@
 //! Owner transfer admission; delivery stays on ordinary Router command workers.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{CommandCancelRequest, HandoffRequest};
 
 impl Router {
@@ -19,7 +20,7 @@ impl Router {
             let store = self.inner.store.lock().await;
             if let Some(value) = store.replay_handoff(&principal_name(principal), &request)? {
                 return RpcReply::encode(value)
-                    .map_err(|_| Error::new("internal", "cannot encode handoff replay"));
+                    .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff replay"));
             }
             store.check_handoff_caller(&principal_name(principal), &request)?;
         }
@@ -30,7 +31,12 @@ impl Router {
             .await
             .get_agent(&request.from)?
             .filter(|source| source.generation == request.from_generation)
-            .ok_or_else(|| Error::new("stale_generation", "handoff source generation moved"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "handoff source generation moved",
+                )
+            })?;
         self.checkpoint_handoff_source(&source).await;
         let git = self
             .prepare_handoff_facts(&source, Some(&request.task_command))
@@ -39,14 +45,17 @@ impl Router {
             let mut store = self.inner.store.lock().await;
             if let Some(value) = store.replay_handoff(&principal_name(principal), &request)? {
                 return RpcReply::encode(value)
-                    .map_err(|_| Error::new("internal", "cannot encode handoff replay"));
+                    .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff replay"));
             }
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-                return Err(Error::new("unavailable", "drain prevents new handoffs"));
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "drain prevents new handoffs",
+                ));
             }
             if policy.contains_value(params.as_value()) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "handoff request contains a known credential",
                 ));
             }
@@ -83,7 +92,8 @@ impl Router {
             )
             .await;
         }
-        RpcReply::encode(change.value).map_err(|_| Error::new("internal", "cannot encode handoff"))
+        RpcReply::encode(change.value)
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff"))
     }
 
     pub(super) async fn command_cancel(
@@ -106,6 +116,6 @@ impl Router {
         };
         self.signal_progress();
         RpcReply::encode(change.value)
-            .map_err(|_| Error::new("internal", "cannot encode cancellation"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode cancellation"))
     }
 }

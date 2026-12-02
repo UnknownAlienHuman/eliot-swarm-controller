@@ -1,5 +1,6 @@
 //! A consistent SQLite snapshot while the daemon still owns the Store.
 use super::{Store, sql_error};
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use rusqlite::{
     Connection, OpenFlags,
@@ -21,7 +22,7 @@ impl Store {
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| {
                 Error::new(
-                    "invalid_store",
+                    ErrorCode::InvalidStore,
                     "Store backup size exceeds the platform limit",
                 )
             })
@@ -58,7 +59,7 @@ impl Store {
                 }
                 if Instant::now() >= deadline {
                     return Err(Error::new(
-                        "backup_timeout",
+                        ErrorCode::BackupTimeout,
                         "SQLite online backup did not finish within 120 seconds",
                     ));
                 }
@@ -76,7 +77,7 @@ impl Store {
             .map_err(sql_error)?;
         if journal != "delete" {
             return Err(Error::new(
-                "backup_integrity",
+                ErrorCode::BackupIntegrity,
                 "Store backup could not leave WAL mode",
             ));
         }
@@ -85,7 +86,9 @@ impl Store {
             .write(true)
             .open(destination)
             .and_then(|file| file.sync_all())
-            .map_err(|error| Error::new("platform_io", format!("sync Store backup: {error}")))?;
+            .map_err(|error| {
+                Error::new(ErrorCode::PlatformIo, format!("sync Store backup: {error}"))
+            })?;
         verify_backup(
             destination,
             page_count(&self.connection).map_err(sql_error)?,
@@ -100,7 +103,7 @@ fn page_count(connection: &Connection) -> rusqlite::Result<i64> {
 fn verify_backup(path: &Path, source_pages: i64) -> Result<()> {
     let failure = |error: rusqlite::Error| {
         Error::new(
-            "backup_integrity",
+            ErrorCode::BackupIntegrity,
             format!("could not verify the Store backup: {error}"),
         )
     };
@@ -111,14 +114,14 @@ fn verify_backup(path: &Path, source_pages: i64) -> Result<()> {
         .map_err(failure)?;
     if check != "ok" {
         return Err(Error::new(
-            "backup_integrity",
+            ErrorCode::BackupIntegrity,
             "Store backup failed SQLite quick_check",
         ));
     }
     let pages = page_count(&backup).map_err(failure)?;
     if pages != source_pages {
         return Err(Error::new(
-            "backup_integrity",
+            ErrorCode::BackupIntegrity,
             format!("Store backup has {pages} pages; source has {source_pages}"),
         ));
     }

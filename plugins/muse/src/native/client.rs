@@ -5,6 +5,7 @@
 //! labels, the Muse response-error mapping (only pre-admission/validation
 //! errors prove non-admission), and the stderr regression test.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use eliot_plugin::native_stdio::{
     NativeJsonRpcErrorBody as SharedErrorBody, NativeStdioConfig, StdioClient, StdioProcess,
@@ -81,7 +82,7 @@ impl NativeStdioConfig for MuseStdioConfig {
             } else {
                 "plugin.muse.native.response"
             };
-            Err(Error::new("native_rejected", error.message)
+            Err(Error::new(ErrorCode::NativeRejected, error.message)
                 .with_where(location)
                 .with_origin(
                     eliot_core::FailureOrigin::Harness,
@@ -89,7 +90,7 @@ impl NativeStdioConfig for MuseStdioConfig {
                 ))
         } else {
             Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "{}{}{}",
                     MuseStdioConfig::NATIVE_ERROR_PREFIX,

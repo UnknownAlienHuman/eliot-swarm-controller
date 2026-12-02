@@ -1,5 +1,6 @@
 //! Exact, bounded startup evidence exchanged by the update operator.
 
+use crate::ErrorCode;
 use crate::{Error, FailureOrigin, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -42,7 +43,10 @@ impl UpdateHealthRequest {
                     .bytes()
                     .all(|ch| matches!(ch, b'0'..=b'9' | b'a'..=b'f'))
             {
-                return Err(Error::new("invalid", "invalid update readiness subject"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "invalid update readiness subject",
+                ));
             }
         }
         Ok(())

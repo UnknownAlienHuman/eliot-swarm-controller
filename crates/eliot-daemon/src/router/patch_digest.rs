@@ -7,6 +7,7 @@ mod cache;
 mod diff_text;
 
 pub(super) use cache::PatchReadCache;
+use eliot_core::ErrorCode;
 
 use super::{Principal, Router, hierarchy, principal_name};
 use super::{RpcParams, RpcReply};
@@ -87,7 +88,7 @@ impl Router {
             )
             .await?;
         let mut digest = RpcReply::encode(digest)
-            .map_err(|_| Error::new("internal", "patch digest could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "patch digest could not be encoded"))?;
         self.secret_policy_snapshot()
             .redact_values(digest.as_value_mut());
         Ok(digest)
@@ -105,7 +106,7 @@ impl Router {
     ) -> Result<bool> {
         if request.verb != "launch" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "patch digest attachment requires a launch action",
             ));
         }
@@ -118,7 +119,7 @@ impl Router {
             }
             _ => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "patch digest attachment does not match the rule authority",
                 ));
             }
@@ -178,9 +179,18 @@ impl Router {
             .args
             .get("text")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::new("invalid", "patch digest attachment requires launch text"))?;
-        let mut digest = serde_json::to_value(digest)
-            .map_err(|_| Error::new("internal", "patch digest prompt could not be encoded"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "patch digest attachment requires launch text",
+                )
+            })?;
+        let mut digest = serde_json::to_value(digest).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "patch digest prompt could not be encoded",
+            )
+        })?;
         self.secret_policy_snapshot().redact_values(&mut digest);
         request.args["text"] =
             Value::String(append_patch_digest_prompt(text, digest, fingerprint)?);
@@ -201,7 +211,7 @@ impl Router {
             let agent = load_patch_agent(&store, principal, id, generation, include_fingerprint)?;
             if generation.is_some_and(|generation| generation != agent.generation) {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "the patch digest requires the current Agent generation",
                 ));
             }
@@ -209,14 +219,17 @@ impl Router {
                 .workspace
                 .as_deref()
                 .ok_or_else(|| {
-                    Error::new("invalid", "the patch digest requires an admitted workspace")
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "the patch digest requires an admitted workspace",
+                    )
                 })?
                 .to_owned();
             if expected_workspace.is_some_and(|expected| expected != workspace)
                 || expected_base.is_some_and(|expected| agent.base_oid.as_deref() != Some(expected))
             {
                 return Err(Error::new(
-                    "stale_workspace",
+                    ErrorCode::StaleWorkspace,
                     "the patch digest Agent workspace or base differs from the event snapshot",
                 ));
             }
@@ -262,7 +275,7 @@ impl Router {
             )?;
             if current.generation != agent.generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "the patch digest requires the current Agent generation",
                 ));
             }
@@ -272,7 +285,7 @@ impl Router {
                     .is_some_and(|expected| current.base_oid.as_deref() != Some(expected))
             {
                 return Err(Error::new(
-                    "stale_workspace",
+                    ErrorCode::StaleWorkspace,
                     "the patch digest Agent workspace or base changed during the snapshot",
                 ));
             }
@@ -340,7 +353,7 @@ impl Router {
             )
         })
         .await
-        .map_err(|_| Error::new("internal", "patch digest task failed"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "patch digest task failed"))?;
         Ok((
             AgentPatchDigestResponse {
                 agent: agent.id,
@@ -366,7 +379,7 @@ fn load_patch_agent(
             .filter(|agent| agent.project == registration.id)
             .ok_or_else(|| {
                 Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "review author is outside the registered project",
                 )
             });
@@ -374,7 +387,7 @@ fn load_patch_agent(
     hierarchy::authorize_agent_read(store, principal, id, generation)?;
     store
         .get_agent(id)?
-        .ok_or_else(|| Error::new("not_found", format!("Agent {id} was not found")))
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {id} was not found")))
 }
 
 fn append_patch_digest_prompt(text: &str, mut value: Value, fingerprint: &str) -> Result<String> {
@@ -385,7 +398,12 @@ fn append_patch_digest_prompt(text: &str, mut value: Value, fingerprint: &str) -
         MAX_REVIEW_PATCH_DIGEST_BYTES.min(MAX_EVENT_BYTES.saturating_sub(text.len()));
     loop {
         let encoded = serde_json::to_string(&value)
-            .map_err(|_| Error::new("internal", "patch digest prompt could not be encoded"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "patch digest prompt could not be encoded",
+                )
+            })?
             .replace('`', "\\u0060");
         let fenced = eliot_core::fence_untrusted_text(&encoded);
         let attachment = format!("{heading}{fenced}");
@@ -397,7 +415,7 @@ fn append_patch_digest_prompt(text: &str, mut value: Value, fingerprint: &str) -
         }
         if !drop_digest_prompt_entries(&mut value) {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "review text leaves no room for the bounded patch digest",
             ));
         }

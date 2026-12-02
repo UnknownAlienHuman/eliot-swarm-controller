@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 /// Before scoped coverage, a retained creation proves that prefix pruning
 /// never reached this Agent. Otherwise resume before its first surviving row.
@@ -106,7 +107,7 @@ impl Store {
             )
         };
         let agents = serde_json::to_string(agents)
-            .map_err(|_| Error::new("internal", "event filter could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "event filter could not be encoded"))?;
         self.connection
             .prepare_cached(&format!(
                 "SELECT COALESCE((SELECT floor FROM ({snapshot})

@@ -1,6 +1,7 @@
 //! Owner cleanup candidates derived from the revisioned settings source.
 use super::*;
 use crate::config::settings;
+use eliot_core::ErrorCode;
 use eliot_store::Store;
 use std::io::ErrorKind;
 
@@ -40,7 +41,7 @@ impl Router {
             let check = check_stale_project(&store, id, path);
             let (verdict, reason) = match check {
                 Ok(()) => ("safe", "project_path_missing".to_owned()),
-                Err(error) => ("keep", error.code),
+                Err(error) => ("keep", error.code.as_str().to_owned()),
             };
             items.push(CleanupCandidate {
                 artifact: ArtifactView {
@@ -102,7 +103,7 @@ impl Router {
             )?;
             if read.revision.as_ref() != Some(revision) {
                 return Err(Error::new(
-                    "conflict",
+                    ErrorCode::Conflict,
                     "project settings changed since the cleanup plan",
                 ));
             }
@@ -118,7 +119,7 @@ impl Router {
                     continue;
                 }
                 if let Err(error) = check_stale_project(store, &artifact.project, &artifact.path) {
-                    project_outcome(&mut updated.items[index], Err(&error.code));
+                    project_outcome(&mut updated.items[index], Err(error.code.as_str()));
                     continue;
                 }
                 selected.push(artifact.project.clone());
@@ -159,7 +160,12 @@ fn project_entries(read: &SettingsReadResponse) -> Result<&serde_json::Map<Strin
     read.sections
         .get(&SettingsSection::Projects)
         .and_then(Value::as_object)
-        .ok_or_else(|| Error::new("source_integrity", "settings projects are not an object"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "settings projects are not an object",
+            )
+        })
 }
 
 fn project_path(entry: &Value) -> Result<&str> {
@@ -167,21 +173,26 @@ fn project_path(entry: &Value) -> Result<&str> {
         .get("path")
         .and_then(Value::as_str)
         .map(str::trim)
-        .ok_or_else(|| Error::new("source_integrity", "project registration has no path"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "project registration has no path",
+            )
+        })
 }
 
 fn check_stale_project(store: &Store, id: &str, path: &str) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {
             return Err(Error::new(
-                "project_path_present",
+                ErrorCode::ProjectPathPresent,
                 "registered checkout still exists",
             ));
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(_) => {
             return Err(Error::new(
-                "project_path_unverified",
+                ErrorCode::ProjectPathUnverified,
                 "checkout absence could not be verified",
             ));
         }

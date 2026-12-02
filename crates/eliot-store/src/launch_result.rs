@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::ProjectManagerIdentity;
 
 impl Store {
@@ -91,7 +92,7 @@ impl Store {
         self.ensure_writer_healthy()?;
         if !matches!(outcome, "unknown" | "stale" | "refused" | "passed") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid project check obligation outcome",
             ));
         }
@@ -371,15 +372,17 @@ fn rule_launch_result(
     let Some(origin) = rule_launch_trigger(connection, principal, rule, terminal)? else {
         return Ok(None);
     };
-    let author = origin
-        .agent
-        .as_deref()
-        .ok_or_else(|| Error::new("source_integrity", "launch trigger has no author Agent"))?;
+    let author = origin.agent.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "launch trigger has no author Agent",
+        )
+    })?;
     let recipient = if let Some(to) = to {
         load_agent_by_num(connection, parse_agent_id(to)?)?
     } else {
         let author = load_agent_by_num(connection, parse_agent_id(author)?)?
-            .ok_or_else(|| Error::new("not_found", "author Agent is no longer retained"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "author Agent is no longer retained"))?;
         if let Some(parent) = author.parent {
             load_agent_by_num(connection, parse_agent_id(&parent)?)?
         } else {
@@ -393,7 +396,7 @@ fn rule_launch_result(
         }
     };
     let recipient = recipient
-        .ok_or_else(|| Error::new("not_found", "review has no local manager recipient"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "review has no local manager recipient"))?;
     Ok(Some((origin, recipient)))
 }
 

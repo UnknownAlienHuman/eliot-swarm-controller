@@ -1,5 +1,6 @@
 //! Bounded stderr data. Producers redact before retaining/truncating bytes.
 
+use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 /// Where an adapter obtained evidence for an incomplete native compaction.
@@ -23,25 +24,25 @@ impl CompactionFailure {
     pub fn diagnostic(&self) -> crate::Error {
         let (code, where_, origin, evidence) = match self.stage {
             CompactionFailureStage::NativeReply => (
-                "native_compaction_reply",
+                ErrorCode::NativeCompactionReply,
                 "native.compaction.reply",
                 crate::FailureOrigin::Harness,
                 "native compaction request returned an error",
             ),
             CompactionFailureStage::NativeEvent => (
-                "native_compaction_error",
+                ErrorCode::NativeCompactionError,
                 "native.compaction.events",
                 crate::FailureOrigin::Harness,
                 "native error bound to the exact compaction turn",
             ),
             CompactionFailureStage::Lifecycle => (
-                "compaction_lifecycle_unconfirmed",
+                ErrorCode::CompactionLifecycleUnconfirmed,
                 "plugin.command.compact.lifecycle",
                 crate::FailureOrigin::Unknown,
                 "the adapter could not verify the native compaction lifecycle",
             ),
             CompactionFailureStage::Readback => (
-                "compaction_readback_unconfirmed",
+                ErrorCode::CompactionReadbackUnconfirmed,
                 "plugin.command.compact.readback",
                 crate::FailureOrigin::Unknown,
                 "native readback did not prove completion of this compaction",

@@ -7,6 +7,7 @@ use crate::{
     platform::data_dir::{ensure_private_root, read_private_bytes, replace_private_file},
     scripts::process::{ProcessOutcome, run_owned_process},
 };
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result, api::inference::*};
 use eliot_plugin::{sync::LockExt, text_inference};
 use serde::{Deserialize, Serialize};
@@ -39,18 +40,18 @@ fn scope(principal: &Principal) -> Result<(&str, i64)> {
             token_version,
         } => Ok((client_id, *token_version)),
         _ => Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Memory inference requires its own credential",
         )),
     }
 }
 fn encode<T: Serialize>(value: T) -> Result<RpcReply<T>> {
     RpcReply::encode(value)
-        .map_err(|_| Error::new("internal", "inference DTO could not be encoded"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "inference DTO could not be encoded"))
 }
 fn unknown() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "private inference artifact could not be reconciled",
     )
 }
@@ -58,7 +59,7 @@ fn unknown() -> Error {
 fn missing_native_login(native_home: &Path) -> Error {
     let quoted_home = native_home.display().to_string().replace('\'', "''");
     Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         format!(
             "private Claude login file is missing; run: $env:CLAUDE_CONFIG_DIR='{quoted_home}'; claude auth login"
         ),
@@ -132,7 +133,10 @@ impl Router {
             return RpcReply::from_stored(value).map_err(|_| unknown());
         }
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Err(Error::new("unavailable", "daemon admission is closed"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "daemon admission is closed",
+            ));
         }
         store.inference_credential_preflight(method, &request)?;
         let controller = store.inference_controller_id()?;
@@ -198,7 +202,7 @@ impl Router {
             || (method != "inference.client.promote" && record.operation_id != request.id)
         {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "credential publication has a different binding",
             ));
         }
@@ -323,7 +327,7 @@ impl Router {
             .contains_payload_secret(params.as_value())
         {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "inference request contains a known credential",
             ));
         }
@@ -339,11 +343,14 @@ impl Router {
             return encode(receipt);
         }
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Err(Error::new("unavailable", "daemon admission is closed"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "daemon admission is closed",
+            ));
         }
         if !cfg!(windows) {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "M1 inference is qualified only on Windows",
             ));
         }
@@ -352,9 +359,9 @@ impl Router {
             &self.inner.data_root.join("inference.json"),
             4096,
         )?)
-        .ok_or_else(|| Error::new("invalid", "invalid inference.json route"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "invalid inference.json route"))?;
         if !executable.is_absolute() || !executable.is_file() {
-            return Err(Error::new("invalid", adapter.invalid_executable));
+            return Err(Error::new(ErrorCode::Invalid, adapter.invalid_executable));
         }
         let native_home = self.inner.data_root.join("inference-native");
         ensure_private_root(&native_home)?;
@@ -362,19 +369,19 @@ impl Router {
         match std::fs::metadata(&credentials) {
             Ok(metadata) if metadata.is_dir() => {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "private Claude login path is a directory",
                 ));
             }
             Ok(metadata) if !metadata.is_file() => {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "private Claude login path is not a regular file",
                 ));
             }
             Ok(metadata) if metadata.len() == 0 => {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "private Claude login file is empty",
                 ));
             }
@@ -384,17 +391,20 @@ impl Router {
             }
             Err(_) => {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "could not inspect private Claude login metadata",
                 ));
             }
         }
         let frozen_executable = serde_json::to_value(&executable)
-            .map_err(|_| Error::new("internal", "inference DTO could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "inference DTO could not be encoded"))?;
         let frozen = serde_json::json!({(adapter.executable_key): frozen_executable});
         let mut store = self.inner.store.lock().await;
         if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
-            return Err(Error::new("unavailable", "daemon admission is closed"));
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                "daemon admission is closed",
+            ));
         }
         let (receipt, is_new) =
             store.inference_text(client, version, &request, &frozen, now_ms())?;
@@ -715,7 +725,7 @@ impl Router {
             || call.result_sha256.as_deref() != Some(&request.result_sha256)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "exact retained successful result required",
             ));
         }
@@ -727,7 +737,7 @@ impl Router {
             return Err(unknown());
         }
         if request.offset > bytes.len() {
-            return Err(Error::new("invalid", "range begins beyond result"));
+            return Err(Error::new(ErrorCode::Invalid, "range begins beyond result"));
         }
         let end = (request.offset + request.length).min(bytes.len());
         encode(InferenceResultResponse {

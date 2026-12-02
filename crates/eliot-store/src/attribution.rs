@@ -17,6 +17,7 @@ use super::{
     enforce_page_bytes, insert_daemon_event, load_agent_by_num, parse_enum, sql_error,
     validate_id_age, write_binding,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     AgentState,
     api::{
@@ -209,13 +210,14 @@ impl Store {
             Sender::Owner => {
                 let Some(agent) = agent else {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "owner claim access must name the Agent explicitly",
                     ));
                 };
                 let num = parse_agent_id(agent)?;
-                load_agent_by_num(&self.connection, num)?
-                    .ok_or_else(|| Error::new("not_found", format!("Agent {agent} was not found")))
+                load_agent_by_num(&self.connection, num)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+                })
             }
             Sender::Agent {
                 num,
@@ -224,7 +226,7 @@ impl Store {
             } => {
                 if agent.is_some_and(|target| target != id) {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "Agents claim only their own work area",
                     ));
                 }
@@ -244,7 +246,7 @@ impl Store {
             Some(agent) => {
                 let num = parse_agent_id(agent)?;
                 let row = load_agent_by_num(&self.connection, num)?.ok_or_else(|| {
-                    Error::new("not_found", format!("Agent {agent} was not found"))
+                    Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
                 })?;
                 Some((num, row.project_scope().to_owned()))
             }
@@ -255,7 +257,7 @@ impl Store {
                     && filter != project
                 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "claim project filter does not match the Agent filter",
                     ));
                 }
@@ -274,7 +276,7 @@ impl Store {
                         .is_some_and(|(_, project)| project != current.project_scope());
                 if project_mismatch {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "Agents list only their own project claims",
                     ));
                 }
@@ -288,7 +290,10 @@ impl Store {
 
     fn resolve_who_scope(&self, principal: &str, project: Option<&str>) -> Result<Option<String>> {
         if project.is_some_and(|project| project.trim().is_empty()) {
-            return Err(Error::new("invalid", "who project filter is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "who project filter is invalid",
+            ));
         }
         match parse_sender(principal, "coordination")? {
             Sender::Owner => Ok(project.map(str::to_owned)),
@@ -298,7 +303,7 @@ impl Store {
                 let current = load_current_claim_agent(&self.connection, num, generation)?;
                 if project.is_some_and(|project| project != current.project_scope()) {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "Agents read only their own project workers",
                     ));
                 }
@@ -362,7 +367,7 @@ impl Store {
         let target = self.resolve_claim_agent(principal, request.agent.as_deref())?;
         if target.state.is_terminal() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "claims release on terminal state and cannot start there",
             ));
         }
@@ -386,7 +391,7 @@ impl Store {
             &payload_digest,
         )? {
             let value = serde_json::from_value::<ClaimSetResponse>(decode_json(&stored)?)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change {
@@ -437,7 +442,7 @@ impl Store {
             CLAIM_SET_METHOD,
             &payload_digest,
             &serde_json::to_value(&value)
-                .map_err(|error| Error::new("internal", error.to_string()))?,
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -474,7 +479,7 @@ impl Store {
             .map_err(sql_error)?;
         if live >= i64::try_from(MAX_CLAIMS_PER_AGENT).unwrap_or(i64::MAX) {
             return Err(Error::new(
-                "claim_limit",
+                ErrorCode::ClaimLimit,
                 format!(
                     "Agent {} already holds {MAX_CLAIMS_PER_AGENT} live claims",
                     target.id
@@ -558,7 +563,7 @@ impl Store {
             &payload_digest,
         )? {
             let value = serde_json::from_value::<ClaimReleaseResponse>(decode_json(&stored)?)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change {
@@ -610,7 +615,7 @@ impl Store {
             CLAIM_RELEASE_METHOD,
             &payload_digest,
             &serde_json::to_value(&value)
-                .map_err(|error| Error::new("internal", error.to_string()))?,
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -648,7 +653,7 @@ pub(super) fn transfer_claims_tx(
     )?;
     if claims.len() + destination.len() > MAX_CLAIMS_PER_AGENT {
         return Err(Error::new(
-            "claim_limit",
+            ErrorCode::ClaimLimit,
             "handoff exceeds destination claim limit",
         ));
     }
@@ -659,13 +664,13 @@ pub(super) fn transfer_claims_tx(
             .any(|existing| existing.glob == claim.glob)
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "destination already holds this exact claim",
             ));
         }
         if policy.contains_text(&claim.glob) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "claim identity contains a known secret",
             ));
         }
@@ -729,11 +734,15 @@ fn load_current_claim_agent(
     num: i64,
     generation: i64,
 ) -> Result<eliot_core::Agent> {
-    let current = load_agent_by_num(connection, num)?
-        .ok_or_else(|| Error::new("stale_generation", "Agent generation is no longer current"))?;
+    let current = load_agent_by_num(connection, num)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleGeneration,
+            "Agent generation is no longer current",
+        )
+    })?;
     if current.generation != generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "Agent generation is no longer current",
         ));
     }
@@ -752,7 +761,7 @@ fn replay_claim_write(
 ) -> Result<Option<String>> {
     if command_binding(tx, id)?.is_some() {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "claim write id is already used by a command",
         ));
     }
@@ -767,7 +776,7 @@ fn replay_claim_write(
     if old_principal != principal || old_method != method || old_digest.as_slice() != payload_digest
     {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "claim write id is bound to another principal, method, or payload",
         ));
     }

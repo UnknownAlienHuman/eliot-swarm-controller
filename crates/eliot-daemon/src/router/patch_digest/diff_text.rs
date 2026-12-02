@@ -2,6 +2,7 @@ use super::load_patch_agent;
 use super::{RpcParams, RpcReply};
 use crate::router::{Principal, Router};
 use crate::{git_monitor::GitProbe, platform::script_file::Directory, workspace_git::DiffCheckout};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{
@@ -29,12 +30,15 @@ impl Router {
                 .is_some_and(|generation| generation != agent.generation)
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "diff requires the current Agent generation",
                 ));
             }
             let workspace = agent.workspace.clone().ok_or_else(|| {
-                Error::new("unavailable", "diff requires an admitted Git workspace")
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "diff requires an admitted Git workspace",
+                )
             })?;
             let prepared = store.get_workspace_by_path(&workspace)?;
             let turn = if request.source == GitDiffSource::LastTurn {
@@ -43,7 +47,7 @@ impl Router {
                         .latest_diff_turn(&agent.id, agent.generation)?
                         .ok_or_else(|| {
                             Error::new(
-                                "not_found",
+                                ErrorCode::NotFound,
                                 "no completed turn is available for this generation",
                             )
                         })?,
@@ -82,7 +86,7 @@ impl Router {
         };
         if !eliot_core::api::is_git_oid(&base) {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "the workspace diff base is invalid",
             ));
         }
@@ -150,7 +154,7 @@ impl Router {
         let current_checkout = DiffCheckout::open(&workspace, expected_common)?;
         if !checkout.same_identity(&current_checkout) || current_checkout.head()? != head {
             return Err(Error::new(
-                "stale_workspace",
+                ErrorCode::StaleWorkspace,
                 "Git checkout or HEAD changed during diff; refresh",
             ));
         }
@@ -163,7 +167,7 @@ impl Router {
                 || store.get_workspace_by_path(&workspace)? != prepared
             {
                 return Err(Error::new(
-                    "stale_workspace",
+                    ErrorCode::StaleWorkspace,
                     "Agent workspace changed during diff; refresh",
                 ));
             }
@@ -180,7 +184,8 @@ impl Router {
             truncated: diff.truncated,
         };
         request.validate_response(&response)?;
-        RpcReply::encode(response).map_err(|_| Error::new("internal", "diff could not be encoded"))
+        RpcReply::encode(response)
+            .map_err(|_| Error::new(ErrorCode::Internal, "diff could not be encoded"))
     }
 }
 
@@ -223,7 +228,12 @@ impl PatchBuilder<'_> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let invalid = || Error::new("unavailable", "Git diff returned inconsistent file records");
+        let invalid = || {
+            Error::new(
+                ErrorCode::Unavailable,
+                "Git diff returned inconsistent file records",
+            )
+        };
         let Some(split) = bytes.windows(2).position(|pair| pair == [0, 0]) else {
             return if truncated { Ok(()) } else { Err(invalid()) };
         };
@@ -298,7 +308,9 @@ impl PatchBuilder<'_> {
             let mut bytes = Vec::new();
             file.take((MAX_DIFF_TEXT_BYTES + 1) as u64)
                 .read_to_end(&mut bytes)
-                .map_err(|_| Error::new("unavailable", "cannot read untracked diff file"))?;
+                .map_err(|_| {
+                    Error::new(ErrorCode::Unavailable, "cannot read untracked diff file")
+                })?;
             Ok((bytes, mode))
         })();
         let Ok((bytes, mode)) = content else {

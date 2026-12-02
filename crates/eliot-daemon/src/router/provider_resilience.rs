@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::harness_capabilities::HarnessCapabilities;
+use eliot_core::ErrorCode;
 use eliot_store::{Admission, ProviderProbeCandidate};
 use tokio::sync::watch;
 
@@ -31,14 +32,22 @@ impl Router {
         let revision = eliot_plugin::install::discovery_for(harness)?
             .model_hold_revision
             .ok_or_else(|| {
-                Error::new("unsupported", "native model hold revision is unavailable")
+                Error::new(
+                    ErrorCode::Unsupported,
+                    "native model hold revision is unavailable",
+                )
             })?;
         let environment = super::build_process_environment(snapshot)?;
         let current = tokio::task::spawn_blocking(move || revision(&environment))
             .await
             .ok()
             .flatten()
-            .ok_or_else(|| Error::new("unavailable", "native model hold metadata read failed"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "native model hold metadata read failed",
+                )
+            })?;
         // Compare the exact row so a concurrent newer mismatch stays held.
         let events = {
             let mut store = self.inner.store.lock().await;
@@ -293,10 +302,12 @@ impl Router {
         let harness = profile
             .get("harness")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::new("invalid", "provider probe profile has no harness"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "provider probe profile has no harness")
+            })?;
         if !HarnessCapabilities::of(harness).provider_probe {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "automatic minimal provider probes currently require a Codex profile",
             ));
         }
@@ -315,7 +326,7 @@ impl Router {
                 .is_none_or(str::is_empty)
         {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "provider probe profile needs an explicit model",
             ));
         }
@@ -337,13 +348,13 @@ impl Router {
             .and_then(Value::as_object_mut)
             .ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Codex provider probe lost its frozen profile snapshot",
                 )
             })?;
         if snapshot.get("harness").and_then(Value::as_str) != Some(harness) {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "provider probe harness changed during preparation",
             ));
         }
@@ -371,13 +382,13 @@ impl Router {
         let admission = self.admit_provider_command(prepared).await?;
         let send = admission.linked_command.as_ref().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "provider probe launch did not admit its linked SEND",
             )
         })?;
         let agent_id = send.target.clone().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "provider probe SEND has no Agent target",
             )
         })?;
@@ -492,13 +503,13 @@ impl Router {
         };
         let Some(send_generation) = send.generation else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "provider probe SEND lost its generation binding",
             ));
         };
         if !send.probe || send.target.as_deref() != Some(work.agent_id.as_str()) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "provider probe SEND changed its Agent binding",
             ));
         }
@@ -514,7 +525,7 @@ impl Router {
             || (agent.generation != send_generation && agent.generation != 0)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "provider probe Agent generation changed before cleanup",
             ));
         }
@@ -560,8 +571,12 @@ impl Router {
             id: ulid::Ulid::new().to_string(),
             agent: agent_id.to_owned(),
         };
-        let params = serde_json::to_value(request)
-            .map_err(|_| Error::new("internal", "provider probe cleanup request is invalid"))?;
+        let params = serde_json::to_value(request).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "provider probe cleanup request is invalid",
+            )
+        })?;
         let id = required_text(&params, "id")?;
         let agent = required_text(&params, "agent")?;
         let deadline = tokio::time::Instant::now() + PROBE_CLEANUP_WAIT;
@@ -602,10 +617,12 @@ impl Router {
                 // An unknown artifact is an uncertain effect: never settle
                 // it automatically. Return at once so the Owner inbox item
                 // carries the exact `swarm artifact reconcile` command.
-                Err(error) if error.code == "provider_probe_artifact_unknown" => {
+                Err(error) if error.code == ErrorCode::ProviderProbeArtifactUnknown => {
                     return Err(error);
                 }
-                Err(error) if error.code == "busy" && tokio::time::Instant::now() < deadline => {
+                Err(error)
+                    if error.code == ErrorCode::Busy && tokio::time::Instant::now() < deadline =>
+                {
                     #[expect(
                         clippy::disallowed_methods,
                         reason = "This bounded wait is owned by the surrounding operation."
@@ -682,7 +699,7 @@ impl Router {
             tokio::select! {
                 changed = progress.changed() => {
                     if changed.is_err() {
-                        return Err(Error::new("unavailable", "provider probe progress closed"));
+                        return Err(Error::new(ErrorCode::Unavailable, "provider probe progress closed"));
                     }
                 }
                 changed = shutdown.changed() => {

@@ -12,6 +12,7 @@
 //! Its model/list projection follows the private provider/config store used
 //! by an OpenCode launch.
 
+use eliot_core::ErrorCode;
 use std::{ffi::OsStr, path::Path};
 
 use super::apply_environment;
@@ -56,14 +57,14 @@ pub(crate) async fn run_canonical_models(
     for id in text.lines().filter(|line| !line.trim().is_empty()) {
         if !valid_model_id(id) || !id.contains('/') {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "OpenCode models catalogue is malformed",
             ));
         }
         ids.push(id.to_owned());
         if ids.len() > MAX_MODELS {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "OpenCode models catalogue exceeds 1024 entries",
             ));
         }
@@ -166,7 +167,7 @@ pub(crate) async fn run_model_metadata(
 pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetadata>> {
     let value: Value = serde_json::from_str(text).map_err(|_| {
         Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode model.list metadata was unreadable",
         )
     })?;
@@ -176,13 +177,13 @@ pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetad
         .as_array()
         .ok_or_else(|| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "OpenCode model.list metadata was unreadable",
             )
         })?;
     if items.len() > MAX_MODELS {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "OpenCode model.list catalogue exceeds 1024 entries",
         ));
     }
@@ -213,7 +214,7 @@ pub(crate) fn parse_model_list_output(text: &str) -> Result<Vec<NativeModelMetad
         let variants = item.get("variants").and_then(Value::as_array);
         if variants.is_some_and(|variants| variants.len() > MAX_VARIANTS_PER_MODEL) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "OpenCode model.list reports too many variants",
             ));
         }

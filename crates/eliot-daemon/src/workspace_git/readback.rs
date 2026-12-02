@@ -6,6 +6,7 @@ use crate::daemon::workers::WorkerReporter;
 use crate::fs_invalidation::WatchChange;
 use crate::fs_invalidation::{FilesystemRevision, WorkspaceInvalidation};
 use crate::platform::is_reparse_point;
+use eliot_core::ErrorCode;
 use eliot_core::api::{ProjectCheckoutView, ProjectRegistrationView};
 use eliot_plugin::sync::LockExt;
 use futures_util::{StreamExt, stream};
@@ -339,7 +340,7 @@ impl ProjectReadCache {
             reporter.project_read_failed(
                 &common,
                 &Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     format!(
                         "project Git checkout revision changed during three consecutive observations ({count} invalidated observations)"
                     ),
@@ -432,7 +433,12 @@ pub(crate) struct CheckoutReadStamp {
 
 impl DiffCheckout {
     pub(crate) fn open(workspace: &str, expected_common: Option<&str>) -> Result<Self> {
-        let rejected = || problem("unavailable", "cannot bind the exact Git checkout for diff");
+        let rejected = || {
+            problem(
+                ErrorCode::Unavailable,
+                "cannot bind the exact Git checkout for diff",
+            )
+        };
         let path = canonical_root(workspace)?;
         let root = Directory::open(&path)?;
         let dot_git = path.join(".git");
@@ -486,7 +492,12 @@ impl DiffCheckout {
     }
 
     pub(crate) fn head(&self) -> Result<String> {
-        let no_head = || problem("unavailable", "cannot resolve the checkout HEAD for diff");
+        let no_head = || {
+            problem(
+                ErrorCode::Unavailable,
+                "cannot resolve the checkout HEAD for diff",
+            )
+        };
         let head = line(&read_diff_metadata(self.git_dir.file("HEAD")?, 4096)?)?;
         if is_git_oid(&head) {
             return Ok(head);
@@ -510,15 +521,21 @@ impl DiffCheckout {
                 Some(Sha256::digest(bytes).into())
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err(problem("unavailable", "cannot stamp the Git index")),
+            Err(_) => {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "cannot stamp the Git index",
+                ));
+            }
         };
         let mut directories = Vec::new();
         for dir in [&self.root, &self.git_dir, &self.common_dir] {
-            directories.extend(
-                dir.directory_identities(1).map_err(|_| {
-                    problem("unavailable", "cannot stamp the Git directory identity")
-                })?,
-            );
+            directories.extend(dir.directory_identities(1).map_err(|_| {
+                problem(
+                    ErrorCode::Unavailable,
+                    "cannot stamp the Git directory identity",
+                )
+            })?);
         }
         Ok(CheckoutReadStamp {
             directories,
@@ -578,7 +595,12 @@ impl DiffCheckout {
                     && value.len() <= 256
                     && eliot_core::api::valid_diff_path(value)
             })
-            .ok_or_else(|| problem("unavailable", "cannot resolve the local origin default"))?;
+            .ok_or_else(|| {
+                problem(
+                    ErrorCode::Unavailable,
+                    "cannot resolve the local origin default",
+                )
+            })?;
         let tip = eliot_core::GitUpstreamTip {
             reference: reference.to_owned(),
             oid: self.reference_oid(reference)?,
@@ -586,16 +608,26 @@ impl DiffCheckout {
         tip.branch()
             .is_some()
             .then_some(tip)
-            .ok_or_else(|| problem("unavailable", "invalid local origin default"))
+            .ok_or_else(|| problem(ErrorCode::Unavailable, "invalid local origin default"))
     }
 
     fn reference_oid(&self, reference: &str) -> Result<String> {
-        let no_head = || problem("unavailable", "cannot resolve the checkout Git ref");
+        let no_head = || {
+            problem(
+                ErrorCode::Unavailable,
+                "cannot resolve the checkout Git ref",
+            )
+        };
         self.read_reference_oid(reference)?.ok_or_else(no_head)
     }
 
     fn read_reference_oid(&self, reference: &str) -> Result<Option<String>> {
-        let no_head = || problem("unavailable", "cannot resolve the checkout Git ref");
+        let no_head = || {
+            problem(
+                ErrorCode::Unavailable,
+                "cannot resolve the checkout Git ref",
+            )
+        };
         if self
             .common_dir
             .path
@@ -650,12 +682,15 @@ impl DiffCheckout {
 
 fn read_diff_metadata(file: fs::File, limit: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| problem("unavailable", "Git diff metadata could not be read"))?;
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|_| {
+        problem(
+            ErrorCode::Unavailable,
+            "Git diff metadata could not be read",
+        )
+    })?;
     if bytes.len() as u64 > limit {
         return Err(problem(
-            "unavailable",
+            ErrorCode::Unavailable,
             "Git diff metadata exceeds its bound",
         ));
     }
@@ -724,7 +759,7 @@ impl WorkspaceGit {
                         origin,
                         checkouts,
                         Some(problem(
-                            "unavailable",
+                            ErrorCode::Unavailable,
                             "live project Git read could not verify the complete checkout inventory",
                         )),
                     )
@@ -736,7 +771,7 @@ impl WorkspaceGit {
                 None,
                 Vec::new(),
                 Some(problem(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "live project Git read exceeded its deadline",
                 )),
             ),
@@ -789,7 +824,7 @@ impl WorkspaceGit {
             Ok::<_, Error>((Arc::new(fresh), recovering, attempt))
         })
         .await
-        .map_err(|_| problem("internal", "project Git watcher task failed"))??;
+        .map_err(|_| problem(ErrorCode::Internal, "project Git watcher task failed"))??;
 
         loop {
             let result = self.observe_project_revision(common, &watch, attempt).await;
@@ -799,7 +834,7 @@ impl WorkspaceGit {
             drop(result);
             if rebuilt {
                 return Err(problem(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "project Git watcher lost checkout coverage",
                 ));
             }
@@ -812,7 +847,7 @@ impl WorkspaceGit {
                 ProjectWatch::open(&common, paths, wake).map(Arc::new)
             })
             .await
-            .map_err(|_| problem("internal", "project Git watcher task failed"))??;
+            .map_err(|_| problem(ErrorCode::Internal, "project Git watcher task failed"))??;
         }
     }
 
@@ -841,8 +876,8 @@ impl WorkspaceGit {
         if !is_current() {
             return Ok(unverified());
         }
-        let stamps =
-            stamps.map_err(|_| problem("internal", "project checkout stamp task failed"))??;
+        let stamps = stamps
+            .map_err(|_| problem(ErrorCode::Internal, "project checkout stamp task failed"))??;
         let deadline = Instant::now() + ORIGIN_READ_TIME;
         let (origin, mut checkouts, complete) = self
             .read_project(
@@ -857,7 +892,7 @@ impl WorkspaceGit {
         }
         if !complete {
             return Err(problem(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "project Git observation could not verify the complete checkout inventory",
             ));
         }
@@ -867,8 +902,8 @@ impl WorkspaceGit {
         if !is_current() {
             return Ok(unverified());
         }
-        let after =
-            after.map_err(|_| problem("internal", "project checkout stamp task failed"))??;
+        let after = after
+            .map_err(|_| problem(ErrorCode::Internal, "project checkout stamp task failed"))??;
         if stamps != after {
             return Ok(unverified());
         }
@@ -979,7 +1014,7 @@ impl WorkspaceGit {
             .await?;
         if output.code != 0 {
             return Err(problem(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "Git worktree registry could not be read",
             ));
         }
@@ -1251,7 +1286,7 @@ fn project_watcher(
     use notify::{EventKind, RecursiveMode, event::ModifyKind};
     use std::collections::BTreeSet;
 
-    let unsupported = || problem("unsupported", PROJECT_WATCH_BINDINGS_UNAVAILABLE);
+    let unsupported = || problem(ErrorCode::Unsupported, PROJECT_WATCH_BINDINGS_UNAVAILABLE);
     let common = canonical_root(common).map_err(|_| unsupported())?;
     let registry = common.join("worktrees");
     let mut paths = BTreeMap::from([(common.clone(), RecursiveMode::NonRecursive)]);
@@ -1270,7 +1305,7 @@ fn project_watcher(
             {
                 if i >= PROJECT_WATCH_CHECKOUTS {
                     return Err(problem(
-                        "unsupported",
+                        ErrorCode::Unsupported,
                         "project Git watcher checkout limit exceeded",
                     ));
                 }
@@ -1343,7 +1378,7 @@ fn project_watcher(
     }
     if paths.len() > 4 * PROJECT_WATCH_CHECKOUTS {
         return Err(problem(
-            "unsupported",
+            ErrorCode::Unsupported,
             "project Git watcher path limit exceeded",
         ));
     }
@@ -1443,7 +1478,7 @@ fn project_watcher(
     _wake: Arc<tokio::sync::Notify>,
 ) -> Result<(WorkspaceInvalidation, HashSet<String>)> {
     Err(problem(
-        "unsupported",
+        ErrorCode::Unsupported,
         "project Git watchers are unavailable on this platform",
     ))
 }

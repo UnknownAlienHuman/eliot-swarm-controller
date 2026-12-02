@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use std::{
     collections::HashSet,
     fs,
@@ -31,14 +32,17 @@ pub(super) fn prepare(
 ) -> Result<Option<PreparedConfig>> {
     let profile = agent.profile_snapshot.as_object().ok_or_else(|| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{} requires a frozen profile", layout.name),
         )
     })?;
     let policy = McpPolicy::parse_snapshot(profile)?;
     let allow = parse_snapshot_allow_list(profile)?;
     if policy == McpPolicy::Inherit && !allow.is_empty() {
-        return Err(Error::new("profile_error", "mcp_allow requires minimal"));
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "mcp_allow requires minimal",
+        ));
     }
     let workspace = agent
         .workspace
@@ -46,7 +50,7 @@ pub(super) fn prepare(
         .and_then(|path| fs::canonicalize(path).ok())
         .ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("{} workspace is unavailable", layout.name),
             )
         })?;
@@ -77,7 +81,7 @@ pub(super) fn prepare(
         .any(|name| !sources.selected.contains_key(name))
     {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{} mcp_allow names an unavailable server", layout.name),
         ));
     }
@@ -85,14 +89,14 @@ pub(super) fn prepare(
     let bytes =
         serde_json::to_vec(&json!({(layout.servers_key): sources.selected})).map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 format!("Could not encode {} MCP config", layout.name),
             )
         })?;
     let path = instance.join(layout.file);
     replace_private_file(instance, layout.file, &bytes).map_err(|error| {
         source_error(
-            &error.code,
+            error.code,
             &format!(
                 "Could not publish private {} MCP config ({})",
                 layout.name, error.message
@@ -119,7 +123,7 @@ fn global_config_dir(environment: &Value, layout: NativeMcpSources) -> Result<Pa
         .map(|home| home.join(layout.global_dir))
         .ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("{} native home is unavailable", layout.name),
             )
         })
@@ -131,10 +135,10 @@ fn read(path: &Path, layout: NativeMcpSources) -> Result<Option<Value>> {
         &format!("{} MCP source", layout.name),
         owner_scan::MAX_SCAN_BYTES,
     )
-    .map_err(|error| source_error(&error.code, &error.message, path))
+    .map_err(|error| source_error(error.code, &error.message, path))
 }
 
-fn source_error(code: &str, reason: &str, path: &Path) -> Error {
+fn source_error(code: ErrorCode, reason: &str, path: &Path) -> Error {
     Error::new(
         code,
         format!("{reason}: {}", display_path(&path.to_string_lossy())),
@@ -152,14 +156,14 @@ fn reject_plugins(layer: &Path, layout: NativeMcpSources) -> Result<()> {
             Ok(false) => (),
             Ok(true) => {
                 return Err(source_error(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     &format!("{} minimal cannot filter plugin MCP sources", layout.name),
                     &path,
                 ));
             }
             Err(_) => {
                 return Err(source_error(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     &format!("{} plugin source is unreadable", layout.name),
                     &path,
                 ));
@@ -205,7 +209,7 @@ impl Sources<'_> {
                 .is_some_and(|doc| doc.get(self.layout.redirected_home_key).is_some())
             {
                 return Err(source_error(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     &format!(
                         "{} cannot check the personal customization directory declared in",
                         self.layout.name
@@ -231,7 +235,7 @@ impl Sources<'_> {
                 })
         }) {
             return Err(source_error(
-                "unsupported",
+                ErrorCode::Unsupported,
                 &format!(
                     "{} cannot check redirected plugin MCP sources declared in",
                     self.layout.name
@@ -245,7 +249,7 @@ impl Sources<'_> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => {
                 return Err(source_error(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     &format!("{} plugin directory is unreadable", self.layout.name),
                     &path,
                 ));
@@ -263,7 +267,7 @@ impl Sources<'_> {
             let plugin = plugin
                 .map_err(|_| {
                     source_error(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         &format!("{} plugin directory is unreadable", self.layout.name),
                         &path,
                     )
@@ -272,7 +276,7 @@ impl Sources<'_> {
             if fs::metadata(&plugin)
                 .map_err(|_| {
                     source_error(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         &format!("{} plugin entry is unreadable", self.layout.name),
                         &plugin,
                     )

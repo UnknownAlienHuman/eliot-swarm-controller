@@ -11,6 +11,7 @@ use super::{
     redact_native_error, redact_source_gap, safe_cause_code, signal_progress, source_state_binding,
 };
 use super::{native_children, observation, source_handoff};
+use eliot_core::ErrorCode;
 
 use crate::command_guard::{CommandGuardPolicy, CommandGuardRequest, REQUEST_FIELD};
 use crate::common::{now_ms, secure_eq};
@@ -135,7 +136,7 @@ impl ReadyToolBatches {
                             let _ = job.reply.send(ToolBatchOutcome::RestartCutoff(cutoff.clone()));
                         } else if job.deadline <= acquired {
                             let _ = job.reply.send(ToolBatchOutcome::Unsettled(Error::new(
-                                "busy",
+                                ErrorCode::Busy,
                                 "Store lock deadline elapsed for events.put",
                             )));
                         } else if !job.reply.is_closed() {
@@ -192,7 +193,7 @@ impl ReadyToolBatches {
         {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => ToolBatchOutcome::Unsettled(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "tool group acknowledgement was not delivered",
             )),
             Err(_) => {
@@ -200,12 +201,12 @@ impl ReadyToolBatches {
                 if let Some(index) = queue.iter().position(|job| Arc::ptr_eq(&job.ticket, &ticket)) {
                     queue.remove(index);
                     ToolBatchOutcome::Unsettled(Error::new(
-                        "busy",
+                        ErrorCode::Busy,
                         "Store lock deadline elapsed for events.put",
                     ))
                 } else {
                     ToolBatchOutcome::Unsettled(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "tool group acknowledgement deadline elapsed after dequeue",
                     ))
                 }
@@ -263,7 +264,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                 | "hook.event"
         ) {
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "plugin host request method is unsupported",
             ))
         } else {
@@ -281,7 +282,10 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                 .as_deref()
                 .is_some_and(|credential| secure_eq(credential, &expected_credential))
             {
-                Err(Error::new("not_allowed", "plugin credential is invalid"))
+                Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "plugin credential is invalid",
+                ))
             } else if let Some(error) = observation::callback_error(
                 &store,
                 observation.as_ref(),
@@ -310,7 +314,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                                 Ok(Value::Bool(true))
                             }
                             _ => Err(Error::new(
-                                "invalid",
+                                ErrorCode::Invalid,
                                 "preview chunk or source binding is invalid",
                             )),
                         }
@@ -325,7 +329,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                             || params.get("generation").and_then(Value::as_i64) != Some(generation)
                         {
                             Err(Error::new(
-                                "stale_generation",
+                                ErrorCode::StaleGeneration,
                                 "process.put does not match the current plugin generation",
                             ))
                         } else {
@@ -347,13 +351,13 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                                     {
                                         Ok(result) => result,
                                         Err(_) => Err(Error::new(
-                                            "unknown",
+                                            ErrorCode::Unknown,
                                             "process.put acknowledgement deadline elapsed",
                                         )),
                                     }
                                 }
                                 _ => Err(Error::new(
-                                    "invalid",
+                                    ErrorCode::Invalid,
                                     "process.put requires a nonzero PID and the harness role",
                                 )),
                             }
@@ -370,7 +374,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                             || params.get("generation").and_then(Value::as_i64) != Some(generation)
                         {
                             Err(Error::new(
-                                "stale_generation",
+                                ErrorCode::StaleGeneration,
                                 "usage.sample does not match the current plugin generation",
                             ))
                         } else {
@@ -426,12 +430,9 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                         )
                         .await;
                         match result {
-                            Err(error) if error.code == "unknown" => Err(late_batch_error(
-                                &state,
-                                &agent_id,
-                                generation,
-                                "store_commit",
-                            )),
+                            Err(error) if error.code == ErrorCode::Unknown => Err(
+                                late_batch_error(&state, &agent_id, generation, "store_commit"),
+                            ),
                             result => result,
                         }
                     }
@@ -451,7 +452,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                             .await
                         } else if observation.is_some() {
                             Err(Error::new(
-                                "not_allowed",
+                                ErrorCode::NotAllowed,
                                 "source.gap binding does not match this Agent generation",
                             ))
                         } else {
@@ -517,7 +518,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                                             }
                                         }
                                         Err(_) => Err(Error::new(
-                                            "busy",
+                                            ErrorCode::Busy,
                                             "Store lock deadline elapsed for source.state",
                                         )),
                                     }
@@ -526,7 +527,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                             }
                         } else if observation.is_some() {
                             Err(Error::new(
-                                "not_allowed",
+                                ErrorCode::NotAllowed,
                                 "source.state is outside this plugin's Agent binding",
                             ))
                         } else {
@@ -546,7 +547,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                         drop(params);
                         if observation.is_some() {
                             Err(Error::new(
-                                "not_allowed",
+                                ErrorCode::NotAllowed,
                                 "observer callbacks cannot register native children",
                             ))
                         } else {
@@ -565,14 +566,15 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                     "hook.event" => {
                         if observation.is_some() {
                             Err(Error::new(
-                                "not_allowed",
+                                ErrorCode::NotAllowed,
                                 "observer callbacks cannot claim turn context",
                             ))
                         } else {
                             match serde_json::from_value::<HookEvent>(params) {
-                                Err(_) => {
-                                    Err(Error::new("invalid", "hook.event params are malformed"))
-                                }
+                                Err(_) => Err(Error::new(
+                                    ErrorCode::Invalid,
+                                    "hook.event params are malformed",
+                                )),
                                 Ok(event)
                                     if !matches!(
                                         event.hook.as_str(),
@@ -581,7 +583,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                                         || event.consumer_id.trim().is_empty() =>
                                 {
                                     Err(Error::new(
-                                        "invalid",
+                                        ErrorCode::Invalid,
                                         "hook.event requires before_tool or before_model with an exact turn and consumer",
                                     ))
                                 }
@@ -602,7 +604,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                                             })
                                             .map_err(|_| {
                                                 Error::new(
-                                                    "internal",
+                                                    ErrorCode::Internal,
                                                     "hook context response could not be encoded",
                                                 )
                                             })
@@ -610,7 +612,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                                         Err(error) => Err(error),
                                     },
                                     Err(_) => Err(Error::new(
-                                        "busy",
+                                        ErrorCode::Busy,
                                         "hook context claim Store deadline elapsed",
                                     )),
                                 },
@@ -618,7 +620,7 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
                         }
                     }
                     _ => Err(Error::new(
-                        "unsupported",
+                        ErrorCode::Unsupported,
                         "plugin request method is not implemented",
                     )),
                 }
@@ -641,7 +643,9 @@ pub(super) async fn serve_plugin_requests(mut connection: PluginConnection, sour
         let unsettled = matches!(
             method.as_str(),
             "events.put" | "source.gap" | "source.handoff" | "source.health"
-        ) && result.as_ref().is_err_and(|error| error.code == "unknown");
+        ) && result
+            .as_ref()
+            .is_err_and(|error| error.code == ErrorCode::Unknown);
         let replied = client.respond(request_id, result, reply_deadline).await;
         // On a broken reply path, the runtime actor owns source retirement and
         // generation loss. A reader that already reached EOF may still have
@@ -808,19 +812,27 @@ async fn put_usage_sample(
     until: Instant,
 ) -> Result<Value> {
     let mut request: SessionUsageSampleRequest = serde_json::from_value(params)
-        .map_err(|_| Error::new("invalid", "usage.sample params are malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "usage.sample params are malformed"))?;
     request.validate()?;
     if request.agent_id != bound_agent || request.generation != bound_generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "usage.sample binding does not match the current plugin generation",
         ));
     }
-    let mut usage = serde_json::to_value(&request.usage)
-        .map_err(|_| Error::new("invalid", "usage.sample payload could not be encoded"))?;
+    let mut usage = serde_json::to_value(&request.usage).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "usage.sample payload could not be encoded",
+        )
+    })?;
     SecretPolicy::new(credentials.iter()).redact_values(&mut usage);
-    request.usage = serde_json::from_value(usage)
-        .map_err(|_| Error::new("invalid", "usage.sample payload is invalid after redaction"))?;
+    request.usage = serde_json::from_value(usage).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "usage.sample payload is invalid after redaction",
+        )
+    })?;
     request.validate()?;
 
     let latest = match timeout_at(until, store.lock()).await {
@@ -832,14 +844,14 @@ async fn put_usage_sample(
             now_ms(),
         ),
         Err(_) => Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "Store lock deadline elapsed for usage.sample",
         )),
     }?;
     monitoring.record_session_usage(bound_agent, bound_generation, latest);
     serde_json::to_value(SessionUsageSampleAck { accepted: true }).map_err(|_| {
         Error::new(
-            "internal",
+            ErrorCode::Internal,
             "usage.sample acknowledgement could not be encoded",
         )
     })
@@ -854,7 +866,7 @@ async fn put_events(
     until: Instant,
     rejected: &mut Option<SourceGap>,
 ) -> Result<Value> {
-    let invalid_batch = || Error::new("invalid", "events.put params are malformed");
+    let invalid_batch = || Error::new(ErrorCode::Invalid, "events.put params are malformed");
     let credentials = intake.credentials;
     let monitoring = intake.monitoring;
     let guard_policy = intake.policy;
@@ -863,7 +875,7 @@ async fn put_events(
     let subject = binding.expected_subject()?;
     if is_child && subject.is_some() {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "events.put generation does not match this Agent generation",
         ));
     }
@@ -877,7 +889,7 @@ async fn put_events(
     let batch = match batch {
         Ok(batch) => batch,
         Err(error) => {
-            *rejected = rejection_gap(gap, &error.code, credentials);
+            *rejected = rejection_gap(gap, error.code.as_str(), credentials);
             return Err(error);
         }
     };
@@ -928,7 +940,7 @@ async fn put_events(
                     .await
             }
             Err(error) => {
-                *rejected = rejection_gap(gap, &error.code, credentials);
+                *rejected = rejection_gap(gap, error.code.as_str(), credentials);
                 return Err(error);
             }
         }
@@ -1056,7 +1068,7 @@ async fn put_events(
                         return Err(planned_restart_cutoff_error(&cutoff));
                     }
                     Err(Error::new(
-                        "busy",
+                        ErrorCode::Busy,
                         "Store lock deadline elapsed for events.put",
                     ))
                 }
@@ -1070,7 +1082,7 @@ async fn put_events(
             Ok(json!(ack))
         }
         Err(error) => {
-            let cause = safe_cause_code(&error.code);
+            let cause = safe_cause_code(error.code.as_str());
             record_store_batch_rejection(
                 credentials,
                 &AgentKey {
@@ -1092,7 +1104,7 @@ async fn put_events(
             match error.code.as_str() {
                 "unknown" | "busy" | "not_allowed" | "stale_generation" => Err(error),
                 _ => Err(Error::new(
-                    "rejected",
+                    ErrorCode::Rejected,
                     format!("events.put rejected: {cause}"),
                 )),
             }
@@ -1107,7 +1119,7 @@ fn planned_restart_cutoff(host: &std::sync::Weak<HostState>) -> Option<String> {
 
 fn planned_restart_cutoff_error(cutoff: &str) -> Error {
     Error::new(
-        "unavailable",
+        ErrorCode::Unavailable,
         format!("planned restart native input cutoff {cutoff}; no new batch write was attempted"),
     )
 }
@@ -1158,7 +1170,7 @@ fn apply_command_guard(
     }
     if batch.source != "stream" {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "command guard context is valid only on the live stream source",
         ));
     }
@@ -1175,12 +1187,12 @@ fn apply_command_guard(
         }
         if event.kind != "request.opened" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "command guard context requires request.opened",
             ));
         }
         let guard: CommandGuardRequest = serde_json::from_value(raw_guard)
-            .map_err(|_| Error::new("invalid", "command guard context is malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "command guard context is malformed"))?;
         if guard.commands.is_empty()
             || guard.commands.len() > crate::command_guard::MAX_REQUEST_COMMANDS
             || guard.commands.iter().any(|command| {
@@ -1192,7 +1204,7 @@ fn apply_command_guard(
             })
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "command guard command list is invalid",
             ));
         }
@@ -1202,7 +1214,7 @@ fn apply_command_guard(
             .map(str::to_owned)
         else {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "guarded request has no exact request id",
             ));
         };
@@ -1212,19 +1224,22 @@ fn apply_command_guard(
             .map(str::to_owned)
         else {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "guarded request has no exact turn id",
             ));
         };
         if request_id.trim().is_empty() || turn_id.trim().is_empty() {
-            return Err(Error::new("invalid", "guarded request identity is empty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "guarded request identity is empty",
+            ));
         }
         let Some(reason) = policy.refusal(&guard.commands) else {
             continue;
         };
         if refusal.is_some() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "one native source batch cannot decide multiple guarded requests",
             ));
         }
@@ -1232,7 +1247,12 @@ fn apply_command_guard(
         let details = data
             .get_mut("details")
             .and_then(Value::as_object_mut)
-            .ok_or_else(|| Error::new("invalid", "guarded approval details must be an object"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "guarded approval details must be an object",
+                )
+            })?;
         details.insert("guard_refusal".to_owned(), Value::String(reason.clone()));
         refusal = Some(PermissionRefusal {
             agent_id: batch.agent_id.clone(),
@@ -1316,7 +1336,7 @@ async fn persist_rejected_batch_gap(
                 bus.publish(&change.events);
                 return true;
             }
-            Err(error) if error.code == "busy" && attempt == 0 => {}
+            Err(error) if error.code == ErrorCode::Busy && attempt == 0 => {}
             Err(_) => return false,
         }
     }

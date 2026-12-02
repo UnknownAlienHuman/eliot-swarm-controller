@@ -1,8 +1,8 @@
 //! Connect without collecting the server-side LocalPeer.
 use crate::io_error;
-#[cfg(not(unix))]
-use eliot_core::Error;
 use eliot_core::Result;
+#[cfg(not(unix))]
+use eliot_core::{Error, ErrorCode};
 use tokio::time::Instant;
 
 #[cfg(unix)]
@@ -32,7 +32,7 @@ pub(crate) async fn connect(endpoint: &str, until: Instant) -> Result<ClientStre
                 // The pipe stayed busy: no request bytes were written, so
                 // nothing was admitted and the call is safe to retry.
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "daemon IPC connect deadline elapsed before any request was sent",
                 ));
             }
@@ -53,7 +53,7 @@ pub(crate) async fn connect(endpoint: &str, until: Instant) -> Result<ClientStre
     {
         let _ = (endpoint, until);
         Err(Error::new(
-            "platform_unsupported",
+            ErrorCode::PlatformUnsupported,
             "local IPC is implemented for Windows and Unix",
         ))
     }

@@ -2,6 +2,7 @@
 //! This is deliberately not a session executor or a general rollout discovery API.
 
 use crate::discovery::fingerprint;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, NativeEvent, Result, SecretPolicy,
     api::{
@@ -222,7 +223,8 @@ impl LiveRollout {
         };
         let joined = (&mut pending.task).await;
         let mut pending = self.pending.take().ok_or_else(unavailable)?;
-        joined.map_err(|_| Error::new("unknown", "Codex live rollout read task failed"))?;
+        joined
+            .map_err(|_| Error::new(ErrorCode::Unknown, "Codex live rollout read task failed"))?;
         let (file, page) = pending
             .result
             .get_mut()
@@ -452,7 +454,7 @@ fn live_identifier(value: &str, policy: &SecretPolicy) -> Result<()> {
 
 fn live_secret() -> Error {
     Error::new(
-        "secret_in_payload",
+        ErrorCode::SecretInPayload,
         "Codex live rollout immutable binding contains a known secret",
     )
 }
@@ -934,14 +936,14 @@ fn native_timestamp(value: &str) -> Result<i64> {
 
 fn live_unsupported() -> Error {
     Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         "Codex rollout record shape is outside the live projection",
     )
 }
 
 fn live_unbound() -> Error {
     Error::new(
-        "source_integrity",
+        ErrorCode::SourceIntegrity,
         "Codex rollout record has no unambiguous native turn or call binding",
     )
 }
@@ -1749,7 +1751,7 @@ fn reject_cursor_secrets(cursor: &RolloutCursor, secrets: &[String]) -> Result<(
 fn reject_secret_text(value: &str, secrets: &[String]) -> Result<()> {
     if SecretPolicy::new(secrets.iter().cloned()).contains_text(value) {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "Codex rollout cursor contains a known secret",
         ));
     }
@@ -1772,7 +1774,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 fn map_io_error(error: std::io::Error) -> Error {
     if error.kind() == std::io::ErrorKind::Unsupported {
         Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Codex rollout file identity or final-path checks are unsupported on this platform",
         )
     } else {
@@ -1781,35 +1783,38 @@ fn map_io_error(error: std::io::Error) -> Error {
 }
 
 fn invalid() -> Error {
-    Error::new("invalid", "Codex rollout observation request is invalid")
+    Error::new(
+        ErrorCode::Invalid,
+        "Codex rollout observation request is invalid",
+    )
 }
 fn integrity() -> Error {
     Error::new(
-        "source_integrity",
+        ErrorCode::SourceIntegrity,
         "Codex rollout metadata does not match the exact subject or pinned format",
     )
 }
 fn unavailable() -> Error {
     Error::new(
-        "history_gap",
+        ErrorCode::HistoryGap,
         "Codex rollout file is unavailable, replaced, truncated, or outside the selected home",
     )
 }
 fn cursor_mismatch() -> Error {
     Error::new(
-        "cursor_mismatch",
+        ErrorCode::CursorMismatch,
         "Codex rollout cursor does not match its exact subject, file, or query",
     )
 }
 fn read_deadline() -> Error {
     Error::new(
-        "history_gap",
+        ErrorCode::HistoryGap,
         "Codex rollout read exceeded its bounded deadline",
     )
 }
 fn too_large() -> Error {
     Error::new(
-        "frame_too_large",
+        ErrorCode::FrameTooLarge,
         "Codex rollout line, cursor, or page exceeds its configured bound",
     )
 }

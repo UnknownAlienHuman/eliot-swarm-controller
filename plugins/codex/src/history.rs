@@ -1,5 +1,6 @@
 //! Read exact terminal records without starting or updating a Codex server.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, NativeStoreBinding, Result, api::TurnResolveStatus};
 use eliot_plugin::{
     protocol::NativeTurnEvidenceRequest,
@@ -13,7 +14,7 @@ use std::{
 
 pub(crate) async fn read(raw: &Value) -> Result<Value> {
     let request: NativeTurnEvidenceRequest = serde_json::from_value(raw.clone())
-        .map_err(|_| Error::new("invalid", "Invalid Codex history binding"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Invalid Codex history binding"))?;
     tokio::task::spawn_blocking(move || {
         let outcome = terminal(&request)?;
         Ok(
@@ -22,7 +23,7 @@ pub(crate) async fn read(raw: &Value) -> Result<Value> {
         )
     })
     .await
-    .map_err(|_| Error::new("unavailable", "Codex history reader stopped"))?
+    .map_err(|_| Error::new(ErrorCode::Unavailable, "Codex history reader stopped"))?
 }
 
 fn selected_home(r: &NativeTurnEvidenceRequest) -> Result<Option<PathBuf>> {
@@ -34,7 +35,7 @@ fn selected_home(r: &NativeTurnEvidenceRequest) -> Result<Option<PathBuf>> {
         .transpose()
         .map_err(|_| {
             Error::new(
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Invalid retained Codex store binding",
             )
         })?;
@@ -128,7 +129,7 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
         if !header {
             if kind != Some("session_meta") || p["id"].as_str() != Some(r.native_ref.as_str()) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Codex rollout header does not bind the requested session",
                 ));
             }
@@ -146,7 +147,7 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
                 }
                 _ => {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Invalid exact Codex terminal",
                     ));
                 }
@@ -157,7 +158,7 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
                 }
                 _ => {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Unrecognized exact Codex abort",
                     ));
                 }
@@ -169,7 +170,7 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
             .is_some_and(|before| before != status)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Conflicting Codex terminals for one turn",
             ));
         }

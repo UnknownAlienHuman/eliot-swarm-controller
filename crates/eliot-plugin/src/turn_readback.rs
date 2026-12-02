@@ -1,5 +1,6 @@
 //! Recover one exact input from bounded, newest-first native history.
 
+use eliot_core::ErrorCode;
 use std::collections::HashSet;
 
 use eliot_core::{Error, Result};
@@ -85,7 +86,7 @@ where
             }
             Some(_) => {
                 return Err(Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     format!("{harness} message cursor did not advance"),
                 ));
             }
@@ -93,7 +94,7 @@ where
         }
     }
     Err(Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         format!("{harness} terminal readback found no exact user message"),
     ))
 }

@@ -1,5 +1,6 @@
 //! Named profile settings for this adapter.
 
+use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{
     NativeProfileInput, NativeProfileMapping, NativeProfileResult, ProfileEffort,
     SandboxApprovalPolicy, SandboxPermissions,
@@ -29,7 +30,7 @@ fn fields(
         entry.approval,
         &MUSE_APPROVALS,
         "must be allowAll, promptUnmatched, onRequest or denyUnmatched",
-        "profile_error",
+        ErrorCode::ProfileError,
     )?;
     reject_unmapped_native_fields(&[(
         "collaboration_mode",
@@ -41,7 +42,7 @@ fn fields(
         entry.permissions,
         &MUSE_PERMISSIONS.map(SandboxPermissions::as_str),
         "the Muse slice supports only workspace-write or danger-full-access",
-        "unsupported",
+        ErrorCode::Unsupported,
     )?
     .unwrap_or(SandboxPermissions::default().as_str());
     validated_native_choice(
@@ -49,7 +50,7 @@ fn fields(
         entry.approval_policy,
         &[SandboxApprovalPolicy::Never.as_str()],
         "the Muse slice leaves approvals unconnected",
-        "unsupported",
+        ErrorCode::Unsupported,
     )?;
     reject_unmapped_native_fields(&[
         (

@@ -37,6 +37,7 @@
 //! function on the caller's runtime, bounded owned children, no spawned
 //! tasks, no import retry.
 
+use eliot_core::ErrorCode;
 use std::{ffi::OsStr, ffi::OsString, path::Path, time::Duration};
 
 use eliot_core::{Error, Result};
@@ -86,7 +87,7 @@ impl IntegrationSelector {
             || trimmed.bytes().any(|byte| byte.is_ascii_control())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode auth integration selector is invalid",
             ));
         }
@@ -174,7 +175,7 @@ pub async fn transfer_selected_integration(
         || transfer.isolated_data_home.as_os_str().is_empty()
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "OpenCode auth isolated store roots must not be empty",
         ));
     }
@@ -184,7 +185,7 @@ pub async fn transfer_selected_integration(
             Gate::Absent => {}
             Gate::Ambiguous => {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode auth isolated store holds an ambiguous credential for the selected integration",
                 ));
             }
@@ -200,13 +201,13 @@ pub async fn transfer_selected_integration(
         .stderr(std::process::Stdio::null());
     let mut server = command.spawn().map_err(|_| {
         Error::new(
-            "native_spawn",
+            ErrorCode::NativeSpawn,
             "OpenCode canonical auth server could not start",
         )
     })?;
     let stdout = server.stdout.take().ok_or_else(|| {
         Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode canonical auth server stdout was unavailable",
         )
     })?;
@@ -228,7 +229,7 @@ pub async fn transfer_selected_integration(
                 return Ok(());
             }
             Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "OpenCode canonical auth server exit could not be confirmed",
             ))
         };
@@ -273,7 +274,7 @@ async fn canonical_endpoint(
     }
     let unreadable = || {
         Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode canonical auth server endpoint was unreadable",
         )
     };
@@ -282,7 +283,7 @@ async fn canonical_endpoint(
         .await
         .map_err(|_| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "OpenCode canonical auth server was not ready before its deadline",
             )
         })?
@@ -317,7 +318,7 @@ async fn canonical_export(
         Gate::ExactlyOne => {}
         Gate::Absent | Gate::Ambiguous => {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode auth integration selection does not hold exactly one canonical credential",
             ).with_where("plugin.opencode.start.auth_transfer")
              .with_origin(eliot_core::FailureOrigin::Environment, "selected external credential is absent or ambiguous"));
@@ -478,7 +479,7 @@ async fn run_list(command: Command, deadline: Instant) -> Result<Vec<ListEntry>>
     .await?;
     serde_json::from_slice(&buffer).map_err(|_| {
         Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode auth list metadata was unreadable",
         )
     })
@@ -520,7 +521,7 @@ async fn export_selected(
     .await?;
     if buffer.is_empty() {
         return Err(Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode auth export returned no usable credential",
         ));
     }
@@ -571,7 +572,7 @@ async fn reconcile_unknown(
     match isolated_gate(transfer, deadline).await {
         Ok(Gate::ExactlyOne) => Ok(()),
         Ok(Gate::Ambiguous) => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "OpenCode auth isolated store holds an ambiguous credential for the selected integration",
         )),
         Ok(Gate::Absent) | Err(_) => Err(triggered),
@@ -598,7 +599,7 @@ async fn import_once(
         Ok(child) => child,
         Err(_) => {
             return ImportAttempt::NotStarted(Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 "OpenCode auth import could not start",
             ));
         }
@@ -608,7 +609,10 @@ async fn import_once(
         None => {
             let reaped = kill_and_reap(&mut child).await;
             return ImportAttempt::Unknown {
-                error: Error::new("unknown", "OpenCode auth import outcome is unknown"),
+                error: Error::new(
+                    ErrorCode::Unknown,
+                    "OpenCode auth import outcome is unknown",
+                ),
                 reaped,
             };
         }
@@ -622,7 +626,7 @@ async fn import_once(
             let reaped = kill_and_reap(&mut child).await;
             return ImportAttempt::Unknown {
                 error: Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode auth import did not finish before its deadline",
                 ),
                 reaped,
@@ -633,7 +637,10 @@ async fn import_once(
             // in the isolated store is unproven.
             let reaped = kill_and_reap(&mut child).await;
             return ImportAttempt::Unknown {
-                error: Error::new("unknown", "OpenCode auth import outcome is unknown"),
+                error: Error::new(
+                    ErrorCode::Unknown,
+                    "OpenCode auth import outcome is unknown",
+                ),
                 reaped,
             };
         }
@@ -645,7 +652,7 @@ async fn import_once(
             let reaped = kill_and_reap(&mut child).await;
             return ImportAttempt::Unknown {
                 error: Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode auth import did not finish before its deadline",
                 ),
                 reaped,
@@ -654,7 +661,10 @@ async fn import_once(
         Ok(Err(_)) => {
             let reaped = kill_and_reap(&mut child).await;
             return ImportAttempt::Unknown {
-                error: Error::new("unknown", "OpenCode auth import outcome is unknown"),
+                error: Error::new(
+                    ErrorCode::Unknown,
+                    "OpenCode auth import outcome is unknown",
+                ),
                 reaped,
             };
         }
@@ -664,7 +674,7 @@ async fn import_once(
         // `wait` returned, so the exit is proven; the discarded stderr
         // still cannot prove no effect, hence Unknown rather than refused.
         return ImportAttempt::Unknown {
-            error: Error::new("unknown", "OpenCode auth import was refused"),
+            error: Error::new(ErrorCode::Unknown, "OpenCode auth import was refused"),
             reaped: true,
         };
     }

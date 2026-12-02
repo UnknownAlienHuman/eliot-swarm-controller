@@ -6,6 +6,7 @@ use super::{
     valid_environment_name, validate_profile_name, validate_routing_role,
 };
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -107,7 +108,7 @@ impl AutomationConfig {
     ) -> core::Result<Self> {
         if self.max_event_backlog <= 0 {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: automation.max_event_backlog must be a positive integer",
             ));
         }
@@ -117,7 +118,7 @@ impl AutomationConfig {
             || crate::automation::parse_positive_duration_ms(&self.auto_cleanup_after).is_err()
         {
             return Err(core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "config.toml: automation.auto_cleanup_after must be a positive duration",
             ));
         }
@@ -140,7 +141,7 @@ impl AutomationConfig {
                 || crate::automation::parse_positive_duration_ms(&assignment.interval).is_err()
             {
                 return Err(core::Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "config.toml: automation assignment has invalid identity, paths, capacity or interval",
                 ));
             }
@@ -148,7 +149,7 @@ impl AutomationConfig {
             if let Some(goal) = &assignment.goal {
                 goal.validate().map_err(|error| {
                     core::Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         format!("config.toml: automation assignment goal: {}", error.message),
                     )
                 })?;
@@ -222,7 +223,7 @@ pub(super) fn normalize_run_grant(
                 offset,
                 &field,
                 "interpreter reference must use letters, digits, hyphen and underscore",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         interpreter.validate().map_err(|_| {
@@ -231,7 +232,7 @@ pub(super) fn normalize_run_grant(
                 offset,
                 &field,
                 "must specify an absolute program path and a NUL-free argv_prefix",
-                "profile_error",
+                ErrorCode::ProfileError,
             )
         })?;
         normalized.insert(reference.clone(), interpreter.clone());
@@ -262,7 +263,7 @@ fn normalize_run_env(
             offset,
             field,
             "exceeds 64 entries",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
 
@@ -276,7 +277,7 @@ fn normalize_run_env(
                 offset,
                 field,
                 "names must use 1-256 letters, digits and underscores, starting with a letter or underscore",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         if forbidden_run_env_name(name, route_credential_env_names) {
@@ -285,7 +286,7 @@ fn normalize_run_env(
                 offset,
                 field,
                 "cannot include identity, credential, route, native-store, Git or reserved environment names",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         let key = if cfg!(windows) {
@@ -299,7 +300,7 @@ fn normalize_run_env(
                 offset,
                 field,
                 "contains a duplicate environment name",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         normalized.push(name.to_owned());

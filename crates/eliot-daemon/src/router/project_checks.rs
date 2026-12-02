@@ -15,6 +15,7 @@ use crate::{
     },
     workspace_git::WorkspaceGit,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Event, Result, SecretPolicy, SubmitCommand,
     api::{DEFAULT_GOAL_CHECK_TIMEOUT_MS, GoalCostLimit, GoalDefinition, GoalStatus},
@@ -156,7 +157,7 @@ pub(super) async fn freeze_launch_goal(
     let opted_out = request.args.get("no_policy").is_some();
     if opted_out && project_id.is_none() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "project policy opt-out requires a registered project",
         ));
     }
@@ -172,7 +173,10 @@ pub(super) async fn freeze_launch_goal(
                 .into_iter()
                 .find(|project| project.id == project_id)
                 .ok_or_else(|| {
-                    Error::new("not_allowed", "project registration is no longer approved")
+                    Error::new(
+                        ErrorCode::NotAllowed,
+                        "project registration is no longer approved",
+                    )
                 })?;
             if let Some(policy) = config.policy
                 && let Some(check) = policy.check
@@ -236,11 +240,11 @@ pub(super) async fn freeze_launch_goal(
         .entry("text")
         .or_insert_with(|| json!("Complete the assigned project work and satisfy the Goal check."));
     let goal: GoalDefinition = serde_json::from_value(Value::Object(defaults))
-        .map_err(|error| Error::new("invalid", format!("invalid launch Goal: {error}")))?;
+        .map_err(|error| Error::new(ErrorCode::Invalid, format!("invalid launch Goal: {error}")))?;
     goal.validate()?;
     goal.require_auto_bound()?;
     request.args[eliot_core::PROJECT_CHECK_GOAL_ARG] = serde_json::to_value(goal)
-        .map_err(|_| Error::new("internal", "launch Goal could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "launch Goal could not be encoded"))?;
     if policy_applied {
         request.args[eliot_core::PROJECT_POLICY_APPLIED_ARG] = Value::Bool(true);
     }
@@ -254,7 +258,7 @@ fn merge_tighter_goal_fields(
     for (field, value) in explicit {
         let refusal = || {
             Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!(
                     "launch Goal {field} must tighten project policy; use no_policy with a reason to deviate"
                 ),
@@ -289,7 +293,9 @@ fn merge_tighter_goal_fields(
                 requested.validate()?;
                 if let Some(inherited) = defaults.get(field) {
                     let inherited: GoalCostLimit = serde_json::from_value(inherited.clone())
-                        .map_err(|_| Error::new("internal", "invalid project policy cost limit"))?;
+                        .map_err(|_| {
+                            Error::new(ErrorCode::Internal, "invalid project policy cost limit")
+                        })?;
                     if requested.unit != inherited.unit
                         || requested.amount_micros > inherited.amount_micros
                     {
@@ -345,13 +351,13 @@ pub(super) fn validate_launch_inputs(args: &Value, owner: bool) -> Result<()> {
     }
     if args.get("no_policy").is_some() && args.get("chat") == Some(&Value::Bool(true)) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "private chats have no project policy to opt out of",
         ));
     }
     if args.get("no_policy").is_some() && !owner {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "only the Owner can grant a project policy opt-out",
         ));
     }
@@ -365,7 +371,7 @@ pub(super) fn validate_launch_inputs(args: &Value, owner: bool) -> Result<()> {
             == Some(true)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "only the Owner can approve a Goal check timeout retry",
         ));
     }
@@ -385,7 +391,7 @@ pub(super) fn validate_launch_inputs(args: &Value, owner: bool) -> Result<()> {
     {
         if goal.contains_key("policy_scope") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "launch Goal policy_scope is resolved by the daemon",
             ));
         }
@@ -394,7 +400,7 @@ pub(super) fn validate_launch_inputs(args: &Value, owner: bool) -> Result<()> {
             .any(|field| goal.contains_key(*field))
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "only the Owner can set launch Goal check, check_cwd or escalation",
             ));
         }
@@ -459,7 +465,7 @@ pub(crate) async fn run_project_checks(
                     log_worker(&router, "daemon.project_check_lagged", None, &skipped.to_string());
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    return Err(Error::new("unavailable", "project-check event bus is closed"));
+                    return Err(Error::new(ErrorCode::Unavailable, "project-check event bus is closed"));
                 }
             },
             Some(joined) = driver.tasks.join_next(), if !driver.tasks.is_empty() => match joined {
@@ -489,7 +495,7 @@ pub(crate) async fn run_project_checks(
                     }
                 }
                 Err(_) => {
-                    return Err(Error::new("unknown", "project-check task ended unexpectedly"));
+                    return Err(Error::new(ErrorCode::Unknown, "project-check task ended unexpectedly"));
                 }
             },
             _ = reap.tick() => {
@@ -1545,7 +1551,12 @@ async fn load_project_work(
     let config = crate::config::load_project_registration_config(&router.inner.data_root)?
         .into_iter()
         .find(|project| project.id == registration.id)
-        .ok_or_else(|| Error::new("not_allowed", "project registration is no longer approved"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "project registration is no longer approved",
+            )
+        })?;
     crate::automation::verify_project_registration(&router.inner.data_root, &registration).await?;
     let project_check = config
         .policy
@@ -1588,7 +1599,7 @@ async fn load_project_work(
         .contains_value(&configured_argv)
     {
         return Err(Error::new(
-            "secret_in_config",
+            ErrorCode::SecretInConfig,
             "project check argv contains a known credential",
         ));
     }
@@ -1600,15 +1611,15 @@ async fn load_project_work(
     };
     crate::git_monitor::reject_links(Path::new(workspace))?;
     let canonical = std::fs::canonicalize(workspace)
-        .map_err(|_| Error::new("unavailable", "Agent worktree is unavailable"))?;
+        .map_err(|_| Error::new(ErrorCode::Unavailable, "Agent worktree is unavailable"))?;
     let canonical = canonical
         .to_str()
-        .ok_or_else(|| Error::new("invalid", "Agent worktree path is not valid UTF-8"))?
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Agent worktree path is not valid UTF-8"))?
         .to_owned();
     let (checkout, common_dir) = WorkspaceGit::new()?.repository_identity(&canonical).await?;
     if checkout != canonical || common_dir != registration.repo_common_dir {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Agent worktree does not match the registered project",
         ));
     }
@@ -1667,7 +1678,7 @@ pub(crate) async fn run_argv_with_index(
 ) -> Result<CheckOutcome> {
     let (program, args) = argv
         .split_first()
-        .ok_or_else(|| Error::new("source_integrity", "project command argv is empty"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "project command argv is empty"))?;
     let mut command = local_process_command(program)?;
     command.args(args).current_dir(workspace);
     if let Some(base) = environment.task_base {
@@ -1775,7 +1786,7 @@ fn log_worker(router: &Router, code: &str, key: Option<&WorkKey>, detail: &str) 
         &policy,
         code,
         &[("agent", agent), ("generation", generation.as_str())],
-        Some(&Error::new("unavailable", detail)),
+        Some(&Error::new(ErrorCode::Unavailable, detail)),
     );
 }
 

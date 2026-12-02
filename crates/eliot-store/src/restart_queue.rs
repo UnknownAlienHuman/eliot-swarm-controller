@@ -1,6 +1,7 @@
 //! Proven-undispatched direct SENDs parked by a planned restart.
 
 use super::*;
+use eliot_core::ErrorCode;
 
 // Explicit generation/turn bindings and linked/selector inputs keep their
 // own lifecycle. Only an admitted, never-dispatched ordinary SEND may move.
@@ -22,7 +23,7 @@ impl Store {
 
 fn parking_refusal() -> Error {
     Error::new(
-        "daemon_update_in_progress",
+        ErrorCode::DaemonUpdateInProgress,
         "update can only park direct unbound SENDs to a live controlled native session",
     )
 }

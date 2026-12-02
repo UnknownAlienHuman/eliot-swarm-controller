@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{CheckpointGetRequest, CheckpointListRequest};
 
 impl Router {
@@ -25,12 +26,16 @@ impl Router {
                 .await?
         {
             return Err(Error::new(
-                "stale_cursor",
+                ErrorCode::StaleCursor,
                 "checkpoint inventory changed during the read",
             ));
         }
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "checkpoint list response cannot be encoded"))
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "checkpoint list response cannot be encoded",
+            )
+        })
     }
 
     pub(super) async fn checkpoint_get(
@@ -45,25 +50,27 @@ impl Router {
             .await?;
         if pending.as_deref() == Some(request.checkpoint_ref.as_str()) {
             return Err(Error::new(
-                "repository_busy",
+                ErrorCode::RepositoryBusy,
                 "checkpoint publication is still settling",
             ));
         }
         let root = crate::work_truth_repo::find(&self.inner.data_root)
             .await?
-            .ok_or_else(|| Error::new("not_found", "checkpoint ref is no longer retained"))?;
+            .ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "checkpoint ref is no longer retained")
+            })?;
         let response = crate::work_truth::checkpoint_reads::get(&root, &request).await?;
         let pending = self
             .checkpoint_read_binding(principal, &request.agent, request.generation)
             .await?;
         if pending.as_deref() == Some(request.checkpoint_ref.as_str()) {
             return Err(Error::new(
-                "repository_busy",
+                ErrorCode::RepositoryBusy,
                 "checkpoint publication is still settling",
             ));
         }
         RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "checkpoint response cannot be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "checkpoint response cannot be encoded"))
     }
 
     async fn checkpoint_read_binding(

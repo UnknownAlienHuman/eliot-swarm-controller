@@ -12,6 +12,7 @@ use super::{
     Event, Store, canonical, command_binding, commit_transaction, encode_json, load_agent_by_num,
     sql_error, validate_id_age, write_binding,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result,
     api::{MailLimits, SwarmDigestRequest},
@@ -192,11 +193,11 @@ fn pending_page_rows(
 
 fn parse_row(stored: StoredDigestRow) -> Result<DigestRow> {
     let commands: Vec<String> = serde_json::from_str(&stored.commands_json)
-        .map_err(|e| Error::new("internal", e.to_string()))?;
+        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
     let turns: Vec<DigestTurn> = serde_json::from_str(&stored.turns_json)
-        .map_err(|e| Error::new("internal", e.to_string()))?;
+        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
     let hidden: Vec<bool> = serde_json::from_str(&stored.hidden_json)
-        .map_err(|e| Error::new("internal", e.to_string()))?;
+        .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
     Ok(DigestRow {
         id: stored.id,
         parent: format!("a{}", stored.parent),
@@ -391,13 +392,16 @@ impl Store {
         self.ensure_committed_reads()?;
         request.validate()?;
         if hidden.len() != request.total() {
-            return Err(Error::new("internal", "digest visibility mask is invalid"));
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "digest visibility mask is invalid",
+            ));
         }
         let payload_digest = digest_payload(request)?;
         if let Some(existing) = self.digest_row(&request.id)? {
             if existing.payload_digest != payload_digest || existing.requester != principal {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "digest id is bound to another principal or payload",
                 ));
             }
@@ -409,20 +413,23 @@ impl Store {
         }
         if command_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "digest id is already used by a command",
             ));
         }
         if write_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "digest id is already used by a retained write",
             ));
         }
         validate_id_age(&request.id, now)?;
         let parent_num = parse_agent_id(&request.to)?;
         let parent = load_agent_by_num(&self.connection, parent_num)?.ok_or_else(|| {
-            Error::new("not_found", format!("Agent {} was not found", request.to))
+            Error::new(
+                ErrorCode::NotFound,
+                format!("Agent {} was not found", request.to),
+            )
         })?;
         let _ = parent;
         self.ensure_writer_healthy()?;
@@ -445,20 +452,20 @@ impl Store {
             .map_err(sql_error)?;
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "digest id is already used by a command",
             ));
         }
         if write_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "digest id is already used by a retained write",
             ));
         }
         let parent_num = parse_agent_id(&request.to)?;
         if load_agent_by_num(&tx, parent_num)?.is_none() {
             return Err(Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("Agent {} was not found", request.to),
             ));
         }
@@ -471,11 +478,12 @@ impl Store {
                 turn_id: t.turn_id.clone(),
             })
             .collect();
-        let commands_json =
-            encode_json(&request.commands).map_err(|e| Error::new("internal", e.to_string()))?;
-        let turns_json = encode_json(&turns).map_err(|e| Error::new("internal", e.to_string()))?;
+        let commands_json = encode_json(&request.commands)
+            .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
+        let turns_json =
+            encode_json(&turns).map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
         let hidden_json =
-            encode_json(&hidden).map_err(|e| Error::new("internal", e.to_string()))?;
+            encode_json(&hidden).map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?;
         db!(tx.execute(
             "INSERT INTO completion_digests(id, parent, mode, commands, turns, requester, created_at, delivered_mail_id, delivered_at, payload_digest, hidden)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9)",
@@ -494,7 +502,7 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)?;
         let row = self
             .digest_row(&request.id)?
-            .ok_or_else(|| Error::new("internal", "digest registration disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "digest registration disappeared"))?;
         Ok(DigestRegistered {
             row,
             outcome: DigestRegisterOutcome::Fresh,

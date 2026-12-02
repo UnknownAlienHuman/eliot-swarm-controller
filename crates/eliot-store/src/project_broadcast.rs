@@ -3,6 +3,7 @@ use super::{
     canonical, command_binding, commit_transaction, coordination, decode_json, load_agent_by_num,
     projects, validate_id_age, write_binding,
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     MAX_PROJECT_BROADCAST_AGENTS, PROJECT_BROADCAST_METHOD, ProjectAssignmentState,
     ProjectBroadcastRecipient, ProjectBroadcastRequest, ProjectBroadcastResponse,
@@ -25,7 +26,7 @@ impl Store {
         request.validate()?;
         if owner_process.is_some() && principal != "owner" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Owner process metadata requires an Owner broadcast",
             ));
         }
@@ -47,14 +48,17 @@ impl Store {
                     || old_digest != payload_digest
                 {
                     return Err(Error::new(
-                        "id_conflict",
+                        ErrorCode::IdConflict,
                         "project broadcast id is bound to another principal, method, or payload",
                     ));
                 }
                 let value =
                     serde_json::from_value::<ProjectBroadcastResponse>(decode_json(&old_result)?)
                         .map_err(|_| {
-                        Error::new("internal", "retained project broadcast result is invalid")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "retained project broadcast result is invalid",
+                        )
                     })?;
                 request.validate_response(&value)?;
                 commit_transaction(tx, &self.write_faulted)?;
@@ -69,7 +73,7 @@ impl Store {
                 || super::digest_id_bound(&tx, &request.id)?
             {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "project broadcast id is already used by a command",
                 ));
             }
@@ -89,7 +93,7 @@ impl Store {
                 .is_none_or(|bytes| bytes > MAX_PROJECT_BROADCAST_BYTES)
             {
                 return Err(Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "project broadcast exceeds its aggregate text bound",
                 ));
             }
@@ -97,7 +101,10 @@ impl Store {
             let mut events = Vec::with_capacity(agents.len());
             for agent in agents {
                 let turn_id = agent.active_turn.clone().ok_or_else(|| {
-                    Error::new("bad_state", "working project Agent has no active turn")
+                    Error::new(
+                        ErrorCode::BadState,
+                        "working project Agent has no active turn",
+                    )
                 })?;
                 let command_id = ulid::Ulid::new().to_string();
                 let mut command = super::SubmitCommand::new(command_id.clone(), "inject");
@@ -131,7 +138,10 @@ impl Store {
             };
             request.validate_response(&value)?;
             let retained = serde_json::to_value(&value).map_err(|_| {
-                Error::new("internal", "project broadcast result could not be encoded")
+                Error::new(
+                    ErrorCode::Internal,
+                    "project broadcast result could not be encoded",
+                )
             })?;
             coordination::retain_write_tx(
                 &tx,
@@ -153,12 +163,13 @@ impl Store {
 
 fn authorize_project_broadcast(tx: &Transaction<'_>, principal: &str, project: &str) -> Result<()> {
     projects::project_registration_tx(tx, project)?
-        .ok_or_else(|| Error::new("not_found", "project registration was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration was not found"))?;
     match super::hierarchy::parse_caller(tx, principal)? {
         super::hierarchy::Caller::Owner => Ok(()),
         super::hierarchy::Caller::Agent { num, id, .. } => {
-            let caller = load_agent_by_num(tx, num)?
-                .ok_or_else(|| Error::new("stale_generation", "manager Agent disappeared"))?;
+            let caller = load_agent_by_num(tx, num)?.ok_or_else(|| {
+                Error::new(ErrorCode::StaleGeneration, "manager Agent disappeared")
+            })?;
             if caller.control != AgentControl::Project
                 || caller.project != project
                 || caller.chat
@@ -166,7 +177,7 @@ fn authorize_project_broadcast(tx: &Transaction<'_>, principal: &str, project: &
                 || caller.archived
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project broadcast requires the current project manager",
                 ));
             }
@@ -179,7 +190,7 @@ fn authorize_project_broadcast(tx: &Transaction<'_>, principal: &str, project: &
                     })
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project broadcast requires the current project manager",
                 ));
             }
@@ -216,7 +227,7 @@ fn project_broadcast_agents(
     };
     if ids.len() as i64 > max_agents {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             format!("project broadcast exceeds the {max_agents}-Agent fanout limit"),
         ));
     }
@@ -224,7 +235,10 @@ fn project_broadcast_agents(
         .map(|num| {
             let id = format!("a{num}");
             let agent = load_agent_by_num(tx, num)?.ok_or_else(|| {
-                Error::new("internal", "project Agent disappeared in transaction")
+                Error::new(
+                    ErrorCode::Internal,
+                    "project Agent disappeared in transaction",
+                )
             })?;
             if agent.id != id
                 || agent.archived
@@ -237,7 +251,7 @@ fn project_broadcast_agents(
                     .is_none_or(|turn_id| turn_id.trim().is_empty())
             {
                 return Err(Error::new(
-                    "internal",
+                    ErrorCode::Internal,
                     "project broadcast snapshot changed within its transaction",
                 ));
             }

@@ -1,3 +1,4 @@
+use crate::ErrorCode;
 use crate::{CommandState, Error, Result, limits::MAX_TEXT_BYTES, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -62,7 +63,7 @@ impl ProjectBroadcastRequest {
             || response.recipients.len() > MAX_PROJECT_BROADCAST_AGENTS
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project broadcast response does not match",
             ));
         }
@@ -83,7 +84,7 @@ impl ProjectBroadcastRequest {
                 )
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "project broadcast recipient is invalid",
                 ));
             }

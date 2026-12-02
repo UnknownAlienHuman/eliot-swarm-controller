@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, TurnUsage,
     api::{AutonomyAcceptedChangeCost, AutonomyIdleQueue, AutonomyRow, AutonomyUnknownTurns},
@@ -162,14 +163,15 @@ impl WindowTokens {
             || usage.output_tokens.is_none()
             || usage.total_tokens.is_none();
         if let Some(total) = usage.reported_total() {
-            let total = u64::try_from(total)
-                .map_err(|_| Error::new("source_integrity", "negative autonomy token total"))?;
+            let total = u64::try_from(total).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "negative autonomy token total")
+            })?;
             self.observed = Some(
                 self.observed
                     .unwrap_or_default()
                     .checked_add(total)
                     .ok_or_else(|| {
-                        Error::new("source_integrity", "autonomy token total overflow")
+                        Error::new(ErrorCode::SourceIntegrity, "autonomy token total overflow")
                     })?,
             );
         }

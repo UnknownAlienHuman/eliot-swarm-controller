@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 pub(crate) fn has_releasable_switch_fence(
     connection: &Connection,
@@ -175,7 +176,7 @@ pub(crate) fn owner_release_switch_fence_tx(
 ) -> Result<CommandState> {
     let pending = release_plan(tx, parent, true)?.ok_or_else(|| {
         Error::new(
-            "busy",
+            ErrorCode::Busy,
             "stop any live source or successor and settle active workspace operations before releasing the switch fence",
         )
     })?;
@@ -294,13 +295,15 @@ fn release_tx(
         "restart_custody"
     };
     for child in pending {
-        let agent =
-            parse_agent_id(child.target.as_deref().ok_or_else(|| {
-                Error::new("source_integrity", "switch child has no target Agent")
-            })?)?;
-        let generation = child
-            .generation
-            .ok_or_else(|| Error::new("source_integrity", "switch child has no generation"))?;
+        let agent = parse_agent_id(child.target.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "switch child has no target Agent",
+            )
+        })?)?;
+        let generation = child.generation.ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "switch child has no generation")
+        })?;
         cancel_pending_command_tx(
             tx,
             agent,
@@ -326,7 +329,7 @@ fn release_tx(
         );
         value.next_action.clear();
         let outcome = serde_json::to_value(&value)
-            .map_err(|_| Error::new("internal", "cannot encode switch result"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode switch result"))?;
         update_command_state(tx, &parent.id, value.state, Some(&outcome), None, now)?;
         Store::settle_automatic_handoff_attempt_tx(tx, &parent.id, value.state, now)?;
     } else {

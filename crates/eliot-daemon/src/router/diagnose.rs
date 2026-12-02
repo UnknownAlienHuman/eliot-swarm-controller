@@ -9,6 +9,7 @@
 use super::{Principal, Router, require_owner};
 use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Command, Error, Event, Result, Turn,
     api::{
@@ -35,9 +36,13 @@ impl Router {
         let response = self.diagnose_target(&target).await?;
         request
             .validate_response(&response)
-            .map_err(|_| Error::new("internal", "diagnose response failed validation"))?;
-        RpcReply::encode(response)
-            .map_err(|_| Error::new("internal", "diagnose response could not be encoded"))
+            .map_err(|_| Error::new(ErrorCode::Internal, "diagnose response failed validation"))?;
+        RpcReply::encode(response).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "diagnose response could not be encoded",
+            )
+        })
     }
 
     async fn diagnose_target(&self, target: &str) -> Result<DiagnoseResponse> {
@@ -58,7 +63,7 @@ impl Router {
         }
         let is_command = match self.inner.store.lock().await.get_command(target) {
             Ok(command) => command.is_some(),
-            Err(error) if error.code == "invalid" => false,
+            Err(error) if error.code == ErrorCode::Invalid => false,
             Err(error) => return Err(error),
         };
         if is_command {
@@ -66,7 +71,7 @@ impl Router {
         }
         let is_agent = match self.inner.store.lock().await.get_agent(target) {
             Ok(agent) => agent.is_some(),
-            Err(error) if error.code == "invalid" => false,
+            Err(error) if error.code == ErrorCode::Invalid => false,
             Err(error) => return Err(error),
         };
         if is_agent {
@@ -84,7 +89,7 @@ impl Router {
             });
         }
         Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             format!("diagnose target {target} is not a command, Agent or agent:turn"),
         ))
     }
@@ -97,7 +102,10 @@ impl Router {
     ) -> Result<DiagnoseResponse> {
         let store = self.inner.store.lock().await;
         let command = store.get_command(command_id)?.ok_or_else(|| {
-            Error::new("not_found", format!("command {command_id} was not found"))
+            Error::new(
+                ErrorCode::NotFound,
+                format!("command {command_id} was not found"),
+            )
         })?;
         // A start command's own outcome can be `ready` while the failure it
         // produced sits on its linked input expansion (`<id>/send`), the
@@ -211,11 +219,11 @@ impl Router {
         let store = self.inner.store.lock().await;
         let generation = store
             .get_agent(agent)?
-            .ok_or_else(|| Error::new("not_found", format!("Agent {agent} was not found")))?
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found")))?
             .generation;
-        let turn = store
-            .get_turn(agent, generation, turn_id)?
-            .ok_or_else(|| Error::new("not_found", format!("turn {turn_id} was not found")))?;
+        let turn = store.get_turn(agent, generation, turn_id)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, format!("turn {turn_id} was not found"))
+        })?;
         let mut steps = Vec::new();
         if let Some(command_id) = store.turn_command_id(agent, generation, turn_id)?
             && let Some(command) = store.get_command(&command_id)?
@@ -250,9 +258,9 @@ impl Router {
         previous_crash: Option<CrashMarker>,
     ) -> Result<DiagnoseResponse> {
         let store = self.inner.store.lock().await;
-        let row = store
-            .get_agent(agent)?
-            .ok_or_else(|| Error::new("not_found", format!("Agent {agent} was not found")))?;
+        let row = store.get_agent(agent)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+        })?;
         let generation = row.generation;
         let model_mismatch = row
             .effective
@@ -641,7 +649,7 @@ fn provider_switch_step(
                 "queued",
                 format!("Provider refusal ({cause}). Switch {id} is pending."),
             ),
-            Err(error) if error.code == "not_found" => (
+            Err(error) if error.code == ErrorCode::NotFound => (
                 "history_expired",
                 format!("Provider refusal ({cause}). Switch {id} is no longer retained."),
             ),

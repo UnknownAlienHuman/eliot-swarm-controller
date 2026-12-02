@@ -12,6 +12,7 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use croner::Cron;
+use eliot_core::ErrorCode;
 use eliot_core::{Error, api::TimerSchedule};
 use std::str::FromStr;
 
@@ -155,7 +156,7 @@ fn validate_interval_anchor(
     }
     if configured_anchor_ms.is_some_and(|anchor| anchor != resolved_anchor_ms) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "persisted timer anchor differs from the explicit schedule anchor",
         ));
     }
@@ -252,7 +253,7 @@ fn next_cron_from_local(
             .map_err(|_| invalid("timer cron has no next occurrence in the supported range"))?;
         if candidate <= previous {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Croner returned a non-advancing occurrence",
             ));
         }
@@ -329,8 +330,9 @@ fn latest_cron_before(
                 }
                 // Every cron candidate in this local gap coalesces to one UTC
                 // instant. Skip the gap as a range instead of revisiting it.
-                let gap_start = first_missing
-                    .ok_or_else(|| Error::new("internal", "cron gap boundary was not resolved"))?;
+                let gap_start = first_missing.ok_or_else(|| {
+                    Error::new(ErrorCode::Internal, "cron gap boundary was not resolved")
+                })?;
                 let before_gap = gap_start
                     .checked_sub_signed(ONE_SECOND)
                     .ok_or_else(out_of_range)?;
@@ -350,7 +352,7 @@ fn latest_cron_before(
             .map_err(|_| invalid("timer cron has no previous occurrence in the supported range"))?;
         if candidate >= previous {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Croner returned a non-retreating occurrence",
             ));
         }
@@ -374,7 +376,7 @@ fn overlap_bounds(tz: Tz, local: NaiveDateTime) -> Result<OverlapBounds, Error> 
     let local = local.with_nanosecond(0).ok_or_else(out_of_range)?;
     let LocalResult::Ambiguous(earlier, later) = tz.from_local_datetime(&local) else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "ambiguous local time lost its overlap mapping",
         ));
     };
@@ -438,7 +440,7 @@ fn scan_overlap(
             }
             LocalResolution::Gap { .. } => {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "a local time cannot be both in an overlap and a gap",
                 ));
             }
@@ -451,7 +453,7 @@ fn scan_overlap(
         };
         if candidate <= previous {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Croner returned a non-advancing overlap occurrence",
             ));
         }
@@ -599,7 +601,7 @@ fn check_cron_year(local: NaiveDateTime) -> Result<(), Error> {
 }
 
 fn invalid(message: &'static str) -> Error {
-    Error::new("invalid", message)
+    Error::new(ErrorCode::Invalid, message)
 }
 
 fn out_of_range() -> Error {

@@ -6,6 +6,7 @@ pub(crate) mod rule_edit;
 mod schedule;
 use definition::RuleEvaluation;
 pub(crate) use definition::{CompletionFields, CompletionRuleInterest, RuleDefinition};
+use eliot_core::ErrorCode;
 pub(crate) use schedule::parse_positive_duration_ms;
 
 use crate::{common::now_ms, logging, router::Router};
@@ -33,7 +34,7 @@ pub(crate) fn git_integrate_timeout_ms(timeout: Option<&str>) -> Result<i64> {
     };
     if !(1_000..=eliot_core::api::DEFAULT_GIT_INTEGRATE_TIMEOUT_MS).contains(&value) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "git.integrate timeout must be between 1000 and 600000 ms",
         ));
     }
@@ -135,17 +136,17 @@ pub(crate) enum RuleWorkerExit {
 
 fn rule_cursor_rejection(router: &Router, error: &Error) -> RuleCursorOutcome {
     let error = error.clone().sanitized(&router.secret_policy_snapshot());
-    if error.code == "capacity_unavailable"
+    if error.code == ErrorCode::CapacityUnavailable
         && error.failure_where.as_deref() == Some("store.admission.capacity")
     {
         RuleCursorOutcome::RejectedWithCapacity {
-            code: error.code.clone(),
+            code: error.code.as_str().to_owned(),
             message: error.message.to_string(),
             failure_where: "store.admission.capacity".to_owned(),
         }
     } else {
         RuleCursorOutcome::Rejected {
-            code: error.code.clone(),
+            code: error.code.as_str().to_owned(),
             message: error.message.to_string(),
         }
     }
@@ -157,14 +158,14 @@ fn rule_catch_up_rejection(
     error: &Error,
 ) -> eliot_store::RuleCatchUpAction {
     let error = error.clone().sanitized(&router.secret_policy_snapshot());
-    if error.code == "capacity_unavailable"
+    if error.code == ErrorCode::CapacityUnavailable
         && error.failure_where.as_deref() == Some("store.admission.capacity")
     {
         eliot_store::RuleCatchUpAction::rejected_with_capacity(event_seq, &error)
     } else {
         eliot_store::RuleCatchUpAction::rejected_with_message(
             event_seq,
-            error.code,
+            error.code.as_str().to_owned(),
             error.message.as_str(),
         )
     }
@@ -289,7 +290,7 @@ pub(crate) async fn initialize_project_rules(
             .cloned()
         else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Store returned an unconfigured project registration",
             ));
         };
@@ -334,7 +335,7 @@ async fn initialize_project_namespace(
     registration_view.validate()?;
     if project_registration_snapshot(&registration_view) != registration {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Store project registration differs from the owner configuration",
         ));
     }
@@ -375,7 +376,7 @@ async fn initialize_project_namespace(
     };
     if loaded.principal != principal || loaded.registration != registration {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "project rule loader returned a different authority scope",
         ));
     }
@@ -461,8 +462,8 @@ pub(crate) async fn project_registration_inputs(
         projects::resolve_registrations(configured)
             .await
             .map_err(|mut error| {
-                if error.code == "unavailable" {
-                    error.code = "invalid".to_owned();
+                if error.code == ErrorCode::Unavailable {
+                    error.code = ErrorCode::Invalid;
                     *error.message = format!("project checkout cannot be used: {}", error.message);
                 }
                 error
@@ -603,7 +604,7 @@ async fn refresh_project_namespaces(
             .cloned()
         else {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Store returned an unconfigured project registration",
             ));
         };
@@ -661,7 +662,7 @@ async fn refresh_project_namespaces(
             project_rules_ready = false;
             namespace.registration_current = false;
             let error = Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "project rule loader returned a different authority scope",
             );
             let log_ids = [
@@ -739,7 +740,12 @@ fn reload_notice_key(inputs: &[RuleDefinitionInput]) -> Result<ReloadNoticeKey> 
     });
     canonical_json_sha256(&value)
         .map(ReloadNoticeKey::Snapshot)
-        .map_err(|_| Error::new("internal", "reload notice could not be canonicalized"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "reload notice could not be canonicalized",
+            )
+        })
 }
 
 fn claim_notice(key: ReloadNoticeKey, last_notice: &mut Option<ReloadNoticeKey>) -> bool {
@@ -792,10 +798,12 @@ fn report_rejected_source(
     ids: &[(&str, &str)],
 ) -> Result<()> {
     let details = json!({"code": error.code, "message": error.message});
-    let key = ReloadNoticeKey::Rejection(
-        canonical_json_sha256(&details)
-            .map_err(|_| Error::new("internal", "reload notice could not be canonicalized"))?,
-    );
+    let key = ReloadNoticeKey::Rejection(canonical_json_sha256(&details).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "reload notice could not be canonicalized",
+        )
+    })?);
     if claim_notice(key, &mut notices.rejected) {
         logging::record(policy, "daemon.rule_reload_rejected", ids, Some(error));
     }
@@ -1026,21 +1034,21 @@ async fn timer_inputs(
             .transpose()?
             != Some(definition.schedule_digest()?);
         let existing = router.get_rule_timer(principal, &definition.id).await?;
-        let schedule_revision =
-            match &existing {
-                Some(timer) if schedule_changed => timer
-                    .schedule_revision
-                    .checked_add(1)
-                    .ok_or_else(|| Error::new("invalid", "timer schedule revision overflows"))?,
-                Some(timer) => timer.schedule_revision,
-                None => prior_by_id
-                    .get(definition.id.as_str())
-                    .map_or(Ok(1), |state| {
-                        state.view.revision.checked_add(1).ok_or_else(|| {
-                            Error::new("invalid", "timer schedule revision overflows")
-                        })
-                    })?,
-            };
+        let schedule_revision = match &existing {
+            Some(timer) if schedule_changed => {
+                timer.schedule_revision.checked_add(1).ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "timer schedule revision overflows")
+                })?
+            }
+            Some(timer) => timer.schedule_revision,
+            None => prior_by_id
+                .get(definition.id.as_str())
+                .map_or(Ok(1), |state| {
+                    state.view.revision.checked_add(1).ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "timer schedule revision overflows")
+                    })
+                })?,
+        };
         let initial_next_due_at = match (&existing, schedule_changed) {
             (Some(timer), false) => timer.next_due_at,
             _ => initial_next_due_at(schedule, registration_now)?,
@@ -1072,7 +1080,7 @@ async fn active_rules(
         let definition = reload::from_canonical(&processing.current_definition)?;
         if definition.id != processing.view.id {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "stored rule definition does not match its state ID",
             ));
         }
@@ -1085,7 +1093,7 @@ async fn active_rules(
                     processing.view.retire_through,
                 ) else {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "retiring rule definition has incomplete cursor state",
                     ));
                 };
@@ -1102,7 +1110,7 @@ async fn active_rules(
                     || processing.view.retire_through.is_some()
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "retiring rule cursor has no stored definition",
                     ));
                 }
@@ -1113,7 +1121,9 @@ async fn active_rules(
             let state = router
                 .get_rule_timer(principal, &definition.id)
                 .await?
-                .ok_or_else(|| Error::new("source_integrity", "timer rule has no timer state"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "timer rule has no timer state")
+                })?;
             let old_timer = previous
                 .and_then(|rules| {
                     rules
@@ -1435,7 +1445,7 @@ async fn run_global_rules_inner(
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     join_cleanup_task(cleanup_task).await;
-                    return Err(Error::new("unavailable", "event bus is closed"));
+                    return Err(Error::new(ErrorCode::Unavailable, "event bus is closed"));
                 }
             },
             _ = reconcile.tick() => {
@@ -1685,7 +1695,7 @@ async fn reconcile_event_rules(
                 .is_some_and(|cursor| cursor > high_water)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "rule cursor is above the event high-water mark",
             ));
         }
@@ -1786,7 +1796,7 @@ async fn process_rule_cursor(
     let definition = if retiring {
         rule.retiring
             .as_ref()
-            .ok_or_else(|| Error::new("source_integrity", "retiring definition is absent"))?
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "retiring definition is absent"))?
             .definition
             .clone()
     } else {
@@ -1801,7 +1811,7 @@ async fn process_rule_cursor(
             .await?;
         if page.is_empty() {
             return Err(Error::new(
-                "history_gap",
+                ErrorCode::HistoryGap,
                 "rule cursor is behind unavailable event history",
             ));
         }
@@ -1814,7 +1824,9 @@ async fn process_rule_cursor(
                 rule.retiring
                     .as_ref()
                     .map(|retiring| retiring.revision)
-                    .ok_or_else(|| Error::new("source_integrity", "retiring rule is absent"))?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::SourceIntegrity, "retiring rule is absent")
+                    })?
             } else {
                 rule.state.revision
             };
@@ -1907,7 +1919,7 @@ async fn process_rule_cursor(
             let mut prepared = match prepared_result {
                 Ok(prepared) => prepared,
                 Err(_) if !router.rule_firings_open() => return Ok(false),
-                Err(error) if is_deterministic_pre_admission_rejection(&error.code) => {
+                Err(error) if is_deterministic_pre_admission_rejection(error.code.as_str()) => {
                     advance_rule_cursor(
                         router,
                         rule,
@@ -1940,7 +1952,7 @@ async fn process_rule_cursor(
                 Ok(Some(admission)) => admission,
                 Ok(None) => return Ok(false),
                 Err(_) if !router.rule_firings_open() => return Ok(false),
-                Err(error) if is_deterministic_pre_admission_rejection(&error.code) => {
+                Err(error) if is_deterministic_pre_admission_rejection(error.code.as_str()) => {
                     advance_rule_cursor(
                         router,
                         rule,
@@ -1973,7 +1985,12 @@ async fn prepare_event_run_submission(
         rule.retiring
             .as_ref()
             .map(|retiring| retiring.revision)
-            .ok_or_else(|| Error::new("source_integrity", "retiring run revision is absent"))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "retiring run revision is absent",
+                )
+            })?
     } else {
         rule.state.revision
     };
@@ -1994,7 +2011,7 @@ async fn prepare_event_run_submission(
                 .await
         }
         None => Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "global event Run requires the Owner rule principal",
         )),
     }
@@ -2044,13 +2061,13 @@ fn freeze_project_run_action(
     mut action: eliot_core::SubmitCommand,
 ) -> Result<eliot_core::SubmitCommand> {
     let raw_definition: eliot_core::RunDefinitionArgs = serde_json::from_value(action.args.clone())
-        .map_err(|_| Error::new("invalid", "run definition is malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "run definition is malformed"))?;
     let context = frozen_script_context(definition, event, revision);
     let policy = router.secret_policy_snapshot();
     let frozen =
         crate::scripts::freeze_project_run(raw_definition, project, context, policy.as_ref())?;
     action.args = serde_json::to_value(frozen)
-        .map_err(|_| Error::new("invalid", "frozen run inputs cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "frozen run inputs cannot be encoded"))?;
     Ok(action)
 }
 fn rule_cursor(rule: &ActiveRule, retiring: bool) -> Option<i64> {
@@ -2107,7 +2124,7 @@ fn refresh_retiring(rule: &mut ActiveRule) -> Result<()> {
             Ok(())
         }
         _ => Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "retiring definition and cursor state do not match",
         )),
     }
@@ -2201,7 +2218,10 @@ async fn reconcile_due_timers_with_arbitration(
                                 .is_some_and(|timer| timer.state.id == state.id)
                     })
                     .ok_or_else(|| {
-                        Error::new("source_integrity", "stored timer has no loaded definition")
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "stored timer has no loaded definition",
+                        )
                     })?;
                 if !state.enabled
                     || rules[index]
@@ -2230,7 +2250,7 @@ async fn reconcile_due_timers_with_arbitration(
                     let project = match router.queued_launch_project(&action).await {
                         Ok(project) => project,
                         Err(error) => {
-                            if error.code != "workspace_unavailable" {
+                            if error.code != ErrorCode::WorkspaceUnavailable {
                                 crate::logging::record(
                                     &router.secret_policy_snapshot(),
                                     "assignment.project_wait",
@@ -2457,7 +2477,7 @@ async fn reconcile_timer(
 ) -> Result<TimerReconcileOutcome> {
     let Some(timer) = rule.timer.as_mut() else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored timer has no loaded rule definition",
         ));
     };
@@ -2528,7 +2548,7 @@ async fn reconcile_timer(
                     Ok(action) => {
                         if action.args.get("assignment").is_some() && rule.project.is_some() {
                             Err(Error::new(
-                                "not_allowed",
+                                ErrorCode::NotAllowed,
                                 "assignments require an Owner timer",
                             ))
                         } else {
@@ -2546,8 +2566,8 @@ async fn reconcile_timer(
                                     }
                                     None => router.prepare_owner_submission(action).await,
                                 },
-                                Err(error) if error.code == "unavailable" => {
-                                    assignment_unavailable = Some(error.code.clone());
+                                Err(error) if error.code == ErrorCode::Unavailable => {
+                                    assignment_unavailable = Some(error.code.as_str().to_owned());
                                     Err(error)
                                 }
                                 Err(error)
@@ -2561,7 +2581,7 @@ async fn reconcile_timer(
                             }
                         }
                     }
-                    Err(error) if is_deterministic_pre_admission_rejection(&error.code) => {
+                    Err(error) if is_deterministic_pre_admission_rejection(error.code.as_str()) => {
                         Err(error)
                     }
                     Err(error) => return Err(error),
@@ -2574,7 +2594,7 @@ async fn reconcile_timer(
                             != Some(arb.project.as_str()) =>
                     {
                         Err(Error::new(
-                            "workspace_unavailable",
+                            ErrorCode::WorkspaceUnavailable,
                             "assignment project changed during route preparation",
                         ))
                     }
@@ -2604,10 +2624,10 @@ async fn reconcile_timer(
                     )
                     .map(|wait| wait.reason)
                     .or_else(|| {
-                        (!is_deterministic_pre_admission_rejection(&error.code)
+                        (!is_deterministic_pre_admission_rejection(error.code.as_str())
                             && router.rule_firings_open())
                         .then(|| eliot_core::api::LaunchWaitReason {
-                            code: error.code.clone(),
+                            code: error.code.as_str().to_owned(),
                             scope: "assignment".into(),
                             changed_by: "owner".into(),
                         })
@@ -2637,14 +2657,16 @@ async fn reconcile_timer(
                         ),
                         Err(error)
                             if arbitration.as_ref().is_some_and(|arb| arb.wait.is_some())
-                                || is_deterministic_pre_admission_rejection(&error.code) =>
+                                || is_deterministic_pre_admission_rejection(
+                                    error.code.as_str(),
+                                ) =>
                         {
                             (
                                 scheduled_at_ms,
                                 next_due_at_ms,
                                 None,
-                                Some(error.code.clone()),
-                                (error.code == "capacity_unavailable"
+                                Some(error.code.as_str().to_owned()),
+                                (error.code == ErrorCode::CapacityUnavailable
                                     && error.failure_where.as_deref()
                                         == Some("store.admission.capacity"))
                                 .then_some(*error.message),
@@ -2687,7 +2709,7 @@ async fn reconcile_timer(
     {
         Ok(Some(admission)) => admission,
         Ok(None) => return Ok(TimerReconcileOutcome::AdmissionClosed),
-        Err(error) if error.code == "arbitration_retry" => {
+        Err(error) if error.code == ErrorCode::ArbitrationRetry => {
             return Ok(TimerReconcileOutcome::RetryPass);
         }
         Err(error) => return Err(error),
@@ -2740,7 +2762,12 @@ fn timer_decision(timer: &ActiveTimer, now: i64) -> Result<TimerDecision> {
         .last_key
         .unwrap_or_else(|| due.saturating_sub(1));
     let scheduled_at_ms = schedule::latest_due(&timer.state.schedule, anchor, after, now)?
-        .ok_or_else(|| Error::new("source_integrity", "due timer has no due schedule slot"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "due timer has no due schedule slot",
+            )
+        })?;
     match timer.catch_up {
         CatchUp::None => Ok(TimerDecision::Skip {
             scheduled_at_ms,
@@ -2837,13 +2864,13 @@ pub(crate) async fn prepare_rule_catch_up_actions(
 ) -> Result<Vec<eliot_store::RuleCatchUpAction>> {
     if definition.guards_launch_worktree() || definition.inserts_launch_result() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "worktree-bound launches and result insertions require live event processing",
         ));
     }
     if definition.has_keyed_firing() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "once_per and key-scoped limits do not support historical catch-up",
         ));
     }
@@ -2865,11 +2892,11 @@ pub(crate) async fn prepare_rule_catch_up_actions(
             }
             Ok(RuleEvaluation::IncompleteKey | RuleEvaluation::LaunchResultInsertion { .. }) => {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "keyed rules do not support historical catch-up",
                 ));
             }
-            Err(error) if is_deterministic_pre_admission_rejection(&error.code) => {
+            Err(error) if is_deterministic_pre_admission_rejection(error.code.as_str()) => {
                 actions.push(rule_catch_up_rejection(router, event.seq, &error));
                 continue;
             }
@@ -2895,12 +2922,14 @@ pub(crate) async fn prepare_rule_catch_up_actions(
         if let Some(project) = project
             && crate::router::project_rule_action_binds_agent_target(request.verb.as_str())
         {
-            let target = request
-                .target
-                .as_deref()
-                .ok_or_else(|| Error::new("invalid", "project action has no Agent target"))?;
+            let target = request.target.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "project action has no Agent target")
+            })?;
             let generation = request.expected_generation.ok_or_else(|| {
-                Error::new("invalid", "project action has no expected generation")
+                Error::new(
+                    ErrorCode::Invalid,
+                    "project action has no expected generation",
+                )
             })?;
             if !router
                 .verify_project_rule_target_scope(project, target, generation)
@@ -2918,7 +2947,7 @@ pub(crate) async fn prepare_rule_catch_up_actions(
                 .await
             {
                 Ok(()) => {}
-                Err(error) if is_deterministic_pre_admission_rejection(&error.code) => {
+                Err(error) if is_deterministic_pre_admission_rejection(error.code.as_str()) => {
                     actions.push(rule_catch_up_rejection(router, event_seq, &error));
                     continue;
                 }
@@ -2967,7 +2996,7 @@ pub(crate) async fn prepare_rule_catch_up_actions(
                 event_seq,
                 prepared.request,
             )),
-            Err(error) if is_deterministic_pre_admission_rejection(&error.code) => {
+            Err(error) if is_deterministic_pre_admission_rejection(error.code.as_str()) => {
                 actions.push(rule_catch_up_rejection(router, event_seq, &error));
             }
             Err(error) => return Err(error),

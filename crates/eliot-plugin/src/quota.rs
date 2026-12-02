@@ -1,18 +1,19 @@
 //! Bounded read-only provider transport. Provider URLs and projection belong to plugins.
 pub mod projection;
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, FailureOrigin, ProviderRestriction, ProviderRestrictionKind, Result};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub fn environment(message: &'static str) -> Error {
-    Error::new("quota_unavailable", message).with_origin(
+    Error::new(ErrorCode::QuotaUnavailable, message).with_origin(
         FailureOrigin::Environment,
         "native credential read unavailable",
     )
 }
 pub fn provider(message: &'static str) -> Error {
-    Error::new("quota_unavailable", message)
+    Error::new(ErrorCode::QuotaUnavailable, message)
         .with_origin(FailureOrigin::Provider, "provider quota read failed")
 }
 

@@ -4,6 +4,7 @@ use crate::protocol::{
     SessionUsageSampleRequest, decode_private_frame, encode_private_frame,
 };
 use crate::sync::LockExt;
+use eliot_core::ErrorCode;
 use eliot_core::{
     BatchAck, Error, MAX_STDERR_DIAGNOSTIC_BYTES, Result, SourceBatch, bound_stderr_diagnostics,
     limits::bound_terminal_text,
@@ -156,12 +157,12 @@ where
                             let deadline = Instant::now() + INVALID_FRAME_RESPONSE_TIMEOUT;
                             if self
                                 .client
-                                .respond(Value::Null, Err(preserve_rpc_error(error)), deadline)
+                                .respond(Value::Null, Err(error), deadline)
                                 .await
                                 .is_err()
                             {
                                 self.client.fail_pending(Error::new(
-                                    "transport_write",
+                                    ErrorCode::TransportWrite,
                                     "plugin protocol write failed",
                                 ));
                                 return None;
@@ -171,14 +172,16 @@ where
                 }
                 Some(Ok(_)) | Some(Err(_)) => {
                     self.client.fail_pending(Error::new(
-                        "invalid_frame",
+                        ErrorCode::InvalidFrame,
                         "invalid or oversized NDJSON frame",
                     ));
                     return None;
                 }
                 None => {
-                    self.client
-                        .fail_pending(Error::new("transport_closed", "plugin input closed"));
+                    self.client.fail_pending(Error::new(
+                        ErrorCode::TransportClosed,
+                        "plugin input closed",
+                    ));
                     return None;
                 }
             }
@@ -217,7 +220,7 @@ impl PeerClient {
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 value.checked_add(1)
             })
-            .map_err(|_| Error::new("internal", "plugin request id space exhausted"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "plugin request id space exhausted"))?;
         let id = format!("plugin-call-{sequence}");
         let request = RpcRequest {
             jsonrpc: "2.0".to_owned(),
@@ -233,12 +236,15 @@ impl PeerClient {
 
     async fn acquire_pending(&self, deadline: Instant) -> Result<OwnedSemaphorePermit> {
         if *self.retired.borrow() {
-            return Err(Error::new("transport_closed", "plugin peer is closed"));
+            return Err(Error::new(
+                ErrorCode::TransportClosed,
+                "plugin peer is closed",
+            ));
         }
         timeout_at(deadline, Arc::clone(&self.pending_slots).acquire_owned())
             .await
             .map_err(|_| timeout_error("plugin request capacity deadline elapsed"))?
-            .map_err(|_| Error::new("transport_closed", "plugin peer is closed"))
+            .map_err(|_| Error::new(ErrorCode::TransportClosed, "plugin peer is closed"))
     }
 
     async fn call_prepared(
@@ -261,7 +267,7 @@ impl PeerClient {
         timeout_at(deadline, response_rx)
             .await
             .map_err(|_| timeout_error("plugin response deadline elapsed"))?
-            .map_err(|_| Error::new("transport_closed", "plugin response channel closed"))?
+            .map_err(|_| Error::new(ErrorCode::TransportClosed, "plugin response channel closed"))?
     }
 
     async fn write_encoded(&self, encoded: String, deadline: Instant) -> Result<()> {
@@ -275,12 +281,12 @@ impl PeerClient {
         )
         .await
         .map_err(|_| timeout_error("plugin write queue deadline elapsed"))?
-        .map_err(|_| Error::new("transport_closed", "plugin writer is closed"))?;
+        .map_err(|_| Error::new(ErrorCode::TransportClosed, "plugin writer is closed"))?;
 
         timeout_at(deadline, written_rx)
             .await
             .map_err(|_| timeout_error("plugin write deadline elapsed"))?
-            .map_err(|_| Error::new("transport_closed", "plugin writer stopped"))?
+            .map_err(|_| Error::new(ErrorCode::TransportClosed, "plugin writer stopped"))?
     }
 
     /// Route one host response to its pending call. Returns whether the peer
@@ -291,7 +297,10 @@ impl PeerClient {
     /// sent, so every effect stays uncertain.
     fn route_response(&self, response: RpcResponse) -> bool {
         let Some(id) = response.id.as_str() else {
-            self.fail_pending(Error::new("unknown", "plugin response id is not a string"));
+            self.fail_pending(Error::new(
+                ErrorCode::Unknown,
+                "plugin response id is not a string",
+            ));
             return false;
         };
         let sender = self.pending.lock_recover().remove(id);
@@ -302,7 +311,7 @@ impl PeerClient {
             (Some(value), None) => Ok(value),
             (None, Some(error)) => Err(call_error(error)),
             _ => Err(Error::new(
-                "invalid_response",
+                ErrorCode::InvalidResponse,
                 "JSON-RPC response must contain exactly one result or error",
             )),
         };
@@ -313,7 +322,10 @@ impl PeerClient {
     pub(crate) fn retire(&self) {
         self.retired.send_replace(true);
         self.pending_slots.close();
-        self.fail_pending(Error::new("transport_closed", "plugin peer is closed"));
+        self.fail_pending(Error::new(
+            ErrorCode::TransportClosed,
+            "plugin peer is closed",
+        ));
     }
 
     fn fail_pending(&self, error: Error) {
@@ -343,15 +355,23 @@ impl CommitSink {
         deadline: Instant,
     ) -> Result<()> {
         request.validate()?;
-        let mut params = serde_json::to_value(request)
-            .map_err(|_| Error::new("invalid", "session usage sample could not be encoded"))?;
+        let mut params = serde_json::to_value(request).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "session usage sample could not be encoded",
+            )
+        })?;
         params["credential"] = Value::String(self.credential.clone());
         let response = self.client.call("usage.sample", params, deadline).await?;
-        let ack: SessionUsageSampleAck = serde_json::from_value(response)
-            .map_err(|_| Error::new("invalid_response", "invalid session usage acknowledgement"))?;
+        let ack: SessionUsageSampleAck = serde_json::from_value(response).map_err(|_| {
+            Error::new(
+                ErrorCode::InvalidResponse,
+                "invalid session usage acknowledgement",
+            )
+        })?;
         if !ack.accepted {
             return Err(Error::new(
-                "rejected",
+                ErrorCode::Rejected,
                 "session usage sample was not accepted",
             ));
         }
@@ -362,7 +382,7 @@ impl CommitSink {
     pub async fn commit(&mut self, mut batch: SourceBatch, deadline: Instant) -> Result<BatchAck> {
         if self.credential.len() > crate::protocol::MAX_CREDENTIAL_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "event credential exceeds its size limit",
             ));
         }
@@ -371,24 +391,24 @@ impl CommitSink {
                 bound_terminal_text(&mut event.data, MAX_EVENT_BYTES);
             }
             let encoded_data = serde_json::to_vec(&event.data)
-                .map_err(|_| Error::new("internal", "event data could not be encoded"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "event data could not be encoded"))?;
             if encoded_data.len() > MAX_EVENT_BYTES {
                 return Err(Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "event data exceeds the 64 KiB persisted-event limit",
                 ));
             }
         }
         if batch.events.is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "native event batch must contain at least one event",
             ));
         }
 
         let offered_count = batch.events.len();
         let expected_count = i64::try_from(offered_count)
-            .map_err(|_| Error::new("frame_too_large", "event batch is too large"))?;
+            .map_err(|_| Error::new(ErrorCode::FrameTooLarge, "event batch is too large"))?;
         let offered_diagnostics = batch
             .events
             .iter()
@@ -396,7 +416,7 @@ impl CommitSink {
             .count() as i64;
         let expected_cursor = batch.cursor.clone();
         let mut params = serde_json::to_value(batch)
-            .map_err(|_| Error::new("invalid", "event batch could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "event batch could not be encoded"))?;
         params["credential"] = Value::String(self.credential.clone());
         let prepared = self.client.prepare_call("events.put", params)?;
         let permit = self
@@ -404,15 +424,18 @@ impl CommitSink {
             .acquire_pending(deadline)
             .await
             .map_err(|error| {
-                if error.code == "timeout" {
-                    Error::new("busy", "event batch could not enter the request queue")
+                if error.code == ErrorCode::Timeout {
+                    Error::new(
+                        ErrorCode::Busy,
+                        "event batch could not enter the request queue",
+                    )
                 } else {
                     error
                 }
             })?;
         let value = match self.client.call_prepared(prepared, deadline, permit).await {
             Ok(value) => value,
-            Err(error) if is_definite_batch_rejection(&error.code) => {
+            Err(error) if is_definite_batch_rejection(error.code.as_str()) => {
                 return Err(error.with_where("plugin.events.put"));
             }
             Err(_) => return Err(self.lost_ack()),
@@ -441,19 +464,11 @@ impl CommitSink {
 
     fn lost_ack(&self) -> Error {
         self.client.retire();
-        Error::new("unknown", "event batch acknowledgement unavailable")
+        Error::new(
+            ErrorCode::Unknown,
+            "event batch acknowledgement unavailable",
+        )
     }
-}
-
-pub(crate) fn preserve_rpc_error(error: RpcError) -> Error {
-    let semantic = error
-        .data
-        .as_ref()
-        .and_then(|data| data.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or("rpc_error");
-    let code = format!("rpc/{}/{semantic}", error.code);
-    decode_error_diagnostics(Error::new(code, error.message), error.data.as_ref())
 }
 
 async fn writer_loop<W>(
@@ -467,7 +482,7 @@ async fn writer_loop<W>(
         let result = writer
             .send(outbound.encoded)
             .await
-            .map_err(|_| Error::new("transport_write", "plugin protocol write failed"));
+            .map_err(|_| Error::new(ErrorCode::TransportWrite, "plugin protocol write failed"));
         let failure = result.as_ref().err().cloned();
         let _ = outbound.written.send(result);
         if let Some(error) = failure {
@@ -490,7 +505,7 @@ impl Drop for PendingGuard {
     }
 }
 
-fn decode_frame(line: &str) -> std::result::Result<Incoming, RpcError> {
+fn decode_frame(line: &str) -> Result<Incoming> {
     decode_private_frame(line).map_err(|kind| {
         let (code, message) = match kind {
             DecodeErrorKind::InvalidJson => (-32700, "invalid JSON-RPC frame"),
@@ -506,31 +521,25 @@ fn decode_frame(line: &str) -> std::result::Result<Incoming, RpcError> {
                 "JSON-RPC response must contain exactly one result or error",
             ),
         };
-        protocol_error("invalid", code, message)
+        Error::new(ErrorCode::Invalid, message).with_protocol_reply_code(code)
     })
 }
 
 fn encode_frame<T: Serialize>(message: &T) -> Result<String> {
     encode_private_frame(message).map_err(|kind| match kind {
         EncodeErrorKind::Unencodable => {
-            Error::new("internal", "JSON-RPC frame could not be encoded")
+            Error::new(ErrorCode::Internal, "JSON-RPC frame could not be encoded")
         }
-        EncodeErrorKind::TooLarge => {
-            Error::new("frame_too_large", "encoded JSON-RPC frame exceeds 1 MiB")
-        }
+        EncodeErrorKind::TooLarge => Error::new(
+            ErrorCode::FrameTooLarge,
+            "encoded JSON-RPC frame exceeds 1 MiB",
+        ),
     })
 }
 
 fn response_error(error: Error) -> RpcError {
-    let (wire_code, semantic) = if let Some(rest) = error.code.strip_prefix("rpc/")
-        && let Some((wire_code, semantic)) = rest.split_once('/')
-        && let Ok(wire_code) = wire_code.parse::<i64>()
-    {
-        (wire_code, semantic.to_owned())
-    } else {
-        (-32000, error.code.clone())
-    };
-    let mut data = json!({"code": semantic});
+    let wire_code = error.protocol_reply_code().unwrap_or(-32000);
+    let mut data = json!({"code": error.code});
     // Core serializes optional data using its shared encoded budget. A failed
     // optional conversion must never replace the primary code or message.
     // The typed failure location and origin ride along so the daemon can
@@ -557,14 +566,18 @@ fn response_error(error: Error) -> RpcError {
 }
 
 fn call_error(error: RpcError) -> Error {
-    let code = error
-        .data
-        .as_ref()
-        .and_then(|data| data.get("code"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("rpc_{}", error.code));
+    let code = match error.data.as_ref().and_then(|data| data.get("code")) {
+        None => ErrorCode::RpcError,
+        Some(value) => match value.as_str().and_then(ErrorCode::decode_wire) {
+            Some(code) => code,
+            None => {
+                return Error::new(ErrorCode::InvalidResponse, "invalid host RPC error code")
+                    .with_received_rpc_code(error.code);
+            }
+        },
+    };
     decode_error_diagnostics(Error::new(code, error.message), error.data.as_ref())
+        .with_received_rpc_code(error.code)
 }
 
 fn decode_error_diagnostics(primary: Error, data: Option<&Value>) -> Error {
@@ -620,16 +633,8 @@ fn bound_response_diagnostics(response: &mut RpcResponse) {
     }
 }
 
-fn protocol_error(code: &str, rpc_code: i64, message: &str) -> RpcError {
-    RpcError {
-        code: rpc_code,
-        message: message.to_owned(),
-        data: Some(json!({"code": code})),
-    }
-}
-
 fn timeout_error(message: &str) -> Error {
-    Error::new("timeout", message)
+    Error::new(ErrorCode::Timeout, message)
 }
 
 /// `events.put` errors that prove the batch was never committed.

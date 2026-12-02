@@ -15,6 +15,7 @@
 
 use core::api::harness::{AdhocAccess, AdhocModel, HarnessCapabilities, ProfileCapabilities};
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use eliot_plugin::install::{
     InstallDiscovery, InstallStrategy, cli_identity_matches, discovery_for, find_on_path,
     is_native_executable, is_script_wrapper, local_roots, native_exe_name, parse_cli_version,
@@ -53,11 +54,11 @@ impl DiscoveryFailure {
 }
 
 pub(crate) fn discovery_timeout() -> core::Error {
-    core::Error::new("timeout", "native discovery deadline elapsed")
+    core::Error::new(ErrorCode::Timeout, "native discovery deadline elapsed")
 }
 
 pub(crate) fn caller_discovery_timed_out(error: &core::Error, deadline: Instant) -> bool {
-    error.code == "timeout" && Instant::now() >= deadline
+    error.code == ErrorCode::Timeout && Instant::now() >= deadline
 }
 
 fn discovery_remaining(deadline: Instant) -> core::Result<Duration> {
@@ -77,7 +78,7 @@ pub(crate) fn validate_adhoc_harness(harness: &str) -> core::Result<String> {
         Ok(trimmed.to_owned())
     } else {
         Err(core::Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("unsupported launch harness {harness}"),
         ))
     }
@@ -87,7 +88,7 @@ fn validate_adhoc_model(model: &str) -> core::Result<String> {
     let trimmed = model.trim();
     if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "ad-hoc model must be a non-empty string of at most 256 characters with no controls",
         ));
     }
@@ -105,21 +106,21 @@ pub(crate) fn validate_adhoc_effort(harness: &str, effort: &str) -> core::Result
         .adhoc_effort
         .ok_or_else(|| {
             core::Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("the {harness} slice has no reasoning-effort mapping"),
             )
         })?;
     let trimmed = effort.trim();
     if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "ad-hoc effort must be non-empty, at most 128 characters and contain no controls",
         ));
     }
     if let core::api::harness::AdhocEffort::Choices { values, refusal } = adhoc_effort
         && !values.contains(&trimmed)
     {
-        return Err(core::Error::new("profile_error", refusal));
+        return Err(core::Error::new(ErrorCode::ProfileError, refusal));
     }
     Ok(trimmed.to_owned())
 }
@@ -138,7 +139,7 @@ pub(crate) fn validate_adhoc_auth(harness: &str, auth: &str) -> core::Result<Str
         .is_some_and(|defaults| defaults.model == AdhocModel::ProviderIntegration)
     {
         return Err(core::Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("the {harness} slice has no auth-integration mapping"),
         ));
     }
@@ -149,7 +150,7 @@ pub(crate) fn validate_adhoc_auth(harness: &str, auth: &str) -> core::Result<Str
         || trimmed.bytes().any(|byte| byte.is_ascii_control())
     {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "ad-hoc auth must be a non-empty selector of at most 128 characters with no leading dash or controls",
         ));
     }
@@ -189,7 +190,7 @@ pub(crate) fn adhoc_snapshot(
         .adhoc_launch
         .ok_or_else(|| {
             core::Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("unsupported launch harness {harness}"),
             )
         })?;
@@ -216,7 +217,7 @@ pub(crate) fn adhoc_snapshot(
     };
     if defaults.model == AdhocModel::Explicit && model.is_none() && !catalogue_only {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("ad-hoc {harness} launch requires an explicit model"),
         ));
     }
@@ -225,7 +226,7 @@ pub(crate) fn adhoc_snapshot(
         && split_provider_model(model).is_none()
     {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!(
                 "ad-hoc {harness} model must be provider/model with non-empty slash segments and no variant suffix"
             ),
@@ -238,7 +239,7 @@ pub(crate) fn adhoc_snapshot(
         .transpose()?;
     if catalogue_only && access.is_some() {
         return Err(core::Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "catalogue reads take no access level",
         ));
     }
@@ -256,7 +257,7 @@ pub(crate) fn adhoc_snapshot(
                     let ids = core::api::HarnessCapabilities::of(&harness).auth_inventory
                         .and_then(|inventory| native_auth_ids(&validated, inventory))
                         .ok_or_else(|| core::Error::new(
-                            "profile_error",
+                            ErrorCode::ProfileError,
                             format!("ad-hoc {harness} launch needs --auth <integration>; the native auth list could not be read"),
                         ))?;
                     resolve_default_integration(&harness, model.as_deref(), &ids)?
@@ -267,7 +268,7 @@ pub(crate) fn adhoc_snapshot(
         snapshot.insert("cmd".to_owned(), Value::from(validated));
     } else if !matches!(discovery_for(&harness)?.strategy, InstallStrategy::ByName) {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("ad-hoc {harness} launch requires a discovered native cmd"),
         ));
     }
@@ -290,7 +291,7 @@ pub(crate) fn adhoc_snapshot(
     snapshot.insert("child_profiles".to_owned(), Value::Array(Vec::new()));
     let native_subagents = crate::config::native_subagents_default(&harness).ok_or_else(|| {
         core::Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("ad-hoc native_subagents has no default mapping for {harness}"),
         )
     })?;
@@ -310,11 +311,14 @@ pub(crate) fn adhoc_snapshot(
 /// Ad-hoc cmd shape: one explicit executable path, never a shell command.
 pub(crate) fn validate_native_cmd(profile: &str, cmd: &str) -> core::Result<String> {
     let cmd = crate::config::validate_executable_name(cmd).map_err(|class| {
-        core::Error::new("profile_error", format!("ad-hoc {profile}: cmd {class}"))
+        core::Error::new(
+            ErrorCode::ProfileError,
+            format!("ad-hoc {profile}: cmd {class}"),
+        )
     })?;
     if is_script_wrapper(cmd) {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!(
                 "ad-hoc {profile}: cmd must name one native executable path, not a .cmd/.bat/.ps1/.js wrapper"
             ),
@@ -332,7 +336,7 @@ fn validate_profile_cmd(profile: &str, harness: &str, cmd: &str) -> core::Result
         && let Some(message) = refusal(&cmd)
     {
         return Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("ad-hoc {profile}: cmd {message}"),
         ));
     }
@@ -364,9 +368,9 @@ pub(crate) async fn blocking_discovery<T: Send + 'static>(
         Ok(work())
     });
     match tokio::time::timeout_at(deadline.into(), &mut task).await {
-        Ok(result) => {
-            result.map_err(|_| core::Error::new("internal", "native discovery was interrupted"))?
-        }
+        Ok(result) => result.map_err(|_| {
+            core::Error::new(ErrorCode::Internal, "native discovery was interrupted")
+        })?,
         Err(_) => {
             task.abort();
             Err(discovery_timeout())
@@ -433,7 +437,7 @@ fn discover_newest_verified(
         match probe_native_version(cmd, None, deadline) {
             Ok(version) => version,
             Err(error) => {
-                if error.code == "timeout"
+                if error.code == ErrorCode::Timeout
                     && let Some(label_of) = decl.timeout_label
                     && let Some(labelled) =
                         label_of(cmd).and_then(|label| parse_cli_version(&label))
@@ -504,7 +508,7 @@ fn discover_ranked_candidate(
     let decl = discovery_for(harness)?;
     if !matches!(decl.strategy, InstallStrategy::NewestVerified) {
         return Err(core::Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "native install declaration does not rank candidates",
         ));
     }
@@ -547,7 +551,10 @@ pub(crate) fn write_profile_command_snapshot(
     candidate: core::api::HarnessCandidate,
 ) -> core::Result<()> {
     let profile = snapshot.as_object_mut().ok_or_else(|| {
-        core::Error::new("profile_error", "launch profile snapshot must be an object")
+        core::Error::new(
+            ErrorCode::ProfileError,
+            "launch profile snapshot must be an object",
+        )
     })?;
     profile.insert("cmd".to_owned(), Value::String(candidate.cmd));
     if let Some(version) = candidate.version {
@@ -622,12 +629,15 @@ pub(crate) fn inherit_profile_command(
             || resolve_native_executable(cmd, harness).ok().as_deref() != source_cmd)
     {
         return Err(core::Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "profile executable differs from the frozen launch authority",
         ));
     }
     let profile = snapshot.as_object_mut().ok_or_else(|| {
-        core::Error::new("profile_error", "launch profile snapshot must be an object")
+        core::Error::new(
+            ErrorCode::ProfileError,
+            "launch profile snapshot must be an object",
+        )
     })?;
     for key in ["cmd", "cmd_version"] {
         if let Some(value) = source.get(key) {
@@ -758,7 +768,7 @@ pub(crate) fn ranked_installation(
         return installation_error(
             harness,
             core::Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "native install declaration does not rank candidates",
             ),
         );
@@ -835,7 +845,7 @@ fn resolve_native_executable(cmd: &str, harness: &str) -> core::Result<String> {
 
 fn native_cmd_unavailable() -> core::Error {
     core::Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         "command does not resolve to an installed native executable",
     )
 }
@@ -864,7 +874,7 @@ fn verify_reader(
     if let Some(identity) = decl.version_identity
         && version.is_none()
     {
-        return Err(core::Error::new("unsupported", identity.refusal));
+        return Err(core::Error::new(ErrorCode::Unsupported, identity.refusal));
     }
     Ok((cmd, version))
 }
@@ -1040,7 +1050,7 @@ fn probe_optional_native_version(
     deadline: Instant,
 ) -> VersionResult {
     match probe_native_version(program, verify, deadline) {
-        Err(error) if error.code == "timeout" && Instant::now() < deadline => Ok(None),
+        Err(error) if error.code == ErrorCode::Timeout && Instant::now() < deadline => Ok(None),
         result => result,
     }
 }
@@ -1193,7 +1203,10 @@ fn version_probe_directory(program: &Path) -> core::Result<PathBuf> {
         .filter(|root| root.is_absolute())
         .map(|root| root.join("System32"))
         .ok_or_else(|| {
-            core::Error::new("platform_io", "Windows system directory is unavailable")
+            core::Error::new(
+                ErrorCode::PlatformIo,
+                "Windows system directory is unavailable",
+            )
         })?;
     #[cfg(not(windows))]
     let directory = PathBuf::from("/");
@@ -1235,7 +1248,10 @@ fn native_capture(
                     .enable_all()
                     .build()
                     .map_err(|_| {
-                        core::Error::new("unavailable", "native discovery runtime could not start")
+                        core::Error::new(
+                            ErrorCode::Unavailable,
+                            "native discovery runtime could not start",
+                        )
                     })?;
                 runtime.block_on(async {
                     let budget = discovery_remaining(deadline)?;
@@ -1336,14 +1352,14 @@ fn resolve_default_integration(
     match prefix {
         Some(prefix) if ids.iter().any(|id| id == &prefix) => Ok(prefix),
         Some(prefix) => Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!(
                 "ad-hoc {harness} launch needs --auth <integration> for provider '{prefix}'; available integrations: {}",
                 describe_integrations(ids)
             ),
         )),
         None => Err(core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!(
                 "ad-hoc {harness} launch needs --auth <integration>; available integrations: {}",
                 describe_integrations(ids)

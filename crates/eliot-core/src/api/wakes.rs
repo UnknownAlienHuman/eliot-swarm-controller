@@ -1,6 +1,7 @@
 //! Agent-owned, generation-bound wake conditions (#833 item 3).
 
 use super::waits::WaitTurnRef;
+use crate::ErrorCode;
 use crate::{Error, ProcessIdentity, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
@@ -140,7 +141,7 @@ impl AgentWakeResponse {
             || self.state != "armed"
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "agent wake acknowledgement is invalid",
             ));
         }

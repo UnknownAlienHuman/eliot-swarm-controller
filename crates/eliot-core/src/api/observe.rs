@@ -2,6 +2,7 @@
 //! detection and commit; these DTOs only shape the fleet and per-Agent views.
 
 use super::native_profile::SandboxPermissions;
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,7 +24,7 @@ pub const MAX_OBSERVE_MESSAGE_BYTES: usize = 1024;
 fn text(value: &str, field: &str) -> Result<()> {
     if value.trim().is_empty() || value.len() > MAX_OBSERVE_TEXT_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("observe {field} must be a bounded nonempty string"),
         ));
     }
@@ -33,7 +34,7 @@ fn text(value: &str, field: &str) -> Result<()> {
 fn message_text(value: &str, field: &str) -> Result<()> {
     if value.trim().is_empty() || value.len() > MAX_OBSERVE_MESSAGE_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("observe {field} message must be bounded and nonempty"),
         ));
     }
@@ -61,11 +62,14 @@ impl HeavySummaryView {
         if let Some(ended) = self.latest_ended_at
             && ended < 0
         {
-            return Err(Error::new("invalid", "observe heavy end time is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "observe heavy end time is invalid",
+            ));
         }
         if self.episodes == 0 && self.latest_category.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observe heavy latest needs its episode count",
             ));
         }
@@ -95,7 +99,7 @@ impl SessionGrowthView {
             }
             (None, None) if !self.warn => Ok(()),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observe growth warning needs its basis and message together",
             )),
         }
@@ -124,12 +128,18 @@ impl HeavyEpisodeView {
     pub fn from_record(agent: &str, generation: i64, data: &Value) -> Result<Self> {
         let get_i64 = |field: &str| {
             data.get(field).and_then(Value::as_i64).ok_or_else(|| {
-                Error::new("invalid", format!("observe heavy episode lacks {field}"))
+                Error::new(
+                    ErrorCode::Invalid,
+                    format!("observe heavy episode lacks {field}"),
+                )
             })
         };
         let get_u64 = |field: &str| {
             data.get(field).and_then(Value::as_u64).ok_or_else(|| {
-                Error::new("invalid", format!("observe heavy episode lacks {field}"))
+                Error::new(
+                    ErrorCode::Invalid,
+                    format!("observe heavy episode lacks {field}"),
+                )
             })
         };
         let get_text = |field: &str| {
@@ -137,7 +147,10 @@ impl HeavyEpisodeView {
                 .and_then(Value::as_str)
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| {
-                    Error::new("invalid", format!("observe heavy episode lacks {field}"))
+                    Error::new(
+                        ErrorCode::Invalid,
+                        format!("observe heavy episode lacks {field}"),
+                    )
                 })
                 .map(str::to_owned)
         };
@@ -164,13 +177,19 @@ impl HeavyEpisodeView {
     pub fn validate(&self) -> Result<()> {
         crate::parse_agent_id(&self.agent)?;
         if self.generation < 0 {
-            return Err(Error::new("invalid", "observe heavy generation is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "observe heavy generation is invalid",
+            ));
         }
         text(&self.category, "heavy category")?;
         text(&self.category_source, "heavy category source")?;
         text(&self.end_source, "heavy end source")?;
         if self.ended_at < self.started_at || self.duration_ms < 0 || self.cpu_ms < 0 {
-            return Err(Error::new("invalid", "observe heavy times are invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "observe heavy times are invalid",
+            ));
         }
         Ok(())
     }
@@ -192,7 +211,7 @@ impl HeavyAgentTotals {
         crate::parse_agent_id(&self.agent)?;
         if self.episodes.len() > MAX_HEAVY_EPISODES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observe heavy page exceeds its bound",
             ));
         }
@@ -200,7 +219,7 @@ impl HeavyAgentTotals {
             episode.validate()?;
             if episode.agent != self.agent {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "observe heavy episode escapes its agent",
                 ));
             }
@@ -255,11 +274,14 @@ impl ObserveHeavyRequest {
             crate::parse_agent_id(agent)?;
         }
         if self.generation.is_some_and(|generation| generation < 0) {
-            return Err(Error::new("invalid", "observe heavy generation is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "observe heavy generation is invalid",
+            ));
         }
         if self.generation.is_some() && self.agent.is_none() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observe heavy generation needs its agent",
             ));
         }
@@ -267,7 +289,7 @@ impl ObserveHeavyRequest {
             || self.effective_window_secs() > MAX_OBSERVE_WINDOW_SECS
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observe heavy window is out of range",
             ));
         }
@@ -276,11 +298,14 @@ impl ObserveHeavyRequest {
 
     pub fn validate_response(&self, reply: &ObserveHeavyResponse) -> Result<()> {
         if self.validate().is_err() {
-            return Err(Error::new("invalid", "observe heavy request is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "observe heavy request is invalid",
+            ));
         }
         if reply.window_secs != self.effective_window_secs() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observe heavy window was not honored",
             ));
         }
@@ -291,7 +316,7 @@ impl ObserveHeavyRequest {
                 && totals.agent != *agent
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "observe heavy agent escapes its filter",
                 ));
             }
@@ -302,7 +327,7 @@ impl ObserveHeavyRequest {
                     .any(|episode| episode.generation != generation)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "observe heavy generation escapes its filter",
                 ));
             }
@@ -310,7 +335,7 @@ impl ObserveHeavyRequest {
         }
         if count > MAX_HEAVY_EPISODES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "observe heavy page exceeds its bound",
             ));
         }
@@ -436,7 +461,7 @@ impl ProfileCommandIssue {
             })
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "doctor profile command issue is invalid",
             ));
         }
@@ -446,7 +471,7 @@ impl ProfileCommandIssue {
     pub fn validate_list(issues: &[Self]) -> Result<()> {
         if issues.len() > super::MAX_LISTED_PROFILES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "doctor profile command issues are oversized",
             ));
         }
@@ -455,7 +480,7 @@ impl ProfileCommandIssue {
             issue.validate()?;
             if !profiles.insert(issue.profile.as_str()) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "doctor profile command issues repeat",
                 ));
             }
@@ -477,7 +502,10 @@ impl DoctorHarnessEntry {
         if let Some(at) = self.checked_at
             && at < 0
         {
-            return Err(Error::new("invalid", "doctor check time is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "doctor check time is invalid",
+            ));
         }
         if let Some(profile) = &self.check_profile {
             text(profile, "doctor check profile")?;
@@ -493,7 +521,7 @@ impl DoctorHarnessEntry {
                     || self.failure_error.is_some()
                 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "doctor unchecked harness carries no check record",
                     ));
                 }
@@ -506,7 +534,10 @@ impl DoctorHarnessEntry {
                     && reason != crate::NOT_CHECKED_UNCONFIRMED
                     && reason != crate::NOT_CHECKED_ATTEMPT_LIMIT
                 {
-                    return Err(Error::new("invalid", "doctor unchecked reason is invalid"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "doctor unchecked reason is invalid",
+                    ));
                 }
             }
             HarnessCheckOutcome::Passed => {
@@ -517,7 +548,7 @@ impl DoctorHarnessEntry {
                     || self.failure_error.is_some()
                 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "doctor passed check needs its version and time",
                     ));
                 }
@@ -530,14 +561,17 @@ impl DoctorHarnessEntry {
                     || self.failure_error.is_none()
                 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "doctor failed check needs its step and vendor error",
                     ));
                 }
                 if let Some(step) = &self.failure_step
                     && !crate::CHECK_STEPS.contains(&step.as_str())
                 {
-                    return Err(Error::new("invalid", "doctor failure step is invalid"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "doctor failure step is invalid",
+                    ));
                 }
                 if let Some(error) = &self.failure_error {
                     message_text(error, "check failure")?;
@@ -564,7 +598,7 @@ impl HarnessDoctorRequest {
     pub fn validate_response(&self, reply: &HarnessDoctorResponse) -> Result<()> {
         if reply.harnesses.is_empty() || reply.harnesses.len() > MAX_DOCTOR_HARNESSES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "doctor response is empty or oversized",
             ));
         }
@@ -572,7 +606,7 @@ impl HarnessDoctorRequest {
         for entry in &reply.harnesses {
             entry.validate()?;
             if !seen.insert(entry.harness.as_str()) {
-                return Err(Error::new("invalid", "doctor harnesses repeat"));
+                return Err(Error::new(ErrorCode::Invalid, "doctor harnesses repeat"));
             }
         }
         ProfileCommandIssue::validate_list(&reply.profile_command_issues)?;
@@ -586,7 +620,10 @@ impl HarnessDoctorRequest {
                     || !files.insert((file.harness.as_str(), file.path.as_str()))
             })
         {
-            return Err(Error::new("invalid", "doctor owner rules check is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "doctor owner rules check is invalid",
+            ));
         }
         let mut profiles = std::collections::HashSet::new();
         let mut sampled_turns = 0_usize;
@@ -602,11 +639,17 @@ impl HarnessDoctorRequest {
                     sample.mcp_policy.as_deref(),
                 ))
             {
-                return Err(Error::new("invalid", "doctor context sample is invalid"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "doctor context sample is invalid",
+                ));
             }
         }
         if sampled_turns > super::usage::PROFILE_FIRST_CALL_WINDOW {
-            return Err(Error::new("invalid", "doctor context sample is oversized"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "doctor context sample is oversized",
+            ));
         }
         let mut native_child_profiles = std::collections::HashSet::new();
         let mut native_child_turns = 0_usize;
@@ -618,17 +661,23 @@ impl HarnessDoctorRequest {
                 sample.harness.as_str(),
                 sample.mcp_policy.as_deref(),
             )) {
-                return Err(Error::new("invalid", "doctor native-child profiles repeat"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "doctor native-child profiles repeat",
+                ));
             }
         }
         if native_child_turns > super::usage::PROFILE_FIRST_CALL_WINDOW {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "doctor native-child sample is oversized",
             ));
         }
         if reply.goal_check_deadlines.len() > super::goals::MAX_GOAL_CHECK_DEADLINE_STATUS {
-            return Err(Error::new("invalid", "doctor check history is oversized"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "doctor check history is oversized",
+            ));
         }
         if let Some(attention) = &reply.attention_thresholds {
             attention.validate()?;
@@ -699,7 +748,7 @@ impl ProjectCheckConfiguration {
                     .any(|pair| pair[0] >= pair[1]))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "doctor project check coverage is invalid",
             ));
         }
@@ -777,7 +826,7 @@ impl WorkSummaryView {
         if self.available {
             if self.reason.is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "available work summary must not carry an unavailable reason",
                 ));
             }
@@ -787,14 +836,14 @@ impl WorkSummaryView {
                 || self.deletions.is_none()
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "available work summary requires Git counters",
                 ));
             }
         } else {
             let Some(reason) = &self.reason else {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "unavailable work summary requires a reason",
                 ));
             };
@@ -807,7 +856,7 @@ impl WorkSummaryView {
                 || self.last_commit_at.is_some()
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "unavailable work summary must not report Git counters",
                 ));
             }
@@ -815,11 +864,14 @@ impl WorkSummaryView {
         if self.last_write_at.is_some_and(|ts| ts < 0)
             || self.last_commit_at.is_some_and(|ts| ts < 0)
         {
-            return Err(Error::new("invalid", "work summary timestamp is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "work summary timestamp is invalid",
+            ));
         }
         if self.tool_calls.is_some() != self.messages.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "work summary turn activity requires both tool_calls and messages",
             ));
         }

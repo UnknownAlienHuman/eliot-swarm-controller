@@ -1,6 +1,7 @@
 //! One-call child launch, bounded wait, and compact result DTOs.
 
 use super::MAX_WAIT_FINAL_TEXT_BYTES;
+use crate::ErrorCode;
 use crate::{Error, Result, limits::MAX_EVENT_BYTES};
 use serde::{Deserialize, Serialize};
 
@@ -236,7 +237,7 @@ impl ChildRunFacts {
                 }))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "child result changed-file facts are invalid or exceed their bound",
             ));
         }
@@ -246,7 +247,7 @@ impl ChildRunFacts {
                 || counts.deletions > i64::MAX as u64)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "child result line counts exceed their bound",
             ));
         }
@@ -258,7 +259,7 @@ impl ChildRunFacts {
                 }))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "child result commit facts are invalid or exceed their bound",
             ));
         }
@@ -266,17 +267,22 @@ impl ChildRunFacts {
             && check.checked_at < 0
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "child result Goal check stamp is invalid",
             ));
         }
         if serde_json::to_vec(self)
-            .map_err(|_| Error::new("invalid", "child result facts could not be encoded"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "child result facts could not be encoded",
+                )
+            })?
             .len()
             > MAX_CHILD_RUN_FACTS_BYTES
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "child result facts exceed their serialized bound",
             ));
         }
@@ -333,7 +339,7 @@ impl ChildRunResponse {
                 .is_some_and(|text| text.len() > MAX_WAIT_FINAL_TEXT_BYTES)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "child.run response binding is invalid",
             ));
         }
@@ -343,7 +349,7 @@ impl ChildRunResponse {
         if let Some(turn_id) = self.turn_id.as_deref()
             && turn_id.trim().is_empty()
         {
-            return Err(Error::new("invalid", "child.run turn id is empty"));
+            return Err(Error::new(ErrorCode::Invalid, "child.run turn id is empty"));
         }
         self.facts.validate()?;
         if (self.agent.is_none()
@@ -354,7 +360,7 @@ impl ChildRunResponse {
             && !self.facts.is_unobserved()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "child.run facts require a visible settled Agent result",
             ));
         }

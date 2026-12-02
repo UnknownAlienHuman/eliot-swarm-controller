@@ -1,5 +1,6 @@
 use super::{PreparedSubmission, Router};
 use crate::git_monitor::GitProbe;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Command, Error, Event, InjectArgs, InjectPoint, Result, ReviewWorktreeState, SubmitCommand,
     TrustedReviewLabels,
@@ -44,18 +45,21 @@ impl Router {
         event: &Event,
     ) -> Result<PreparedSubmission> {
         let Some(subject) = event.subject.as_ref() else {
-            return Err(Error::new("bad_state", "review has no exact author turn"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "review has no exact author turn",
+            ));
         };
         let author_model = self.inner.store.lock().await.review_author_model(event)?;
         let Some(author_model) = author_model else {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "review author model is not retained",
             ));
         };
         let Some(author) = ReviewModel::new(&subject.harness, &author_model) else {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("unknown model family for review author model {author_model:?}"),
             ));
         };
@@ -74,7 +78,7 @@ impl Router {
         .ok_or_else(|| {
             if let Some(pinned) = pinned.as_deref() {
                 return Error::new(
-                    "routing_unavailable",
+                    ErrorCode::RoutingUnavailable,
                     format!(
                         "reviewer profile {pinned:?} cannot review this turn (author {} {}): \
                          the reviewer must be an approved profile with a concrete known model, \
@@ -84,7 +88,7 @@ impl Router {
                 );
             }
             Error::new(
-                "routing_unavailable",
+                ErrorCode::RoutingUnavailable,
                 "review requires an approved profile from a different provider and model family",
             )
         })?;
@@ -102,7 +106,7 @@ impl Router {
         // ordinary admission path actually froze, including the model.
         if !author.independent(&prepared.request.args["profile_snapshot"]) {
             return Err(Error::new(
-                "routing_unavailable",
+                ErrorCode::RoutingUnavailable,
                 format!(
                     "frozen reviewer profile {name:?} no longer has an independent provider and model family",
                 ),
@@ -129,7 +133,7 @@ impl Router {
             return Ok(());
         }
         Err(Error::new(
-            "stale_workspace",
+            ErrorCode::StaleWorkspace,
             "rule launch worktree fingerprint could not be verified",
         ))
     }
@@ -194,19 +198,28 @@ impl Router {
         else {
             return Ok(None);
         };
-        let fingerprint = event_worktree_fingerprint(&origin)
-            .ok_or_else(|| Error::new("invalid", "launch trigger has no worktree fingerprint"))?;
+        let fingerprint = event_worktree_fingerprint(&origin).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "launch trigger has no worktree fingerprint",
+            )
+        })?;
         let author = origin
             .agent
             .as_deref()
-            .ok_or_else(|| Error::new("invalid", "launch trigger has no Agent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch trigger has no Agent"))?;
         let turn = origin.data["turn_id"]
             .as_str()
-            .ok_or_else(|| Error::new("invalid", "launch trigger has no turn ID"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "launch trigger has no turn ID"))?;
         let answer = terminal.data["final_text"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| Error::new("invalid", "launch result has no retained final text"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "launch result has no retained final text",
+                )
+            })?;
         let worktree_state = if self.rule_worktree_is_current(principal, &origin).await? {
             ReviewWorktreeState::CurrentAtDeliveryCheck
         } else {
@@ -221,7 +234,12 @@ impl Router {
             expires_at_ms: None,
             text: format!("Worktree review for Agent {author}, turn {turn}\n{answer}"),
         })
-        .map_err(|_| Error::new("internal", "launch result insertion could not be encoded"))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "launch result insertion could not be encoded",
+            )
+        })?;
         request.trusted_review_labels = Some(TrustedReviewLabels {
             worktree_fingerprint: fingerprint.to_owned(),
             worktree_state,

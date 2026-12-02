@@ -10,6 +10,7 @@ use crate::{
     router::Router,
 };
 use eliot_client::MAX_RPC_FRAME_BYTES;
+use eliot_core::ErrorCode;
 use eliot_core::rpc::{RpcError, RpcRequest, RpcResponse};
 use eliot_core::{
     Error, FailureOrigin, MAX_STDERR_DIAGNOSTIC_BYTES, Result, SecretPolicy,
@@ -76,7 +77,7 @@ pub struct StoreCompactionOutcome {
 pub(crate) fn require_local_store_owner(operation: &str) -> Result<()> {
     if eliot_client::inherited_non_owner_context() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             format!("offline Store {operation} requires the local Owner"),
         ));
     }
@@ -97,17 +98,17 @@ pub fn compact_store_offline(
     crate::platform::data_dir::validate_store_files(data_dir.path())?;
     let metadata = fs::symlink_metadata(&store_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
-            Error::new("unavailable", "store database does not exist")
+            Error::new(ErrorCode::Unavailable, "store database does not exist")
         } else {
             Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 format!("cannot inspect store database: {error}"),
             )
         }
     })?;
     if !metadata.file_type().is_file() || crate::platform::is_reparse_point(&metadata) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "store database path is not a regular file",
         ));
     }
@@ -127,7 +128,7 @@ fn compact_store_with_preflight(
             let main_database_bytes = fs::metadata(store_path)
                 .map_err(|error| {
                     Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("cannot inspect Store size before compaction: {error}"),
                     )
                 })?
@@ -140,17 +141,19 @@ fn compact_store_with_preflight(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
                 Err(error) => {
                     return Err(Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("cannot inspect Store WAL before compaction: {error}"),
                     ));
                 }
             };
-            let database_and_wal_bytes = main_database_bytes
-                .checked_add(wal_bytes)
-                .ok_or_else(|| Error::new("invalid", "Store file size estimate overflowed"))?;
-            let estimated_required_bytes = database_and_wal_bytes
-                .checked_mul(2)
-                .ok_or_else(|| Error::new("invalid", "Store compaction estimate overflowed"))?;
+            let database_and_wal_bytes =
+                main_database_bytes.checked_add(wal_bytes).ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "Store file size estimate overflowed")
+                })?;
+            let estimated_required_bytes =
+                database_and_wal_bytes.checked_mul(2).ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "Store compaction estimate overflowed")
+                })?;
             let available_bytes = crate::platform::available_disk_space(data_dir)?;
             Some(StoreCompactionSpaceEstimate {
                 main_database_bytes,
@@ -165,7 +168,7 @@ fn compact_store_with_preflight(
         before_vacuum(estimate);
         if estimate.available_bytes < estimate.estimated_required_bytes {
             return Err(Error::new(
-                "insufficient_disk_space",
+                ErrorCode::InsufficientDiskSpace,
                 format!(
                     "Store compaction estimates {} bytes required, but only {} bytes are available",
                     estimate.estimated_required_bytes, estimate.available_bytes
@@ -215,7 +218,7 @@ async fn run_with_update(
     // signals and the socket length limit exist only for Linux and Windows.
     if cfg!(not(any(windows, target_os = "linux"))) {
         return Err(Error::new(
-            "unsupported_platform",
+            ErrorCode::UnsupportedPlatform,
             "the Swarm daemon runs on Linux and Windows only; macOS is not supported yet (backlog stage 6, docs/swarm/STATUS.md)",
         ));
     }
@@ -430,14 +433,14 @@ async fn initialize_runtime(
     })
     .await
     .map_err(|error| {
-        let evidence = Error::new("internal", error.to_string());
+        let evidence = Error::new(ErrorCode::Internal, error.to_string());
         logging::record(
             &policy,
             "daemon.store_open_join_failed",
             &[],
             Some(&evidence),
         );
-        Error::new("internal", "startup Store open did not complete")
+        Error::new(ErrorCode::Internal, "startup Store open did not complete")
     })??;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     let provider_scopes = crate::config::configured_provider_account_scopes(data_dir.path())
@@ -547,7 +550,7 @@ async fn initialize_runtime(
                 ("thread", previous.thread.as_str()),
             ],
             Some(
-                &eliot_core::Error::new("daemon.panicked", summary)
+                &eliot_core::Error::new(ErrorCode::DaemonPanicked, summary)
                     .with_where("daemon.runtime.panic")
                     .with_origin(
                         eliot_core::FailureOrigin::Swarm,
@@ -635,7 +638,12 @@ async fn initialize_runtime(
         .await
     })
     .await
-    .map_err(|_| Error::new("internal", "project rule startup task did not finish"))??;
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "project rule startup task did not finish",
+        )
+    })??;
     logging::record(&policy, "daemon.rules_loaded", &[], None);
     Ok(DaemonRuntime {
         store,
@@ -722,7 +730,7 @@ async fn spawn_workers(
         worker_reporter.clone(),
         monitor_shutdown.clone(),
         monitor_factory,
-        move |error| monitor_failure_state.mark_unavailable(&error.code),
+        move |error| monitor_failure_state.mark_unavailable(error.code.as_str()),
     ));
     let git_monitoring = monitoring.clone();
     let git_failure_state = monitoring.clone();
@@ -739,7 +747,7 @@ async fn spawn_workers(
                 crate::daemon::workers::from_result(result, &shutdown)
             }
         },
-        move |error| git_failure_state.mark_git_unavailable(&error.code),
+        move |error| git_failure_state.mark_git_unavailable(error.code.as_str()),
     ));
 
     let (worker_stop, _) = watch::channel(false);
@@ -978,7 +986,7 @@ async fn spawn_workers(
                 }
                 Ok(automation::RuleWorkerExit::Exited) => {
                     crate::daemon::workers::WorkerOutcome::Failed(Error::new(
-                        "worker_exited",
+                        ErrorCode::WorkerExited,
                         "rule worker exited unexpectedly",
                     ))
                 }
@@ -1255,13 +1263,13 @@ async fn supervise(
             }
             changed = progress.changed() => {
                 if changed.is_err() {
-                    break Err(Error::new("internal", "daemon progress channel closed"));
+                    break Err(Error::new(ErrorCode::Internal, "daemon progress channel closed"));
                 }
             }
             joined = workers.join_next(), if !workers.is_empty() => {
                 if matches!(joined, Some(Err(_))) {
                     let error = Error::new(
-                        "worker_supervisor_failed",
+                        ErrorCode::WorkerSupervisorFailed,
                         "daemon worker supervisor observed a panicked or cancelled task",
                     );
                     logging::record(
@@ -1274,7 +1282,7 @@ async fn supervise(
                         Some(&error),
                     );
                     break Err(Error::new(
-                        "worker_supervisor_failed",
+                        ErrorCode::WorkerSupervisorFailed,
                         "daemon worker supervisor stopped unexpectedly",
                     ));
                 }
@@ -1282,7 +1290,7 @@ async fn supervise(
             joined = monitor_tasks.join_next(), if !monitor_tasks.is_empty() => {
                 if matches!(joined, Some(Err(_))) {
                     let error = Error::new(
-                        "monitor_supervisor_failed",
+                        ErrorCode::MonitorSupervisorFailed,
                         "monitor supervisor observed a panicked or cancelled task",
                     );
                     logging::record(
@@ -1295,7 +1303,7 @@ async fn supervise(
                         Some(&error),
                     );
                     break Err(Error::new(
-                        "monitor_supervisor_failed",
+                        ErrorCode::MonitorSupervisorFailed,
                         "monitor supervisor stopped unexpectedly",
                     ));
                 }
@@ -1313,11 +1321,11 @@ async fn supervise(
                             ],
                             Some(&error),
                         );
-                        router.note_workspace_recovery_failure(&error.code);
+                        router.note_workspace_recovery_failure(error.code.as_str());
                     }
                     _ => {
                         let error = Error::new(
-                            "workspace_recovery_task_failed",
+                            ErrorCode::WorkspaceRecoveryTaskFailed,
                             "workspace recovery task panicked or was cancelled",
                         );
                         logging::record(
@@ -1337,7 +1345,7 @@ async fn supervise(
                 match joined {
                     Some(Ok(Ok(()))) => {
                         let error = Error::new(
-                            "cloud_mcp_stopped",
+                            ErrorCode::CloudMcpStopped,
                             "cloud MCP service exited unexpectedly",
                         );
                         logging::record(
@@ -1363,7 +1371,7 @@ async fn supervise(
                     }
                     Some(Err(_)) => {
                         let error = Error::new(
-                            "cloud_mcp_task_failed",
+                            ErrorCode::CloudMcpTaskFailed,
                             "cloud MCP service task panicked or was cancelled",
                         );
                         logging::record(
@@ -1382,7 +1390,7 @@ async fn supervise(
             joined = connections.join_next(), if !connections.is_empty() => {
                 if matches!(joined, Some(Err(_))) {
                     let error = Error::new(
-                        "connection_task_failed",
+                        ErrorCode::ConnectionTaskFailed,
                         "RPC connection task panicked or was cancelled",
                     );
                     logging::record(
@@ -1403,14 +1411,14 @@ async fn supervise(
                         &policy,
                         "daemon.ipc_overload_task_failed",
                         &[("producer", "daemon.ipc_listener"), ("method", "ipc.overload.join")],
-                        Some(&Error::new("connection_task_failed", "IPC overload responder panicked or was cancelled")),
+                        Some(&Error::new(ErrorCode::ConnectionTaskFailed, "IPC overload responder panicked or was cancelled")),
                     );
                 }
             }
             signal = tokio::signal::ctrl_c() => {
                 if let Err(error) = signal {
                     break Err(Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("listen for shutdown signal: {error}"),
                     ));
                 }
@@ -1468,7 +1476,7 @@ async fn report_accept_exhausted(
             Some(&error),
         );
     }
-    Error::new("ipc_accept_exhausted", message)
+    Error::new(ErrorCode::IpcAcceptExhausted, message)
         .with_where("daemon.ipc.accept")
         .with_origin(
             FailureOrigin::Swarm,
@@ -1521,7 +1529,7 @@ async fn shutdown_supervision(
             }
             Err(_) => {
                 let error = Error::new(
-                    "cloud_mcp_task_failed",
+                    ErrorCode::CloudMcpTaskFailed,
                     "cloud MCP service task panicked or was cancelled",
                 );
                 logging::record(
@@ -1540,7 +1548,7 @@ async fn shutdown_supervision(
     while let Some(joined) = workers.join_next().await {
         if joined.is_err() {
             let error = Error::new(
-                "worker_supervisor_failed",
+                ErrorCode::WorkerSupervisorFailed,
                 "daemon worker supervisor observed a panicked or cancelled task",
             );
             logging::record(
@@ -1570,7 +1578,7 @@ async fn shutdown_supervision(
         while let Some(joined) = monitor_tasks.join_next().await {
             if joined.is_err() {
                 let error = Error::new(
-                    "monitor_supervisor_failed",
+                    ErrorCode::MonitorSupervisorFailed,
                     "monitor supervisor observed a panicked or cancelled task",
                 );
                 logging::record(
@@ -1588,8 +1596,11 @@ async fn shutdown_supervision(
     .await;
     if shutdown.is_err() {
         monitor_tasks.shutdown().await;
-        let error = Error::new("monitor_shutdown_incomplete", "monitor shutdown timed out");
-        monitoring.mark_git_unavailable(&error.code);
+        let error = Error::new(
+            ErrorCode::MonitorShutdownIncomplete,
+            "monitor shutdown timed out",
+        );
+        monitoring.mark_git_unavailable(error.code.as_str());
         logging::record(
             &policy,
             "daemon.monitor_shutdown_incomplete",
@@ -1865,7 +1876,7 @@ async fn serve_connection_with_write_timeout(
             .map(|context| (context.principal.as_str(), context.method.as_str()))
             .unwrap_or(("unauthenticated", "unavailable"));
         let error = Error::new(
-            "rpc_response_write_failed",
+            ErrorCode::RpcResponseWriteFailed,
             "RPC response could not be delivered before the connection ended or its deadline elapsed",
         );
         logging::record(

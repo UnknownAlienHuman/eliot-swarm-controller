@@ -1,4 +1,5 @@
 //! Read-only API for persisted Git task records.
+use crate::ErrorCode;
 use crate::{Error, Result, parse_agent_id, validate_command_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -106,7 +107,10 @@ impl TaskListRequest {
                         .is_none_or(|row| row.task_command != cursor.after)
             })
         {
-            return Err(Error::new("unknown", "task.list response is invalid"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "task.list response is invalid",
+            ));
         }
         Ok(())
     }
@@ -161,7 +165,10 @@ impl TaskListResponse {
                     || row.task_ref.contains('\0')
             })
         {
-            return Err(Error::new("unknown", "task.list response is invalid"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "task.list response is invalid",
+            ));
         }
         Ok(())
     }
@@ -223,7 +230,10 @@ impl TaskGetRequest {
                 .as_ref()
                 .is_some_and(|digest| digest != &reply.content_digest)
         {
-            return Err(Error::new("unknown", "task.get response is invalid"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "task.get response is invalid",
+            ));
         }
         Ok(())
     }
@@ -263,7 +273,10 @@ impl TaskGetResponse {
                 .next_offset
                 .is_some_and(|next| end != Some(next) || next <= self.offset)
         {
-            return Err(Error::new("unknown", "task.get response is invalid"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "task.get response is invalid",
+            ));
         }
         Ok(())
     }

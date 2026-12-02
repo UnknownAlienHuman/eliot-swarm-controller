@@ -16,6 +16,7 @@
 //! the old generation is terminal before a plugin runs (Store admission and
 //! dispatch), so the preflight only checks the retained subject is resumable.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 
 /// Native evidence one plugin reads back before adopting a retained subject.
@@ -71,13 +72,13 @@ impl ResumePreflight<'_> {
         } = self;
         if !runtime_resumable {
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 format!("{vendor} retained {subject} is active or has no resumable runtime status"),
             ));
         }
         if active_turn {
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 format!("{vendor} retained {subject} still has an active turn"),
             ));
         }
@@ -89,11 +90,11 @@ impl ResumePreflight<'_> {
             }
             (None, None) if proves_no_turn => Ok(()),
             (None, None) => Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 format!("{vendor} cannot prove the retained {subject} ran no native turns"),
             )),
             _ => Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 format!(
                     "{vendor} newest native turn does not match the exact retained terminal turn"
                 ),

@@ -1,5 +1,6 @@
 use super::ownership::require_native_cleanup_ownership;
 use super::*;
+use eliot_core::ErrorCode;
 
 impl Router {
     pub(in crate::router) async fn agent_delete(
@@ -68,14 +69,19 @@ impl Router {
                     .is_err()
             {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Agent deletion settlement could not be retained",
                 ));
             }
             result
         })
         .await
-        .map_err(|_| Error::new("unknown", "Agent deletion did not report a settlement"))??;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Agent deletion did not report a settlement",
+            )
+        })??;
         cleanup_reply(outcome)
     }
 
@@ -156,7 +162,7 @@ impl Router {
             }
             if items.len() > MAX_CLEANUP_ITEMS {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "Agent cleanup exceeds operation bound",
                 ));
             }
@@ -182,14 +188,17 @@ impl Router {
             return Ok(None);
         }
         let path = agent.workspace.as_deref().ok_or_else(|| {
-            Error::new("source_integrity", "provider probe chat has no workspace")
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "provider probe chat has no workspace",
+            )
         })?;
         let path = match std::fs::canonicalize(path) {
             Ok(path) => path,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "provider probe chat is unavailable",
                 ));
             }
@@ -204,7 +213,12 @@ impl Router {
                     && artifact.purpose == "Swarm chat directory"
                     && artifact.state == "registered"
             })
-            .ok_or_else(|| Error::new("source_integrity", "provider probe chat custody changed"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "provider probe chat custody changed",
+                )
+            })?;
         Ok(Some(artifact))
     }
 
@@ -217,7 +231,7 @@ impl Router {
         }
         let expected = native_session_artifact(agent).ok_or_else(|| {
             Error::new(
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Agent's native session has no retained store binding",
             )
         })?;
@@ -235,7 +249,12 @@ impl Router {
         store.record_known_artifact(expected)?;
         let artifact = store
             .known_native_session_artifact(&agent.id, &path)?
-            .ok_or_else(|| Error::new("source_integrity", "native session custody is absent"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "native session custody is absent",
+                )
+            })?;
         frozen_archive_profile(agent, &artifact)?;
         Ok(Some(artifact))
     }
@@ -266,7 +285,10 @@ impl Router {
                 .await
                 .known_artifact_path(&workspace.worktree_path)?
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "managed worktree custody is absent")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "managed worktree custody is absent",
+                    )
                 })?
         };
         // The workspace row is the live custody binding: resume, restart-resume
@@ -282,7 +304,10 @@ impl Router {
             || generation_drifted
             || artifact.state != "registered"
         {
-            return Err(Error::new("busy", "managed worktree custody changed"));
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "managed worktree custody changed",
+            ));
         }
         Ok(Some(artifact))
     }
@@ -296,7 +321,7 @@ fn require_agent_delete_cleanup(plan: &CleanupPlan, response: &CleanupApplyRespo
         .find(|(_, outcome)| outcome.outcome == "unknown")
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!(
                 "{} cleanup is uncertain for artifact {} ({}). Swarm kept the task.",
                 item.artifact.agent,
@@ -312,19 +337,19 @@ fn require_agent_delete_cleanup(plan: &CleanupPlan, response: &CleanupApplyRespo
         .filter(|(_, outcome)| outcome.outcome != "removed")
         .min_by_key(|(item, _)| item.artifact.kind != ArtifactKind::NativeSession)
     {
-        let reason = outcome.reason.as_deref().unwrap_or("cleanup_refused");
         let object = match item.artifact.kind {
             ArtifactKind::NativeSession => "native chat",
             ArtifactKind::Other => "provider probe directory",
             _ => "managed worktree",
         };
-        return Err(Error::new(
-            reason,
-            format!(
-                "{} {object} cleanup was refused. Swarm kept the task.",
-                item.artifact.agent
-            ),
-        ));
+        let message = format!(
+            "{} {object} cleanup was refused. Swarm kept the task.",
+            item.artifact.agent
+        );
+        return Err(match outcome.reason.as_deref() {
+            Some(code) => super::super::error_from_wire_code(code, &message),
+            None => Error::new(ErrorCode::CleanupRefused, message),
+        });
     }
     Ok(())
 }

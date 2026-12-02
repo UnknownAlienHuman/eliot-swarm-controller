@@ -5,6 +5,7 @@ use crate::{
         types::{InitializeReadback, OutboundUserInput, OutboundUserMessage},
     },
 };
+use eliot_core::ErrorCode;
 use eliot_core::{ContextItem, Error, InjectPoint, McpPolicy, Result, SecretPolicy};
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
@@ -166,7 +167,7 @@ fn retained_session<'a>(
     validate_identity(agent_id, generation, command_id, "Claude")?;
     let session = slot
         .as_mut()
-        .ok_or_else(|| Error::new("not_found", "Claude Agent session is not retained"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Claude Agent session is not retained"))?;
     validate_binding(
         &session.agent_id,
         session.generation,
@@ -399,7 +400,7 @@ pub(crate) async fn run() -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(
-            "transport_closed",
+            ErrorCode::TransportClosed,
             "Claude plugin input closed before shutdown completed",
         ))
     }
@@ -456,7 +457,7 @@ async fn serve_request_preemptible(
                 .respond(
                     request.id.clone(),
                     Err(Error::new(
-                        "busy",
+                        ErrorCode::Busy,
                         "status snapshot was preempted by a host request",
                     )),
                     Instant::now() + RPC_TIMEOUT,
@@ -510,7 +511,7 @@ impl ClaudePlugin {
     ) -> Value {
         debug_assert!(start_failure_is_proven_no_effect(
             failure.phase,
-            &failure.error.code
+            failure.error.code.as_str()
         ));
         // Auth-phase messages are fixed owner-safe phrases (signed out, not
         // found at the profile's cmd, timed out, no JSON status): show the
@@ -518,7 +519,7 @@ impl ClaudePlugin {
         let reason = if failure.phase == StartPhase::Auth {
             failure.error.message.to_string()
         } else {
-            let mut reason = prespawn_reason(failure.phase, &failure.error.code);
+            let mut reason = prespawn_reason(failure.phase, failure.error.code.as_str());
             if failure.error.failure_where.as_deref() == Some(INHERIT_MCP_CHECK) {
                 reason.push_str(
                     ". Set mcp = \"minimal\" in the Claude profile, or start an ad-hoc Claude chat",
@@ -559,7 +560,7 @@ impl ClaudePlugin {
         let result = match request.method.as_str() {
             "initialize" => self.initialize(&request.params),
             "quota.read" => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Claude does not provide read-only quota readback",
             )),
             "model.list" => self.model_list(&request.params).await,
@@ -571,7 +572,7 @@ impl ClaudePlugin {
             "agent.stop" => self.stop(&request.params).await,
             "shutdown" => self.shutdown().await,
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Claude plugin method is not implemented",
             )),
         };
@@ -588,7 +589,7 @@ impl ClaudePlugin {
             method,
             "Claude",
             |error| session.native_client.diagnostic_error(error),
-            |_| Error::new("unknown", ""),
+            |_| Error::new(ErrorCode::Unknown, ""),
         )
     }
 
@@ -609,7 +610,7 @@ impl ClaudePlugin {
         let params: InitializeParams = decode(raw, "Claude plugin initialize params are invalid")?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude plugin initialize requires protocol, private instance directory, and credential",
             ));
         }
@@ -618,7 +619,7 @@ impl ClaudePlugin {
                 || existing.instance_dir != params.instance_dir
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Claude plugin is already initialized for another instance",
                 ));
             }
@@ -628,8 +629,12 @@ impl ClaudePlugin {
                 instance_dir: params.instance_dir,
             });
         }
-        serde_json::to_value(claude_manifest())
-            .map_err(|_| Error::new("internal", "Claude plugin manifest could not be encoded"))
+        serde_json::to_value(claude_manifest()).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Claude plugin manifest could not be encoded",
+            )
+        })
     }
 
     /// Validate the frozen profile and freeze the start inputs. No spawn yet:
@@ -641,7 +646,7 @@ impl ClaudePlugin {
             .ok_or_else(|| not_initialized("Claude"))?;
         if params.initial.is_some() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Claude start does not accept input; send it as a separate command",
             ));
         }
@@ -664,14 +669,20 @@ impl ClaudePlugin {
             params.source_plan.as_ref(),
         )?;
         let frozen_profile = params.profile.as_ref().ok_or_else(|| {
-            Error::new("profile_error", "Claude requires a frozen profile object")
+            Error::new(
+                ErrorCode::ProfileError,
+                "Claude requires a frozen profile object",
+            )
         })?;
         let profile = frozen_profile.as_object().ok_or_else(|| {
-            Error::new("profile_error", "Claude requires a frozen profile object")
+            Error::new(
+                ErrorCode::ProfileError,
+                "Claude requires a frozen profile object",
+            )
         })?;
         if profile.get("harness").and_then(Value::as_str) != Some("claude") {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Claude plugin received a profile for another harness",
             ));
         }
@@ -695,10 +706,13 @@ impl ClaudePlugin {
         )?;
         // Frozen worker MCP policy: inherit keeps the normal MCP precedence,
         // minimal is enforced with the installed `--strict-mcp-config` flag.
-        let requested_mcp_policy = McpPolicy::parse_snapshot(profile)
-            .map_err(|error| Error::new("profile_error", format!("Claude {}", error.message)))?;
-        let requested_mcp_allow = eliot_core::parse_snapshot_allow_list(profile)
-            .map_err(|error| Error::new("profile_error", format!("Claude {}", error.message)))?;
+        let requested_mcp_policy = McpPolicy::parse_snapshot(profile).map_err(|error| {
+            Error::new(ErrorCode::ProfileError, format!("Claude {}", error.message))
+        })?;
+        let requested_mcp_allow =
+            eliot_core::parse_snapshot_allow_list(profile).map_err(|error| {
+                Error::new(ErrorCode::ProfileError, format!("Claude {}", error.message))
+            })?;
         check_mcp_allow_empty(&requested_mcp_allow)?;
         let native_subagents_deny =
             profile.get("native_subagents").and_then(Value::as_str) != Some("allow");
@@ -707,10 +721,15 @@ impl ClaudePlugin {
             .as_deref()
             .filter(|path| !path.trim().is_empty())
             .map(PathBuf::from)
-            .ok_or_else(|| Error::new("profile_error", "Claude requires an existing workspace"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProfileError,
+                    "Claude requires an existing workspace",
+                )
+            })?;
         if !workspace.is_dir() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Claude workspace must be an existing directory",
             ));
         }
@@ -724,7 +743,7 @@ impl ClaudePlugin {
             .map(OsString::from)
             .ok_or_else(|| {
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Claude profile requires an explicit cmd naming one executable path",
                 )
             })?;
@@ -751,19 +770,19 @@ impl ClaudePlugin {
         let instance_dir = PathBuf::from(&initialized.instance_dir);
         if !instance_dir.is_absolute() || !instance_dir.is_dir() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Claude MCP registration requires its private Agent instance directory",
             ));
         }
         let swarm_binary = std::env::current_exe().map_err(|_| {
             Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 "could not locate the current Eliot executable for Claude MCP",
             )
         })?;
         if !swarm_binary.is_file() {
             return Err(Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 "the current Eliot executable for Claude MCP is unavailable",
             ));
         }
@@ -790,7 +809,7 @@ impl ClaudePlugin {
             && subject.native_scope != claude_scope(config_dir.as_deref())
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Claude resume subject is outside the authenticated native scope",
             ));
         }
@@ -863,7 +882,7 @@ impl ClaudePlugin {
                 "{}; owned CLI cleanup is unconfirmed at {} ({}): {}; no session or input was sent",
                 error.message, cleanup.stage, cleanup.error.code, cleanup.error.message
             );
-            return contextual_error(error, "unknown", message);
+            return contextual_error(error, ErrorCode::Unknown, message);
         }
         let error = session.native_client.diagnostic_error(error);
         self.retain_exited_start(error)
@@ -884,13 +903,13 @@ impl ClaudePlugin {
                 "{}; owned CLI cleanup is unconfirmed at {} ({}): {}; session.ready was never committed",
                 error.message, cleanup.stage, cleanup.error.code, cleanup.error.message
             );
-            return contextual_error(error, "unknown", message);
+            return contextual_error(error, ErrorCode::Unknown, message);
         }
         // Cleanup proved native exit and reader drain. Keep the dispatched
         // initialize/resume effect unknown while the daemon separately proves
         // plugin custody exit and settles this starting generation.
-        let error = if error.code == "unknown" {
-            error.with_code(eliot_plugin::native_stdio::NATIVE_ENDPOINT_EXITED)
+        let error = if error.code == ErrorCode::Unknown {
+            error.with_code(ErrorCode::NativeEndpointExited)
         } else {
             error
         };
@@ -950,7 +969,7 @@ impl ClaudePlugin {
                     .reject_start(
                         session,
                         Error::new(
-                            "profile_error",
+                            ErrorCode::ProfileError,
                             "Claude initialize readback did not match its envelope",
                         ),
                     )
@@ -966,7 +985,7 @@ impl ClaudePlugin {
                 .reject_start(
                     session,
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Claude initialize did not report an idle session",
                     ),
                 )
@@ -998,7 +1017,7 @@ impl ClaudePlugin {
                 .reject_start(
                     session,
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Claude initialize did not apply the registered tool callbacks",
                     ),
                 )
@@ -1049,7 +1068,7 @@ impl ClaudePlugin {
             // committed, so the launch settles as definite `failed`, never
             // `Unknown`. Clean up the spawned CLI first; unconfirmed cleanup
             // stays unknown.
-            if eliot_plugin::is_definite_batch_rejection(&error.code) {
+            if eliot_plugin::is_definite_batch_rejection(error.code.as_str()) {
                 if Self::rollback_uncommitted_session(&mut session)
                     .await
                     .is_some()
@@ -1057,7 +1076,7 @@ impl ClaudePlugin {
                     session.phase = SessionPhase::Unknown;
                     self.session = Some(session);
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!(
                             "Claude session.ready was definitely rejected ({}) but owned CLI cleanup is unconfirmed",
                             error.code
@@ -1080,7 +1099,7 @@ impl ClaudePlugin {
             session.phase = SessionPhase::Unknown;
             self.session = Some(session);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "Claude session is known but session.ready was not acknowledged: {}",
                     error.message
@@ -1137,7 +1156,7 @@ impl ClaudePlugin {
         let session = match launch_session(&plan, &params, peer).await {
             Ok(session) => session,
             Err(failure) => {
-                if start_failure_is_proven_no_effect(failure.phase, &failure.error.code) {
+                if start_failure_is_proven_no_effect(failure.phase, failure.error.code.as_str()) {
                     return Ok(self.proven_no_effect_start(&params, failure));
                 }
                 return Err(*failure.error);
@@ -1182,7 +1201,7 @@ impl ClaudePlugin {
     fn guard_start(&self) -> Result<()> {
         if self.session.is_some() || self.failed_start.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Claude plugin already received agent.start",
             ));
         }
@@ -1203,23 +1222,22 @@ impl ClaudePlugin {
             AgentCommandVerb::Configure => self.configure_command(params).await,
             AgentCommandVerb::Compact => self.compact_command(params).await,
             AgentCommandVerb::Steer => Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "Claude steer is delivered through turn_safe_point tool hooks",
             )),
             AgentCommandVerb::Interrupt => self.interrupt_command(params).await,
             AgentCommandVerb::Approve | AgentCommandVerb::Deny => self.reply_request(params).await,
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Claude plugin command verb is not implemented",
             )),
         }
     }
 
     async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Claude Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1230,7 +1248,7 @@ impl ClaudePlugin {
         let context = params.context.clone();
         let text = match send_text(&params) {
             Ok(text) => text.to_owned(),
-            Err(error) if error.code == "frame_too_large" => {
+            Err(error) if error.code == ErrorCode::FrameTooLarge => {
                 return Ok(rejected_control(&error.message));
             }
             Err(error) => return Err(error),
@@ -1243,7 +1261,7 @@ impl ClaudePlugin {
         }
         let native_content = match with_claimed_context(&text, &context, "Claude") {
             Ok(native_content) => native_content,
-            Err(error) if error.code == "frame_too_large" => {
+            Err(error) if error.code == ErrorCode::FrameTooLarge => {
                 return Ok(rejected_control(&error.message));
             }
             Err(error) => return Err(error),
@@ -1255,10 +1273,9 @@ impl ClaudePlugin {
     /// An applied reply proves selector acceptance and unchanged permission
     /// mode. The next bound assistant record identifies the serving model.
     async fn configure_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Claude Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1268,13 +1285,13 @@ impl ClaudePlugin {
         )?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude session is not ready for input",
             ));
         }
         if session.session_id.is_none() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude session identity is unresolved",
             ));
         }
@@ -1326,7 +1343,7 @@ impl ClaudePlugin {
                 let after = read_configure_state(&session.native_client).await.map_err(|error| {
                     contextual_error(
                         error,
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Claude accepted the model selector but permission mode could not be verified",
                     )
                 })?;
@@ -1340,7 +1357,7 @@ impl ClaudePlugin {
                     selection.catalogue_omits_model(),
                 ))
             }
-            Err(error) if error.code == "native_rejected" => {
+            Err(error) if error.code == ErrorCode::NativeRejected => {
                 Ok(session::with_model_catalogue_diagnostic(
                     json!({
                         "state": "rejected",
@@ -1352,13 +1369,13 @@ impl ClaudePlugin {
                     selection.catalogue_omits_model(),
                 ))
             }
-            Err(error) if native_no_write(&error.code) => Ok(json!({
+            Err(error) if native_no_write(error.code.as_str()) => Ok(json!({
                 "state": "rejected",
                 "reason": "Claude set_model was not dispatched",
             })),
             Err(error) => Err(contextual_error(
                 error,
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude set_model may have changed native state; it will not be repeated",
             )),
         }
@@ -1371,7 +1388,10 @@ impl ClaudePlugin {
     fn parse_configure_model(args: &Value) -> Result<String> {
         match args.get("model").and_then(Value::as_str) {
             Some(model) if !model.trim().is_empty() => Ok(model.to_owned()),
-            _ => Err(Error::new("invalid", "Claude configure needs a model")),
+            _ => Err(Error::new(
+                ErrorCode::Invalid,
+                "Claude configure needs a model",
+            )),
         }
     }
 
@@ -1386,14 +1406,13 @@ impl ClaudePlugin {
     async fn compact_command(&mut self, params: AgentCommandParams) -> Result<Value> {
         if params.turn_id.is_some() || params.request_id.is_some() {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "compact requires an idle session binding",
             ));
         }
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Claude Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1426,10 +1445,9 @@ impl ClaudePlugin {
         let input = OutboundUserInput {
             kind: "user",
             uuid: uuid.clone(),
-            session_id: session
-                .session_id
-                .clone()
-                .ok_or_else(|| Error::new("unknown", "Claude session identity is unresolved"))?,
+            session_id: session.session_id.clone().ok_or_else(|| {
+                Error::new(ErrorCode::Unknown, "Claude session identity is unresolved")
+            })?,
             parent_tool_use_id: None,
             message: OutboundUserMessage {
                 role: "user",
@@ -1443,7 +1461,7 @@ impl ClaudePlugin {
             .await
         {
             Ok(()) => {}
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 session.events.end_compact(uuid, false).await;
                 return Ok(json!({
                     "state": "rejected",
@@ -1482,10 +1500,9 @@ impl ClaudePlugin {
     }
 
     async fn interrupt_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Claude Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1501,19 +1518,19 @@ impl ClaudePlugin {
             || session.session_id.is_none()
         {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "Claude has no established live session for interrupt",
             ));
         }
         if !params.owner_control && session.phase != SessionPhase::Ready {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude session or event source outcome is unresolved",
             ));
         }
         if params.request_id.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude interrupt does not address a native request",
             ));
         }
@@ -1538,7 +1555,7 @@ impl ClaudePlugin {
             .is_some_and(|active| active != turn_id)
         {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "Claude is running a different turn",
             ));
         }
@@ -1546,13 +1563,13 @@ impl ClaudePlugin {
         // observation is uncertain. An ordinary interrupt requires the live gate.
         if !params.owner_control {
             if let Some(reason) = status.failure {
-                return Err(Error::new("unknown", reason));
+                return Err(Error::new(ErrorCode::Unknown, reason));
             }
             // The event task answers behind any queued terminal frame.
             let Some(already_interrupted) = session.events.turn_interrupt_status(turn_id).await?
             else {
                 return Err(Error::new(
-                    "stale_turn",
+                    ErrorCode::StaleTurn,
                     "Claude turn is not the active turn",
                 ));
             };
@@ -1568,7 +1585,7 @@ impl ClaudePlugin {
             .await
         {
             Ok(response) => response,
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 return Ok(json!({
                     "state": "rejected",
                     "reason": format!("Claude interrupt was not dispatched: {}", error.message),
@@ -1577,7 +1594,7 @@ impl ClaudePlugin {
             Err(_) => {
                 session.phase = SessionPhase::Unknown;
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Claude interrupt may have applied; it will not be repeated",
                 ));
             }
@@ -1595,10 +1612,9 @@ impl ClaudePlugin {
     }
 
     async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Claude Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Claude Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -1608,7 +1624,7 @@ impl ClaudePlugin {
         )?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude session or event source outcome is unresolved",
             ));
         }
@@ -1670,10 +1686,9 @@ impl ClaudePlugin {
         )? {
             return Ok(json!({"state": "applied"}));
         }
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("unknown", "stop lost its retained native session"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::Unknown, "stop lost its retained native session")
+        })?;
         // The router owns interrupt/wait and daemon force custody. This
         // adapter only performs the graceful native close and verifies the
         // event/source drain; force custody remains in the daemon.
@@ -1769,8 +1784,12 @@ fn live_session_snapshot(
         .is_some_and(|turn| turn.final_text.is_some());
     let process_exited = session.native.transport.process_exit_observed();
     let mut active_turn = event_status.active_turn_id.clone();
-    let mut last_turn = serde_json::to_value(last_turn)
-        .map_err(|_| Error::new("internal", "Claude turn snapshot could not be encoded"))?;
+    let mut last_turn = serde_json::to_value(last_turn).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Claude turn snapshot could not be encoded",
+        )
+    })?;
     let mut state = if event_status.batch_unknown || event_status.source_unknown {
         "unknown"
     } else if event_status.active_turn_id.is_some() {
@@ -1957,10 +1976,10 @@ async fn terminate_session(session: &mut AgentSession, force: bool, graceful: bo
 fn send_text(params: &AgentCommandParams) -> Result<&str> {
     let text = params
         .input_text()
-        .ok_or_else(|| Error::new("invalid", "Claude send requires args.text"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Claude send requires args.text"))?;
     if text.len() > MAX_TEXT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "Claude input exceeds 512 KiB",
         ));
     }
@@ -1972,28 +1991,31 @@ fn send_text(params: &AgentCommandParams) -> Result<&str> {
 fn check_send_ready(session: &AgentSession) -> Result<()> {
     if session.phase != SessionPhase::Ready {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "Claude session is not ready for input",
         ));
     }
     if session.session_id.is_none() {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "Claude session identity is unresolved",
         ));
     }
     let event_status = session.events.status();
     if let Some(reason) = event_status.failure {
-        return Err(Error::new("unknown", reason));
+        return Err(Error::new(ErrorCode::Unknown, reason));
     }
     // A self-started native turn with no send takes this input: Claude
     // merges it and the event task binds it to that exact turn.
     if event_status.active_turn_id.is_some() && !event_status.native_unbound {
-        return Err(Error::new("busy", "Claude already has an active turn"));
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "Claude already has an active turn",
+        ));
     }
     if session.pending_turn.pending.is_some() {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "Claude prior input has no exact native turn association",
         ));
     }
@@ -2030,10 +2052,9 @@ async fn dispatch_send(
     let input = OutboundUserInput {
         kind: "user",
         uuid: turn_id.clone(),
-        session_id: session
-            .session_id
-            .clone()
-            .ok_or_else(|| Error::new("unknown", "Claude session identity is unresolved"))?,
+        session_id: session.session_id.clone().ok_or_else(|| {
+            Error::new(ErrorCode::Unknown, "Claude session identity is unresolved")
+        })?,
         parent_tool_use_id: None,
         message: OutboundUserMessage {
             role: "user",
@@ -2041,7 +2062,7 @@ async fn dispatch_send(
         },
     };
     if let Err(error) = session.native_client.send_user(input, deadline).await {
-        if native_no_write(&error.code) {
+        if native_no_write(error.code.as_str()) {
             // Proven never dispatched: withdraw the pending turn before
             // answering, or every later send wedges `busy` behind it.
             session.events.cancel_turn(command_id.to_owned()).await;
@@ -2101,7 +2122,7 @@ async fn launch_session(
     .ok_or_else(|| PhaseFailure {
         phase: StartPhase::McpConfig,
         error: Box::new(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "Claude Agent MCP credential is missing",
         )),
     })?;
@@ -2159,7 +2180,7 @@ async fn launch_session(
         std::fs::write(&path, rules).map_err(|_| PhaseFailure {
             phase: StartPhase::OwnerRules,
             error: Box::new(Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 "Claude could not write the private owner rules file",
             )),
         })?;
@@ -2198,7 +2219,7 @@ async fn launch_session(
         return Err(PhaseFailure {
             phase: StartPhase::Skill,
             error: Box::new(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "Claude skill root is unavailable",
             )),
         });
@@ -2297,7 +2318,7 @@ async fn realign_resumed_settings(
                 .map_err(|error| setter_error(error, "set_permission_mode"))?;
             if echo.get("mode").and_then(Value::as_str) != Some(requested) {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Claude set_permission_mode echoed a different native mode",
                 ));
             }
@@ -2332,7 +2353,7 @@ async fn read_configure_state(client: &ClaudeClient) -> Result<InitializeReadbac
         .await?;
     serde_json::from_value(result).map_err(|_| {
         Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "Claude configure readback did not match its envelope",
         )
     })
@@ -2360,7 +2381,7 @@ fn check_configure_preflight(
 ) -> Result<()> {
     if readback.session_state.as_deref() != Some("idle") {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "Claude native session must be idle to configure the model",
         ));
     }
@@ -2371,13 +2392,13 @@ fn check_configure_preflight(
                 .is_some_and(|entry| entry.supports_auto_mode != Some(true)) =>
         {
             Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Claude did not confirm this model supports the current auto permission mode",
             ))
         }
         Some(mode) if !mode.trim().is_empty() => Ok(()),
         _ => Err(Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "Claude did not report its current permission mode",
         )),
     }
@@ -2391,7 +2412,7 @@ fn verify_configure_permission_mode(
         || after.current_permission_mode != before.current_permission_mode
     {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Claude accepted the model selector but its permission mode was not preserved and verified",
         ));
     }
@@ -2408,23 +2429,23 @@ fn native_resume_permission_mode(profile_mode: &str) -> &str {
 fn setter_error(error: Error, subtype: &str) -> Error {
     // Definite local non-admission: the control write provably never
     // reached the CLI, so the start is rejected, never a profile verdict.
-    if subtype == "set_model" && error.code == "native_rejected" {
+    if subtype == "set_model" && error.code == ErrorCode::NativeRejected {
         error
             .with_where("plugin.claude.start.set_model")
             .with_origin(
                 eliot_core::FailureOrigin::Harness,
                 "Claude set_model returned a native error",
             )
-    } else if native_no_write(&error.code) {
+    } else if native_no_write(error.code.as_str()) {
         contextual_error(
             error,
-            "rejected",
+            ErrorCode::Rejected,
             format!("Claude {subtype} was not dispatched"),
         )
     } else {
         contextual_error(
             error,
-            "unknown",
+            ErrorCode::Unknown,
             format!("Claude {subtype} may have changed native state; it will not be repeated"),
         )
     }
@@ -2440,7 +2461,7 @@ fn check_mcp_allow_empty(allow: &[String]) -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Claude mcp_allow has no selective-inclusion mapping",
         ))
     }
@@ -2570,7 +2591,7 @@ fn check_effort_override(
         && native != requested
     {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Claude requested effort conflicts with CLAUDE_CODE_EFFORT_LEVEL",
         ));
     }

@@ -1,5 +1,6 @@
 //! Muse subscription allowance identity, diagnostics and retained-source display.
 
+use eliot_core::ErrorCode;
 use eliot_core::{Error, FailureOrigin};
 use serde_json::Value;
 use std::path::Path;
@@ -42,7 +43,7 @@ pub(crate) fn account_key(environment: &Value) -> Option<String> {
 /// existing failure origin and evidence text.
 pub(crate) fn unavailable(code: &str, reason: &str) -> Option<Error> {
     match code {
-        "auth_required" => Some(Error::new("auth_required", reason).with_origin(
+        "auth_required" => Some(Error::new(ErrorCode::AuthRequired, reason).with_origin(
             FailureOrigin::Environment,
             "Muse usage requires native sign-in",
         )),

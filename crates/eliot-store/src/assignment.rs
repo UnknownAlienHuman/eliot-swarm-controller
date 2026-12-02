@@ -1,5 +1,6 @@
 //! Folder assignment admissions and slots on ordinary launch commands.
 use super::*;
+use eliot_core::ErrorCode;
 use serde::Deserialize;
 use std::collections::HashSet;
 
@@ -36,7 +37,7 @@ fn validate_key(key: &str) -> Result<()> {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
     {
-        return Err(Error::new("invalid", "invalid assignment key"));
+        return Err(Error::new(ErrorCode::Invalid, "invalid assignment key"));
     }
     Ok(())
 }
@@ -44,7 +45,10 @@ fn validate_key(key: &str) -> Result<()> {
 fn require_slot(connection: &Connection, key: &str, max_busy: u64, now_ms: i64) -> Result<()> {
     validate_key(key)?;
     if max_busy == 0 || max_busy > 1_000 {
-        return Err(Error::new("invalid", "invalid assignment capacity bound"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid assignment capacity bound",
+        ));
     }
     // Consider only the indexed unresolved launches. The expensive custody
     // check applies only when every remaining reservation is an aged unknown
@@ -103,7 +107,7 @@ fn require_slot(connection: &Connection, key: &str, max_busy: u64, now_ms: i64) 
         busy += 1;
         if busy >= max_busy {
             return Err(Error::new(
-                "capacity_unavailable",
+                ErrorCode::CapacityUnavailable,
                 format!("configured capacity bound assignment:{key} max_busy={max_busy}"),
             ));
         }
@@ -168,7 +172,8 @@ impl Store {
         if count != 1 {
             return Ok(None);
         }
-        let key = found.ok_or_else(|| Error::new("source_integrity", "assignment key vanished"))?;
+        let key = found
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "assignment key vanished"))?;
         validate_key(&key)?;
         Ok(Some(key))
     }
@@ -261,7 +266,7 @@ impl Store {
             _ => return Ok(false),
         }
         let cause: core::EventCause = serde_json::from_str(&cause)
-            .map_err(|_| Error::new("source_integrity", "event cause is malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "event cause is malformed"))?;
         let assignment_rule = format!("assignment-{key}");
         if cause.rule.as_deref() != Some(assignment_rule.as_str()) {
             return Ok(false);
@@ -348,7 +353,7 @@ pub(super) fn launch_goal(request: &SubmitCommand) -> Result<Option<core::api::G
         return Ok(None);
     };
     let definition: core::api::GoalDefinition = serde_json::from_value(value.clone())
-        .map_err(|_| Error::new("invalid", "frozen launch Goal is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "frozen launch Goal is invalid"))?;
     definition.validate()?;
     definition.require_auto_bound()?;
     Ok(Some(definition))
@@ -368,12 +373,12 @@ pub(super) fn record_admission_tx(
     };
     if principal != "owner" {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "folder assignment requires Owner automation",
         ));
     }
     let launch: AssignmentLaunch = serde_json::from_value(value.clone())
-        .map_err(|_| Error::new("invalid", "invalid assignment launch"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid assignment launch"))?;
     validate_key(&launch.key)?;
     if launch.max_busy == 0
         || launch.max_busy > 1_000
@@ -392,7 +397,7 @@ pub(super) fn record_admission_tx(
             .is_none_or(|text| text.trim().is_empty())
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "invalid assignment brief or concurrency",
         ));
     }
@@ -400,7 +405,7 @@ pub(super) fn record_admission_tx(
         && launch.include.as_deref() != Some(launch.brief.as_str())
     {
         return Err(Error::new(
-            "brief_requires_include",
+            ErrorCode::BriefRequiresInclude,
             "an older brief requires explicit Owner inclusion",
         ));
     }
@@ -414,7 +419,7 @@ pub(super) fn record_admission_tx(
         .map_err(sql_error)?;
     if inserted == 0 {
         return Err(Error::new(
-            "conflict",
+            ErrorCode::Conflict,
             "assignment brief was already admitted",
         ));
     }

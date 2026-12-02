@@ -3,6 +3,7 @@ pub(crate) mod edit;
 pub(crate) mod freeze;
 pub(crate) mod process;
 
+use eliot_core::ErrorCode;
 pub(crate) use freeze::freeze_project_run;
 
 use crate::{
@@ -31,7 +32,7 @@ pub(crate) async fn execute_dispatched(router: Router, command: Command) {
     let (mut credential, saved_principal) = match router.issue_run_credential(&command).await {
         Ok(value) => value,
         Err(error) => {
-            settle_failed_before_process(&router, &run_id, &error.code).await;
+            settle_failed_before_process(&router, &run_id, error.code.as_str()).await;
             return;
         }
     };
@@ -39,7 +40,7 @@ pub(crate) async fn execute_dispatched(router: Router, command: Command) {
         auth::SavedRunPrincipal::Owner => router
             .verify_global_run(&frozen)
             .await
-            .map_err(|error| error.code),
+            .map_err(|error| error.code.as_str().to_owned()),
         auth::SavedRunPrincipal::ProjectRule { registration } => {
             if router.verify_run_registration(registration).await.is_err() {
                 Err("project_registration_changed".to_owned())
@@ -48,7 +49,7 @@ pub(crate) async fn execute_dispatched(router: Router, command: Command) {
             } else {
                 let verification_policy = router.secret_policy_snapshot();
                 freeze::verify_project_run(&frozen, registration, verification_policy.as_ref())
-                    .map_err(|error| error.code)
+                    .map_err(|error| error.code.as_str().to_owned())
             }
         }
     };
@@ -71,7 +72,7 @@ pub(crate) async fn execute_dispatched(router: Router, command: Command) {
         Ok(input) => input,
         Err(error) => {
             credential.revoke();
-            settle_failed_before_process(&router, &run_id, &error.code).await;
+            settle_failed_before_process(&router, &run_id, error.code.as_str()).await;
             return;
         }
     };
@@ -88,7 +89,7 @@ pub(crate) async fn execute_dispatched(router: Router, command: Command) {
         Ok(timeout) => timeout,
         Err(error) => {
             credential.revoke();
-            settle_failed_before_process(&router, &run_id, &error.code).await;
+            settle_failed_before_process(&router, &run_id, error.code.as_str()).await;
             return;
         }
     };
@@ -123,7 +124,7 @@ pub(crate) async fn execute_dispatched(router: Router, command: Command) {
             let records = match parse_script_output(&capture.stdout) {
                 Ok(records) => records,
                 Err(error) => {
-                    settle_failed(&router, &run_id, &error.code, process_result).await;
+                    settle_failed(&router, &run_id, error.code.as_str(), process_result).await;
                     return;
                 }
             };
@@ -132,7 +133,7 @@ pub(crate) async fn execute_dispatched(router: Router, command: Command) {
                 match record.into_submit_command() {
                     Ok(action) => actions.push(action),
                     Err(error) => {
-                        settle_failed(&router, &run_id, &error.code, process_result).await;
+                        settle_failed(&router, &run_id, error.code.as_str(), process_result).await;
                         return;
                     }
                 }
@@ -154,14 +155,14 @@ pub(crate) async fn execute_dispatched(router: Router, command: Command) {
             {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    settle_failed(&router, &run_id, &error.code, process_result).await;
+                    settle_failed(&router, &run_id, error.code.as_str(), process_result).await;
                     return;
                 }
             };
             if let Err(error) = router
                 .admit_script_output(&run_id, prepared, process_result.clone())
                 .await
-                && error.code != "unknown"
+                && error.code != ErrorCode::Unknown
             {
                 settle_failed(
                     &router,
@@ -324,12 +325,12 @@ fn display_sanitize_workspace_paths(input: &mut ScriptInputContext) {
 fn parse_script_output(bytes: &[u8]) -> Result<Vec<ScriptActionRecord>> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "script output exceeds the shared Core frame bound",
         ));
     }
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| Error::new("invalid", "script output is not valid UTF-8"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "script output is not valid UTF-8"))?;
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -348,18 +349,18 @@ fn parse_script_output(bytes: &[u8]) -> Result<Vec<ScriptActionRecord>> {
             line = &line[..line.len() - 1];
         } else if !terminated && line.last() == Some(&b'\r') {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "script output ends with an incomplete CRLF record",
             ));
         }
         if line.is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "script output contains an empty line",
             ));
         }
         let record: ScriptActionRecord = serde_json::from_slice(line)
-            .map_err(|_| Error::new("invalid", "script output record is malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "script output record is malformed"))?;
 
         records.push(record);
         offset = if terminated { end + 1 } else { end };

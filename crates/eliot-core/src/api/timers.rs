@@ -1,5 +1,6 @@
 //! Typed timer schedule, read and manual-run API values.
 
+use crate::ErrorCode;
 use crate::{Command, Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,7 +26,7 @@ impl TimerSchedule {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Interval { period_ms, .. } if *period_ms <= 0 => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "timer interval period_ms must be positive",
             )),
             Self::Cron { expression, tz }
@@ -34,7 +35,7 @@ impl TimerSchedule {
                     || tz.trim().is_empty() =>
             {
                 Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "timer cron requires five fields and a timezone",
                 ))
             }
@@ -85,7 +86,7 @@ impl TimerStateView {
         }
         if self.schedule_revision < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "timer schedule_revision must be nonnegative",
             ));
         }
@@ -100,7 +101,7 @@ impl TimerStateView {
         };
         if invalid_anchor {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "timer state anchor does not match its schedule",
             ));
         }
@@ -151,7 +152,7 @@ impl TimerGetRequest {
             || response.validate().is_err()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "timer.get response does not match the requested timer",
             ));
         }
@@ -208,7 +209,7 @@ impl TimerRunRequest {
                 || name.chars().any(char::is_control))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "include requires one brief filename on an Owner timer",
             ));
         }
@@ -229,7 +230,7 @@ impl TimerRunRequest {
             || response.args.get("include").and_then(Value::as_str) != self.include.as_deref()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "timer.run response does not match the requested mutation",
             ));
         }
@@ -247,7 +248,10 @@ fn project_matches_args(args: &Value, expected: Option<&str>) -> bool {
 
 fn validate_nonempty(value: &str, name: &str) -> Result<()> {
     if value.trim().is_empty() {
-        return Err(Error::new("invalid", format!("{name} must be nonempty")));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            format!("{name} must be nonempty"),
+        ));
     }
     Ok(())
 }

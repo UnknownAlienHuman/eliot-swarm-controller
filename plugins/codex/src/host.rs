@@ -22,6 +22,7 @@ use crate::{
     observe::{self, ObserverSession},
     route::CodexRoute,
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::{
     CompactionFailure, CompactionFailureStage, ContextOutcome, Error, InjectArgs, InjectPoint,
@@ -92,14 +93,14 @@ struct FailedStart;
 struct FailedAttach;
 
 fn is_proven_observer_start_failure(error: &Error) -> bool {
-    error.code == "native_start_failed"
+    error.code == ErrorCode::NativeStartFailed
 }
 
 /// A scope refusal is raised before any pinned reader spawns or thread is
 /// read, after only the read-only store probe ran and was cleaned up, so it
 /// proves the refused attach had no native effect.
 fn is_proven_scope_refusal(error: &Error) -> bool {
-    error.code == "scope_mismatch"
+    error.code == ErrorCode::ScopeMismatch
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -156,7 +157,7 @@ fn unknown_send_result(
             "native_session_failure": eliot_core::limits::NATIVE_HISTORY_MISSING_TOOL_OUTPUT,
         }));
     }
-    Err(Error::new("unknown", reason))
+    Err(Error::new(ErrorCode::Unknown, reason))
 }
 
 struct TargetEnvironment {
@@ -243,7 +244,7 @@ fn validate_start_plan(
 ) -> Result<ValidatedStartPlan> {
     if params.initial.is_some() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Codex start does not accept input; send it as a separate command",
         ));
     }
@@ -261,8 +262,8 @@ fn validate_start_plan(
         })
         .transpose()
         .map_err(|mut error| {
-            if error.code == "unknown" {
-                error.code = "native_readback".to_owned();
+            if error.code == ErrorCode::Unknown {
+                error.code = ErrorCode::NativeReadback;
             }
             error
         })?;
@@ -425,7 +426,7 @@ fn validate_start_plan(
         })?;
     let swarm_executable = std::env::current_exe().map_err(|_| {
         Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             "active Swarm executable could not be resolved for the Codex Agent MCP",
         )
     })?;
@@ -435,7 +436,7 @@ fn validate_start_plan(
         )
     })?;
     let start_command = ulid::Ulid::from_string(&params.command_id)
-        .map_err(|_| Error::new("invalid", "Codex start command id is not a ULID"))?
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Codex start command id is not a ULID"))?
         .to_string()
         .to_ascii_lowercase();
     let mcp_server_name = format!("eliot_swarm_{start_command}");
@@ -473,7 +474,7 @@ fn validate_start_plan(
 }
 
 fn local_start_plan_profile_error(message: impl Into<String>) -> Error {
-    Error::new("profile_error", message).with_origin(
+    Error::new(ErrorCode::ProfileError, message).with_origin(
         eliot_core::FailureOrigin::Swarm,
         "local Codex start-plan validation",
     )
@@ -553,7 +554,7 @@ pub(crate) async fn run() -> Result<()> {
                         .respond(
                             request.id.clone(),
                             Err(Error::new(
-                                "busy",
+                                ErrorCode::Busy,
                                 "status snapshot was preempted by a host request",
                             )),
                             Instant::now() + RPC_TIMEOUT,
@@ -593,7 +594,7 @@ pub(crate) async fn run() -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(
-            "transport_closed",
+            ErrorCode::TransportClosed,
             "Codex plugin input closed before shutdown completed",
         ))
     }
@@ -620,7 +621,7 @@ impl CodexPlugin {
             "agent.stop" => self.stop(&request.params).await,
             "shutdown" => self.shutdown().await,
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Codex plugin method is not implemented",
             )),
         };
@@ -632,7 +633,7 @@ impl CodexPlugin {
             &request.method,
             "Codex",
             |error| session.native_client.diagnostic_error(error),
-            |_| Error::new("unknown", ""),
+            |_| Error::new(ErrorCode::Unknown, ""),
         )
     }
 
@@ -640,7 +641,7 @@ impl CodexPlugin {
         let params: InitializeParams = decode(raw, "Codex plugin initialize params are invalid")?;
         if !initialize_fields_valid(&params) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex plugin initialize requires protocol, private instance directory, and credential",
             ));
         }
@@ -649,7 +650,7 @@ impl CodexPlugin {
                 || existing.instance_dir != params.instance_dir
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Codex plugin is already initialized for another instance",
                 ));
             }
@@ -659,8 +660,12 @@ impl CodexPlugin {
                 instance_dir: params.instance_dir,
             });
         }
-        serde_json::to_value(codex_manifest())
-            .map_err(|_| Error::new("internal", "Codex plugin manifest could not be encoded"))
+        serde_json::to_value(codex_manifest()).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex plugin manifest could not be encoded",
+            )
+        })
     }
 
     async fn discover(&self, raw: &Value) -> Result<Value> {
@@ -758,10 +763,9 @@ impl CodexPlugin {
         ensure_reader_harness(profile, "codex", "Codex", "native.archive")?;
         let environment = params.target_environment.unwrap_or_else(|| json!({}));
         let (launch, secrets, metadata_secrets) = self.reader_launch(profile, &environment)?;
-        let binding =
-            frozen_store_binding(profile.as_object().ok_or_else(|| {
-                Error::new("profile_error", "archive requires a frozen profile")
-            })?)?;
+        let binding = frozen_store_binding(profile.as_object().ok_or_else(|| {
+            Error::new(ErrorCode::ProfileError, "archive requires a frozen profile")
+        })?)?;
         crate::discovery::archive_thread(
             launch,
             &binding,
@@ -786,13 +790,13 @@ impl CodexPlugin {
         let route = CodexRoute::from_profile(profile)?;
         let profile = profile.as_object().ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex discovery requires a frozen profile object",
             )
         })?;
         if profile.get("harness").and_then(Value::as_str) != Some("codex") {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex discovery received another harness",
             ));
         }
@@ -801,7 +805,7 @@ impl CodexPlugin {
             None => OsString::from("codex"),
             _ => {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Codex discovery cmd must name one executable",
                 ));
             }
@@ -819,7 +823,7 @@ impl CodexPlugin {
                 .starts_with("ELIOT_AGENT_")
         }) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "discovery cannot receive Agent identity or tokens",
             ));
         }
@@ -837,7 +841,12 @@ impl CodexPlugin {
                 .as_str()
                 .map(Path::new)
                 .filter(|root| root.is_absolute())
-                .ok_or_else(|| Error::new("profile_error", "stand Codex SQLite root is missing"))?;
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::ProfileError,
+                        "stand Codex SQLite root is missing",
+                    )
+                })?;
             crate::discovery::pinned_launch(&launch, root)?
         } else {
             launch
@@ -852,13 +861,13 @@ impl CodexPlugin {
             || self.observer.is_some()
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Codex profile.store requires a dedicated metadata instance",
             ));
         }
         if !raw.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Codex profile.store params are invalid",
             ));
         }
@@ -866,7 +875,7 @@ impl CodexPlugin {
         let workspace = Path::new(&params.workspace);
         if params.workspace.trim().is_empty() || !workspace.is_dir() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex profile.store requires an existing workspace",
             ));
         }
@@ -875,7 +884,7 @@ impl CodexPlugin {
         launch.cwd = workspace.to_path_buf();
         let profile_object = params.profile.as_object().ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex profile.store requires a frozen profile object",
             )
         })?;
@@ -899,7 +908,7 @@ impl CodexPlugin {
         .await?;
         serde_json::to_value(binding).map_err(|_| {
             Error::new(
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Codex native store binding could not be encoded",
             )
         })
@@ -915,14 +924,14 @@ impl CodexPlugin {
         )?;
         if self.session.is_some() || self.failed_start.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Codex observation requires a dedicated plugin instance",
             ));
         }
         // The daemon calls agent.attach once per freshly spawned reader.
         if self.observer.is_some() || self.failed_attach.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Codex plugin already received agent.attach",
             ));
         }
@@ -939,7 +948,7 @@ impl CodexPlugin {
                 }
             };
         if let Err(error) = observe::validate_attach_preparation(&params, &secrets) {
-            if error.code == "frame_too_large" {
+            if error.code == ErrorCode::FrameTooLarge {
                 self.failed_attach = Some(FailedAttach);
                 return Ok(observe::failed_attach_result(
                     &params,
@@ -981,7 +990,12 @@ impl CodexPlugin {
         let params: ObserverDetachParams = decode(raw, "Codex observer detach params are invalid")?;
         self.observer
             .as_mut()
-            .ok_or_else(|| Error::new("unsupported", "Codex plugin has no observation attachment"))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unsupported,
+                    "Codex plugin has no observation attachment",
+                )
+            })?
             .detach(&params, Instant::now() + crate::discovery::READ_TIMEOUT)
             .await
     }
@@ -1005,7 +1019,7 @@ impl CodexPlugin {
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
         if self.observer.is_some() || self.failed_attach.is_some() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "an observer cannot start a controlled session",
             ));
         }
@@ -1020,7 +1034,7 @@ impl CodexPlugin {
         // process: a bound or settled plugin never starts again.
         if self.session.is_some() || self.failed_start.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Codex plugin already received agent.start",
             ));
         }
@@ -1047,7 +1061,7 @@ impl CodexPlugin {
                 .is_none_or(|session| session.phase != SessionPhase::Unknown)
         {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "Codex has no matching pending Resume",
             ));
         }
@@ -1064,7 +1078,7 @@ impl CodexPlugin {
         let params =
             serde_json::to_value(NativeThreadUnarchiveParams { thread_id }).map_err(|_| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "Codex unarchive params could not be encoded",
                 )
             })?;
@@ -1075,20 +1089,20 @@ impl CodexPlugin {
             .map_err(|error| {
                 if error.failure_where.as_deref()
                     == Some("plugin.codex.native.response.method_not_found")
-                    || native_no_write(&error.code)
+                    || native_no_write(error.code.as_str())
                 {
-                    error.with_code("native_not_dispatched")
+                    error.with_code(ErrorCode::NativeNotDispatched)
                 } else {
                     contextual_error(
                         error,
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Codex thread/unarchive outcome is unproven",
                     )
                 }
             })?;
         if reply.pointer("/thread/id").and_then(Value::as_str) != Some(thread_id) {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex thread/unarchive did not acknowledge the exact thread",
             ));
         }
@@ -1161,7 +1175,7 @@ impl CodexPlugin {
                 .map_err(|error| {
                     pre_dispatch_read_error(
                         error,
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Codex minimal MCP server enumeration failed before worker spawn",
                     )
                 })?
@@ -1204,7 +1218,7 @@ impl CodexPlugin {
             .map_err(|error| {
                 pre_dispatch_read_error(
                     error,
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Codex MCP server enumeration failed before worker spawn",
                 )
             })?;
@@ -1305,7 +1319,7 @@ impl CodexPlugin {
                     "{}; owned app-server cleanup is unconfirmed; no thread or input was sent",
                     error.message
                 );
-                return Err(contextual_error(error, "unknown", message));
+                return Err(contextual_error(error, ErrorCode::Unknown, message));
             }
             let error = session.native_client.diagnostic_error(error);
             self.failed_start = Some(FailedStart);
@@ -1374,7 +1388,7 @@ impl CodexPlugin {
                 let error = discard_failed_start(
                     &mut session,
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Codex resume subject is outside the authenticated native scope",
                     ),
                 )
@@ -1424,7 +1438,7 @@ impl CodexPlugin {
                 error.message
             );
             // Only prerequisite reads ran; native thread effects were not dispatched.
-            let error = pre_dispatch_read_error(error, "native_readback", &message);
+            let error = pre_dispatch_read_error(error, ErrorCode::NativeReadback, &message);
             let error = discard_failed_start(&mut session, error).await;
             return self.settle_pre_dispatch_outcome(
                 session,
@@ -1459,7 +1473,7 @@ impl CodexPlugin {
                 "thread/resume",
                 serde_json::to_value(params).map_err(|_| {
                     Error::new(
-                        "internal",
+                        ErrorCode::Internal,
                         "Codex thread/resume params could not be encoded",
                     )
                 })?,
@@ -1479,7 +1493,10 @@ impl CodexPlugin {
             (
                 "thread/start",
                 serde_json::to_value(params).map_err(|_| {
-                    Error::new("internal", "Codex thread/start params could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Codex thread/start params could not be encoded",
+                    )
                 })?,
             )
         };
@@ -1507,12 +1524,12 @@ impl CodexPlugin {
                 }));
                 return Ok(json!(AgentStartBlocker::NativeSessionArchived(binding)));
             }
-            Err(error) if error.code == "native_rejected" => {
+            Err(error) if error.code == ErrorCode::NativeRejected => {
                 let error = discard_failed_start(&mut session, error).await;
                 self.failed_start = Some(FailedStart);
                 return Err(error);
             }
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 let message = format!("Codex {thread_method} was not dispatched");
                 let code = error.code.clone();
                 let error = contextual_error(error, code, message);
@@ -1524,7 +1541,7 @@ impl CodexPlugin {
                 self.session = Some(session);
                 return Err(contextual_error(
                     error,
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "Codex {thread_method} may have changed native state; it will not be repeated"
                     ),
@@ -1553,7 +1570,7 @@ impl CodexPlugin {
                 }
                 self.session = Some(session);
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "Codex {thread_method} returned without the exact expected thread identity"
                     ),
@@ -1572,7 +1589,7 @@ impl CodexPlugin {
         {
             self.session = Some(session);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex thread/resume did not prove the resumed thread idle; no input was sent",
             ));
         }
@@ -1615,7 +1632,7 @@ impl CodexPlugin {
             let error = discard_failed_start(
                 &mut session,
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!(
                         "Codex returned sandbox type {actual:?}{network} with a policy that does not match the requested {:?} permissions",
                         plan.permissions
@@ -1751,7 +1768,7 @@ impl CodexPlugin {
             session.phase = SessionPhase::Unknown;
             self.session = Some(session);
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "Codex thread is known but session.ready was not acknowledged: {}",
                     error.message
@@ -1768,7 +1785,7 @@ impl CodexPlugin {
             }
             self.session = Some(session);
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex effective model, provider, cwd, approval policy, or reasoning effort did not match the frozen profile",
             ));
         }
@@ -1817,12 +1834,12 @@ impl CodexPlugin {
             self.session = Some(session);
             return Err(error);
         }
-        let error = if error.code == "unknown" {
+        let error = if error.code == ErrorCode::Unknown {
             let message = format!(
                 "Codex pre-dispatch metadata read failed before thread dispatch: {}",
                 error.message
             );
-            pre_dispatch_read_error(error, "native_readback", &message)
+            pre_dispatch_read_error(error, ErrorCode::NativeReadback, &message)
         } else {
             error
         };
@@ -1851,8 +1868,12 @@ impl CodexPlugin {
                 experimental_api: true,
             }),
         };
-        let init_value = serde_json::to_value(init_params)
-            .map_err(|_| Error::new("internal", "Codex initialize params could not be encoded"))?;
+        let init_value = serde_json::to_value(init_params).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex initialize params could not be encoded",
+            )
+        })?;
         let initialized: NativeInitializeResponse = serde_json::from_value(
             client
                 .call("initialize", init_value, Instant::now() + RPC_TIMEOUT)
@@ -1861,20 +1882,20 @@ impl CodexPlugin {
                     // Only prerequisite reads ran; no thread or input was dispatched.
                     pre_dispatch_read_error(
                         error,
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Codex app-server initialize failed",
                     )
                 })?,
         )
         .map_err(|_| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex app-server initialize response was invalid",
             )
         })?;
         if initialized.codex_home.trim().is_empty() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex app-server did not identify its data scope",
             ));
         }
@@ -1883,7 +1904,7 @@ impl CodexPlugin {
             || initialized.user_agent.trim().is_empty()
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex app-server initialize omitted runtime identity fields",
             ));
         }
@@ -1894,7 +1915,7 @@ impl CodexPlugin {
                 // Only prerequisite reads ran; no thread or input was dispatched.
                 pre_dispatch_read_error(
                     error,
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Codex app-server did not accept initialized",
                 )
             })?;
@@ -1910,10 +1931,10 @@ impl CodexPlugin {
         .await
         .map_err(|error| {
             // Only prerequisite reads ran; no thread or input was dispatched.
-            if error.code == "unknown" {
+            if error.code == ErrorCode::Unknown {
                 pre_dispatch_read_error(
                     error,
-                    "native_scope_unverified",
+                    ErrorCode::NativeScopeUnverified,
                     "Codex native store selection could not be verified",
                 )
             } else {
@@ -1932,7 +1953,11 @@ impl CodexPlugin {
                 .await
                 .map_err(|error| {
                     // Only prerequisite reads ran; no thread or input was dispatched.
-                    pre_dispatch_read_error(error, "profile_error", "Codex account/read failed")
+                    pre_dispatch_read_error(
+                        error,
+                        ErrorCode::ProfileError,
+                        "Codex account/read failed",
+                    )
                 })?;
             if account
                 .get("account")
@@ -1941,7 +1966,7 @@ impl CodexPlugin {
                 != Some("chatgpt")
             {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Codex profile requires an authenticated ChatGPT account",
                 ));
             }
@@ -1969,7 +1994,7 @@ impl CodexPlugin {
         if !context.route.requires_chatgpt() {
             let requested = requested_model.ok_or_else(|| {
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Codex Responses route requires an explicit model id",
                 )
             })?;
@@ -2000,7 +2025,7 @@ impl CodexPlugin {
         let frozen = daemon_model.filter(|id| !id.trim().is_empty());
         if catalogue_changed && requested_model.or(frozen).is_none() {
             return Err(Error::new(
-                "resume_model_unbound",
+                ErrorCode::ResumeModelUnbound,
                 "Codex catalogue changed and the retained Agent has no exact model selector. Switch the Agent to an explicit model to continue from its worktree.",
             ));
         }
@@ -2083,7 +2108,7 @@ impl CodexPlugin {
                     // failed read stays deterministic.
                     pre_dispatch_read_error(
                         error,
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "Codex mcpServerStatus/list read failed; no input was sent",
                     )
                 })?;
@@ -2091,7 +2116,7 @@ impl CodexPlugin {
             let names = Value::Array(page.effective.iter().cloned().map(Value::String).collect());
             if SecretPolicy::new(metadata_secrets.iter().cloned()).contains_value(&names) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "Codex MCP inventory contains a known secret",
                 ));
             }
@@ -2103,7 +2128,7 @@ impl CodexPlugin {
         }
         if incomplete {
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex MCP inventory is paginated beyond its bound",
             ));
         }
@@ -2116,7 +2141,7 @@ impl CodexPlugin {
             require_minimal_own_server(&accumulated, server)?;
         } else if !accumulated.is_empty() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex provider probe must have an empty MCP inventory",
             ));
         }
@@ -2126,7 +2151,7 @@ impl CodexPlugin {
     async fn command(&mut self, raw: &Value) -> Result<Value> {
         if self.observer.is_some() || self.failed_attach.is_some() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "an observer cannot issue native control commands",
             ));
         }
@@ -2147,7 +2172,7 @@ impl CodexPlugin {
                 self.reply_request(params).await
             }
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Codex plugin command verb is not implemented",
             )),
         }
@@ -2156,7 +2181,7 @@ impl CodexPlugin {
     async fn compact_command(&mut self, params: AgentCommandParams) -> Result<Value> {
         let Some(session) = self.session.as_mut() else {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Codex Agent session has not started",
             ));
         };
@@ -2169,7 +2194,7 @@ impl CodexPlugin {
         )?;
         if params.turn_id.is_some() || params.request_id.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "compact requires an idle generation and takes no turn or request binding",
             ));
         }
@@ -2277,7 +2302,10 @@ impl CodexPlugin {
             .call(
                 "thread/compact/start",
                 serde_json::to_value(compact_params).map_err(|_| {
-                    Error::new("internal", "Codex compact params could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Codex compact params could not be encoded",
+                    )
                 })?,
                 Instant::now() + RPC_TIMEOUT,
             )
@@ -2285,7 +2313,7 @@ impl CodexPlugin {
         {
             Ok(response) => response,
             Err(error)
-                if error.code == "native_rejected"
+                if error.code == ErrorCode::NativeRejected
                     && crate::native::types::history_missing_tool_output(&error.message) =>
             {
                 session.phase = SessionPhase::Unknown;
@@ -2310,7 +2338,7 @@ impl CodexPlugin {
                     .is_err()
                 {
                     session.phase = SessionPhase::Unknown;
-                    let stage = if error.code == "native_rejected" {
+                    let stage = if error.code == ErrorCode::NativeRejected {
                         NativeReply
                     } else {
                         Lifecycle
@@ -2510,10 +2538,9 @@ impl CodexPlugin {
     }
 
     async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Codex Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Codex Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -2523,19 +2550,22 @@ impl CodexPlugin {
         )?;
         if session.phase != SessionPhase::Ready {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex session or event source outcome is unresolved",
             ));
         }
         let text = params
             .input_text()
-            .ok_or_else(|| Error::new("invalid", "Codex send requires args.text"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Codex send requires args.text"))?;
         if text.len() > MAX_TEXT_BYTES {
-            return Err(Error::new("frame_too_large", "Codex input exceeds 512 KiB"));
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "Codex input exceeds 512 KiB",
+            ));
         }
         let event_status = session.events.status();
         if let Some(reason) = event_status.failure {
-            return Err(Error::new("native_not_dispatched", reason)
+            return Err(Error::new(ErrorCode::NativeNotDispatched, reason)
                 .with_where(crate::capabilities::SEND_SOURCE_GATE_LOCATION)
                 .with_origin(
                     eliot_core::FailureOrigin::Swarm,
@@ -2543,12 +2573,14 @@ impl CodexPlugin {
                 ));
         }
         if event_status.active_turn_id.is_some() {
-            return Err(Error::new("busy", "Codex already has an active turn")
-                .with_where("plugin.codex.command.send")
-                .with_origin(
-                    eliot_core::FailureOrigin::Swarm,
-                    "send gate refused: native turn already active",
-                ));
+            return Err(
+                Error::new(ErrorCode::Busy, "Codex already has an active turn")
+                    .with_where("plugin.codex.command.send")
+                    .with_origin(
+                        eliot_core::FailureOrigin::Swarm,
+                        "send gate refused: native turn already active",
+                    ),
+            );
         }
         let combined = with_claimed_context(text, &params.context, "Codex")?;
         let command_id = params.command_id.clone();
@@ -2575,18 +2607,21 @@ impl CodexPlugin {
             .then(|| effort.clone().or_else(|| session.native_effort.clone()))
             .flatten();
         let turn_params = Self::turn_start_params(
-            session
-                .thread_id
-                .clone()
-                .ok_or_else(|| Error::new("unknown", "Codex thread identity is unresolved"))?,
+            session.thread_id.clone().ok_or_else(|| {
+                Error::new(ErrorCode::Unknown, "Codex thread identity is unresolved")
+            })?,
             vec![NativeUserInput::Text(NativeTextUserInput::text(combined))],
             model.clone(),
             effort.clone(),
             session.collaboration_mode,
             session.native_effort.clone(),
         );
-        let encoded = serde_json::to_value(turn_params)
-            .map_err(|_| Error::new("internal", "Codex turn/start params could not be encoded"))?;
+        let encoded = serde_json::to_value(turn_params).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex turn/start params could not be encoded",
+            )
+        })?;
         let request_started_at = Instant::now();
         let response = session
             .native_client
@@ -2594,13 +2629,13 @@ impl CodexPlugin {
             .await;
         let response = match response {
             Ok(value) => value,
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 return Ok(json!({
                     "state": "rejected",
                     "reason": "Codex turn/start was not dispatched",
                 }));
             }
-            Err(error) if error.code == "native_rejected" => {
+            Err(error) if error.code == ErrorCode::NativeRejected => {
                 if crate::native::types::history_missing_tool_output(&error.message) {
                     session.phase = SessionPhase::Unknown;
                     return Ok(json!({
@@ -2611,7 +2646,7 @@ impl CodexPlugin {
                 }
                 return Ok(json!({"state": "rejected", "reason": "Codex rejected turn/start"}));
             }
-            Err(error) if error.code == "frame_too_large" => {
+            Err(error) if error.code == ErrorCode::FrameTooLarge => {
                 return Ok(json!({
                     "state": "rejected",
                     "reason": "Codex turn/start frame exceeded the native transport bound before dispatch",
@@ -2652,7 +2687,7 @@ impl CodexPlugin {
         {
             session.phase = SessionPhase::Unknown;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Codex turn was accepted but turn.started was not acknowledged",
             ));
         }
@@ -2669,10 +2704,9 @@ impl CodexPlugin {
     }
 
     async fn steer(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Codex Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Codex Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -2682,7 +2716,7 @@ impl CodexPlugin {
         )?;
         if params.request_id.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "turn/steer does not accept request_id",
             ));
         }
@@ -2690,16 +2724,21 @@ impl CodexPlugin {
             .turn_id
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| Error::new("stale_turn", "turn/steer requires a captured turn id"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleTurn,
+                    "turn/steer requires a captured turn id",
+                )
+            })?;
         let text = params
             .input_text()
-            .ok_or_else(|| Error::new("invalid", "Codex steer requires args.text"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Codex steer requires args.text"))?;
         if params.verb != AgentCommandVerb::Inject && text.len() > MAX_TEXT_BYTES {
             return Ok(rejected_control("Codex steer input exceeds 512 KiB"));
         }
         if session.secrets.iter().any(|secret| text.contains(secret)) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "Codex steer contains a known credential",
             ));
         }
@@ -2720,8 +2759,12 @@ impl CodexPlugin {
             ))],
             thread_id,
         };
-        let encoded = serde_json::to_value(turn_params)
-            .map_err(|_| Error::new("internal", "Codex turn/steer params could not be encoded"))?;
+        let encoded = serde_json::to_value(turn_params).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex turn/steer params could not be encoded",
+            )
+        })?;
         match session
             .native_client
             .call("turn/steer", encoded, Instant::now() + RPC_TIMEOUT)
@@ -2766,10 +2809,10 @@ impl CodexPlugin {
     /// context outcome; rejected/unknown results settle unchanged.
     async fn inject_active_turn(&mut self, params: AgentCommandParams) -> Result<Value> {
         let args: InjectArgs = serde_json::from_value(params.args.clone())
-            .map_err(|_| Error::new("invalid", "inject args are malformed"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "inject args are malformed"))?;
         if args.point != InjectPoint::ActiveTurn {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Codex inject point is not available on the active turn",
             ));
         }
@@ -2781,16 +2824,15 @@ impl CodexPlugin {
                 application_point: InjectPoint::ActiveTurn,
                 consumer_id,
             })
-            .map_err(|_| Error::new("internal", "context outcome could not be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "context outcome could not be encoded"))?;
         }
         Ok(result)
     }
 
     async fn interrupt(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Codex Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Codex Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -2800,7 +2842,7 @@ impl CodexPlugin {
         )?;
         if params.request_id.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "turn/interrupt does not accept request_id",
             ));
         }
@@ -2821,13 +2863,13 @@ impl CodexPlugin {
         let Some(turn_id) = bound_turn else {
             if event_status.active_turn_id.is_some() {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "Codex is running a turn that this interrupt did not capture",
                 ));
             }
             let thread = read_owned_thread(&session.native_client, &thread_id)
                 .await
-                .map_err(|error| error.with_code("native_not_dispatched"))?;
+                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
             return eliot_plugin::session::idle_interrupt_result(
                 &params.command_id,
                 thread_state(&thread) == "idle",
@@ -2839,7 +2881,7 @@ impl CodexPlugin {
         };
         let encoded = serde_json::to_value(interrupt_params).map_err(|_| {
             Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "Codex turn/interrupt params could not be encoded",
             )
         })?;
@@ -2876,10 +2918,9 @@ impl CodexPlugin {
     }
 
     async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("bad_state", "Codex Agent session has not started"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::BadState, "Codex Agent session has not started")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -2900,11 +2941,11 @@ impl CodexPlugin {
             .await
         {
             Ok(result) => Ok(result),
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 let result = rejected_control("Codex request reply was not dispatched");
                 Ok(result)
             }
-            Err(error) if error.code == "unknown" => {
+            Err(error) if error.code == ErrorCode::Unknown => {
                 Ok(unknown_control("Codex request reply outcome is unknown"))
             }
             Err(error)
@@ -2930,7 +2971,7 @@ impl CodexPlugin {
         }
         if raw.get("observation").is_some() {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "an observation snapshot requires the exact retained observer attachment",
             ));
         }
@@ -2941,10 +2982,9 @@ impl CodexPlugin {
             &params.command_id,
             "Codex",
         )?;
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("not_found", "Codex Agent session is not retained"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, "Codex Agent session is not retained")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -3071,7 +3111,7 @@ impl CodexPlugin {
     async fn stop(&mut self, raw: &Value) -> Result<Value> {
         if self.observer.is_some() || self.failed_attach.is_some() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "an observer cannot stop the native subject",
             ));
         }
@@ -3082,10 +3122,9 @@ impl CodexPlugin {
             &params.command_id,
             "Codex",
         )?;
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("not_found", "Codex Agent session is not retained"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, "Codex Agent session is not retained")
+        })?;
         validate_binding(
             &session.agent_id,
             session.generation,
@@ -3104,10 +3143,9 @@ impl CodexPlugin {
         )? {
             return Ok(json!({"state": "applied"}));
         }
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("unknown", "stop lost its retained native session"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::Unknown, "stop lost its retained native session")
+        })?;
         terminate_session(session, false).await?;
         Ok(json!({"state": "applied"}))
     }
@@ -3204,7 +3242,7 @@ async fn deliver_swarm_skill(native_client: &NativeClient, data_dir: &Path) -> R
     let roots = skill::skill_root(data_dir).join("skills");
     let roots = roots
         .to_str()
-        .ok_or_else(|| Error::new("invalid", "Codex skill roots path is not UTF-8"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Codex skill roots path is not UTF-8"))?;
     native_client
         .call(
             "skills/extraRoots/set",
@@ -3214,7 +3252,7 @@ async fn deliver_swarm_skill(native_client: &NativeClient, data_dir: &Path) -> R
         .await
         .map_err(|error| {
             Error::new(
-                "skill_unavailable",
+                ErrorCode::SkillUnavailable,
                 format!("Codex skill roots were not delivered: {}", error.message),
             )
         })?;
@@ -3227,7 +3265,7 @@ async fn discard_failed_start(session: &mut AgentSession, error: Error) -> Error
 }
 
 fn is_archive_refusal(error: &Error, thread_id: &str) -> bool {
-    error.code == "native_rejected"
+    error.code == ErrorCode::NativeRejected
         && error.failure_where.as_deref() == Some("plugin.codex.native.response")
         && error.message.as_str()
             == format!(
@@ -3250,12 +3288,12 @@ fn verify_catalogue_effort(
     }
     if changed {
         return Err(Error::new(
-            "resume_effort_unverified",
+            ErrorCode::ResumeEffortUnverified,
             "The changed Codex catalogue does not verify the frozen model and reasoning effort. Switch to a profile with a supported model and effort.",
         ));
     }
     Err(Error::new(
-        "profile_error",
+        ErrorCode::ProfileError,
         "Codex profile effort is not supported by the exact selected model",
     ))
 }
@@ -3270,23 +3308,28 @@ async fn discover_models(client: &NativeClient) -> Result<Vec<NativeModelEntry>>
         client,
         RPC_TIMEOUT,
         Instant::now() + LAUNCH_CATALOGUE_BUDGET,
-        || Error::new("internal", "Codex model/list params could not be encoded"),
+        || {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex model/list params could not be encoded",
+            )
+        },
         |error| {
             pre_dispatch_read_error(
                 error,
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex model/list did not return a catalogue page",
             )
         },
         || {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex model/list page did not match the installed schema",
             )
         },
         || {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex model/list returned a repeated or invalid cursor",
             )
         },
@@ -3294,7 +3337,7 @@ async fn discover_models(client: &NativeClient) -> Result<Vec<NativeModelEntry>>
     .await?;
     if truncated {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Codex model/list exceeded the bounded pagination limit",
         ));
     }
@@ -3311,10 +3354,15 @@ async fn read_owned_thread(client: &NativeClient, thread_id: &str) -> Result<Val
             )
             .await?,
     )
-    .map_err(|_| Error::new("native_readback", "Codex thread/read response was invalid"))?;
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::NativeReadback,
+            "Codex thread/read response was invalid",
+        )
+    })?;
     if response.thread.get("id").and_then(Value::as_str) != Some(thread_id) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Codex thread/read returned another native thread",
         ));
     }
@@ -3343,7 +3391,7 @@ pub(super) async fn find_owned_turn(
         let data = response
             .get("data")
             .and_then(Value::as_array)
-            .ok_or_else(|| Error::new("native_readback", "Codex turn page omitted data"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex turn page omitted data"))?;
         if let Some(turn) = data
             .iter()
             .find(|turn| turn.get("id").and_then(Value::as_str) == Some(turn_id))
@@ -3354,7 +3402,12 @@ pub(super) async fn find_owned_turn(
             Some(next) if !next.is_empty() && seen_cursors.insert(next.to_owned()) => {
                 cursor = Some(next.to_owned());
             }
-            Some(_) => return Err(Error::new("native_readback", "Codex turn cursor repeated")),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Codex turn cursor repeated",
+                ));
+            }
             None => break,
         }
     }
@@ -3373,10 +3426,12 @@ async fn read_owned_turn(
     else {
         return Ok(None);
     };
-    let status = turn
-        .get("status")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("native_readback", "Codex turn omitted native status"))?;
+    let status = turn.get("status").and_then(Value::as_str).ok_or_else(|| {
+        Error::new(
+            ErrorCode::NativeReadback,
+            "Codex turn omitted native status",
+        )
+    })?;
     let terminal = matches!(status, "completed" | "interrupted" | "failed");
     if !terminal && status != "inProgress" {
         return Ok(None);
@@ -3435,12 +3490,15 @@ async fn read_final_text(
         let data = response
             .get("data")
             .and_then(Value::as_array)
-            .ok_or_else(|| Error::new("native_readback", "Codex item page omitted data"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NativeReadback, "Codex item page omitted data"))?;
         for entry in data {
             let item = entry.get("item").unwrap_or(entry);
             if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
                 let text = item.get("text").and_then(Value::as_str).ok_or_else(|| {
-                    Error::new("native_readback", "Codex final message omitted its text")
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Codex final message omitted its text",
+                    )
                 })?;
                 match item.get("phase").and_then(Value::as_str) {
                     Some("final_answer") => {
@@ -3460,7 +3518,12 @@ async fn read_final_text(
             Some(next) if !next.is_empty() && seen_cursors.insert(next.to_owned()) => {
                 cursor = Some(next.to_owned());
             }
-            Some(_) => return Err(Error::new("native_readback", "Codex item cursor repeated")),
+            Some(_) => {
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Codex item cursor repeated",
+                ));
+            }
             None => break,
         }
     }
@@ -3532,7 +3595,7 @@ async fn verify_windows_sandbox_ready(client: &NativeClient) -> Result<()> {
         ),
     };
     Err(Error::new(
-        "native_rejected",
+        ErrorCode::NativeRejected,
         format!("Codex windowsSandbox/readiness returned {status}. {action}"),
     )
     .with_where("plugin.codex.start.windows_sandbox")
@@ -3654,7 +3717,12 @@ async fn read_latest_turn_status(
         let turns = response
             .get("data")
             .and_then(Value::as_array)
-            .ok_or_else(|| Error::new("native_readback", "Codex newest-turn page omitted data"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "Codex newest-turn page omitted data",
+                )
+            })?;
         for turn in turns {
             let id = resume_readback_field(turn, "id")?;
             let status = resume_readback_field(turn, "status")?;
@@ -3677,14 +3745,14 @@ async fn read_latest_turn_status(
             }
             Some(_) => {
                 return Err(Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Codex newest-turn page has an invalid continuation",
                 ));
             }
         }
     }
     Err(Error::new(
-        "native_readback",
+        ErrorCode::NativeReadback,
         "Codex newest-turn read exceeded the pagination limit",
     ))
 }
@@ -3695,7 +3763,7 @@ fn resume_readback_field<'a>(turn: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 format!("Codex newest turn omitted its {key}"),
             )
         })
@@ -3717,7 +3785,12 @@ async fn is_standalone_compaction(
     let items = response
         .get("data")
         .and_then(Value::as_array)
-        .ok_or_else(|| Error::new("native_readback", "Codex compaction item page omitted data"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Codex compaction item page omitted data",
+            )
+        })?;
     Ok(matches!(items.as_slice(), [entry]
         if entry.get("turnId").and_then(Value::as_str) == Some(turn_id)
             && entry.pointer("/item/type").and_then(Value::as_str) == Some("contextCompaction"))
@@ -3734,14 +3807,14 @@ pub(crate) use eliot_plugin::session::contextual_error;
 /// writes), this forcibly recodes even transport-unknown reads, because the
 /// read proved no native write. Callers retain failed_start only after
 /// confirmed cleanup; unconfirmed custody retains session+unknown separately.
-fn pre_dispatch_read_error(error: Error, code: &str, message: &str) -> Error {
+fn pre_dispatch_read_error(error: Error, code: ErrorCode, message: &str) -> Error {
     error.with_code(code).with_message(message)
 }
 
 /// Preserve the start failure detail when app-server cleanup is unconfirmed.
 fn unconfirmed_start_cleanup_error(error: Error, context: &str) -> Error {
     let message = format!("{}; {context}", error.message);
-    error.with_code("unknown").with_message(message)
+    error.with_code(ErrorCode::Unknown).with_message(message)
 }
 
 fn target_environment(
@@ -3783,13 +3856,13 @@ fn frozen_store_binding(profile: &serde_json::Map<String, Value>) -> Result<Nati
         .filter(|value| value.is_object())
         .ok_or_else(|| {
             Error::new(
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Codex controlled start requires its admitted native store binding",
             )
         })?;
     serde_json::from_value(binding.clone()).map_err(|_| {
         Error::new(
-            "native_scope_unverified",
+            ErrorCode::NativeScopeUnverified,
             "Codex admitted native store binding is malformed",
         )
     })

@@ -6,6 +6,7 @@
 mod data_acl;
 mod prepared_console;
 
+use eliot_core::ErrorCode;
 pub use prepared_console::{LoginConsole, PreparedConsole, prepare_console};
 
 pub use data_acl::{
@@ -95,7 +96,7 @@ pub(crate) async fn wait_pipe_available(endpoint: &str, until: tokio::time::Inst
         let remaining = until.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon IPC connect deadline elapsed before any request was sent",
             ));
         }
@@ -109,7 +110,7 @@ pub(crate) async fn wait_pipe_available(endpoint: &str, until: tokio::time::Inst
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT as i32) {
             Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon IPC connect deadline elapsed before any request was sent",
             ))
         } else {
@@ -119,7 +120,7 @@ pub(crate) async fn wait_pipe_available(endpoint: &str, until: tokio::time::Inst
     .await
     .map_err(|_| {
         Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "daemon IPC availability wait failed before any request was sent",
         )
     })?
@@ -132,7 +133,7 @@ pub fn acquire_operator_event(data_dir: &Path) -> Result<OwnedHandle> {
     let hash = eliot_core::api::inference::sha256_hex(identity.as_bytes());
     try_acquire_global_event(&format!(r"Global\EliotSwarmOperator.{hash}"))?.ok_or_else(|| {
         Error::new(
-            "operator_busy",
+            ErrorCode::OperatorBusy,
             "another local operator or daemon startup holds this data directory",
         )
     })
@@ -242,7 +243,10 @@ pub fn windows_command_line(arguments: &[&OsStr]) -> Result<Vec<u16>> {
         let mut backslashes = 0;
         for unit in argument.encode_wide() {
             if unit == 0 {
-                return Err(Error::new("invalid", "process argument contains NUL"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "process argument contains NUL",
+                ));
             }
             if unit == u16::from(b'\\') {
                 backslashes += 1;
@@ -265,7 +269,7 @@ pub fn windows_command_line(arguments: &[&OsStr]) -> Result<Vec<u16>> {
     }
     if command_line.len() >= 32_767 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "process command line exceeds the Windows limit",
         ));
     }
@@ -332,7 +336,7 @@ pub fn validate_private_root(path: &Path) -> Result<()> {
         .map_err(|error| io_error("inspect existing data directory", error))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             "data directory must be a real directory, not a reparse point or file",
         ));
     }
@@ -350,7 +354,7 @@ pub fn check_private_file_shape(path: &Path) -> Result<()> {
         .map_err(|error| io_error(&format!("inspect {}", path.display()), error))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(Error::new(
-            "unsafe_private_file",
+            ErrorCode::UnsafePrivateFile,
             format!(
                 "private data file {} must be a regular file",
                 path.display()
@@ -368,7 +372,7 @@ pub fn check_no_reparse_components(path: &Path) -> Result<()> {
         match file_attributes(component) {
             Ok(attributes) if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
                 return Err(Error::new(
-                    "unsafe_data_dir",
+                    ErrorCode::UnsafeDataDir,
                     format!(
                         "data directory path passes through a reparse point at {}",
                         eliot_core::display_path(&component.to_string_lossy())
@@ -390,7 +394,7 @@ pub fn reject_reparse(path: &Path) -> Result<()> {
         .map_err(|error| io_error(&format!("inspect {}", path.display()), error))?
     {
         attributes if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Err(Error::new(
-            "unsafe_private_file",
+            ErrorCode::UnsafePrivateFile,
             format!("private data file {} is a reparse point", path.display()),
         )),
         _ => Ok(()),
@@ -456,13 +460,13 @@ fn check_owner(path: &Path, owner: *mut c_void, user_sid: &[usize], directory: b
     let owner = owner.as_deref().unwrap_or("none");
     Err(if directory {
         Error::new(
-            "unsafe_data_dir",
+            ErrorCode::UnsafeDataDir,
             data_owner::foreign_owner_message("data directory", &path, owner, &user, true),
         )
         .with_where(DATA_DIR_OWNER_LOCATION)
     } else {
         Error::new(
-            "unsafe_private_file",
+            ErrorCode::UnsafePrivateFile,
             data_owner::foreign_owner_message("private data file", &path, owner, &user, false),
         )
     })
@@ -562,12 +566,12 @@ fn sid_text(sid: *mut c_void) -> Result<String> {
         if length > 256 {
             // SAFETY: text was allocated by ConvertSidToStringSidW.
             unsafe { windows_sys::Win32::Foundation::LocalFree(text as HLOCAL) };
-            return Err(Error::new("platform_acl", "SID is too long"));
+            return Err(Error::new(ErrorCode::PlatformAcl, "SID is too long"));
         }
     }
     // SAFETY: text points to `length` initialized UTF-16 code units.
     let result = String::from_utf16(unsafe { slice::from_raw_parts(text, length) })
-        .map_err(|error| Error::new("platform_acl", error.to_string()));
+        .map_err(|error| Error::new(ErrorCode::PlatformAcl, error.to_string()));
     // SAFETY: text was allocated by ConvertSidToStringSidW.
     unsafe { windows_sys::Win32::Foundation::LocalFree(text as HLOCAL) };
     result
@@ -757,7 +761,7 @@ fn check_redirection(path: &Path, creates_shared_state: bool) -> Result<()> {
         Ok(folders) => folders,
         Err(lookup) if creates_shared_state => {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!(
                     "{} cannot be created because the account's AppData folders, needed to check Windows redirection, cannot be read: {}",
                     path.display(),
@@ -789,7 +793,7 @@ fn check_redirection(path: &Path, creates_shared_state: bool) -> Result<()> {
             outside_appdata_remedy()
         ),
     };
-    Err(Error::new("not_allowed", message))
+    Err(Error::new(ErrorCode::NotAllowed, message))
 }
 
 fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
@@ -806,7 +810,7 @@ fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
             unsafe { CoTaskMemFree(raw.cast()) };
         }
         return Err(Error::new(
-            "platform_io",
+            ErrorCode::PlatformIo,
             format!("an account Known Folder is unavailable (HRESULT {status:#010x})"),
         ));
     }
@@ -927,11 +931,11 @@ pub fn open_security_handle(path: &Path, access: u32, directory: bool) -> Result
     Ok(guard)
 }
 
-fn security_kind(directory: bool) -> &'static str {
+fn security_kind(directory: bool) -> ErrorCode {
     if directory {
-        "unsafe_data_dir"
+        ErrorCode::UnsafeDataDir
     } else {
-        "unsafe_private_file"
+        ErrorCode::UnsafePrivateFile
     }
 }
 
@@ -1003,7 +1007,7 @@ pub fn verified_process(pid: u32, start_time: u64, extra_access: u32) -> Result<
     };
     if !valid || filetime_ticks(creation) != start_time {
         return Err(Error::new(
-            "process_identity",
+            ErrorCode::ProcessIdentity,
             "the daemon process identity changed",
         ));
     }
@@ -1030,7 +1034,10 @@ impl Drop for ProcessHandle {
 
 pub fn open_observed_process(pid: u32) -> Result<(ProcessHandle, FILETIME, FILETIME, FILETIME)> {
     if pid == 0 {
-        return Err(Error::new("invalid", "process id must be positive"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "process id must be positive",
+        ));
     }
     // Source: dc6f70aa process_group.rs process_birth_identity. Query/synchronize
     // only; the opened process handle pins GetProcessTimes across the observation.
@@ -1046,7 +1053,7 @@ pub fn open_observed_process(pid: u32) -> Result<(ProcessHandle, FILETIME, FILET
         let error = std::io::Error::last_os_error();
         return Err(
             if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
-                Error::new("process_gone", "recorded process no longer exists")
+                Error::new(ErrorCode::ProcessGone, "recorded process no longer exists")
             } else {
                 io_error("open process for observation", error)
             },
@@ -1089,7 +1096,7 @@ pub fn recorded_process_alive(pid: u32, start_time: u64) -> Result<bool> {
             let state = observed_process_state(&process)?;
             Ok(filetime_ticks(creation) == start_time && state == ProcessState::Running)
         }
-        Err(error) if error.code == "process_gone" => Ok(false),
+        Err(error) if error.code == ErrorCode::ProcessGone => Ok(false),
         Err(error) => Err(error),
     }
 }

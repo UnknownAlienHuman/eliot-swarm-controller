@@ -8,6 +8,7 @@
 //! redacted 16 KiB tail, a 1 MiB frame bound, and output drained before any
 //! loss conclusion.
 
+use eliot_core::ErrorCode;
 use std::process::ExitStatus;
 
 use serde_json::Value;
@@ -107,7 +108,7 @@ impl ClaudeProcess {
     pub fn take_frames(&mut self) -> Result<mpsc::Receiver<ClaudeFrame>> {
         self.frames.take().ok_or_else(|| {
             Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Claude native event reader already has an owner",
             )
         })
@@ -185,7 +186,7 @@ impl ClaudeClient {
     ) -> Result<()> {
         if request_id.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude permission reply requires the exact native request id",
             ));
         }
@@ -204,7 +205,7 @@ impl ClaudeClient {
     ) -> Result<()> {
         if request_id.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude control refusal requires the exact native request id",
             ));
         }
@@ -235,7 +236,7 @@ impl ClaudeClient {
     ) -> Result<()> {
         if request_id.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude hook reply requires the exact native request id",
             ));
         }
@@ -259,7 +260,7 @@ impl ClaudeClient {
     pub async fn send_user(&self, input: OutboundUserInput, deadline: Instant) -> Result<()> {
         if input.uuid.trim().is_empty() || input.session_id.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude user input requires the exact session and turn uuids",
             ));
         }
@@ -285,7 +286,7 @@ impl ClaudeClient {
     }
 
     pub fn diagnostic_error(&self, mut error: Error) -> Error {
-        if error.origin.is_none() && error.code == "native_rejected" {
+        if error.origin.is_none() && error.code == ErrorCode::NativeRejected {
             error = error
                 .with_where("plugin.claude.native.response")
                 .with_origin(
@@ -304,7 +305,7 @@ impl ClaudeClient {
     ) -> Result<Value> {
         if subtype.trim().is_empty() || !request.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Claude control requires a subtype and object request",
             ));
         }
@@ -323,20 +324,25 @@ impl ClaudeClient {
 
         let (_guard, response_rx) = self.pending.insert(id, subtype, encoded.len());
         if let Err(error) = self.write_encoded(encoded, deadline).await {
-            if error.code == "native_not_dispatched" {
+            if error.code == ErrorCode::NativeNotDispatched {
                 return Err(error);
             }
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("Claude {subtype} dispatch outcome is unknown"),
             ));
         }
         timeout_at(deadline, response_rx)
             .await
-            .map_err(|_| Error::new("unknown", format!("Claude {subtype} response is unknown")))?
             .map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
+                    format!("Claude {subtype} response is unknown"),
+                )
+            })?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
                     format!("Claude {subtype} response channel closed"),
                 )
             })?
@@ -356,7 +362,7 @@ fn classify_control_error(subtype: &str, error: Error) -> Error {
     // model. A generic error can follow a partial effect or a pending switch.
     let message = error.message.as_str();
     if subtype == "set_model"
-        && error.code == "native_control_error"
+        && error.code == ErrorCode::NativeControlError
         && (message == "set_model: model must be a string"
             || message.starts_with("Unable to validate model: ")
             || message.strip_prefix("Model '").is_some_and(|detail| {
@@ -371,9 +377,9 @@ fn classify_control_error(subtype: &str, error: Error) -> Error {
                         || message.contains("\" is restricted by your organization's settings.")
                 }))
     {
-        error.with_code("native_rejected")
+        error.with_code(ErrorCode::NativeRejected)
     } else {
-        error.with_code("unknown")
+        error.with_code(ErrorCode::Unknown)
     }
 }
 
@@ -393,7 +399,7 @@ fn classify_claude_frame(value: Value) -> PumpAction<ClaudeFrame> {
         let result = match response.response.subtype.as_str() {
             "success" => Ok(response.response.response.unwrap_or(Value::Null)),
             "error" => Err(Error::new(
-                "native_control_error",
+                ErrorCode::NativeControlError,
                 response
                     .response
                     .error
@@ -403,7 +409,7 @@ fn classify_claude_frame(value: Value) -> PumpAction<ClaudeFrame> {
                     .unwrap_or("Claude control refused without an error description"),
             )),
             _ => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "Claude control {} left its outcome uncertain",
                     response.response.subtype

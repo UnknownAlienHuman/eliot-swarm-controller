@@ -1,6 +1,7 @@
 //! Read-only owner decision and liveness projections over existing Store rows.
 
 use crate::{context::UNDISPATCHED_SWARM_NOTE_SQL, sql_error};
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
     OwnerInboxKind, SwarmLiveness,
@@ -446,8 +447,9 @@ fn project_requests(
     for row in rows {
         let (agent, generation, request, turn, kind, raw_details, since, event_seq) =
             row.map_err(sql_error)?;
-        let details: Value = serde_json::from_str(&raw_details)
-            .map_err(|e| crate::Error::new("corrupt", format!("invalid request details: {e}")))?;
+        let details: Value = serde_json::from_str(&raw_details).map_err(|e| {
+            crate::Error::new(ErrorCode::Corrupt, format!("invalid request details: {e}"))
+        })?;
         let subject = format!("a{agent}:g{generation}:{request}");
         let result = liveness::mover(&LivenessObject::HarnessRequest { since }, now);
         tally(stats, &result);
@@ -605,7 +607,12 @@ fn project_unknown_commands(
             "queued" => eliot_core::CommandState::Queued,
             "dispatched" => eliot_core::CommandState::Dispatched,
             "unknown" => eliot_core::CommandState::Unknown,
-            _ => return Err(crate::Error::new("corrupt", "invalid command state")),
+            _ => {
+                return Err(crate::Error::new(
+                    ErrorCode::Corrupt,
+                    "invalid command state",
+                ));
+            }
         };
         let unknown = state == eliot_core::CommandState::Unknown;
         if unknown
@@ -1534,7 +1541,12 @@ fn project_holds(
         let state = match raw_state.as_str() {
             "held" => eliot_core::ProviderHoldState::Held,
             "probing" => eliot_core::ProviderHoldState::Probing,
-            _ => return Err(crate::Error::new("corrupt", "invalid provider hold state")),
+            _ => {
+                return Err(crate::Error::new(
+                    ErrorCode::Corrupt,
+                    "invalid provider hold state",
+                ));
+            }
         };
         let kind = match raw_kind.as_str() {
             "rate_limit" => eliot_core::ProviderRestrictionKind::RateLimit,
@@ -1544,7 +1556,7 @@ fn project_holds(
             "model_mismatch" => eliot_core::ProviderRestrictionKind::ModelMismatch,
             _ => {
                 return Err(crate::Error::new(
-                    "corrupt",
+                    ErrorCode::Corrupt,
                     "invalid provider restriction kind",
                 ));
             }
@@ -1844,7 +1856,10 @@ fn project_resume_failures(
     for row in rows {
         let (agent, generation, id, since, resume_safe) = row.map_err(sql_error)?;
         let command = super::load_command(db, &id)?.ok_or_else(|| {
-            crate::Error::new("source_integrity", "retained Resume failure disappeared")
+            crate::Error::new(
+                ErrorCode::SourceIntegrity,
+                "retained Resume failure disappeared",
+            )
         })?;
         let failure = eliot_core::api::AgentResumeFailure::from_command(&command)?;
         let subject = format!("a{agent}");
@@ -2262,11 +2277,11 @@ fn project_goals(
             .as_deref()
             .map(serde_json::from_str::<Vec<eliot_core::api::GoalAuditHistoryEntry>>)
             .transpose()
-            .map_err(|_| crate::Error::new("corrupt", "invalid Goal audit history"))?
+            .map_err(|_| crate::Error::new(ErrorCode::Corrupt, "invalid Goal audit history"))?
             .unwrap_or_default();
         if audit_history.len() > 8 {
             return Err(crate::Error::new(
-                "corrupt",
+                ErrorCode::Corrupt,
                 "Goal audit history exceeds its retained bound",
             ));
         }
@@ -2276,7 +2291,7 @@ fn project_goals(
             "paused" => GoalStatus::Paused,
             "cleared" => GoalStatus::Cleared,
             "completed" => GoalStatus::Completed,
-            _ => return Err(crate::Error::new("corrupt", "invalid goal status")),
+            _ => return Err(crate::Error::new(ErrorCode::Corrupt, "invalid goal status")),
         };
         let status = match state {
             GoalStatus::Active | GoalStatus::Blocked | GoalStatus::Paused => state,
@@ -2298,7 +2313,7 @@ fn project_goals(
         let mode = match raw_mode.as_str() {
             "eliot" => GoalMode::Eliot,
             "native" => GoalMode::Native,
-            _ => return Err(crate::Error::new("corrupt", "invalid goal mode")),
+            _ => return Err(crate::Error::new(ErrorCode::Corrupt, "invalid goal mode")),
         };
         let subject = format!("a{agent}:{}", mode_name(mode));
         if status == GoalStatus::Blocked || deferral_paused || unknown {
@@ -2322,7 +2337,7 @@ fn project_goals(
                     eliot_core::api::inference::sha256_hex(
                         serde_json::to_string(&audit_history)
                             .map_err(|_| crate::Error::new(
-                                "internal",
+                                ErrorCode::Internal,
                                 "serialize Goal audit history"
                             ))?
                             .as_bytes()
@@ -2398,7 +2413,10 @@ fn project_launch_intents(
     for row in rows {
         let (id, since, raw_view, route) = row.map_err(sql_error)?;
         let view: LaunchIntentView = serde_json::from_str(&raw_view).map_err(|e| {
-            crate::Error::new("corrupt", format!("invalid launch intent result: {e}"))
+            crate::Error::new(
+                ErrorCode::Corrupt,
+                format!("invalid launch intent result: {e}"),
+            )
         })?;
         let command_active = view.command_id.is_some();
         let owner_linked = view.reason.as_ref().is_some_and(|reason| {
@@ -2496,7 +2514,10 @@ fn project_assignment_waits(
         ) = row.map_err(sql_error)?;
         let reason: eliot_core::api::LaunchWaitReason =
             serde_json::from_str(&raw_reason).map_err(|e| {
-                crate::Error::new("corrupt", format!("invalid assignment wait reason: {e}"))
+                crate::Error::new(
+                    ErrorCode::Corrupt,
+                    format!("invalid assignment wait reason: {e}"),
+                )
             })?;
         let owner_linked = matches!(
             reason.changed_by.as_str(),
@@ -2581,8 +2602,9 @@ fn project_timers(
         .map_err(sql_error)?;
     for row in rows {
         let (principal, rule, revision, anchor, due, event_seq) = row.map_err(sql_error)?;
-        let due = due
-            .ok_or_else(|| crate::Error::new("corrupt", "timer query returned a null due time"))?;
+        let due = due.ok_or_else(|| {
+            crate::Error::new(ErrorCode::Corrupt, "timer query returned a null due time")
+        })?;
         let result = liveness::mover(
             &LivenessObject::Timer {
                 since: anchor,

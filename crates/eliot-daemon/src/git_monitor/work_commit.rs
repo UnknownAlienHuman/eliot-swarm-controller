@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_store::{MissingWork, WorkCommitRequest};
 
 impl GitProbe {
@@ -13,7 +14,7 @@ impl GitProbe {
                 .any(|prefix| request.retained_ref.starts_with(prefix))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "commit must be a full Git object ID and retained_ref a full branch ref",
             ));
         }
@@ -22,7 +23,7 @@ impl GitProbe {
             .await?;
         if Path::new(&common) != Path::new(&work.common_dir) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "repository identity differs from the removed worktree record",
             ));
         }
@@ -50,7 +51,10 @@ impl GitProbe {
             || !std::str::from_utf8(&commit.stdout)
                 .is_ok_and(|oid| oid.trim().eq_ignore_ascii_case(&request.commit))
         {
-            return Err(Error::new("unproven", "object ID does not name a commit"));
+            return Err(Error::new(
+                ErrorCode::Unproven,
+                "object ID does not name a commit",
+            ));
         }
         // Retained refs, including remote-tracking refs, can move. Settlement records this tip.
         let tip = self
@@ -65,7 +69,7 @@ impl GitProbe {
             .ok()
             .map(str::trim)
             .filter(|oid| tip.code == 0 && is_git_oid(oid))
-            .ok_or_else(|| Error::new("unproven", "retained Git ref could not be read"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Unproven, "retained Git ref could not be read"))?;
         let ancestor = self
             .project_git_metadata(
                 root,
@@ -76,7 +80,7 @@ impl GitProbe {
             .await?;
         if ancestor.code != 0 {
             return Err(Error::new(
-                "unproven",
+                ErrorCode::Unproven,
                 "commit is not reachable from the retained ref",
             ));
         }
@@ -95,7 +99,7 @@ impl GitProbe {
                     != 0)
         {
             return Err(Error::new(
-                "unproven",
+                ErrorCode::Unproven,
                 "deletion proof requires a commit strictly descended from the observed HEAD",
             ));
         }
@@ -172,7 +176,7 @@ impl GitProbe {
 
 fn content_mismatch() -> Error {
     Error::new(
-        "unproven",
+        ErrorCode::Unproven,
         "commit does not reproduce the recorded dirty-content digest",
     )
 }

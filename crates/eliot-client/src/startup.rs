@@ -1,5 +1,6 @@
 //! Shared CLI/desktop startup using the same private daemon and readiness RPC.
 
+use eliot_core::ErrorCode;
 use std::path::Path;
 use std::time::Duration;
 
@@ -49,13 +50,13 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
     }
     if crate::data_dir::read_only_stand_exists(data_dir)? {
         return Err(Error::new(
-            "read_only_stand",
+            ErrorCode::ReadOnlyStand,
             "a read-only Store stand cannot start a daemon",
         ));
     }
     let _startup = match startup_guard(data_dir, acl_problem.as_ref()) {
         Ok(guard) => guard,
-        Err(error) if error.code == "operator_busy" => {
+        Err(error) if error.code == ErrorCode::OperatorBusy => {
             let deadline = tokio::time::Instant::now() + STARTUP_WAIT;
             loop {
                 if daemon_ready(data_dir).await {
@@ -89,8 +90,14 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
             if daemon_ready(data_dir).await {
                 return Ok(acl_problem.is_some());
             }
+            let failure_code = ErrorCode::decode_wire(&failure.error_code).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidReply,
+                    "daemon startup failure has an invalid error code",
+                )
+            })?;
             if let Some(message) = failure.config_diagnostic {
-                return Err(Error::new(failure.error_code, message)
+                return Err(Error::new(failure_code, message)
                     .with_where(CONFIG_STARTUP_LOCATION)
                     .with_origin(
                         FailureOrigin::Swarm,
@@ -98,7 +105,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
                     ));
             }
             return Err(Error::new(
-                failure.error_code,
+                failure_code,
                 "daemon startup failed; read private daemon diagnostics",
             ));
         }
@@ -113,7 +120,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
                 return Err(current);
             }
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "daemon did not become ready within 30 seconds",
             ));
         }
@@ -155,7 +162,7 @@ pub(crate) async fn open_client_data_dir(data_dir: &Path) -> Result<DataDir> {
 async fn probe(data_dir: &Path) -> Result<bool> {
     let data_dir = match open_client_data_dir(data_dir).await {
         Ok(data_dir) => data_dir,
-        Err(error) if error.code == "data_dir_unavailable" => return Ok(false),
+        Err(error) if error.code == ErrorCode::DataDirUnavailable => return Ok(false),
         Err(error) => return Err(error),
     };
     let Some(info) = data_dir.read_daemon_info()? else {
@@ -257,7 +264,7 @@ fn startup_guard(
     if let Some(problem) = acl_problem {
         check_acl_repair_target(data_dir, problem.clone())?;
     } else if let Err(error) = DataDir::open_existing(data_dir) {
-        if error.code == "data_dir_unavailable" {
+        if error.code == ErrorCode::DataDirUnavailable {
             return Ok(None);
         }
         return Err(error);
@@ -269,7 +276,7 @@ fn startup_guard(
 fn startup_guard(data_dir: &Path, _: Option<&Error>) -> Result<Option<std::fs::File>> {
     match DataDir::open_existing(data_dir) {
         Ok(root) => crate::data_dir::lock_unix_operator(root.path(), false).map(Some),
-        Err(error) if error.code == "data_dir_unavailable" => Ok(None),
+        Err(error) if error.code == ErrorCode::DataDirUnavailable => Ok(None),
         Err(error) => Err(error),
     }
 }

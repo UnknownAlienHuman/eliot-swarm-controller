@@ -1,4 +1,5 @@
 use crate::{logging, router::Router};
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{WorkerTaskStatus, truncate_bytes},
@@ -84,7 +85,7 @@ impl WorkerReporter {
     ) {
         let policy = self.router.secret_policy_snapshot();
         let error = error.clone().sanitized(&policy);
-        let code = bounded_failure_code(&error.code);
+        let code = bounded_failure_code(error.code.as_str());
         let cause = format!("{code}: {}", error.message)
             .chars()
             .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -111,7 +112,7 @@ impl WorkerReporter {
     }
 
     async fn attention(&self, name: &str, failures: u32, error: &Error) {
-        let code = bounded_failure_code(&error.code);
+        let code = bounded_failure_code(error.code.as_str());
         let attempt = failures.to_string();
         let fields = [("worker", name), ("attempt", attempt.as_str())];
         logging::record(
@@ -177,16 +178,16 @@ pub(crate) async fn supervise_with<F, Fut, H>(
             Some(Ok(outcome)) => outcome,
             Some(Err(error)) => {
                 let code = if error.is_panic() {
-                    "worker_panicked"
+                    ErrorCode::WorkerPanicked
                 } else if error.is_cancelled() {
-                    "worker_cancelled"
+                    ErrorCode::WorkerCancelled
                 } else {
-                    "worker_task_failed"
+                    ErrorCode::WorkerTaskFailed
                 };
                 WorkerOutcome::Failed(Error::new(code, "background worker task failed"))
             }
             None => WorkerOutcome::Failed(Error::new(
-                "worker_task_missing",
+                ErrorCode::WorkerTaskMissing,
                 "background worker task ended without an outcome",
             )),
         };
@@ -233,7 +234,7 @@ pub(crate) fn from_result(result: Result<()>, shutdown: &watch::Receiver<bool>) 
         Err(error) => WorkerOutcome::Failed(error),
         Ok(()) if is_stopping(shutdown) => WorkerOutcome::Stopped,
         Ok(()) => WorkerOutcome::Failed(Error::new(
-            "worker_exited",
+            ErrorCode::WorkerExited,
             "background worker exited unexpectedly",
         )),
     }
