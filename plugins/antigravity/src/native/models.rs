@@ -9,6 +9,7 @@
 //! inherited plugin environment, the same construction as the launch path
 //! (see `crate::profile::reader_environment`).
 
+use eliot_core::ErrorCode;
 use std::{
     ffi::{OsStr, OsString},
     time::Duration,
@@ -89,7 +90,7 @@ pub(crate) fn parse_models_output(text: &str) -> Result<Vec<HarnessModelEntry>> 
         };
         if !valid_model_id(id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Antigravity models catalogue is malformed",
             ));
         }
@@ -103,7 +104,7 @@ pub(crate) fn parse_models_output(text: &str) -> Result<Vec<HarnessModelEntry>> 
         });
         if models.len() > MAX_MODELS {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Antigravity models catalogue exceeds 1024 entries",
             ));
         }

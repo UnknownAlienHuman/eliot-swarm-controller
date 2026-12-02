@@ -15,6 +15,7 @@
 //! lossy-overflow reply contract: routing never waits behind the emit
 //! queue, and an overflow latches the existing stream-fault gap.
 
+use eliot_core::ErrorCode;
 use std::{
     collections::HashMap,
     process::ExitStatus,
@@ -208,7 +209,7 @@ impl AgyProcess {
     pub fn take_frames(&mut self) -> Result<mpsc::Receiver<AgyFrame>> {
         self.frames.take().ok_or_else(|| {
             Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Antigravity native event reader already has an owner",
             )
         })
@@ -265,7 +266,7 @@ impl AgyClient {
     ) -> Result<()> {
         if method.trim().is_empty() || params.as_ref().is_some_and(|value| !value.is_object()) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity notification has invalid method or params",
             ));
         }
@@ -291,7 +292,7 @@ impl AgyClient {
     ) -> Result<PreparedFencedCall> {
         if method.trim().is_empty() || !params.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity fenced call requires a method and object params",
             ));
         }
@@ -352,11 +353,11 @@ impl AgyClient {
         match self.write_encoded(encoded, deadline).await {
             Ok(()) => Ok(id),
             Err(error) => {
-                if error.code == "native_not_dispatched" {
+                if error.code == ErrorCode::NativeNotDispatched {
                     return Err(error);
                 }
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("Antigravity {method} dispatch outcome is unknown"),
                 ))
             }
@@ -376,7 +377,7 @@ impl AgyClient {
     ) -> Result<()> {
         if !result.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity permission answer requires an object result",
             ));
         }
@@ -431,7 +432,7 @@ impl AgyClient {
     async fn call_inner(&self, method: &str, params: Value, deadline: Instant) -> Result<Value> {
         if method.trim().is_empty() || !params.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity call requires a method and object params",
             ));
         }
@@ -447,11 +448,11 @@ impl AgyClient {
         )?;
         let (_guard, response_rx) = self.pending.insert(id, method, encoded.len());
         if let Err(error) = self.write_encoded(encoded, deadline).await {
-            if error.code == "native_not_dispatched" {
+            if error.code == ErrorCode::NativeNotDispatched {
                 return Err(error);
             }
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("Antigravity {method} dispatch outcome is unknown"),
             ));
         }
@@ -459,13 +460,13 @@ impl AgyClient {
             .await
             .map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("Antigravity {method} response is unknown"),
                 )
             })?
             .map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("Antigravity {method} response channel closed"),
                 )
             })?
@@ -484,7 +485,7 @@ impl AgyClient {
 /// unruled-out and stays unknown. The message is never surfaced.
 fn map_response_error(code: i64, message: String) -> Result<Value> {
     if matches!(code, -32602..=-32600) {
-        Err(Error::new("native_rejected", message)
+        Err(Error::new(ErrorCode::NativeRejected, message)
             .with_where("plugin.antigravity.native.response")
             .with_origin(
                 eliot_core::FailureOrigin::Harness,
@@ -492,7 +493,7 @@ fn map_response_error(code: i64, message: String) -> Result<Value> {
             ))
     } else {
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             format!("Antigravity ACP call failed with native code {code}"),
         )
         .with_where("plugin.antigravity.native.response")
@@ -533,7 +534,7 @@ fn classify_agy_frame(
             ) {
                 (Some(code), Some(message)) => map_response_error(code, message.to_owned()),
                 _ => Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Antigravity ACP error response did not match its envelope",
                 )),
             },

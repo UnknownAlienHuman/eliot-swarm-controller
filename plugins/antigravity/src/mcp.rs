@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use std::{
     fs,
     io::ErrorKind,
@@ -28,20 +29,22 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
     };
     let instance = without_verbatim_prefix(&fs::canonicalize(instance).map_err(|_| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity private instance directory is unavailable",
         )
     })?);
-    let workspace = without_verbatim_prefix(
-        &fs::canonicalize(&plan.launch.cwd)
-            .map_err(|_| Error::new("profile_error", "Antigravity workspace is unavailable"))?,
-    );
+    let workspace = without_verbatim_prefix(&fs::canonicalize(&plan.launch.cwd).map_err(|_| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "Antigravity workspace is unavailable",
+        )
+    })?);
     if root.parent() != instance.parent()
         || root.starts_with(&workspace)
         || workspace.starts_with(root)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity MCP root is outside its private parent",
         ));
     }
@@ -50,13 +53,13 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
         Err(error) if error.kind() == ErrorKind::AlreadyExists && plan.resume().is_some() => {}
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
             return Err(Error::new(
-                "already_exists",
+                ErrorCode::AlreadyExists,
                 "Fresh Antigravity MCP root already exists for this generation",
             ));
         }
         Err(_) => {
             return Err(Error::new(
-                "io_error",
+                ErrorCode::IoError,
                 "Could not create owned Antigravity MCP root",
             ));
         }
@@ -65,7 +68,7 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
     let config_dir = root.join("config");
     fs::create_dir_all(&config_dir).map_err(|_| {
         Error::new(
-            "io_error",
+            ErrorCode::IoError,
             "Could not create owned Antigravity MCP config directory",
         )
     })?;
@@ -75,7 +78,7 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
         != Some(without_verbatim_prefix(&config_dir))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity MCP config directory was redirected",
         ));
     }
@@ -89,7 +92,7 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
     })
     .map_err(|_| {
         Error::new(
-            "io_error",
+            ErrorCode::IoError,
             "Could not install the prepared Antigravity MCP config",
         )
     })?;
@@ -98,13 +101,16 @@ pub(crate) fn install(plan: &Plan, instance: &Path) -> Result<Option<OwnedConfig
 
 fn check_root(root: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(root)
-        .map_err(|_| Error::new("invalid", "Antigravity MCP root is unavailable"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "Antigravity MCP root is unavailable"))?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
         if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(Error::new("invalid", "Antigravity MCP root was redirected"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Antigravity MCP root was redirected",
+            ));
         }
     }
     if !metadata.is_dir()
@@ -113,7 +119,10 @@ fn check_root(root: &Path) -> Result<()> {
             .map(|path| without_verbatim_prefix(&path))
             != Some(without_verbatim_prefix(root))
     {
-        return Err(Error::new("invalid", "Antigravity MCP root was redirected"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Antigravity MCP root was redirected",
+        ));
     }
     Ok(())
 }

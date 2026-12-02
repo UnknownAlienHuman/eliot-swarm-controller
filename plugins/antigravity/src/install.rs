@@ -3,6 +3,7 @@
 //! for guidance and is never launched, executed or version-probed.
 
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use eliot_plugin::install::{
     InstallDiscovery, InstallIdentity, InstallStrategy, find_on_path, is_script_wrapper,
     local_roots,
@@ -177,7 +178,7 @@ fn searched_locations() -> Vec<String> {
 
 fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {
     core::Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         format!(
             "antigravity native executable was not found; searched {}",
             searched.join(", ")
@@ -189,7 +190,7 @@ fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {
 /// guidance only: it is never returned, executed or version-probed.
 fn ide_missing_error(ide: &str, searched: &[String]) -> core::Error {
     core::Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         format!(
             "antigravity native CLI `agy` was not found on PATH; the Antigravity IDE at {ide} does not implement the required native ACP/model CLI and is never launched for discovery. Install the `agy` CLI and put it on PATH; searched {}",
             searched.join(", ")
@@ -201,7 +202,7 @@ fn ide_missing_error(ide: &str, searched: &[String]) -> core::Error {
 /// never returned, executed or version-probed.
 fn ide_unsupported_error(cmd: &str) -> core::Error {
     core::Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         format!(
             "antigravity cmd points at the Antigravity IDE ({cmd}), which does not implement the required native ACP/model CLI and is never launched for discovery; install the `agy` CLI and put it on PATH"
         ),

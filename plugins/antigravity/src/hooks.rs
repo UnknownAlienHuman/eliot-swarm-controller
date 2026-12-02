@@ -16,6 +16,7 @@
 //!    immutable process origin metadata, queries the owning plugin over private IPC,
 //!    writes native stdout JSON, and reports the response-write result back to the plugin.
 
+use eliot_core::ErrorCode;
 use std::{ffi::OsString, sync::Arc, time::Duration};
 
 use eliot_core::{Error, Result};
@@ -195,11 +196,14 @@ impl HookServer {
     /// Bind a new private loopback IPC listener on an ephemeral port.
     pub async fn bind() -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
-            Error::new("ipc_bind", format!("Failed to bind hook IPC listener: {e}"))
+            Error::new(
+                ErrorCode::IpcBind,
+                format!("Failed to bind hook IPC listener: {e}"),
+            )
         })?;
         let local_addr = listener.local_addr().map_err(|e| {
             Error::new(
-                "ipc_bind",
+                ErrorCode::IpcBind,
                 format!("Failed to read local socket address: {e}"),
             )
         })?;
@@ -231,7 +235,7 @@ impl HookServer {
         loop {
             let (stream, _) = self.listener.accept().await.map_err(|e| {
                 Error::new(
-                    "ipc_accept",
+                    ErrorCode::IpcAccept,
                     format!("Failed to accept hook connection: {e}"),
                 )
             })?;
@@ -308,15 +312,15 @@ impl HookCallback {
         let (mut reader, mut write_half) = self
             .parts
             .take()
-            .ok_or_else(|| Error::new("internal", "HookCallback already responded"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "HookCallback already responded"))?;
 
         let resp = IpcQueryResponse {
             accepted: true,
             output,
         };
 
-        let mut resp_bytes =
-            serde_json::to_vec(&resp).map_err(|e| Error::new("json_encode", e.to_string()))?;
+        let mut resp_bytes = serde_json::to_vec(&resp)
+            .map_err(|e| Error::new(ErrorCode::JsonEncode, e.to_string()))?;
         resp_bytes.push(b'\n');
 
         timeout(IPC_TIMEOUT, async {
@@ -325,8 +329,18 @@ impl HookCallback {
             Ok::<(), std::io::Error>(())
         })
         .await
-        .map_err(|_| Error::new("timeout", "Timed out sending query response over IPC"))?
-        .map_err(|e| Error::new("ipc_write", format!("Failed to send query response: {e}")))?;
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Timeout,
+                "Timed out sending query response over IPC",
+            )
+        })?
+        .map_err(|e| {
+            Error::new(
+                ErrorCode::IpcWrite,
+                format!("Failed to send query response: {e}"),
+            )
+        })?;
 
         let report_line = timeout(
             IPC_TIMEOUT,
@@ -335,29 +349,38 @@ impl HookCallback {
         .await
         .map_err(|_| {
             Error::new(
-                "timeout",
+                ErrorCode::Timeout,
                 "Timed out waiting for helper stdout write confirmation",
             )
         })?
-        .map_err(|e| Error::new("ipc_read", format!("Failed to read write report: {e}")))?;
+        .map_err(|e| {
+            Error::new(
+                ErrorCode::IpcRead,
+                format!("Failed to read write report: {e}"),
+            )
+        })?;
 
-        let report: IpcWriteReport = serde_json::from_str(&report_line)
-            .map_err(|e| Error::new("ipc_decode", format!("Malformed write report: {e}")))?;
+        let report: IpcWriteReport = serde_json::from_str(&report_line).map_err(|e| {
+            Error::new(ErrorCode::IpcDecode, format!("Malformed write report: {e}"))
+        })?;
 
         if report.token != *self.token {
-            return Err(Error::new("auth_rejected", "Unauthorized report token"));
+            return Err(Error::new(
+                ErrorCode::AuthRejected,
+                "Unauthorized report token",
+            ));
         }
 
         if !report.success {
             let err_msg = report
                 .error
                 .unwrap_or_else(|| "Helper reported stdout write failure".to_string());
-            return Err(Error::new("write_failed", err_msg));
+            return Err(Error::new(ErrorCode::WriteFailed, err_msg));
         }
 
         let ack = IpcWriteAck { acknowledged: true };
-        let mut ack_bytes =
-            serde_json::to_vec(&ack).map_err(|e| Error::new("json_encode", e.to_string()))?;
+        let mut ack_bytes = serde_json::to_vec(&ack)
+            .map_err(|e| Error::new(ErrorCode::JsonEncode, e.to_string()))?;
         ack_bytes.push(b'\n');
 
         timeout(IPC_TIMEOUT, async {
@@ -366,8 +389,13 @@ impl HookCallback {
             Ok::<(), std::io::Error>(())
         })
         .await
-        .map_err(|_| Error::new("timeout", "Timed out sending write ack over IPC"))?
-        .map_err(|e| Error::new("ipc_write", format!("Failed to send write ack: {e}")))?;
+        .map_err(|_| Error::new(ErrorCode::Timeout, "Timed out sending write ack over IPC"))?
+        .map_err(|e| {
+            Error::new(
+                ErrorCode::IpcWrite,
+                format!("Failed to send write ack: {e}"),
+            )
+        })?;
 
         Ok(())
     }
@@ -425,7 +453,7 @@ pub async fn run_helper() -> Result<()> {
     };
 
     let mut query_bytes =
-        serde_json::to_vec(&query).map_err(|e| Error::new("json_encode", e.to_string()))?;
+        serde_json::to_vec(&query).map_err(|e| Error::new(ErrorCode::JsonEncode, e.to_string()))?;
     query_bytes.push(b'\n');
 
     let query_write_res = timeout(IPC_TIMEOUT, async {
@@ -502,16 +530,21 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 ) -> Result<String> {
     let mut line = String::new();
     let mut take = reader.take(max_bytes as u64);
-    let bytes_read = take
-        .read_line(&mut line)
-        .await
-        .map_err(|e| Error::new("ipc_read", format!("Failed to read framed line: {e}")))?;
+    let bytes_read = take.read_line(&mut line).await.map_err(|e| {
+        Error::new(
+            ErrorCode::IpcRead,
+            format!("Failed to read framed line: {e}"),
+        )
+    })?;
     if bytes_read == 0 {
-        return Err(Error::new("ipc_eof", "IPC stream closed unexpectedly"));
+        return Err(Error::new(
+            ErrorCode::IpcEof,
+            "IPC stream closed unexpectedly",
+        ));
     }
     if !line.ends_with('\n') {
         return Err(Error::new(
-            "ipc_frame_oversized",
+            ErrorCode::IpcFrameOversized,
             "Framed line exceeded maximum byte limit or was not terminated with a newline",
         ));
     }
@@ -525,7 +558,7 @@ async fn read_hook_input<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Hook
         let max_to_read = (MAX_HOOK_FRAME_BYTES - buffer.len()).min(chunk.len());
         let n = reader.read(&mut chunk[..max_to_read]).await.map_err(|e| {
             Error::new(
-                "stdin_read",
+                ErrorCode::StdinRead,
                 format!("Failed to read hook input from stdin: {e}"),
             )
         })?;
@@ -539,15 +572,19 @@ async fn read_hook_input<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Hook
     }
     serde_json::from_slice::<HookInput>(&buffer).map_err(|e| {
         Error::new(
-            "stdin_parse",
+            ErrorCode::StdinParse,
             format!("Failed to parse HookInput JSON: {e}"),
         )
     })
 }
 
 async fn write_stdout_json(output: &HookOutput) -> Result<()> {
-    let json_bytes = serde_json::to_vec(output)
-        .map_err(|e| Error::new("json_encode", format!("Failed to encode HookOutput: {e}")))?;
+    let json_bytes = serde_json::to_vec(output).map_err(|e| {
+        Error::new(
+            ErrorCode::JsonEncode,
+            format!("Failed to encode HookOutput: {e}"),
+        )
+    })?;
     let mut stdout = tokio::io::stdout();
     timeout(IPC_TIMEOUT, async {
         stdout.write_all(&json_bytes).await?;
@@ -556,7 +593,17 @@ async fn write_stdout_json(output: &HookOutput) -> Result<()> {
         Ok::<(), std::io::Error>(())
     })
     .await
-    .map_err(|_| Error::new("timeout", "Timed out writing hook output to stdout"))?
-    .map_err(|e| Error::new("stdout_write", format!("Failed to write to stdout: {e}")))?;
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Timeout,
+            "Timed out writing hook output to stdout",
+        )
+    })?
+    .map_err(|e| {
+        Error::new(
+            ErrorCode::StdoutWrite,
+            format!("Failed to write to stdout: {e}"),
+        )
+    })?;
     Ok(())
 }

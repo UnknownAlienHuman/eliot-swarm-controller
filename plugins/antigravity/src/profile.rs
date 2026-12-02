@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -76,13 +77,13 @@ impl SwarmMcp {
         )?;
         let command = std::env::current_exe().map_err(|_| {
             Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 "could not locate the current Eliot executable for Antigravity MCP",
             )
         })?;
         if !command.is_absolute() || !command.is_file() {
             return Err(Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 "the current Eliot executable for Antigravity MCP is unavailable",
             ));
         }
@@ -96,14 +97,18 @@ impl SwarmMcp {
 
     /// The exact ACP `McpServer` stdio entry for `session/new` / `session/load`.
     fn entry(&self) -> Result<Value> {
-        let command = self
-            .command
-            .to_str()
-            .ok_or_else(|| Error::new("invalid", "Antigravity MCP executable path is not UTF-8"))?;
-        let data_dir = self
-            .data_dir
-            .to_str()
-            .ok_or_else(|| Error::new("invalid", "Antigravity MCP data-root path is not UTF-8"))?;
+        let command = self.command.to_str().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Antigravity MCP executable path is not UTF-8",
+            )
+        })?;
+        let data_dir = self.data_dir.to_str().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "Antigravity MCP data-root path is not UTF-8",
+            )
+        })?;
         Ok(json!({
             "name": self.name,
             "command": command,
@@ -122,14 +127,14 @@ pub(crate) fn prepend_system32_to_path(environment: &mut Vec<(OsString, OsString
         .or_else(|| std::env::var_os("WINDIR"))
         .ok_or_else(|| {
             Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "Antigravity Windows system root is unavailable",
             )
         })?;
     let system32 = PathBuf::from(system_root).join("System32");
     if !system32.is_absolute() || !system32.is_dir() {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "Antigravity Windows System32 directory is unavailable",
         ));
     }
@@ -145,8 +150,12 @@ pub(crate) fn prepend_system32_to_path(environment: &mut Vec<(OsString, OsString
     if let Some(existing_path) = existing_path.filter(|path| !path.is_empty()) {
         path_entries.extend(std::env::split_paths(&existing_path));
     }
-    let path = std::env::join_paths(path_entries)
-        .map_err(|_| Error::new("invalid", "Antigravity Windows child PATH is invalid"))?;
+    let path = std::env::join_paths(path_entries).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "Antigravity Windows child PATH is invalid",
+        )
+    })?;
     if let Some(index) = path_index {
         environment[index].1 = path;
     } else {
@@ -164,7 +173,7 @@ impl Plan {
     ) -> Result<Self> {
         if params.initial.is_some() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Antigravity starts before input; submit a separate send",
             ));
         }
@@ -173,22 +182,27 @@ impl Plan {
             .profile
             .as_ref()
             .and_then(Value::as_object)
-            .ok_or_else(|| Error::new("profile_error", "Antigravity requires a frozen profile"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProfileError,
+                    "Antigravity requires a frozen profile",
+                )
+            })?;
         if profile.get("harness").and_then(Value::as_str) != Some("antigravity") {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Antigravity received another harness profile",
             ));
         }
         if profile.get("native_subagents").and_then(Value::as_str) != Some("allow") {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Antigravity cannot disable native subagents; set native_subagents = \"allow\" explicitly to launch",
             ));
         }
         if profile.get("effort").is_some_and(|value| !value.is_null()) {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Antigravity effort is unconnected on this route",
             ));
         }
@@ -197,7 +211,7 @@ impl Plan {
         let mcp_allow = eliot_core::parse_snapshot_allow_list(profile)?;
         let program = optional_profile_text(profile, "cmd", "Antigravity")?.ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Antigravity requires an explicit executable",
             )
         })?;
@@ -208,7 +222,7 @@ impl Plan {
             .filter(|path| path.is_dir())
             .ok_or_else(|| {
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Antigravity requires an existing workspace",
                 )
             })?;
@@ -218,7 +232,7 @@ impl Plan {
             .is_some_and(|mode| !ANTIGRAVITY_MODES.contains(&mode))
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Antigravity mode must be plan, auto, or accept-edits",
             ));
         }
@@ -227,7 +241,7 @@ impl Plan {
             Some(Value::Bool(value)) => *value,
             _ => {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Antigravity dangerously_skip_permissions must be boolean",
                 ));
             }
@@ -281,13 +295,16 @@ impl Plan {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "Antigravity Agent id cannot name a config directory",
                 ));
             }
-            let parent = hook_discovery_dir
-                .parent()
-                .ok_or_else(|| Error::new("invalid", "Antigravity config parent is unavailable"))?;
+            let parent = hook_discovery_dir.parent().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "Antigravity config parent is unavailable",
+                )
+            })?;
             Some(isolated_gemini_root(
                 parent,
                 &params.agent_id,
@@ -317,14 +334,14 @@ impl Plan {
             .is_some_and(|subject| subject.native_scope != scope)
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Antigravity resume scope differs from the selected config namespace",
             ));
         }
         let resume = resume.map(|subject| subject.native_ref);
         if !hook_discovery_dir.is_absolute() || !hook_discovery_dir.is_dir() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity hook discovery directory is unavailable",
             ));
         }
@@ -360,13 +377,13 @@ impl Plan {
                     .is_some_and(|level| !matches!(level, "low" | "medium" | "high" | "xhigh"))
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Antigravity retained configure effort is not a thought level",
                     ));
                 }
                 if base.trim().is_empty() {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Antigravity retained configure model is empty",
                     ));
                 }
@@ -412,7 +429,7 @@ impl Plan {
                 .is_some_and(|expected| expected != &session.session_id)
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity ACP session did not prove the requested conversation",
             ));
         }
@@ -420,26 +437,26 @@ impl Plan {
             && init.agent_capabilities.get("loadSession") != Some(&Value::Bool(true))
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity ACP agent does not advertise session load",
             ));
         }
         let options = session.config_options.as_ref().ok_or_else(|| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity ACP session advertised no config options",
             )
         })?;
         for (required, category) in [("model", "model"), ("thought_level", "thought_level")] {
             let Some(option) = options.iter().find(|option| option.id == required) else {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Antigravity ACP session did not prove the requested model selectors",
                 ));
             };
             if option.category.as_deref() != Some(category) || option.kind != "select" {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Antigravity ACP model selector did not match its advertised category",
                 ));
             }
@@ -455,13 +472,19 @@ impl Plan {
                     .iter()
                     .find(|option| option.id == id)
                     .ok_or_else(|| {
-                        Error::new("unknown", "Antigravity native default selector is missing")
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "Antigravity native default selector is missing",
+                        )
                     })?;
                 let value = option
                     .current_value_str()
                     .filter(|value| !value.trim().is_empty())
                     .ok_or_else(|| {
-                        Error::new("unknown", "Antigravity native default selector is empty")
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "Antigravity native default selector is empty",
+                        )
                     })?;
                 if !option
                     .option_values()
@@ -469,7 +492,7 @@ impl Plan {
                     .any(|(advertised, _)| advertised == value)
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Antigravity native default selector is not advertised",
                     ));
                 }
@@ -623,13 +646,18 @@ fn config_scope(environment: &[(OsString, OsString)]) -> Result<String> {
     }
     if paths.is_empty() {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Antigravity config namespace is unavailable",
         ));
     }
     serde_json::to_string(&paths)
         .map(|paths| format!("antigravity-config:{paths}"))
-        .map_err(|_| Error::new("internal", "Could not encode Antigravity config namespace"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Could not encode Antigravity config namespace",
+            )
+        })
 }
 
 /// Fresh generations own new roots. Resume selects only an earlier root for
@@ -647,7 +675,7 @@ fn isolated_gemini_root(
     };
     let mismatch = || {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "Antigravity resume scope differs from the selected config namespace",
         )
     };
@@ -705,14 +733,14 @@ pub(crate) fn resolve_configure_target(
 ) -> Result<ConfigureTarget> {
     let args = args.as_object().ok_or_else(|| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity configure args must be a JSON object",
         )
     })?;
     for key in args.keys() {
         if !matches!(key.as_str(), "model" | "effort") {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("configure does not support {key}"),
             ));
         }
@@ -722,7 +750,7 @@ pub(crate) fn resolve_configure_target(
         Some(Value::String(model)) if !model.trim().is_empty() => Some(model.clone()),
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity configure requires a non-empty model",
             ));
         }
@@ -736,20 +764,20 @@ pub(crate) fn resolve_configure_target(
         }
         Some(Value::String(_)) => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity configure effort must be low, medium, high, or xhigh",
             ));
         }
         _ => {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity configure effort must be a string",
             ));
         }
     };
     if requested_model.is_none() && requested_effort.is_none() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity configure requires model and/or effort",
         ));
     }
@@ -759,7 +787,7 @@ pub(crate) fn resolve_configure_target(
     };
     if base.trim().is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity configure requires a non-empty model",
         ));
     }
@@ -812,14 +840,14 @@ pub(crate) fn reader_environment(snapshot: &Value) -> Result<TargetEnvironment> 
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ELIOT_"))
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "discovery cannot receive reserved ELIOT_* environment names",
                 ));
             }
             if let Some(value) = std::env::var_os(name) {
                 let value = value.into_string().map_err(|_| {
                     Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "Antigravity model.list environment is not valid Unicode",
                     )
                 })?;

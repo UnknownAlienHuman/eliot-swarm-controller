@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -48,7 +49,7 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(25);
 fn admit_cancel(state: &events::State, turn_id: &str) -> Result<()> {
     if state.active_turn() != Some(turn_id) || state.source_unknown || state.batch_unknown {
         return Err(Error::new(
-            "native_not_dispatched",
+            ErrorCode::NativeNotDispatched,
             crate::capabilities::CANCEL_TURN_REFUSAL,
         ));
     }
@@ -62,7 +63,7 @@ async fn wait_for_association(
 ) -> Result<Value> {
     match timeout_at(deadline, association).await {
         Ok(Ok(Ok(()))) => Ok(json!({"state": "applied", "turn_id": turn})),
-        Ok(Ok(Err(error))) if error.code == "native_rejected" => Ok(json!({
+        Ok(Ok(Err(error))) if error.code == ErrorCode::NativeRejected => Ok(json!({
             "state": "rejected",
             "code": error.code,
             "message": "Antigravity rejected the prompt before admission",
@@ -70,7 +71,7 @@ async fn wait_for_association(
             "origin": "harness",
         })),
         _ => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Antigravity input association is unconfirmed; input will not be resent",
         )),
     }
@@ -78,7 +79,7 @@ async fn wait_for_association(
 
 fn send_preparation_error(error: Error) -> Error {
     error
-        .with_code("native_not_dispatched")
+        .with_code(ErrorCode::NativeNotDispatched)
         .with_where("plugin.antigravity.send.prepare")
 }
 
@@ -199,13 +200,13 @@ impl Session {
                 .any(|reserved| name == std::ffi::OsStr::new(reserved))
         }) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity hook environment names are reserved for this generation",
             ));
         }
         if hook_config.root() != plan.hook_discovery {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity hook discovery root changed after staging",
             ));
         }
@@ -287,11 +288,10 @@ impl Session {
         let frames = self
             .frames
             .take()
-            .ok_or_else(|| Error::new("internal", "Antigravity reader disappeared"))?;
-        let hooks = self
-            .hooks
-            .take()
-            .ok_or_else(|| Error::new("internal", "Antigravity hook listener disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "Antigravity reader disappeared"))?;
+        let hooks = self.hooks.take().ok_or_else(|| {
+            Error::new(ErrorCode::Internal, "Antigravity hook listener disappeared")
+        })?;
         self.task = Some(events::spawn(
             frames,
             self.stream.clone(),
@@ -318,7 +318,7 @@ impl Session {
             .await?;
         let init: InitializeResult = serde_json::from_value(init_value).map_err(|_| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity ACP initialize response did not match its envelope",
             )
         })?;
@@ -345,7 +345,7 @@ impl Session {
                     drop(registration);
                     self.state.lock().await.abort_load(&request_id);
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "Antigravity load registration changed request identity",
                     ));
                 }
@@ -360,24 +360,34 @@ impl Session {
                 .attach_load_guard(&request_id, registration);
             let load_wait = timeout_at(deadline, load_rx.changed())
                 .await
-                .map_err(|_| Error::new("unknown", "Antigravity ACP load reply deadline elapsed"))
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "Antigravity ACP load reply deadline elapsed",
+                    )
+                })
                 .and_then(|changed| {
                     changed.map_err(|_| {
-                        Error::new("unknown", "Antigravity ACP load outcome is unknown")
+                        Error::new(
+                            ErrorCode::Unknown,
+                            "Antigravity ACP load outcome is unknown",
+                        )
                     })
                 });
             if let Err(error) = load_wait {
                 self.state.lock().await.abort_load(&request_id);
                 return Err(error);
             }
-            let (outcome_id, loaded) = load_rx
-                .borrow()
-                .clone()
-                .ok_or_else(|| Error::new("unknown", "Antigravity ACP load outcome is unknown"))?;
+            let (outcome_id, loaded) = load_rx.borrow().clone().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity ACP load outcome is unknown",
+                )
+            })?;
             if outcome_id != request_id {
                 self.state.lock().await.abort_load(&request_id);
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Antigravity load outcome changed request identity",
                 ));
             }
@@ -386,7 +396,7 @@ impl Session {
             // retained id is the one from this correlated request.
             let loaded: LoadSessionResult = serde_json::from_value(loaded).map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Antigravity ACP load response did not match its envelope",
                 )
             })?;
@@ -410,7 +420,7 @@ impl Session {
                 .await?;
             serde_json::from_value(created).map_err(|_| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Antigravity ACP session response did not match its envelope",
                 )
             })?
@@ -420,7 +430,12 @@ impl Session {
             .get("model")
             .and_then(Value::as_str)
             .filter(|model| !model.is_empty())
-            .ok_or_else(|| Error::new("unknown", "Antigravity effective model was not read back"))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Antigravity effective model was not read back",
+                )
+            })?
             .to_owned();
         self.current_level = effective
             .get("thought_level")
@@ -444,7 +459,7 @@ impl Session {
             })
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Antigravity thought level is not advertised by the ACP session",
             ));
         }
@@ -474,7 +489,7 @@ impl Session {
                 .is_some_and(|modes| modes.available_modes.iter().any(|m| m.id == mode));
             if !advertised {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "Antigravity requested session mode is not advertised by the ACP session",
                 ));
             }
@@ -498,7 +513,7 @@ impl Session {
         );
         if *self.stream.borrow() != StreamState::Open {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity ACP stream is already incomplete",
             ));
         }
@@ -519,13 +534,13 @@ impl Session {
             AgentCommandVerb::Send => self.send(params).await,
             AgentCommandVerb::Configure => self.configure(params).await,
             AgentCommandVerb::Steer => Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "Antigravity steer must use the deferred host response path",
             )),
             AgentCommandVerb::Interrupt => self.interrupt(params).await,
             AgentCommandVerb::Approve | AgentCommandVerb::Deny => self.reply_request(params).await,
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "Antigravity supports send, configure, steer, interrupt, approve and deny; inject and answer are unsupported",
             )),
         }
@@ -542,7 +557,7 @@ impl Session {
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "Antigravity request reply needs its captured turn id",
                 )
             })?;
@@ -552,7 +567,7 @@ impl Session {
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "Antigravity request reply needs its captured request id",
                 )
             })?;
@@ -608,7 +623,7 @@ impl Session {
             .await?;
         let echoed: SetConfigOptionResult = serde_json::from_value(echoed).map_err(|_| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity ACP set_config_option response did not match its envelope",
             )
         })?;
@@ -620,7 +635,7 @@ impl Session {
             .is_some_and(|current| current == value);
         if !verified {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity ACP config write was not echoed by the server",
             ));
         }
@@ -637,19 +652,19 @@ impl Session {
     pub async fn configure(&mut self, params: AgentCommandParams) -> Result<Value> {
         if params.turn_id.is_some() || params.request_id.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity configure targets the session, without a turn or request target",
             ));
         }
         if self.native.transport.process_exit_observed() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity process exited; the configuration was not dispatched",
             ));
         }
         if !self.ready {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity session readiness is unresolved",
             ));
         }
@@ -688,7 +703,7 @@ impl Session {
             .write_config_option("model", selection.id, deadline)
             .await
         {
-            if error.code == "native_rejected" {
+            if error.code == ErrorCode::NativeRejected {
                 return Ok(with_model_catalogue_diagnostic(
                     json!({
                         "state": "rejected",
@@ -710,7 +725,7 @@ impl Session {
                 .await
             {
                 Ok(()) => {}
-                Err(error) if error.code == "native_rejected" => {
+                Err(error) if error.code == ErrorCode::NativeRejected => {
                     return Ok(with_model_catalogue_diagnostic(
                         json!({
                             "state": "failed",
@@ -747,16 +762,16 @@ impl Session {
             || params.args.as_object().is_none_or(|args| args.len() != 1)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity send accepts only args.text, without a turn or request target",
             ));
         }
         let text = params
             .input_text()
-            .ok_or_else(|| Error::new("invalid", "Antigravity send requires args.text"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Antigravity send requires args.text"))?;
         if text.len() > MAX_TEXT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "Antigravity input exceeds the text bound",
             ));
         }
@@ -764,20 +779,20 @@ impl Session {
             || self.stop.as_ref().is_some_and(|s| s.0 == params.command_id)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Antigravity command id belongs to another operation",
             ));
         }
         if self.native.transport.process_exit_observed() {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "Antigravity process exited; new input was not dispatched",
             )
             .with_where("plugin.antigravity.send.prepare"));
         }
         if !self.ready {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "Antigravity session readiness is unresolved",
             )
             .with_where("plugin.antigravity.send.prepare"));
@@ -799,7 +814,7 @@ impl Session {
         let association = {
             let mut state = timeout_at(deadline, self.state.lock()).await.map_err(|_| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "Antigravity input preparation timed out",
                 )
                 .with_where("plugin.antigravity.send.prepare")
@@ -818,7 +833,7 @@ impl Session {
             association
         };
         let unknown = Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "Antigravity input may have applied and will not be resent",
         ));
         // Native write acceptance is transport delivery only. The event
@@ -826,7 +841,7 @@ impl Session {
         let dispatched = self.client.dispatch_fenced_write(write, deadline).await;
         match dispatched {
             Ok(_) => wait_for_association(association, deadline, &turn).await,
-            Err(error) if native_no_write(&error.code) => {
+            Err(error) if native_no_write(error.code.as_str()) => {
                 match timeout_at(deadline, self.state.lock()).await {
                     Ok(mut state) => match state.withdraw_unwritten(&params.command_id) {
                         Ok(()) => Err(error.with_where("plugin.antigravity.send.dispatch")),
@@ -845,7 +860,7 @@ impl Session {
         if params.request_id.is_some() || params.args.as_object().is_none_or(|args| args.len() != 1)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity steer accepts only args.text and an exact turn",
             ));
         }
@@ -855,25 +870,28 @@ impl Session {
             .filter(|turn| !turn.trim().is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "Antigravity steer requires a captured turn",
                 )
             })?;
-        let text = params
-            .input_text()
-            .ok_or_else(|| Error::new("invalid", "Antigravity steer requires args.text"))?;
+        let text = params.input_text().ok_or_else(|| {
+            Error::new(ErrorCode::Invalid, "Antigravity steer requires args.text")
+        })?;
         if text.len() > MAX_TEXT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "Antigravity steer exceeds the text bound",
             ));
         }
         if text.trim().is_empty() {
-            return Err(Error::new("invalid", "Antigravity steer text is empty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Antigravity steer text is empty",
+            ));
         }
         if self.state.lock().await.contains_secret(text) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "Antigravity steer contains a known credential",
             ));
         }
@@ -882,7 +900,7 @@ impl Session {
             bytes.len().saturating_add(1) > MAX_FRAME_BYTES
         }) {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "Antigravity steer does not fit one PreInvocation response",
             ));
         }
@@ -893,19 +911,19 @@ impl Session {
                 .is_some_and(|stop| stop.0 == params.command_id)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Antigravity command id belongs to another operation",
             ));
         }
         if !self.ready || self.native.transport.process_exit_observed() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Antigravity steer session readiness is unresolved",
             ));
         }
         if self.steer_inflight.is_some() {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "Antigravity already has a steer awaiting its native receipt",
             ));
         }
@@ -933,13 +951,13 @@ impl Session {
     ) -> Result<Value> {
         if generation != self.generation {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Antigravity deferred steer receipt crossed generations",
             ));
         }
         if self.steer_inflight.is_none() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Antigravity steer receipt is not live",
             ));
         }
@@ -959,7 +977,7 @@ impl Session {
             || !params.args.as_object().is_none_or(|args| args.is_empty())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity interrupt accepts no request target or args",
             ));
         }
@@ -968,7 +986,7 @@ impl Session {
             let state = self.state.lock().await;
             if state.stopped || self.native.transport.process_exit_observed() {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "Antigravity native session is closed",
                 ));
             }
@@ -987,7 +1005,7 @@ impl Session {
                 .map_or(!params.owner_control, |active| active != turn_id)
             {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "turn/interrupt does not match the exact active native turn",
                 ));
             }
@@ -997,7 +1015,7 @@ impl Session {
             || self.stop.as_ref().is_some_and(|s| s.0 == params.command_id)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Antigravity command id belongs to another operation",
             ));
         }
@@ -1047,11 +1065,13 @@ impl Session {
                 }
                 Ok(outcome)
             }
-            Err(error) if error.code == "native_not_dispatched" => Err(error),
-            Err(error) if native_no_write(&error.code) => Ok(
+            Err(error) if error.code == ErrorCode::NativeNotDispatched => Err(error),
+            Err(error) if native_no_write(error.code.as_str()) => Ok(
                 json!({"state": "rejected", "reason": "Antigravity interrupt was not dispatched"}),
             ),
-            Err(error) => Err(self.client.diagnostic_error(error.with_code("unknown"))),
+            Err(error) => Err(self
+                .client
+                .diagnostic_error(error.with_code(ErrorCode::Unknown))),
         }
     }
 
@@ -1067,7 +1087,7 @@ impl Session {
             admit_cancel(&state, turn_id)?;
         } else if state.active_turn().is_some_and(|active| active != turn_id) {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "Antigravity is running a different turn",
             ));
         }
@@ -1080,7 +1100,7 @@ impl Session {
                 until,
             )
             .await;
-        if !matches!(&dispatched, Err(error) if native_no_write(&error.code)) {
+        if !matches!(&dispatched, Err(error) if native_no_write(error.code.as_str())) {
             state.latch_cancellation(command_id, Some(turn_id));
             state
                 .answer_pending_cancelled(&self.client, command_id, Some(turn_id))
@@ -1130,7 +1150,10 @@ impl Session {
             state.active_turn()
         };
         let mut last_turn = serde_json::to_value(last).map_err(|_| {
-            Error::new("internal", "Antigravity turn snapshot could not be encoded")
+            Error::new(
+                ErrorCode::Internal,
+                "Antigravity turn snapshot could not be encoded",
+            )
         })?;
         // The universal status vocabulary names ACP `cancelled` `interrupted`;
         // `native_status` keeps the raw `stopReason`.
@@ -1200,7 +1223,7 @@ impl Session {
             "process_exited": process_exited,
             "result_known": result_known, "usage": Value::Null,
             "turn_evidence": evidence.map(TurnEvidence::label),
-            "diagnostics": self.client.diagnostic_error(Error::new("unknown", "")).diagnostics}),
+            "diagnostics": self.client.diagnostic_error(Error::new(ErrorCode::Unknown, "")).diagnostics}),
         )
     }
 
@@ -1208,7 +1231,7 @@ impl Session {
         if let Some((previous, result)) = &self.stop {
             if previous != &params.command_id {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Antigravity stop inputs changed after dispatch",
                 ));
             }
@@ -1216,13 +1239,16 @@ impl Session {
         }
         if params.command_id == self.start_command {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Antigravity command id belongs to another operation",
             ));
         }
         self.stop = Some((
             params.command_id.clone(),
-            Err(Error::new("unknown", "Antigravity stop is unresolved")),
+            Err(Error::new(
+                ErrorCode::Unknown,
+                "Antigravity stop is unresolved",
+            )),
         ));
         // The router owns interrupt/wait and daemon force custody. This
         // adapter only closes the native session gracefully and verifies
@@ -1257,7 +1283,7 @@ impl Session {
             eliot_plugin::native_lifecycle::drain_native_exit(&mut self.native.transport, async {
                 if let Some(task) = self.task.as_mut() {
                     task.await.map_err(|_| {
-                        Error::new("unknown", "Antigravity native event task failed")
+                        Error::new(ErrorCode::Unknown, "Antigravity native event task failed")
                     })?;
                 }
                 Ok(())
@@ -1308,12 +1334,20 @@ impl Session {
         } else {
             self.native.terminate(force, deadline).await
         };
-        process_exit.map_err(|error| self.client.diagnostic_error(error.with_code("unknown")))?;
+        process_exit.map_err(|error| {
+            self.client
+                .diagnostic_error(error.with_code(ErrorCode::Unknown))
+        })?;
         if let Some(task) = self.task.as_mut() {
             timeout_at(deadline, task)
                 .await
-                .map_err(|_| Error::new("unknown", "Antigravity event drain deadline elapsed"))?
-                .map_err(|_| Error::new("unknown", "Antigravity event reader failed"))?;
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "Antigravity event drain deadline elapsed",
+                    )
+                })?
+                .map_err(|_| Error::new(ErrorCode::Unknown, "Antigravity event reader failed"))?;
             self.task = None;
         }
         if let Some(config) = self.hook_config.take() {
@@ -1425,10 +1459,10 @@ pub(crate) fn unknown_steer(command_id: &str, turn_id: &str, reason: &str) -> Va
 
 pub(crate) fn hook_helper_path() -> Result<PathBuf> {
     let helper = std::env::current_exe()
-        .map_err(|_| Error::new("io_error", "Could not locate the Eliot hook helper"))?;
+        .map_err(|_| Error::new(ErrorCode::IoError, "Could not locate the Eliot hook helper"))?;
     if !helper.is_absolute() || !helper.is_file() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Eliot hook helper path is not an existing absolute executable",
         ));
     }
@@ -1456,27 +1490,31 @@ pub(crate) fn stage_hook_config(
     let command = hook_command(helper)?;
     let private_root = fs::canonicalize(instance_dir).map_err(|_| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity private instance directory is unavailable",
         )
     })?;
-    let workspace = fs::canonicalize(workspace)
-        .map_err(|_| Error::new("profile_error", "Antigravity workspace is unavailable"))?;
+    let workspace = fs::canonicalize(workspace).map_err(|_| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "Antigravity workspace is unavailable",
+        )
+    })?;
     if private_root.starts_with(&workspace) || workspace.starts_with(&private_root) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity private instance directory overlaps its workspace",
         ));
     }
     let parent = private_root.parent().ok_or_else(|| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity private instance directory has no parent",
         )
     })?;
     let basename = private_root.file_name().ok_or_else(|| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity private instance directory has no name",
         )
     })?;
@@ -1487,7 +1525,7 @@ pub(crate) fn stage_hook_config(
     // unowned root.
     if fs::create_dir(&root).is_err() {
         return Err(Error::new(
-            "io_error",
+            ErrorCode::IoError,
             "Could not create the owned Antigravity hook discovery directory",
         ));
     }
@@ -1496,7 +1534,7 @@ pub(crate) fn stage_hook_config(
         _ => {
             let _ = fs::remove_dir(&root);
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity hook discovery directory is not contained by its parent",
             ));
         }
@@ -1504,7 +1542,7 @@ pub(crate) fn stage_hook_config(
     if root.starts_with(&workspace) || workspace.starts_with(&root) {
         let _ = fs::remove_dir(&root);
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Antigravity hook discovery directory overlaps its workspace",
         ));
     }
@@ -1516,7 +1554,7 @@ pub(crate) fn stage_hook_config(
         Err(_) => {
             let _ = fs::remove_dir(&root);
             return Err(Error::new(
-                "io_error",
+                ErrorCode::IoError,
                 "Could not create the private Antigravity hooks directory",
             ));
         }
@@ -1529,7 +1567,7 @@ pub(crate) fn stage_hook_config(
             }
             let _ = fs::remove_dir(&root);
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Antigravity hooks directory is not contained by its hook discovery root",
             ));
         }
@@ -1544,7 +1582,7 @@ pub(crate) fn stage_hook_config(
             }
             let _ = fs::remove_dir(&root);
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "Could not encode Antigravity hook config",
             ));
         }
@@ -1556,13 +1594,13 @@ pub(crate) fn stage_hook_config(
         &bytes,
         || {
             Error::new(
-                "io_error",
+                ErrorCode::IoError,
                 "Could not create the owned Antigravity hook config",
             )
         },
         || {
             Error::new(
-                "io_error",
+                ErrorCode::IoError,
                 "Could not write the owned Antigravity hook config",
             )
         },
@@ -1589,7 +1627,7 @@ pub(crate) fn stage_hook_config(
         for dir in [&skills_dir, &skill_dir] {
             if fs::create_dir(dir).is_err() {
                 return Err(Error::new(
-                    "io_error",
+                    ErrorCode::IoError,
                     "Could not create the owned Antigravity skill directory",
                 ));
             }
@@ -1599,7 +1637,7 @@ pub(crate) fn stage_hook_config(
         for file in [skill::SKILL_FILE, skill::SKILL_REFERENCE_FILE] {
             let text = skill::read_skill_file(&skill_source.join(file)).map_err(|_| {
                 Error::new(
-                    "skill_unavailable",
+                    ErrorCode::SkillUnavailable,
                     "Antigravity skill source is unavailable; the daemon did not materialize it",
                 )
             })?;
@@ -1609,13 +1647,13 @@ pub(crate) fn stage_hook_config(
                 text.as_bytes(),
                 || {
                     Error::new(
-                        "io_error",
+                        ErrorCode::IoError,
                         "Could not create the owned Antigravity skill file",
                     )
                 },
                 || {
                     Error::new(
-                        "io_error",
+                        ErrorCode::IoError,
                         "Could not write the owned Antigravity skill file",
                     )
                 },
@@ -1690,7 +1728,7 @@ pub(crate) fn without_verbatim_prefix(path: &Path) -> PathBuf {
 fn hook_command(helper: &Path) -> Result<String> {
     let executable = helper
         .to_str()
-        .ok_or_else(|| Error::new("invalid", "Eliot hook helper path is not UTF-8"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "Eliot hook helper path is not UTF-8"))?;
     // The pinned AGY Windows log shows literal `\"...\"` tokens are not
     // recognized by its command executor. Emit an unquoted bare path only
     // when it has no whitespace or shell metacharacters; other paths stay
@@ -1725,7 +1763,7 @@ fn hook_command(helper: &Path) -> Result<String> {
     });
     if unsafe_token {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "Antigravity hook executable path contains unqualified command characters",
         ));
     }
