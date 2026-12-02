@@ -27,7 +27,7 @@ use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::{
     CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, Error, InjectArgs,
     InjectPoint, McpPolicy, NativeStoreBinding, Result, SecretPolicy, TaskAttemptInitialSendParams,
-    TaskAttemptStartParams,
+    TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
@@ -85,13 +85,30 @@ struct CodexPlugin {
 /// deliberately shares neither AgentSession identity nor Agent event/source
 /// publication state.
 struct TaskSession {
-    scope: CommandScope,
+    /// Immutable owner identity and original start operation. Revision
+    /// changes never rewrite this fence; it is used for start readback.
+    start_scope: CommandScope,
+    /// Current authorized scope. The next first-business send must use this
+    /// exact scope, including its operation id.
+    authorized_scope: CommandScope,
+    workspace: PathBuf,
+    native_scope: String,
     native_ref: String,
     selected_model: String,
     selected_effort: Option<String>,
     native: NativeProcess,
     client: NativeClient,
-    initial_send_started: bool,
+    resumed: bool,
+    initial_turns: Vec<TaskInitialTurn>,
+    revision_ack: Option<TaskRevisionAck>,
+}
+
+struct TaskInitialTurn {
+    scope: CommandScope,
+    text: String,
+    /// None means the native effect was dispatched or is otherwise
+    /// unresolved. It must never be sent again for this scope.
+    turn_id: Option<String>,
 }
 
 struct Initialized {
@@ -715,6 +732,10 @@ impl CodexPlugin {
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => Box::pin(self.start(&request.params, client)).await,
             "task.start" => self.task_start(&request.params).await,
+            "task.start_readback" => self.task_start_readback(&request.params),
+            "task.revision_ready" => self.task_revision_ready(&request.params).await,
+            "task.revision_changed" => self.task_revision_changed(&request.params).await,
+            "task.revision_readback" => self.task_revision_readback(&request.params),
             "task.initial_send" => self.task_initial_send(&request.params).await,
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
             "agent.command" => self.command(&request.params).await,
@@ -1414,16 +1435,224 @@ impl CodexPlugin {
             ));
         }
         let task_session = TaskSession {
-            scope: params.scope,
+            start_scope: params.scope.clone(),
+            authorized_scope: params.scope,
+            workspace,
+            native_scope: native_scope.clone(),
             native_ref: native_ref.clone(),
             selected_model: selected.id,
             selected_effort: selected.effort,
             native,
             client,
-            initial_send_started: false,
+            resumed: params.native_session.is_some(),
+            initial_turns: Vec::new(),
+            revision_ack: None,
         };
         self.task_session = Some(task_session);
         Ok(json!({"native_scope": native_scope, "native_ref": native_ref}))
+    }
+
+    /// Read-only proof that this TaskAttempt can accept a newer revision at
+    /// the current native turn boundary. It deliberately does not mutate the
+    /// authorized scope or touch the workspace task file.
+    async fn task_revision_ready(&self, raw: &Value) -> Result<Value> {
+        let scope: CommandScope = decode(raw, "Codex Task revision-ready scope is invalid")?;
+        scope.validate()?;
+        let Some(session) = self.task_session.as_ref() else {
+            return Ok(json!(false));
+        };
+        validate_task_owner_scope(&session.start_scope, &scope)?;
+        if scope.rev < session.authorized_scope.rev {
+            return Ok(json!(false));
+        }
+        match Self::task_turn_is_terminal(session).await {
+            Ok(None | Some(true)) => Ok(json!(true)),
+            Ok(Some(false)) | Err(_) => Ok(json!(false)),
+        }
+    }
+
+    /// Return the exact native session retained by the original start scope.
+    /// A missing or mismatched binding is represented as null, never as proof
+    /// that the native session is absent.
+    fn task_start_readback(&self, raw: &Value) -> Result<Value> {
+        let scope: CommandScope = decode(raw, "Codex Task start-readback scope is invalid")?;
+        scope.validate()?;
+        let Some(session) = self.task_session.as_ref() else {
+            return Ok(Value::Null);
+        };
+        if session.start_scope != scope {
+            return Ok(Value::Null);
+        }
+        serde_json::to_value(TaskNativeSession {
+            native_scope: session.native_scope.clone(),
+            native_ref: session.native_ref.clone(),
+        })
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex Task start readback could not be encoded",
+            )
+        })
+    }
+
+    async fn task_turn_is_terminal(session: &TaskSession) -> Result<Option<bool>> {
+        let status = if let Some(last) = session.initial_turns.last() {
+            let Some(turn_id) = last.turn_id.as_ref() else {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Codex Task initial turn outcome is unresolved",
+                ));
+            };
+            let thread_id = session.native_ref.clone();
+            let Some(turn) = find_owned_turn(
+                &session.client,
+                &thread_id,
+                turn_id,
+                Instant::now() + RPC_TIMEOUT,
+            )
+            .await?
+            else {
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Codex Task prior turn was not found in native readback",
+                ));
+            };
+            turn.get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "Codex Task prior turn omitted native status",
+                    )
+                })?
+                .to_owned()
+        } else if session.resumed {
+            let Some((_, status)) =
+                read_latest_turn_status(&session.client, &session.native_ref, None, true).await?
+            else {
+                return Ok(None);
+            };
+            status
+        } else {
+            return Ok(None);
+        };
+        match status.as_str() {
+            "completed" | "interrupted" | "failed" => Ok(Some(true)),
+            "inProgress" => Ok(Some(false)),
+            _ => Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Codex Task prior turn has an unrecognized native status",
+            )),
+        }
+    }
+
+    /// Apply a newer Task revision only after the exact prior native turn is
+    /// terminal, then
+    /// reread the original workspace's task.md and retain its exact ACK.
+    async fn task_revision_changed(&mut self, raw: &Value) -> Result<Value> {
+        let params: TaskRevisionChangedParams =
+            decode(raw, "Codex Task revision-changed params are invalid")?;
+        params.validate()?;
+        let Some(session) = self.task_session.as_ref() else {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Codex TaskAttempt session has not started",
+            ));
+        };
+        validate_task_owner_scope(&session.start_scope, &params.scope)?;
+        if let Some(ack) = &session.revision_ack {
+            if ack.scope == params.scope {
+                if ack.task_md_digest == params.task_md_digest {
+                    return serde_json::to_value(ack).map_err(|_| {
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Codex Task revision ACK could not be encoded",
+                        )
+                    });
+                }
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Codex Task revision ACK conflicts with its retained digest",
+                ));
+            }
+        }
+        let first_resume_ack = session.resumed
+            && session.revision_ack.is_none()
+            && session.authorized_scope == session.start_scope
+            && params.scope.rev == session.authorized_scope.rev;
+        if !first_resume_ack && params.scope.rev <= session.authorized_scope.rev {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Codex Task revision is not newer than the authorized scope",
+            ));
+        }
+        match Self::task_turn_is_terminal(session).await? {
+            None | Some(true) => {}
+            Some(false) => {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Codex Task revision arrived before the prior native turn reached a terminal boundary",
+                ));
+            }
+        }
+        let task_md = tokio::fs::read(session.workspace.join(".swarm").join("task.md"))
+            .await
+            .map_err(|error| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    format!("Codex Task task.md could not be reread: {error}"),
+                )
+            })?;
+        let digest = eliot_core::task_revision_digest(&task_md);
+        if digest != params.task_md_digest {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Codex Task task.md digest does not match the requested revision",
+            ));
+        }
+        let ack = TaskRevisionAck {
+            scope: params.scope.clone(),
+            task_md_digest: digest,
+        };
+        let session = self.task_session.as_mut().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "Codex TaskAttempt session disappeared during revision change",
+            )
+        })?;
+        session.authorized_scope = params.scope;
+        session.revision_ack = Some(ack.clone());
+        serde_json::to_value(ack).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex Task revision ACK could not be encoded",
+            )
+        })
+    }
+
+    /// Read-only exact replay of a previously retained revision ACK.
+    fn task_revision_readback(&self, raw: &Value) -> Result<Value> {
+        let params: TaskRevisionChangedParams =
+            decode(raw, "Codex Task revision-readback params are invalid")?;
+        params.validate()?;
+        let Some(session) = self.task_session.as_ref() else {
+            return Ok(Value::Null);
+        };
+        validate_task_owner_scope(&session.start_scope, &params.scope)?;
+        Ok(session
+            .revision_ack
+            .as_ref()
+            .filter(|ack| ack.scope == params.scope && ack.task_md_digest == params.task_md_digest)
+            .map(|ack| {
+                serde_json::to_value(ack).map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Codex Task revision ACK could not be encoded",
+                    )
+                })
+            })
+            .transpose()?
+            .unwrap_or(Value::Null))
     }
 
     async fn task_initial_send(&mut self, raw: &Value) -> Result<Value> {
@@ -1436,19 +1665,37 @@ impl CodexPlugin {
                 "Codex TaskAttempt session has not started",
             )
         })?;
-        if session.scope != params.scope {
-            return Err(Error::new(
-                ErrorCode::ScopeMismatch,
-                "Codex TaskAttempt initial-send scope does not match its session",
-            ));
-        }
-        if session.initial_send_started {
+        if let Some(existing) = session
+            .initial_turns
+            .iter()
+            .find(|receipt| receipt.scope == params.scope)
+        {
+            if existing.text != params.text {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Codex TaskAttempt initial turn replay has different input",
+                ));
+            }
+            if let Some(turn_id) = &existing.turn_id {
+                return Ok(json!({"turn_id": turn_id}));
+            }
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Codex TaskAttempt initial turn was already dispatched or is unresolved",
             ));
         }
-        session.initial_send_started = true;
+        if session.authorized_scope != params.scope {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Codex TaskAttempt initial-send scope does not match its authorized revision",
+            ));
+        }
+        session.initial_turns.push(TaskInitialTurn {
+            scope: params.scope.clone(),
+            text: params.text.clone(),
+            turn_id: None,
+        });
+        let receipt_index = session.initial_turns.len() - 1;
         let turn = session
             .client
             .call(
@@ -1486,7 +1733,9 @@ impl CodexPlugin {
                 "Codex TaskAttempt initial turn returned an empty identity",
             ));
         }
-        Ok(json!({"turn_id": turn.turn.id}))
+        let turn_id = turn.turn.id;
+        session.initial_turns[receipt_index].turn_id = Some(turn_id.clone());
+        Ok(json!({"turn_id": turn_id}))
     }
 
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
@@ -4348,6 +4597,19 @@ fn frozen_store_binding(profile: &serde_json::Map<String, Value>) -> Result<Nati
             "Codex admitted native store binding is malformed",
         )
     })
+}
+
+fn validate_task_owner_scope(start: &CommandScope, scope: &CommandScope) -> Result<()> {
+    if start.task != scope.task
+        || start.r#gen != scope.r#gen
+        || start.attempt_id != scope.attempt_id
+    {
+        return Err(Error::new(
+            ErrorCode::ScopeMismatch,
+            "Codex Task revision scope does not match its immutable Attempt owner",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn native_scope(codex_home: &str) -> String {
