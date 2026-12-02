@@ -1055,7 +1055,7 @@ impl EventProcessor {
             }
             Err(error) => {
                 return Err(Error::new(
-                    error.code.as_str(),
+                    error.code.clone(),
                     format!(
                         "Codex child registration acknowledgement is unresolved: {}",
                         error.message

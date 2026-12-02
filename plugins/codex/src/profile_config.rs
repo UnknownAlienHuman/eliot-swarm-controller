@@ -1,5 +1,6 @@
 //! Named profile settings for this adapter.
 
+use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{
     CollaborationMode, NativeProfileInput, NativeProfileMapping, NativeProfileResult,
     ProfileEffort, SandboxApprovalPolicy, SandboxPermissions,
@@ -29,14 +30,14 @@ fn fields(
         entry.collaboration_mode,
         &CollaborationMode::ALL.map(CollaborationMode::as_str),
         "must be default or plan",
-        "profile_error",
+        ErrorCode::ProfileError,
     )?;
     let permissions = validated_native_choice(
         "permissions",
         entry.permissions,
         &SandboxPermissions::ALL.map(SandboxPermissions::as_str),
         "unsupported permission mode",
-        "unsupported",
+        ErrorCode::Unsupported,
     )?
     .unwrap_or(SandboxPermissions::default().as_str());
     let approval_policy = validated_native_choice(
@@ -44,7 +45,7 @@ fn fields(
         entry.approval_policy,
         &SandboxApprovalPolicy::ALL.map(SandboxApprovalPolicy::as_str),
         "must be never or on-request",
-        "profile_error",
+        ErrorCode::ProfileError,
     )?
     .unwrap_or(SandboxApprovalPolicy::default().as_str());
     reject_unmapped_native_fields(&[

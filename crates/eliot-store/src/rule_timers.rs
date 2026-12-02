@@ -515,7 +515,7 @@ impl Store {
                     Err(error) => return Err(error),
                 }
             } else if !valid_timer_action_request(&action) {
-                Some("rule_action_binding_invalid".to_owned())
+                Some(ErrorCode::RuleActionBindingInvalid)
             } else {
                 None
             };
@@ -544,7 +544,7 @@ impl Store {
                             || rule_min_interval_reached(last_action_at, &limit, now)
                             || global >= GLOBAL_RULE_ACTION_LIMIT
                         {
-                            Some("rate_limited".to_owned())
+                            Some(ErrorCode::RateLimited)
                         } else {
                             None
                         }
@@ -552,8 +552,8 @@ impl Store {
                 }
             };
             if let Some(code) = rejected {
-                outcome = Some(code.clone());
-                let error = Error::new(code.clone(), code);
+                outcome = Some(code.as_str().to_owned());
+                let error = Error::new(code.clone(), code.as_str());
                 let (rejected_parent, event) = reject_timer_fire_tx(&tx, &key, &error, now)?;
                 parent = Some(rejected_parent);
                 events.extend(event);
@@ -619,7 +619,7 @@ impl Store {
                     Err(error)
                         if core::is_deterministic_pre_admission_rejection(error.code.as_str()) =>
                     {
-                        outcome = Some(error.code.clone());
+                        outcome = Some(error.code.as_str().to_owned());
                         let (rejected_parent, rejected_events) =
                             reject_timer_fire_tx(&tx, &key, &error, now)?;
                         parent = Some(rejected_parent);

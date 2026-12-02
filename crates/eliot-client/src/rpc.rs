@@ -775,11 +775,16 @@ fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>
 
 fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
     let mut data = error.data.unwrap_or_else(|| json!({}));
-    let code = data
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or("internal")
-        .to_owned();
+    let code = match data.get("code") {
+        None => ErrorCode::Internal,
+        Some(value) => match value.as_str().and_then(ErrorCode::decode_wire) {
+            Some(code) => code,
+            None => {
+                return Error::new(ErrorCode::InvalidResponse, "invalid daemon RPC error code")
+                    .with_received_rpc_code(error.code);
+            }
+        },
+    };
     let message = policy.redact_text(&error.message);
     for field in ["field", "expected"] {
         if let Some(Value::String(value)) = data.get_mut("details").and_then(|d| d.get_mut(field)) {
@@ -794,14 +799,14 @@ fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
         }
     }
     let Some(object) = data.as_object_mut() else {
-        return Error::new(code, message);
+        return Error::new(code, message).with_received_rpc_code(error.code);
     };
     object.insert("code".to_owned(), json!(code));
     object.insert("message".to_owned(), json!(message));
     let mut result =
         serde_json::from_value::<Error>(data).unwrap_or_else(|_| Error::new(code, message));
     bound_stderr_diagnostics(&mut result.diagnostics, MAX_STDERR_DIAGNOSTIC_BYTES);
-    result
+    result.with_received_rpc_code(error.code)
 }
 
 fn call_timeout(method: &str, params: &Value) -> Duration {

@@ -545,7 +545,7 @@ impl Router {
                 Ok(LaunchArbitrationAttempt::RetryPass)
             }
             Err(error)
-                if error.code.as_str() == super::DAEMON_UPDATE_IN_PROGRESS
+                if error.code == ErrorCode::DaemonUpdateInProgress
                     || (error.code == ErrorCode::Unavailable && !self.rule_firings_open()) =>
             {
                 Ok(LaunchArbitrationAttempt::Other)

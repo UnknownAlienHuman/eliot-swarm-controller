@@ -931,11 +931,11 @@ pub fn open_security_handle(path: &Path, access: u32, directory: bool) -> Result
     Ok(guard)
 }
 
-fn security_kind(directory: bool) -> &'static str {
+fn security_kind(directory: bool) -> ErrorCode {
     if directory {
-        "unsafe_data_dir"
+        ErrorCode::UnsafeDataDir
     } else {
-        "unsafe_private_file"
+        ErrorCode::UnsafePrivateFile
     }
 }
 

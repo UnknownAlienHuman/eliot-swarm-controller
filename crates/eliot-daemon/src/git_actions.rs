@@ -421,7 +421,7 @@ pub(crate) async fn execute(
             );
         }
     };
-    if fetch.exit_code.as_str() != Some(0) || fetched_oid != frozen.advertised_oid {
+    if fetch.exit_code != Some(0) || fetched_oid != frozen.advertised_oid {
         return settle_failed_transfer(&git, &repo, frozen, view).await;
     }
     let object_check = match verify_registered_object_graph(
@@ -460,7 +460,7 @@ pub(crate) async fn execute(
         }
         return unknown;
     }
-    if object_check.interrupted || object_check.exit_code.as_str() != Some(0) {
+    if object_check.interrupted || object_check.exit_code != Some(0) {
         let mut failed = execution(
             CommandState::Failed,
             "git_fetch_registered_object_readback_failed",
@@ -824,9 +824,7 @@ pub(crate) async fn push_project_publish(
     )
     .await
     {
-        Ok(result)
-            if result.quiescent && result.exit_code.as_str() == Some(0) && !result.interrupted =>
-        {
+        Ok(result) if result.quiescent && result.exit_code == Some(0) && !result.interrupted => {
             match parse_remote_ref(&result.stdout, &remote_ref) {
                 Ok(oid) => oid,
                 Err(_) => {
@@ -918,9 +916,7 @@ pub(crate) async fn push_project_publish(
     let after = match run_transport_command(&process, &view, &remote_args, deadline, cancellation)
         .await
     {
-        Ok(result)
-            if result.quiescent && result.exit_code.as_str() == Some(0) && !result.interrupted =>
-        {
+        Ok(result) if result.quiescent && result.exit_code == Some(0) && !result.interrupted => {
             parse_remote_ref(&result.stdout, &remote_ref).ok()
         }
         _ => None,
@@ -1679,7 +1675,7 @@ async fn advertise_ref(
             "Git advertisement process family did not settle",
         ));
     }
-    if result.interrupted || result.exit_code.as_str() != Some(0) {
+    if result.interrupted || result.exit_code != Some(0) {
         cleanup_after_settlement(data_root, &root);
         let message = format!(
             "approved Git source ref could not be advertised (exit {:?}, {} bounded stderr bytes)",
@@ -1838,7 +1834,7 @@ async fn ensure_transport_view(
             "Git private repository initialization did not settle",
         ));
     }
-    if initialized.exit_code.as_str() != Some(0) || initialized.interrupted {
+    if initialized.exit_code != Some(0) || initialized.interrupted {
         return Err(unavailable(
             "Git private repository could not be initialized",
         ));

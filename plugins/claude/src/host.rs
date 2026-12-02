@@ -882,7 +882,7 @@ impl ClaudePlugin {
                 "{}; owned CLI cleanup is unconfirmed at {} ({}): {}; no session or input was sent",
                 error.message, cleanup.stage, cleanup.error.code, cleanup.error.message
             );
-            return contextual_error(error, "unknown", message);
+            return contextual_error(error, ErrorCode::Unknown, message);
         }
         let error = session.native_client.diagnostic_error(error);
         self.retain_exited_start(error)
@@ -903,13 +903,13 @@ impl ClaudePlugin {
                 "{}; owned CLI cleanup is unconfirmed at {} ({}): {}; session.ready was never committed",
                 error.message, cleanup.stage, cleanup.error.code, cleanup.error.message
             );
-            return contextual_error(error, "unknown", message);
+            return contextual_error(error, ErrorCode::Unknown, message);
         }
         // Cleanup proved native exit and reader drain. Keep the dispatched
         // initialize/resume effect unknown while the daemon separately proves
         // plugin custody exit and settles this starting generation.
         let error = if error.code == ErrorCode::Unknown {
-            error.with_code(eliot_plugin::native_stdio::NATIVE_ENDPOINT_EXITED)
+            error.with_code(ErrorCode::NativeEndpointExited)
         } else {
             error
         };
@@ -1343,7 +1343,7 @@ impl ClaudePlugin {
                 let after = read_configure_state(&session.native_client).await.map_err(|error| {
                     contextual_error(
                         error,
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Claude accepted the model selector but permission mode could not be verified",
                     )
                 })?;
@@ -1375,7 +1375,7 @@ impl ClaudePlugin {
             })),
             Err(error) => Err(contextual_error(
                 error,
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude set_model may have changed native state; it will not be repeated",
             )),
         }
@@ -2439,13 +2439,13 @@ fn setter_error(error: Error, subtype: &str) -> Error {
     } else if native_no_write(error.code.as_str()) {
         contextual_error(
             error,
-            "rejected",
+            ErrorCode::Rejected,
             format!("Claude {subtype} was not dispatched"),
         )
     } else {
         contextual_error(
             error,
-            "unknown",
+            ErrorCode::Unknown,
             format!("Claude {subtype} may have changed native state; it will not be repeated"),
         )
     }

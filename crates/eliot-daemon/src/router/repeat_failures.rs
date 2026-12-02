@@ -541,7 +541,8 @@ impl Router {
                 ids.push(("source", rule_id));
             }
             let error = source.rpc_failure.as_ref().map(|failure| {
-                Error::new(&failure.code, &failure.message).with_where(&failure.operation)
+                super::error_from_wire_code(&failure.code, &failure.message)
+                    .with_where(&failure.operation)
             });
             crate::logging::record_command_storm(
                 &self.secret_policy_snapshot(),

@@ -308,7 +308,7 @@ pub type ModelCataloguePresentation = fn(
 pub struct ModelReaderOptions {
     pub budget_seconds: Option<u64>,
     pub separate_variant_reader: bool,
-    pub interruption_code: Option<&'static str>,
+    pub interruption_code: Option<&'static ErrorCode>,
 }
 
 /// Local metadata that changes when an adapter's effective login changes.
@@ -349,7 +349,7 @@ pub struct FrozenStoreEnvironment {
     pub account_identity_keys: &'static [(&'static str, &'static str)],
     pub private_directory: &'static str,
     pub guard_file: &'static str,
-    pub direct_login_refusal: (&'static str, &'static str),
+    pub direct_login_refusal: (&'static ErrorCode, &'static str),
     pub binding_refusal: &'static str,
 }
 

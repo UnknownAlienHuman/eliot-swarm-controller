@@ -70,7 +70,7 @@ pub(super) fn prepare_profile(
         .transpose()
         .map_err(|mut error| {
             if error.code == ErrorCode::Unknown {
-                error.code = "native_readback".to_owned();
+                error.code = ErrorCode::NativeReadback;
             }
             error
         })?;
@@ -380,7 +380,7 @@ impl MusePlugin {
                     if error.code == ErrorCode::NativeRejected {
                         contextual_error(
                             error,
-                            "profile_error",
+                            ErrorCode::ProfileError,
                             "Muse session/setReasoningEffort did not admit the profile effort",
                         )
                     } else {
@@ -505,7 +505,7 @@ impl MusePlugin {
                     if error.code == ErrorCode::NativeRejected {
                         contextual_error(
                             error,
-                            "profile_error",
+                            ErrorCode::ProfileError,
                             "Muse session/setApprovalMode did not admit the profile approval mode",
                         )
                     } else {

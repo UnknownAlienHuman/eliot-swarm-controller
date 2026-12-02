@@ -112,7 +112,7 @@ pub fn declaration() -> HarnessCapabilities {
             ..ProfileCapabilities::default()
         },
         model_reader: ModelReaderOptions {
-            interruption_code: Some("unknown"),
+            interruption_code: Some(&eliot_core::ErrorCode::Unknown),
             ..ModelReaderOptions::default()
         },
         external_route: Some(external_route),

@@ -49,7 +49,7 @@ impl StopDrain {
     pub fn request(
         &mut self,
         reply: oneshot::Sender<Result<()>>,
-        conflict_code: &str,
+        conflict_code: ErrorCode,
         conflict_message: &str,
     ) -> StopRequest {
         let receipt = StopReceipt(reply);
@@ -205,9 +205,9 @@ async fn enqueue<C>(
     distinguish_dispatch: bool,
 ) -> Result<()> {
     let (full, closed) = if distinguish_dispatch {
-        ("busy", "native_not_dispatched")
+        (ErrorCode::Busy, ErrorCode::NativeNotDispatched)
     } else {
-        ("unknown", "unknown")
+        (ErrorCode::Unknown, ErrorCode::Unknown)
     };
     if Instant::now() >= deadline {
         return Err(Error::new(full, "event-control queue deadline elapsed"));

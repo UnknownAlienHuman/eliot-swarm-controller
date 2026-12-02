@@ -27,7 +27,8 @@ fn canonical_directory_or_input(path: &str) -> String {
 }
 
 fn log_refusal(policy: &eliot_core::SecretPolicy, id: &str, code: &str, reason: &str) {
-    let error = Error::new(code, reason).with_origin(eliot_core::FailureOrigin::Swarm, reason);
+    let error = super::error_from_wire_code(code, reason)
+        .with_origin(eliot_core::FailureOrigin::Swarm, reason);
     crate::logging::record(policy, "switch.refused", &[("command", id)], Some(&error));
 }
 

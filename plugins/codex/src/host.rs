@@ -263,7 +263,7 @@ fn validate_start_plan(
         .transpose()
         .map_err(|mut error| {
             if error.code == ErrorCode::Unknown {
-                error.code = "native_readback".to_owned();
+                error.code = ErrorCode::NativeReadback;
             }
             error
         })?;
@@ -1095,7 +1095,7 @@ impl CodexPlugin {
                 } else {
                     contextual_error(
                         error,
-                        "unknown",
+                        ErrorCode::Unknown,
                         "Codex thread/unarchive outcome is unproven",
                     )
                 }
@@ -1175,7 +1175,7 @@ impl CodexPlugin {
                 .map_err(|error| {
                     pre_dispatch_read_error(
                         error,
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Codex minimal MCP server enumeration failed before worker spawn",
                     )
                 })?
@@ -1218,7 +1218,7 @@ impl CodexPlugin {
             .map_err(|error| {
                 pre_dispatch_read_error(
                     error,
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Codex MCP server enumeration failed before worker spawn",
                 )
             })?;
@@ -1319,7 +1319,7 @@ impl CodexPlugin {
                     "{}; owned app-server cleanup is unconfirmed; no thread or input was sent",
                     error.message
                 );
-                return Err(contextual_error(error, "unknown", message));
+                return Err(contextual_error(error, ErrorCode::Unknown, message));
             }
             let error = session.native_client.diagnostic_error(error);
             self.failed_start = Some(FailedStart);
@@ -1438,7 +1438,7 @@ impl CodexPlugin {
                 error.message
             );
             // Only prerequisite reads ran; native thread effects were not dispatched.
-            let error = pre_dispatch_read_error(error, "native_readback", &message);
+            let error = pre_dispatch_read_error(error, ErrorCode::NativeReadback, &message);
             let error = discard_failed_start(&mut session, error).await;
             return self.settle_pre_dispatch_outcome(
                 session,
@@ -1531,7 +1531,7 @@ impl CodexPlugin {
             }
             Err(error) if native_no_write(error.code.as_str()) => {
                 let message = format!("Codex {thread_method} was not dispatched");
-                let code = error.code.as_str().to_owned();
+                let code = error.code.clone();
                 let error = contextual_error(error, code, message);
                 let error = discard_failed_start(&mut session, error).await;
                 self.failed_start = Some(FailedStart);
@@ -1541,7 +1541,7 @@ impl CodexPlugin {
                 self.session = Some(session);
                 return Err(contextual_error(
                     error,
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "Codex {thread_method} may have changed native state; it will not be repeated"
                     ),
@@ -1839,7 +1839,7 @@ impl CodexPlugin {
                 "Codex pre-dispatch metadata read failed before thread dispatch: {}",
                 error.message
             );
-            pre_dispatch_read_error(error, "native_readback", &message)
+            pre_dispatch_read_error(error, ErrorCode::NativeReadback, &message)
         } else {
             error
         };
@@ -1882,7 +1882,7 @@ impl CodexPlugin {
                     // Only prerequisite reads ran; no thread or input was dispatched.
                     pre_dispatch_read_error(
                         error,
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         "Codex app-server initialize failed",
                     )
                 })?,
@@ -1915,7 +1915,7 @@ impl CodexPlugin {
                 // Only prerequisite reads ran; no thread or input was dispatched.
                 pre_dispatch_read_error(
                     error,
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "Codex app-server did not accept initialized",
                 )
             })?;
@@ -1934,7 +1934,7 @@ impl CodexPlugin {
             if error.code == ErrorCode::Unknown {
                 pre_dispatch_read_error(
                     error,
-                    "native_scope_unverified",
+                    ErrorCode::NativeScopeUnverified,
                     "Codex native store selection could not be verified",
                 )
             } else {
@@ -1953,7 +1953,11 @@ impl CodexPlugin {
                 .await
                 .map_err(|error| {
                     // Only prerequisite reads ran; no thread or input was dispatched.
-                    pre_dispatch_read_error(error, "profile_error", "Codex account/read failed")
+                    pre_dispatch_read_error(
+                        error,
+                        ErrorCode::ProfileError,
+                        "Codex account/read failed",
+                    )
                 })?;
             if account
                 .get("account")
@@ -2104,7 +2108,7 @@ impl CodexPlugin {
                     // failed read stays deterministic.
                     pre_dispatch_read_error(
                         error,
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "Codex mcpServerStatus/list read failed; no input was sent",
                     )
                 })?;
@@ -3313,7 +3317,7 @@ async fn discover_models(client: &NativeClient) -> Result<Vec<NativeModelEntry>>
         |error| {
             pre_dispatch_read_error(
                 error,
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Codex model/list did not return a catalogue page",
             )
         },
@@ -3803,7 +3807,7 @@ pub(crate) use eliot_plugin::session::contextual_error;
 /// writes), this forcibly recodes even transport-unknown reads, because the
 /// read proved no native write. Callers retain failed_start only after
 /// confirmed cleanup; unconfirmed custody retains session+unknown separately.
-fn pre_dispatch_read_error(error: Error, code: &str, message: &str) -> Error {
+fn pre_dispatch_read_error(error: Error, code: ErrorCode, message: &str) -> Error {
     error.with_code(code).with_message(message)
 }
 

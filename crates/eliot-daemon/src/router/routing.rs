@@ -793,7 +793,7 @@ impl Router {
             .flatten()
         });
         let routing_error = Error::new(
-            quota_wait.map_or("routing_unavailable", quota_wait_code),
+            quota_wait.map_or(ErrorCode::RoutingUnavailable, quota_wait_code),
             serde_json::to_string(&decision)
                 .map_err(|_| Error::new(ErrorCode::Internal, "routing refusal encoding failed"))?,
         );
@@ -1162,10 +1162,10 @@ pub(super) fn route_quota(
     }
 }
 
-fn quota_wait_code(reason: RouteSkipReason) -> &'static str {
+fn quota_wait_code(reason: RouteSkipReason) -> ErrorCode {
     match reason {
-        RouteSkipReason::QuotaReserve => "quota_reserve",
-        RouteSkipReason::QuotaUnknown => "quota_unknown",
-        _ => "routing_unavailable",
+        RouteSkipReason::QuotaReserve => ErrorCode::QuotaReserve,
+        RouteSkipReason::QuotaUnknown => ErrorCode::QuotaUnknown,
+        _ => ErrorCode::RoutingUnavailable,
     }
 }

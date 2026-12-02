@@ -640,7 +640,7 @@ pub(crate) fn admission_refusal(
             let (code, where_, origin, evidence) = refusal.parts();
             return Some(eliot_core::api::DiagnoseStep {
                 kind: "admission".to_owned(),
-                code: Some(code.to_owned()),
+                code: Some(code.as_str().to_owned()),
                 message: Some("refused before command admission".to_owned()),
                 failure_where: Some(where_.to_owned()),
                 origin: Some(origin.as_str().to_owned()),

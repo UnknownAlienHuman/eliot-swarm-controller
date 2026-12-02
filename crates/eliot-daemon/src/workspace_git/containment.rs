@@ -210,7 +210,8 @@ pub(crate) async fn classify_branch(
     let url = branch_remote_url(&probe, repo, &remote, deadline).await?;
     let default_tip =
         fetch_default_tip(&probe, data_root, checkout, repo, &remote, &url, deadline).await?;
-    let tip = branch_rev_parse(&probe, repo, &branch_ref, "branch_absent", deadline).await?;
+    let tip =
+        branch_rev_parse(&probe, repo, &branch_ref, ErrorCode::BranchAbsent, deadline).await?;
     let upstream =
         branch_upstream_tip(&probe, repo, &branch_ref, &remote, branch, deadline).await?;
     let unpushed = match upstream.as_deref() {
@@ -261,10 +262,7 @@ pub(crate) async fn classify_branch(
             "branch remote check is unavailable",
         )
     })?;
-    if remote_heads.interrupted
-        || !remote_heads.quiescent
-        || remote_heads.exit_code.as_str() != Some(0)
-    {
+    if remote_heads.interrupted || !remote_heads.quiescent || remote_heads.exit_code != Some(0) {
         return Err(Error::new(
             ErrorCode::RemoteCheckFailed,
             "branch remote check did not complete",
@@ -317,7 +315,7 @@ async fn fetch_default_tip(
             format!("branch upstream fetch failed: {}", error.message),
         ),
     })?;
-    if fetch.interrupted || !fetch.quiescent || fetch.exit_code.as_str() != Some(0) {
+    if fetch.interrupted || !fetch.quiescent || fetch.exit_code != Some(0) {
         return Err(Error::new(
             ErrorCode::FetchFailed,
             "branch upstream fetch did not complete",
@@ -326,8 +324,14 @@ async fn fetch_default_tip(
     let (default_name, advertised_tip) =
         branch_default(data_root, checkout, remote, url, deadline).await?;
     let default_ref = format!("refs/remotes/{remote}/{default_name}");
-    let default_tip =
-        branch_rev_parse(probe, repo, &default_ref, "no_default_branch", deadline).await?;
+    let default_tip = branch_rev_parse(
+        probe,
+        repo,
+        &default_ref,
+        ErrorCode::NoDefaultBranch,
+        deadline,
+    )
+    .await?;
     if default_tip != advertised_tip {
         return Err(Error::new(
             ErrorCode::NoDefaultBranch,
@@ -445,7 +449,7 @@ async fn branch_default(
         deadline,
     )
     .await
-        && symref.exit_code.as_str() == Some(0)
+        && symref.exit_code == Some(0)
         && symref.quiescent
         && !symref.interrupted
     {
@@ -477,7 +481,7 @@ pub(crate) async fn branch_rev_parse(
     probe: &crate::git_monitor::GitProbe,
     repo: &Path,
     reference: &str,
-    missing_code: &'static str,
+    missing_code: ErrorCode,
     deadline: Instant,
 ) -> Result<String> {
     let parsed = probe
@@ -535,7 +539,7 @@ async fn branch_upstream_tip(
         .into_iter()
         .filter(|name| !name.is_empty())
     {
-        match branch_rev_parse(probe, repo, reference, "branch_absent", deadline).await {
+        match branch_rev_parse(probe, repo, reference, ErrorCode::BranchAbsent, deadline).await {
             Ok(oid) => return Ok(Some(oid)),
             Err(error) if error.code == ErrorCode::BranchAbsent => {}
             Err(error) => return Err(error),

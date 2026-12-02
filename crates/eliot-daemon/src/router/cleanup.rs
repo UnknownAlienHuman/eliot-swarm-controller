@@ -1351,26 +1351,26 @@ impl Router {
         retention_ms: i64,
         now: i64,
         allow_fenced_root: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<ErrorCode>> {
         if artifact.state == "unknown" {
-            return Ok(Some("owner_review_required".to_owned()));
+            return Ok(Some(ErrorCode::OwnerReviewRequired));
         }
         let cargo_cache = is_cargo_target_artifact(artifact);
         let (agent, ended_at) = {
             let store = self.inner.store.lock().await;
             let Some(agent) = store.get_agent(&artifact.agent)? else {
-                return Ok(Some("agent_missing".to_owned()));
+                return Ok(Some(ErrorCode::AgentMissing));
             };
             if agent.generation != artifact.generation && !artifact.is_owned_cleanup_child() {
-                return Ok(Some("stale_generation".to_owned()));
+                return Ok(Some(ErrorCode::StaleGeneration));
             }
             if !(agent.state.is_terminal()
                 || (cargo_cache && agent.archived && agent.state == AgentState::Idle))
             {
-                return Ok(Some("agent_not_terminal".to_owned()));
+                return Ok(Some(ErrorCode::AgentNotTerminal));
             }
             if artifact.kind == ArtifactKind::Worktree && agent.parent.is_some() {
-                return Ok(Some("child_completion_only".to_owned()));
+                return Ok(Some(ErrorCode::ChildCompletionOnly));
             }
             let ended_at = if cargo_cache {
                 None
@@ -1383,24 +1383,21 @@ impl Router {
         if let Some(expires_at) = artifact.expires_at
             && now < expires_at
         {
-            return Ok(Some(
-                if is_stand_artifact(artifact) {
-                    "stand_not_expired"
-                } else {
-                    "not_expired"
-                }
-                .to_owned(),
-            ));
+            return Ok(Some(if is_stand_artifact(artifact) {
+                ErrorCode::StandNotExpired
+            } else {
+                ErrorCode::NotExpired
+            }));
         }
         let cutoff = now.saturating_sub(retention_ms);
         if ended_at.is_some_and(|ended_at| artifact.created_at >= cutoff || ended_at >= cutoff) {
-            return Ok(Some("retention_age".to_owned()));
+            return Ok(Some(ErrorCode::RetentionAge));
         }
         if artifact.state == "ownership_root" {
             if artifact.kind != ArtifactKind::Other
                 || artifact.purpose != SWARM_ARTIFACT_ROOT_PURPOSE
             {
-                return Ok(Some("ownership_root_unverified".to_owned()));
+                return Ok(Some(ErrorCode::OwnershipRootUnverified));
             }
             if self
                 .inner
@@ -1409,22 +1406,22 @@ impl Router {
                 .await
                 .cleanup_root_has_descendants(artifact)?
             {
-                return Ok(Some("artifact_root_has_descendants".to_owned()));
+                return Ok(Some(ErrorCode::ArtifactRootHasDescendants));
             }
         }
         if matches!(
             artifact.kind,
             ArtifactKind::Branch | ArtifactKind::NativeSession
         ) {
-            return Ok(Some("manual_only".to_owned()));
+            return Ok(Some(ErrorCode::ManualOnly));
         }
         match self
             .automatic_cleanup_path_is_managed(&agent, artifact, allow_fenced_root)
             .await
         {
             Ok(true) => Ok(None),
-            Ok(false) => Ok(Some("outside_managed_root".to_owned())),
-            Err(error) => Ok(Some(error.code.as_str().to_owned())),
+            Ok(false) => Ok(Some(ErrorCode::OutsideManagedRoot)),
+            Err(error) => Ok(Some(error.code)),
         }
     }
 
@@ -1776,13 +1773,13 @@ impl Router {
                     Ok(Some(reason)) => {
                         if auto_cleanup
                             && candidate.artifact.kind == ArtifactKind::Worktree
-                            && reason == "retention_age"
+                            && reason == ErrorCode::RetentionAge
                         {
                             // Classify age-ineligible worktrees too, so dirty
                             // and unmerged work remains visible with its size.
                             retention_reason = Some(reason);
                         } else {
-                            candidate.reason = reason;
+                            candidate.reason = reason.as_str().to_owned();
                             middle.push(candidate);
                             continue;
                         }
@@ -1825,7 +1822,7 @@ impl Router {
                     && let Some(reason) = retention_reason
                 {
                     candidate.verdict = "keep".to_owned();
-                    candidate.reason = reason;
+                    candidate.reason = reason.as_str().to_owned();
                     candidate.bytes = self.cleanup_worktree_bytes(&candidate.artifact).await;
                 }
             } else if candidate.artifact.kind == ArtifactKind::Branch {
@@ -2623,9 +2620,9 @@ impl Router {
         {
             return Err(Error::new(
                 if is_stand_artifact(artifact) {
-                    "stand_not_expired"
+                    ErrorCode::StandNotExpired
                 } else {
-                    "not_expired"
+                    ErrorCode::NotExpired
                 },
                 "artifact has not expired",
             ));
@@ -3033,9 +3030,9 @@ impl Router {
         {
             return Err(Error::new(
                 if is_stand_artifact(artifact) {
-                    "stand_not_expired"
+                    ErrorCode::StandNotExpired
                 } else {
-                    "not_expired"
+                    ErrorCode::NotExpired
                 },
                 "artifact has not expired",
             ));
@@ -3071,7 +3068,7 @@ impl Router {
                 ));
             }
             crate::workspace_git::confirm_worktree_absence(&missing, &parent).map_err(|error| {
-                if error.code == "worktree_present" {
+                if error.code == ErrorCode::WorktreePresent {
                     Error::new(
                         ErrorCode::IdentityChanged,
                         "artifact reappeared during absence verification",
@@ -3439,6 +3436,9 @@ impl Router {
                             .and_then(|outcome| outcome.get("code"))
                             .and_then(Value::as_str)
                             .unwrap_or("worktree_remove_refused");
+                        let code = ErrorCode::decode_wire(code).ok_or_else(|| {
+                            Error::new(ErrorCode::InvalidReply, "stored error code exceeds limit")
+                        })?;
                         let message = refusal
                             .and_then(|outcome| outcome.get("message"))
                             .and_then(Value::as_str)
@@ -3859,7 +3859,7 @@ impl Router {
                     format!("remote branch deletion is unavailable: {}", error.message),
                 )
             })?;
-            if push.interrupted || !push.quiescent || push.exit_code.as_str() != Some(0) {
+            if push.interrupted || !push.quiescent || push.exit_code != Some(0) {
                 return Err(Error::new(
                     ErrorCode::RemoteDeleteFailed,
                     "remote branch deletion did not complete",
@@ -3899,7 +3899,7 @@ impl Router {
                 "branch remote check is unavailable",
             )
         })?;
-        if heads.interrupted || !heads.quiescent || heads.exit_code.as_str() != Some(0) {
+        if heads.interrupted || !heads.quiescent || heads.exit_code != Some(0) {
             return Err(Error::new(
                 ErrorCode::RemoteCheckFailed,
                 "branch remote check did not complete",
@@ -4208,7 +4208,7 @@ impl Router {
                 }
                 Err(error) => candidate.reason = error.code.as_str().to_owned(),
             },
-            Ok(Some(reason)) => candidate.reason = reason.to_owned(),
+            Ok(Some(reason)) => candidate.reason = reason.as_str().to_owned(),
             Err(error) => candidate.reason = error.code.as_str().to_owned(),
         }
         candidate

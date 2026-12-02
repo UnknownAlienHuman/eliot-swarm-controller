@@ -310,7 +310,7 @@ pub(crate) async fn read_effective_mcp_surface(
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Codex MCP server enumeration reader is outside the frozen native store",
             )
         })?;
@@ -324,7 +324,7 @@ pub(crate) async fn read_effective_mcp_surface(
             .map_err(|error| {
                 contextual_error(
                     error,
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Codex MCP server enumeration failed before worker spawn",
                 )
             })?;
@@ -433,7 +433,7 @@ pub(crate) async fn list_models(
             |error| {
                 contextual_error(
                     error,
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Codex model/list did not return a catalogue page",
                 )
             },
@@ -465,7 +465,7 @@ fn quota_read_error(error: Error) -> Error {
     } else {
         contextual_error(
             error,
-            "native_readback",
+            ErrorCode::NativeReadback,
             "Codex account/rateLimits/read did not return quota",
         )
     }
@@ -1469,7 +1469,7 @@ async fn initialize_reader(
             *request_failed = true;
             return Err(contextual_error(
                 error,
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex discovery initialize failed",
             ));
         }
@@ -1495,7 +1495,7 @@ async fn notify_initialized(client: &NativeClient, deadline: Instant) -> Result<
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex discovery initialized failed",
             )
         })
@@ -1534,7 +1534,7 @@ async fn read_store_config(
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Codex native store selection could not be verified",
             )
         })?;
@@ -1544,7 +1544,7 @@ async fn read_store_config(
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_scope_unverified",
+                ErrorCode::NativeScopeUnverified,
                 "Codex native store selection could not be verified",
             )
         })?;
@@ -1626,7 +1626,7 @@ async fn read_page(
         .map_err(|error| {
             contextual_error(
                 error,
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "Codex discovery thread/list failed",
             )
         })?;

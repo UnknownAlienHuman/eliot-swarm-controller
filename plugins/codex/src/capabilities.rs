@@ -204,7 +204,7 @@ pub fn declaration() -> HarnessCapabilities {
             private_directory: "codex-home",
             guard_file: "config.toml",
             direct_login_refusal: (
-                "stand_codex_login_unsupported",
+                &eliot_core::ErrorCode::StandCodexLoginUnsupported,
                 "Codex ChatGPT/OAuth login is unavailable in a private stand; select a named Codex profile with an adopted Responses proxy",
             ),
             binding_refusal: "Codex on a private stand requires its stand-owned home and SQLite root; launch a fresh Agent if the retained store is outside the stand",

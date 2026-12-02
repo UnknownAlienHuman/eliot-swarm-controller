@@ -1,5 +1,6 @@
 //! Temporary Windows write fencing for managed worktree removal.
 
+#[cfg(not(windows))]
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
 use std::path::Path;

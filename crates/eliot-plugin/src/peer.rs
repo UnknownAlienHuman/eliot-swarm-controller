@@ -157,7 +157,7 @@ where
                             let deadline = Instant::now() + INVALID_FRAME_RESPONSE_TIMEOUT;
                             if self
                                 .client
-                                .respond(Value::Null, Err(preserve_rpc_error(error)), deadline)
+                                .respond(Value::Null, Err(error), deadline)
                                 .await
                                 .is_err()
                             {
@@ -471,17 +471,6 @@ impl CommitSink {
     }
 }
 
-pub(crate) fn preserve_rpc_error(error: RpcError) -> Error {
-    let semantic = error
-        .data
-        .as_ref()
-        .and_then(|data| data.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or("rpc_error");
-    let code = format!("rpc/{}/{semantic}", error.code);
-    decode_error_diagnostics(Error::new(code, error.message), error.data.as_ref())
-}
-
 async fn writer_loop<W>(
     mut writer: FramedWrite<W, LinesCodec>,
     mut writes: mpsc::Receiver<OutboundFrame>,
@@ -516,7 +505,7 @@ impl Drop for PendingGuard {
     }
 }
 
-fn decode_frame(line: &str) -> std::result::Result<Incoming, RpcError> {
+fn decode_frame(line: &str) -> Result<Incoming> {
     decode_private_frame(line).map_err(|kind| {
         let (code, message) = match kind {
             DecodeErrorKind::InvalidJson => (-32700, "invalid JSON-RPC frame"),
@@ -532,7 +521,7 @@ fn decode_frame(line: &str) -> std::result::Result<Incoming, RpcError> {
                 "JSON-RPC response must contain exactly one result or error",
             ),
         };
-        protocol_error("invalid", code, message)
+        Error::new(ErrorCode::Invalid, message).with_protocol_reply_code(code)
     })
 }
 
@@ -549,15 +538,8 @@ fn encode_frame<T: Serialize>(message: &T) -> Result<String> {
 }
 
 fn response_error(error: Error) -> RpcError {
-    let (wire_code, semantic) = if let Some(rest) = error.code.as_str().strip_prefix("rpc/")
-        && let Some((wire_code, semantic)) = rest.split_once('/')
-        && let Ok(wire_code) = wire_code.parse::<i64>()
-    {
-        (wire_code, semantic.to_owned())
-    } else {
-        (-32000, error.code.as_str().to_owned())
-    };
-    let mut data = json!({"code": semantic});
+    let wire_code = error.protocol_reply_code().unwrap_or(-32000);
+    let mut data = json!({"code": error.code});
     // Core serializes optional data using its shared encoded budget. A failed
     // optional conversion must never replace the primary code or message.
     // The typed failure location and origin ride along so the daemon can
@@ -584,14 +566,18 @@ fn response_error(error: Error) -> RpcError {
 }
 
 fn call_error(error: RpcError) -> Error {
-    let code = error
-        .data
-        .as_ref()
-        .and_then(|data| data.get("code"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("rpc_{}", error.code));
+    let code = match error.data.as_ref().and_then(|data| data.get("code")) {
+        None => ErrorCode::RpcError,
+        Some(value) => match value.as_str().and_then(ErrorCode::decode_wire) {
+            Some(code) => code,
+            None => {
+                return Error::new(ErrorCode::InvalidResponse, "invalid host RPC error code")
+                    .with_received_rpc_code(error.code);
+            }
+        },
+    };
     decode_error_diagnostics(Error::new(code, error.message), error.data.as_ref())
+        .with_received_rpc_code(error.code)
 }
 
 fn decode_error_diagnostics(primary: Error, data: Option<&Value>) -> Error {
@@ -644,14 +630,6 @@ fn bound_response_diagnostics(response: &mut RpcResponse) {
         && let Some(data) = error.data.as_mut().and_then(Value::as_object_mut)
     {
         data.insert("diagnostics".to_owned(), encoded);
-    }
-}
-
-fn protocol_error(code: &str, rpc_code: i64, message: &str) -> RpcError {
-    RpcError {
-        code: rpc_code,
-        message: message.to_owned(),
-        data: Some(json!({"code": code})),
     }
 }
 

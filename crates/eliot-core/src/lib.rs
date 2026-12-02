@@ -2005,7 +2005,11 @@ where
 
 /// A received wire code outside the known vocabulary.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct BoundedCode(Box<str>);
+#[expect(
+    clippy::box_collection,
+    reason = "The thin pointer keeps Error below the Result size limit."
+)]
+pub struct BoundedCode(Box<String>);
 
 macro_rules! error_codes {
     ($($variant:ident => $wire:literal,)*) => {
@@ -2021,7 +2025,7 @@ macro_rules! error_codes {
             pub fn as_str(&self) -> &str {
                 match self {
                     $(Self::$variant => $wire,)*
-                    Self::Unrecognized(code) => &code.0,
+                    Self::Unrecognized(code) => code.0.as_str(),
                 }
             }
 
@@ -2032,7 +2036,7 @@ macro_rules! error_codes {
                 }
                 Some(match code {
                     $($wire => Self::$variant,)*
-                    _ => Self::Unrecognized(BoundedCode(code.into())),
+                    _ => Self::Unrecognized(BoundedCode(Box::new(code.to_owned()))),
                 })
             }
         }
@@ -2044,6 +2048,7 @@ error_codes! {
     AdmissionUnknown => "admission_unknown",
     AgentMissing => "agent_missing",
     AgentNotQuiescent => "agent_not_quiescent",
+    AgentNotTerminal => "agent_not_terminal",
     Ahead => "ahead",
     AlreadyAbsent => "already_absent",
     AlreadyBound => "already_bound",
@@ -2053,6 +2058,7 @@ error_codes! {
     ArchiveCollision => "archive_collision",
     ArtifactRootForeign => "artifact_root_foreign",
     ArtifactRootHasDescendants => "artifact_root_has_descendants",
+    AssignmentBound => "assignment_bound",
     AssignmentOccupied => "assignment_occupied",
     AuditStopUnknown => "audit_stop_unknown",
     AuthRejected => "auth_rejected",
@@ -2119,6 +2125,7 @@ error_codes! {
     Dirty => "dirty",
     EventBusClosed => "event bus closed",
     ExternalHardLink => "external_hard_link",
+    Failed => "failed",
     FanoutLimit => "fanout_limit",
     FetchFailed => "fetch_failed",
     FrameTooLarge => "frame_too_large",
@@ -2132,6 +2139,7 @@ error_codes! {
     HarnessCheckFailed => "harness_check_failed",
     HarnessContractMismatch => "harness_contract_mismatch",
     HarnessError => "harness_error",
+    HarnessVendor => "harness_vendor",
     HistoryGap => "history_gap",
     IdConflict => "id_conflict",
     IdExpired => "id_expired",
@@ -2173,11 +2181,13 @@ error_codes! {
     LegacyProjectWriters => "legacy_project_writers",
     MailboxFull => "mailbox_full",
     ManagerStopRequired => "manager_stop_required",
+    ManualOnly => "manual_only",
     ManualTags => "manual_tags",
     MaxOutputTokens => "max_output_tokens",
     MergeCheckFailed => "merge_check_failed",
     MergeProofUnavailable => "merge_proof_unavailable",
     MergeScanDeadline => "merge_scan_deadline",
+    MergeScanLimit => "merge_scan_limit",
     ModelCatalogueChanged => "model_catalogue_changed",
     ModelMismatch => "model_mismatch",
     ModelNotFound => "model_not_found",
@@ -2219,6 +2229,7 @@ error_codes! {
     OncePerDuplicate => "once_per_duplicate",
     OperatorBusy => "operator_busy",
     OutputTooLarge => "output_too_large",
+    OutsideManagedRoot => "outside_managed_root",
     Overloaded => "overloaded",
     OwnedRootScanStale => "owned_root_scan_stale",
     OwnerHold => "owner_hold",
@@ -2329,8 +2340,10 @@ error_codes! {
     TransportClosed => "transport_closed",
     TransportWrite => "transport_write",
     Unavailable => "unavailable",
+    UnconfirmedTurn => "unconfirmed_turn",
     Unknown => "unknown",
     UnknownModel => "unknown_model",
+    Unmerged => "unmerged",
     Unproven => "unproven",
     UnregisteredWorktree => "unregistered_worktree",
     UnsafeCleanupRoot => "unsafe_cleanup_root",
@@ -2351,13 +2364,19 @@ error_codes! {
     WorkerTaskFailed => "worker_task_failed",
     WorkerTaskMissing => "worker_task_missing",
     WorkspaceBorrowed => "workspace_borrowed",
+    WorkspaceBranchOtherAgent => "workspace_branch_other_agent",
+    WorkspaceBranchPreserved => "workspace_branch_preserved",
     WorkspaceBranchUnattributed => "workspace_branch_unattributed",
+    WorkspaceCommits => "workspace_commits",
     WorkspaceHasBorrowers => "workspace_has_borrowers",
     WorkspacePathBound => "workspace_path_bound",
     WorkspaceRecoveryTaskFailed => "workspace_recovery_task_failed",
     WorkspaceUnavailable => "workspace_unavailable",
     WorktreeAttached => "worktree_attached",
+    WorktreeLocked => "worktree_locked",
+    WorktreePresent => "worktree_present",
     WorktreeRemoveRefused => "worktree_remove_refused",
+    WorktreeRootForeign => "worktree_root_foreign",
     WriteFailed => "write_failed",
 }
 
@@ -2403,8 +2422,14 @@ impl schemars::JsonSchema for ErrorCode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RpcErrorCode {
+    number: i64,
+    protocol_reply: bool,
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize)]
-// Boxed cold payloads keep `Error` at or under 128 bytes so every
+// Boxed cold payloads keep `Error` below 128 bytes so every
 // `Result<_, Error>` passes `clippy::result_large_err`; the extra
 // allocation only happens on the error path. See
 // `error_stays_small_enough_for_result_err`.
@@ -2469,6 +2494,9 @@ pub struct Error {
     #[serde(skip)]
     #[schemars(skip)]
     admission: Option<AdmissionRefusal>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    rpc_error_code: Option<Box<RpcErrorCode>>,
 }
 
 /// Parameter diagnostics contain schema-owned names/expectations, never values.
@@ -2565,7 +2593,34 @@ impl Error {
             origin: None,
             origin_evidence: None,
             admission: None,
+            rpc_error_code: None,
         }
+    }
+
+    /// Retain the numeric JSON-RPC error alongside the received semantic code.
+    /// A remote number does not select the response code for another request.
+    pub fn with_received_rpc_code(mut self, number: i64) -> Self {
+        self.rpc_error_code = Some(Box::new(RpcErrorCode {
+            number,
+            protocol_reply: false,
+        }));
+        self
+    }
+
+    /// Carry a locally selected JSON-RPC protocol reply code to its encoder.
+    pub fn with_protocol_reply_code(mut self, number: i64) -> Self {
+        self.rpc_error_code = Some(Box::new(RpcErrorCode {
+            number,
+            protocol_reply: true,
+        }));
+        self
+    }
+
+    pub fn protocol_reply_code(&self) -> Option<i64> {
+        self.rpc_error_code
+            .as_deref()
+            .filter(|code| code.protocol_reply)
+            .map(|code| code.number)
     }
 
     /// Attach a typed failure location. The path is normalized to a stable

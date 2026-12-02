@@ -3968,9 +3968,9 @@ fn prepare_process_environment(
                 };
                 return Err(Error::new(
                     if frozen_home.is_some() {
-                        "profile_error"
+                        ErrorCode::ProfileError
                     } else {
-                        "unavailable"
+                        ErrorCode::Unavailable
                     },
                     format!("frozen native route changed: {change}"),
                 ));
@@ -4566,7 +4566,7 @@ async fn settle_drained_source_exit(
     }
     .await;
     settlement.map_err(|mut error: Error| {
-        error.code = "unknown".to_owned();
+        error.code = ErrorCode::Unknown;
         error.message = "owned exit native source settlement is unconfirmed"
             .to_owned()
             .into();

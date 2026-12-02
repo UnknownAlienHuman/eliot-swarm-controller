@@ -1105,7 +1105,7 @@ impl Monitoring {
             .as_ref()
             .map_err(Clone::clone)
             .and_then(|git| self.render_git(git))
-            .unwrap_or_else(|error| GitView::error(error.code));
+            .unwrap_or_else(|error| GitView::error(error.code.as_str()));
         ObservationView::Data(Box::new(ObservationData {
             processes_truncated: processes.len() == PAGE_LIMIT,
             processes,

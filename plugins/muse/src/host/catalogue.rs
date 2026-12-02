@@ -327,7 +327,7 @@ async fn read_snapshot(
         .map_err(|error| {
             contextual_error(
                 error,
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse session host initialize failed",
             )
         })?;
@@ -343,7 +343,7 @@ async fn read_snapshot(
         .map_err(|error| {
             contextual_error(
                 error,
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse session host did not accept initialized",
             )
         })?;
@@ -354,7 +354,7 @@ async fn read_snapshot(
             .map_err(|error| {
                 contextual_error(
                     error,
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "Muse account state could not be read",
                 )
             })?;
@@ -389,7 +389,7 @@ async fn read_snapshot(
         .map_err(|error| {
             contextual_error(
                 error,
-                "profile_error",
+                ErrorCode::ProfileError,
                 "Muse model/list did not return a catalogue",
             )
         })?;

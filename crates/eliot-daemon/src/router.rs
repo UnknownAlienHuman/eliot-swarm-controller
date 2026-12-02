@@ -204,13 +204,24 @@ impl RestartLease {
     }
 }
 
-const DAEMON_UPDATE_IN_PROGRESS: &str = "daemon_update_in_progress";
-
 fn update_launch_refusal() -> Error {
     Error::new(
-        DAEMON_UPDATE_IN_PROGRESS,
+        ErrorCode::DaemonUpdateInProgress,
         "daemon update in progress, retry after the update finishes",
     )
+}
+
+/// Build an error from a code read back from retained or peer supplied data.
+/// Unknown bounded codes remain forward compatible; an overlong value is a
+/// protocol error and is never truncated into a recognized code.
+fn error_from_wire_code(code: &str, message: &str) -> Error {
+    match ErrorCode::decode_wire(code) {
+        Some(code) => Error::new(code, message),
+        None => Error::new(
+            ErrorCode::InvalidReply,
+            "error code exceeds supported length",
+        ),
+    }
 }
 
 #[derive(Clone)]
@@ -1558,8 +1569,7 @@ impl Router {
                         let code = outcome
                             .get("code")
                             .or_else(|| outcome.get("reason"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("resume_rejected");
+                            .and_then(Value::as_str);
                         let message = outcome
                             .get("message")
                             .and_then(Value::as_str)
@@ -1567,7 +1577,10 @@ impl Router {
                         self.report_restart_resume_blocked(
                             &agent,
                             command.generation.unwrap_or(source_generation),
-                            Error::new(code, message),
+                            code.map_or_else(
+                                || Error::new(ErrorCode::ResumeRejected, message),
+                                |code| error_from_wire_code(code, message),
+                            ),
                         )
                         .await;
                     }

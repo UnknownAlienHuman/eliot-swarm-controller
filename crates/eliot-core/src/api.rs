@@ -19,6 +19,7 @@ mod coordination;
 pub mod desktop_recovery;
 mod digests;
 pub mod discovery;
+pub use discovery::Checked;
 mod git;
 mod git_integrate;
 mod goals;

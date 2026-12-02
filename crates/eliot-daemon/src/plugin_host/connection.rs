@@ -694,22 +694,16 @@ async fn fail_pending(inner: &ClientInner, error: Error) {
 }
 
 fn error_from_reply(error: RpcError) -> Error {
-    let code = error
-        .data
-        .as_ref()
-        .and_then(|data| data.get("code"))
-        .and_then(Value::as_str)
-        .filter(|code| {
-            !code.is_empty()
-                && code.len() <= 64
-                && code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-        });
-    let (code, message) = match code {
-        Some(code) => (code.to_owned(), error.message),
+    let (code, message) = match error.data.as_ref().and_then(|data| data.get("code")) {
+        Some(value) => match value.as_str().and_then(ErrorCode::decode_wire) {
+            Some(code) => (code, error.message),
+            None => {
+                return Error::new(ErrorCode::InvalidResponse, "invalid plugin RPC error code")
+                    .with_received_rpc_code(error.code);
+            }
+        },
         None => (
-            "unknown".to_owned(),
+            ErrorCode::Unknown,
             "plugin outcome unknown: plugin_error_reply_missing_code".to_owned(),
         ),
     };
@@ -732,7 +726,9 @@ fn error_from_reply(error: RpcError) -> Error {
             }
         }
     }
-    serde_json::from_value(value).unwrap_or_else(|_| Error::new(code, message))
+    serde_json::from_value::<Error>(value)
+        .unwrap_or_else(|_| Error::new(code, message))
+        .with_received_rpc_code(error.code)
 }
 
 fn unknown_transport_error(error: Error) -> Error {
@@ -762,7 +758,7 @@ fn unknown_transport_error(error: Error) -> Error {
     let cause = if cause.is_empty() { "error" } else { &cause };
     let message = format!("plugin outcome unknown: plugin_transport_{cause}");
     let mut error = error;
-    error.code = "unknown".to_owned();
+    error.code = ErrorCode::Unknown;
     error.message = message.into();
     // A framing/connection failure is ours to name: the daemon-plugin
     // transport, not the plugin's last known location.

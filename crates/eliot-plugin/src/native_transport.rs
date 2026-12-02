@@ -1011,7 +1011,7 @@ impl NativeChild {
             Error::new(
                 // Only Command::spawn failure proves no child was created.
                 // Later pipe/custody failures retain the conservative code.
-                "native_spawn_refused",
+                ErrorCode::NativeSpawnRefused,
                 policy.redact_text(&format!(
                     "could not start the configured {}: {error}",
                     labels.server

@@ -112,7 +112,7 @@ fn verify_source_common_dir(source: &Repository, preparation: &WorkspacePreparat
         &canonical_root(&preparation.repo_common_dir)?,
     ) {
         return Err(problem(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "source repository common directory differs from the frozen identity",
         ));
     }
@@ -206,10 +206,13 @@ impl WorkspaceGit {
         match output.code {
             0 => Ok(eliot_core::api::repository_name_from_url(
                 std::str::from_utf8(&output.stdout)
-                    .map_err(|_| problem("unavailable", "Git origin is not UTF-8"))?,
+                    .map_err(|_| problem(ErrorCode::Unavailable, "Git origin is not UTF-8"))?,
             )),
             1 => Ok(None),
-            _ => Err(problem("unavailable", "Git origin could not be read")),
+            _ => Err(problem(
+                ErrorCode::Unavailable,
+                "Git origin could not be read",
+            )),
         }
     }
 
@@ -238,7 +241,7 @@ impl WorkspaceGit {
         let checkout = canonical_root(&top)?;
         if !requested.starts_with(&checkout) {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Git checkout does not contain the requested workspace",
             ));
         }
@@ -268,7 +271,7 @@ impl WorkspaceGit {
                     .await?;
                 if !git_path_matches(&base.common_dir, &source.common_dir) {
                     return Err(problem(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "workspace base repository differs from project checkout",
                     ));
                 }
@@ -290,7 +293,10 @@ impl WorkspaceGit {
             .await?
             .is_some()
         {
-            return Err(problem("already_exists", "workspace branch must be unused"));
+            return Err(problem(
+                ErrorCode::AlreadyExists,
+                "workspace branch must be unused",
+            ));
         }
         let entries = self.entries(&source.root, deadline).await?;
         let full_ref = branch_ref(branch);
@@ -298,7 +304,7 @@ impl WorkspaceGit {
             entry.path == destination || entry.branch.as_deref() == Some(full_ref.as_str())
         }) {
             return Err(problem(
-                "already_exists",
+                ErrorCode::AlreadyExists,
                 "workspace path or branch is already registered",
             ));
         }
@@ -314,7 +320,7 @@ impl WorkspaceGit {
             .await?;
         if !source.same_identity(&verified) {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "source repository identity changed during freeze",
             ));
         }
@@ -324,7 +330,7 @@ impl WorkspaceGit {
                 .await?;
             if !base.same_identity(&verified_base) {
                 return Err(problem(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "base workspace identity changed during freeze",
                 ));
             }
@@ -346,7 +352,7 @@ impl WorkspaceGit {
     ) -> Result<String> {
         if reference.is_empty() || reference.contains('\0') {
             return Err(problem(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace base reference is empty or malformed",
             ));
         }
@@ -360,7 +366,7 @@ impl WorkspaceGit {
             .await?;
         if !is_git_oid(&base_oid) {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "resolved workspace base is not a full commit id",
             ));
         }
@@ -379,20 +385,20 @@ impl WorkspaceGit {
             .await?;
         if head.code == 1 {
             return Err(problem(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "parent workspace has a detached HEAD",
             ));
         }
         if head.code != 0 {
             return Err(problem(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "parent workspace branch cannot be read",
             ));
         }
         let branch = line(&head.stdout)?;
         if !branch.starts_with("refs/heads/") {
             return Err(problem(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "parent workspace HEAD must name a local branch",
             ));
         }
@@ -415,11 +421,11 @@ impl WorkspaceGit {
         match ancestry.code {
             0 => Ok(base),
             1 => Err(problem(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "child worktree base is outside the parent's current branch history",
             )),
             _ => Err(problem(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "child worktree base ancestry could not be verified",
             )),
         }
@@ -446,7 +452,7 @@ impl WorkspaceGit {
             }
             if self.branch_oid(root, &prefix, deadline).await?.is_some() {
                 return Err(problem(
-                    "already_exists",
+                    ErrorCode::AlreadyExists,
                     "workspace branch conflicts with an existing branch",
                 ));
             }
@@ -462,13 +468,13 @@ impl WorkspaceGit {
             .await?;
         if output.code != 0 {
             return Err(problem(
-                "unknown",
+                ErrorCode::Unknown,
                 "branch namespace check did not complete",
             ));
         }
         if !output.stdout.is_empty() {
             return Err(problem(
-                "already_exists",
+                ErrorCode::AlreadyExists,
                 "workspace branch conflicts with an existing branch namespace",
             ));
         }
@@ -487,7 +493,7 @@ impl WorkspaceGit {
     ) -> Result<Command> {
         if preparation.phase != WorkspacePhase::Creating {
             return Err(problem(
-                "bad_state",
+                ErrorCode::BadState,
                 "workspace create requires its creating marker",
             ));
         }
@@ -506,7 +512,7 @@ impl WorkspaceGit {
             .is_some()
         {
             return Err(problem(
-                "already_exists",
+                ErrorCode::AlreadyExists,
                 "workspace branch already exists; inspect instead of replaying create",
             ));
         }
@@ -518,7 +524,7 @@ impl WorkspaceGit {
             .any(|entry| entry.path == target || entry.branch.as_deref() == Some(full_ref.as_str()))
         {
             return Err(problem(
-                "already_exists",
+                ErrorCode::AlreadyExists,
                 "workspace registration already exists; inspect instead of replaying create",
             ));
         }
@@ -532,7 +538,7 @@ impl WorkspaceGit {
             .await?;
         if actual != preparation.base_oid {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "frozen base commit cannot be read exactly",
             ));
         }
@@ -595,7 +601,7 @@ impl WorkspaceGit {
                 })
         {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace path or Git registration remains",
             ));
         }
@@ -607,7 +613,7 @@ impl WorkspaceGit {
         };
         if branch_tip != preparation.base_oid {
             return Err(problem(
-                "workspace_commits",
+                ErrorCode::WorkspaceCommits,
                 "remaining branch tip differs from the frozen base; preserving the branch",
             ));
         }
@@ -616,7 +622,7 @@ impl WorkspaceGit {
             .await?
         {
             return Err(problem(
-                "workspace_branch_preserved",
+                ErrorCode::WorkspaceBranchPreserved,
                 "remaining branch does not match the launch's creation marker; preserving it",
             ));
         }
@@ -655,7 +661,7 @@ impl WorkspaceGit {
         let subject = self.subject(preparation, deadline).await?;
         if subject.head != preparation.base_oid {
             return Err(problem(
-                "workspace_commits",
+                ErrorCode::WorkspaceCommits,
                 "created worktree contains commits beyond the frozen base; preserving it",
             ));
         }
@@ -664,7 +670,7 @@ impl WorkspaceGit {
             .await?
         {
             return Err(problem(
-                "workspace_branch_preserved",
+                ErrorCode::WorkspaceBranchPreserved,
                 "worktree branch does not match the launch's creation marker; preserving it",
             ));
         }
@@ -770,7 +776,7 @@ impl WorkspaceGit {
             let observed = subject
                 .branch
                 .strip_prefix("refs/heads/")
-                .ok_or_else(|| problem("source_integrity", "workspace HEAD is not a local branch"))?
+                .ok_or_else(|| problem(ErrorCode::SourceIntegrity, "workspace HEAD is not a local branch"))?
                 .to_owned();
             let prior_branch = prior_ready_branch(preparation).or_else(|| {
                 let prior_was_elsewhere = prior_drift.is_some_and(|drift| {
@@ -778,8 +784,7 @@ impl WorkspaceGit {
                 });
                 (!prior_was_elsewhere).then(|| preparation.requested_branch.clone())
             }).ok_or_else(|| {
-                problem(
-                    "workspace_branch_unattributed",
+                problem(ErrorCode::WorkspaceBranchUnattributed,
                     &format!(
                         "prior generation branch is unavailable; original '{}' and observed '{}'",
                         preparation.requested_branch, observed
@@ -793,8 +798,7 @@ impl WorkspaceGit {
                     let prior_drift = prior_drift
                         .filter(|drift| drift.observed_branch == observed)
                         .ok_or_else(|| {
-                            problem(
-                                "workspace_branch_unattributed",
+                            problem(ErrorCode::WorkspaceBranchUnattributed,
                                 &format!(
                                     "prior branch identity lacks validated native evidence; original '{}' and observed '{}'",
                                     preparation.requested_branch, observed
@@ -816,8 +820,7 @@ impl WorkspaceGit {
                 }
             } else {
                 let unattributed = || {
-                    problem(
-                        "workspace_branch_unattributed",
+                    problem(ErrorCode::WorkspaceBranchUnattributed,
                         &format!(
                             "external or unattributed branch change: original '{}' and observed '{}'",
                             prior_branch, observed
@@ -846,16 +849,14 @@ impl WorkspaceGit {
                     .filter(|candidate| candidate.agent != preparation.agent);
                 if let Some(other) = others.next() {
                     if others.next().is_some() {
-                        return Err(problem(
-                            "workspace_branch_unattributed",
+                        return Err(problem(ErrorCode::WorkspaceBranchUnattributed,
                             &format!(
                                 "multiple native principals match the checkout change; original '{}' and observed '{}'",
                                 prior_branch, observed
                             ),
                         ));
                     }
-                    return Err(problem(
-                        "workspace_branch_other_agent",
+                    return Err(problem(ErrorCode::WorkspaceBranchOtherAgent,
                         &format!(
                             "branch change is attributed to Agent {} generation {}; original '{}' and observed '{}'",
                             other.agent, other.generation, checkout.from, observed
@@ -928,7 +929,7 @@ impl WorkspaceGit {
             });
         if !valid {
             return Err(problem(
-                "workspace_branch_unattributed",
+                ErrorCode::WorkspaceBranchUnattributed,
                 &format!(
                     "latest checkout reflog does not match the native operation; original '{}' and observed '{}'",
                     prior_branch, observed_branch
@@ -958,8 +959,12 @@ impl WorkspaceGit {
                 deadline,
             )
             .await?;
-        let text = std::str::from_utf8(&output)
-            .map_err(|_| problem("source_integrity", "HEAD checkout reflog is not UTF-8"))?;
+        let text = std::str::from_utf8(&output).map_err(|_| {
+            problem(
+                ErrorCode::SourceIntegrity,
+                "HEAD checkout reflog is not UTF-8",
+            )
+        })?;
         // HEAD reflog is newest first. A newer checkout supersedes any earlier
         // matching operation, even when the older entry has a native event.
         let latest_checkout = text.lines().find_map(|line| {
@@ -977,7 +982,12 @@ impl WorkspaceGit {
             .parse::<i64>()
             .ok()
             .and_then(|seconds| seconds.checked_mul(1000))
-            .ok_or_else(|| problem("source_integrity", "checkout reflog time is invalid"))?;
+            .ok_or_else(|| {
+                problem(
+                    ErrorCode::SourceIntegrity,
+                    "checkout reflog time is invalid",
+                )
+            })?;
         Ok(Some(CheckoutReflogEntry {
             from: from.to_owned(),
             to: to.to_owned(),
@@ -1024,7 +1034,7 @@ impl WorkspaceGit {
         let subject = self.subject(preparation, deadline).await?;
         if subject.head != preparation.base_oid {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "created workspace HEAD differs from the frozen base",
             ));
         }
@@ -1058,7 +1068,7 @@ impl WorkspaceGit {
             .await?;
         if !status.is_empty() {
             return Err(problem(
-                "dirty",
+                ErrorCode::Dirty,
                 "created workspace has tracked, untracked, or ignored changes",
             ));
         }
@@ -1078,7 +1088,7 @@ impl WorkspaceGit {
         let subject = self.subject(preparation, deadline).await?;
         if expected_tip.is_some_and(|tip| tip != subject.head) {
             return Err(problem(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "worktree tip moved since the plan",
             ));
         }
@@ -1087,13 +1097,16 @@ impl WorkspaceGit {
         let mut allowed = BTreeSet::new();
         for prefix in scratch {
             if Instant::now() >= deadline {
-                return Err(problem("unavailable", "scratch preflight deadline elapsed"));
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch preflight deadline elapsed",
+                ));
             }
             let relative = scratch_relative(prefix)?;
             let prefix = destination_path(&path_text(&root.join(relative))?)?;
             if prefix == *root || !prefix.starts_with(root) {
                 return Err(problem(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "scratch prefix escapes the exact worktree",
                 ));
             }
@@ -1111,12 +1124,15 @@ impl WorkspaceGit {
         let mut tracked = BTreeSet::new();
         for relative in &cached {
             if Instant::now() >= deadline {
-                return Err(problem("unavailable", "scratch preflight deadline elapsed"));
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch preflight deadline elapsed",
+                ));
             }
             let path = root.join(relative);
             let metadata = fs::symlink_metadata(&path).map_err(|_| {
                 problem(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "tracked scratch preflight metadata is unavailable",
                 )
             })?;
@@ -1129,20 +1145,27 @@ impl WorkspaceGit {
         let mut candidates = BTreeSet::new();
         for relative in other.union(&ignored) {
             if Instant::now() >= deadline {
-                return Err(problem("unavailable", "scratch preflight deadline elapsed"));
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch preflight deadline elapsed",
+                ));
             }
             let path = destination_path(&path_text(&root.join(relative))?)?;
             if path == *root || !path.starts_with(root) {
                 return Err(problem(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "scratch candidate escapes the exact worktree",
                 ));
             }
-            let metadata = fs::symlink_metadata(&path)
-                .map_err(|_| problem("unavailable", "scratch candidate metadata is unavailable"))?;
+            let metadata = fs::symlink_metadata(&path).map_err(|_| {
+                problem(
+                    ErrorCode::Unavailable,
+                    "scratch candidate metadata is unavailable",
+                )
+            })?;
             if !metadata.file_type().is_file() {
                 return Err(problem(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "scratch coverage includes a directory, symlink, or nonregular file",
                 ));
             }
@@ -1151,7 +1174,7 @@ impl WorkspaceGit {
             }
             if !allowed.iter().any(|prefix| path.starts_with(prefix)) {
                 return Err(problem(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "untracked or ignored file lies outside allowed scratch",
                 ));
             }
@@ -1165,7 +1188,7 @@ impl WorkspaceGit {
             || ignored != self.scratch_listing(root, IGNORED_ARGS, deadline).await?
         {
             return Err(problem(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "scratch/index coverage changed during preflight",
             ));
         }
@@ -1193,22 +1216,27 @@ impl WorkspaceGit {
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|value| i64::try_from(value.as_millis()).ok())
-            .ok_or_else(|| problem("unavailable", "scratch observation clock is unavailable"))?;
+            .ok_or_else(|| {
+                problem(
+                    ErrorCode::Unavailable,
+                    "scratch observation clock is unavailable",
+                )
+            })?;
         let snapshot = timeout_at(deadline, self.git.probe_cleanup(&path, &subject.head, now))
             .await
-            .map_err(|_| problem("unavailable", "scratch Git coverage timed out"))??;
+            .map_err(|_| problem(ErrorCode::Unavailable, "scratch Git coverage timed out"))??;
         if !snapshot.complete
             || snapshot.head.as_deref() != Some(subject.head.as_str())
             || snapshot.branch.as_deref() != subject.branch.strip_prefix("refs/heads/")
         {
             return Err(problem(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "scratch Git coverage is incomplete or changed identity",
             ));
         }
         if !snapshot.dirty.is_empty() {
             return Err(problem(
-                "dirty",
+                ErrorCode::Dirty,
                 &format!(
                     "worktree contains staged or unstaged tracked changes at {}; commit or stash them before retrying",
                     subject.target.root.display()
@@ -1232,7 +1260,7 @@ impl WorkspaceGit {
     ) -> Result<Command> {
         if preparation.phase != WorkspacePhase::Removing {
             return Err(problem(
-                "bad_state",
+                ErrorCode::BadState,
                 "workspace remove requires its removing marker",
             ));
         }
@@ -1252,7 +1280,7 @@ impl WorkspaceGit {
         let candidate = branch_ref(&preparation.requested_branch);
         let unproven = || {
             problem(
-                "merge_proof_unavailable",
+                ErrorCode::MergeProofUnavailable,
                 "local merge proof is unavailable",
             )
         };
@@ -1317,14 +1345,14 @@ impl WorkspaceGit {
             .await?;
         if read_oid(&candidate).await? != expected_tip || read_oid(&base_name).await? != base {
             return Err(problem(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "worktree or base ref moved during merge proof",
             ));
         }
         match result.code {
             0 => Ok(()),
             1 => Err(problem(
-                "unmerged",
+                ErrorCode::Unmerged,
                 "managed branch has commits outside its local base",
             )),
             _ => Err(unproven()),
@@ -1347,7 +1375,7 @@ impl WorkspaceGit {
         let target = destination_path(&preparation.worktree_path)?;
         if !git_path_matches(path, &target) {
             return Err(problem(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "missing worktree path changed during observation",
             ));
         }
@@ -1358,7 +1386,7 @@ impl WorkspaceGit {
             .await?;
         if expected_tip.is_some_and(|tip| branch_tip.as_deref() != Some(tip)) {
             return Err(problem(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "missing worktree branch tip moved since the plan",
             ));
         }
@@ -1378,7 +1406,7 @@ impl WorkspaceGit {
         };
         if entry.locked {
             return Err(problem(
-                "worktree_locked",
+                ErrorCode::WorktreeLocked,
                 "missing worktree still has a locked Git registration",
             ));
         }
@@ -1389,13 +1417,13 @@ impl WorkspaceGit {
             || entry.head.is_none()
         {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "missing worktree's Git registration does not match its managed path and branch",
             ));
         }
         if branch_tip != entry.head {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "missing worktree registration and retained branch tip disagree",
             ));
         }
@@ -1451,7 +1479,7 @@ impl WorkspaceGit {
         let subject = self.subject(preparation, deadline).await?;
         if subject.head != verified_tip {
             return Err(problem(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "worktree tip moved before removal",
             ));
         }
@@ -1497,7 +1525,7 @@ impl WorkspaceGit {
         let path = Path::new(&preparation.worktree_path);
         let Some(parent) = observe_worktree_absence(path)? else {
             return Err(problem(
-                "bad_state",
+                ErrorCode::BadState,
                 "the managed worktree directory exists",
             ));
         };
@@ -1560,7 +1588,7 @@ impl WorkspaceGit {
         separate_target(&source, &target)?;
         let Some(parent) = observe_worktree_absence(&target)? else {
             return Err(problem(
-                "unknown",
+                ErrorCode::Unknown,
                 "worktree path still exists after removal",
             ));
         };
@@ -1571,7 +1599,7 @@ impl WorkspaceGit {
             .any(|entry| git_path_matches(&entry.path, &target))
         {
             return Err(problem(
-                "unknown",
+                ErrorCode::Unknown,
                 "workspace removal is incomplete; no repair or replay was attempted",
             ));
         }
@@ -1588,7 +1616,7 @@ impl WorkspaceGit {
         };
         if !branch_matches {
             return Err(problem(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "removed workspace branch does not match its expected state",
             ));
         }
@@ -1621,7 +1649,7 @@ impl WorkspaceGit {
     ) -> Result<(Repository, Option<Directory>)> {
         if !is_git_oid(&preparation.base_oid) {
             return Err(problem(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace preparation omitted its exact frozen base",
             ));
         }
@@ -1635,7 +1663,7 @@ impl WorkspaceGit {
                 let common_dir = canonical_root(&preparation.repo_common_dir)?;
                 let common_root = common_dir.parent().ok_or_else(|| {
                     problem(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "frozen repository common directory has no checkout parent",
                     )
                 })?;
@@ -1654,7 +1682,7 @@ impl WorkspaceGit {
     ) -> Result<Repository> {
         if !is_git_oid(&preparation.base_oid) {
             return Err(problem(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace preparation omitted its exact frozen base",
             ));
         }
@@ -1698,7 +1726,7 @@ impl WorkspaceGit {
             || !Path::new(workspace_key.as_ref()).starts_with(Path::new(root_key.as_ref()))
         {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace path is not the exact repository root",
             ));
         }
@@ -1728,12 +1756,15 @@ impl WorkspaceGit {
         separate_target(&source, &target_path)?;
         let entries = self.entries(&source.root, deadline).await?;
         let mut matches = entries.iter().filter(|entry| entry.path == target_path);
-        let entry = matches
-            .next()
-            .ok_or_else(|| problem("unknown", "workspace registration is absent or partial"))?;
+        let entry = matches.next().ok_or_else(|| {
+            problem(
+                ErrorCode::Unknown,
+                "workspace registration is absent or partial",
+            )
+        })?;
         if matches.next().is_some() || entry.incomplete {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace registration is duplicate, locked, prunable, or incomplete",
             ));
         }
@@ -1744,14 +1775,14 @@ impl WorkspaceGit {
             || target.git_dir.parent() != Some(registry_root.as_path())
         {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace is not linked to the frozen source repository",
             ));
         }
         let back_pointer = metadata_line(&target.git_dir.join("gitdir"))?;
         if destination_path(&back_pointer)? != target.root.join(".git") {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace Git registration is not reciprocal",
             ));
         }
@@ -1767,13 +1798,13 @@ impl WorkspaceGit {
             .await?;
         if !is_git_oid(&head) || entry.head.as_deref() != Some(head.as_str()) {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace HEAD or registration head disagree",
             ));
         }
         if registered_branch != Some(branch.as_str()) {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 &format!(
                     "registered branch '{}' differs from observed HEAD branch '{}'",
                     registered_branch.unwrap_or("<detached>"),
@@ -1784,7 +1815,7 @@ impl WorkspaceGit {
         let full_ref = branch_ref(&preparation.requested_branch);
         if !allow_branch_drift && branch != full_ref {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 &format!(
                     "workspace branch differs: original '{}' and observed '{}' at {}; preserve the current work and switch back to '{}' before retrying",
                     preparation.requested_branch,
@@ -1815,7 +1846,7 @@ impl WorkspaceGit {
                 .is_empty()
         {
             return Err(problem(
-                "dirty",
+                ErrorCode::Dirty,
                 "workspace contains untracked or ignored files after scratch cleanup",
             ));
         }
@@ -1851,7 +1882,7 @@ impl WorkspaceGit {
             || before.head != after.head
         {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace identity changed during readback",
             ));
         }
@@ -1862,7 +1893,7 @@ impl WorkspaceGit {
         if branch.is_empty() || branch == "HEAD" || branch.starts_with('-') || branch.contains('\0')
         {
             return Err(problem(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace branch is empty, reserved, or malformed",
             ));
         }
@@ -1873,7 +1904,7 @@ impl WorkspaceGit {
             .await?;
         if output.code != 0 {
             return Err(problem(
-                "invalid",
+                ErrorCode::Invalid,
                 "workspace branch is not a valid local branch name",
             ));
         }
@@ -1907,14 +1938,14 @@ impl WorkspaceGit {
                     .await?;
                 if !is_git_oid(&oid) {
                     return Err(problem(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "workspace branch object id is malformed",
                     ));
                 }
                 Ok(Some(oid))
             }
             _ => Err(problem(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "workspace branch presence cannot be read",
             )),
         }
@@ -1929,10 +1960,10 @@ impl WorkspaceGit {
 
     fn parse_worktree_entries(bytes: &[u8]) -> Result<Vec<WorktreeEntry>> {
         let text = std::str::from_utf8(bytes)
-            .map_err(|_| problem("unavailable", "worktree registry is not UTF-8"))?;
+            .map_err(|_| problem(ErrorCode::Unavailable, "worktree registry is not UTF-8"))?;
         if !text.ends_with("\0\0") {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "worktree registry is truncated",
             ));
         }
@@ -1942,7 +1973,12 @@ impl WorkspaceGit {
             let path = fields
                 .next()
                 .and_then(|field| field.strip_prefix("worktree "))
-                .ok_or_else(|| problem("source_integrity", "worktree registry omitted its path"))?;
+                .ok_or_else(|| {
+                    problem(
+                        ErrorCode::SourceIntegrity,
+                        "worktree registry omitted its path",
+                    )
+                })?;
             let mut entry = WorktreeEntry {
                 path: destination_path(path)?,
                 branch: None,
@@ -1955,14 +1991,14 @@ impl WorkspaceGit {
                 if let Some(branch) = field.strip_prefix("branch ") {
                     if entry.branch.replace(branch.to_owned()).is_some() {
                         return Err(problem(
-                            "source_integrity",
+                            ErrorCode::SourceIntegrity,
                             "worktree registry repeats its branch",
                         ));
                     }
                 } else if let Some(head) = field.strip_prefix("HEAD ") {
                     if !is_git_oid(head) || entry.head.replace(head.to_owned()).is_some() {
                         return Err(problem(
-                            "source_integrity",
+                            ErrorCode::SourceIntegrity,
                             "worktree registry HEAD is malformed",
                         ));
                     }
@@ -2030,7 +2066,7 @@ fn scratch_relative(path: &str) -> Result<PathBuf> {
             .all(|part| matches!(part, Component::Normal(_)))
     {
         return Err(problem(
-            "invalid",
+            ErrorCode::Invalid,
             "scratch path must be a nonempty relative component path without traversal",
         ));
     }
@@ -2043,7 +2079,7 @@ fn scratch_paths(paths: BTreeSet<String>) -> Result<BTreeSet<PathBuf>> {
         .map(|path| {
             scratch_relative(&path).map_err(|_| {
                 problem(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "scratch Git listing contains an invalid relative path",
                 )
             })
@@ -2056,7 +2092,7 @@ fn require_absent(path: &Path) -> Result<()> {
         Ok(())
     } else {
         Err(problem(
-            "already_exists",
+            ErrorCode::AlreadyExists,
             "workspace target must not already exist",
         ))
     }
@@ -2067,7 +2103,7 @@ fn absent(path: &Path) -> Result<bool> {
         Ok(_) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
         Err(_) => Err(problem(
-            "unavailable",
+            ErrorCode::Unavailable,
             "workspace path presence cannot be read",
         )),
     }
@@ -2089,7 +2125,7 @@ pub(crate) async fn wait_for_absence_grace(deadline: Instant) -> Result<()> {
         .await
         .map_err(|_| {
             problem(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "directory absence observation deadline elapsed",
             )
         })
@@ -2101,15 +2137,20 @@ pub(crate) fn observe_worktree_absence(path: &Path) -> Result<Option<Directory>>
     }
     let parent = path
         .parent()
-        .ok_or_else(|| problem("invalid", "worktree has no parent directory"))?;
+        .ok_or_else(|| problem(ErrorCode::Invalid, "worktree has no parent directory"))?;
     let unreadable = |_| {
         problem(
-            "unavailable",
+            ErrorCode::Unavailable,
             "worktree parent directory is unavailable or unreadable",
         )
     };
     let guard = Directory::open(parent).map_err(unreadable)?;
-    let list_error = |_| problem("unavailable", "worktree parent directory cannot be listed");
+    let list_error = |_| {
+        problem(
+            ErrorCode::Unavailable,
+            "worktree parent directory cannot be listed",
+        )
+    };
     for entry in fs::read_dir(parent).map_err(list_error)? {
         if git_path_matches(&entry.map_err(list_error)?.path(), path) {
             return Ok(None);
@@ -2121,13 +2162,13 @@ pub(crate) fn observe_worktree_absence(path: &Path) -> Result<Option<Directory>>
 pub(crate) fn confirm_worktree_absence(path: &Path, previous: &Directory) -> Result<()> {
     let Some(current) = observe_worktree_absence(path)? else {
         return Err(problem(
-            "worktree_present",
+            ErrorCode::WorktreePresent,
             "worktree reappeared during absence verification",
         ));
     };
     if current.identity()? != previous.identity()? {
         return Err(problem(
-            "identity_changed",
+            ErrorCode::IdentityChanged,
             "worktree parent changed during absence verification",
         ));
     }
@@ -2151,7 +2192,7 @@ fn separate_target(source: &Repository, target: &Path) -> Result<()> {
         || source.common_dir.starts_with(target)
     {
         return Err(problem(
-            "invalid",
+            ErrorCode::Invalid,
             "workspace target overlaps protected repository identity",
         ));
     }
@@ -2171,7 +2212,7 @@ fn destination_path(path: &str) -> Result<PathBuf> {
             .any(|part| matches!(part, Component::ParentDir))
     {
         return Err(problem(
-            "invalid",
+            ErrorCode::Invalid,
             "workspace path must be absolute without parent traversal",
         ));
     }
@@ -2180,7 +2221,7 @@ fn destination_path(path: &str) -> Result<PathBuf> {
         .is_none_or(|text| text.len() >= MAX_DESTINATION_LEN)
     {
         return Err(problem(
-            "invalid",
+            ErrorCode::Invalid,
             "workspace path exceeds the Windows length limit",
         ));
     }
@@ -2192,12 +2233,15 @@ fn destination_path(path: &str) -> Result<PathBuf> {
                 std::path::Prefix::DeviceNS(_) | std::path::Prefix::Verbatim(_)
             )
         {
-            return Err(problem("invalid", "workspace path uses a device namespace"));
+            return Err(problem(
+                ErrorCode::Invalid,
+                "workspace path uses a device namespace",
+            ));
         }
         if let Component::Normal(name) = part {
             let name = name
                 .to_str()
-                .ok_or_else(|| problem("invalid", "workspace path is not UTF-8"))?;
+                .ok_or_else(|| problem(ErrorCode::Invalid, "workspace path is not UTF-8"))?;
             let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
             if name.contains(':')
                 || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -2206,7 +2250,7 @@ fn destination_path(path: &str) -> Result<PathBuf> {
                     && stem.as_bytes()[3].is_ascii_digit())
             {
                 return Err(problem(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "workspace path contains an alternate stream or device",
                 ));
             }
@@ -2219,7 +2263,10 @@ fn destination_path(path: &str) -> Result<PathBuf> {
         match fs::symlink_metadata(&parent) {
             Ok(metadata) => {
                 if !missing.is_empty() && !metadata.is_dir() {
-                    return Err(problem("invalid", "workspace ancestor is not a directory"));
+                    return Err(problem(
+                        ErrorCode::Invalid,
+                        "workspace ancestor is not a directory",
+                    ));
                 }
                 break;
             }
@@ -2227,23 +2274,32 @@ fn destination_path(path: &str) -> Result<PathBuf> {
                 missing.push(
                     parent
                         .file_name()
-                        .ok_or_else(|| problem("invalid", "workspace has no existing ancestor"))?
+                        .ok_or_else(|| {
+                            problem(ErrorCode::Invalid, "workspace has no existing ancestor")
+                        })?
                         .to_owned(),
                 );
                 if !parent.pop() {
-                    return Err(problem("invalid", "workspace ancestor cannot be resolved"));
+                    return Err(problem(
+                        ErrorCode::Invalid,
+                        "workspace ancestor cannot be resolved",
+                    ));
                 }
             }
             Err(_) => {
                 return Err(problem(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "workspace ancestor cannot be inspected",
                 ));
             }
         }
     }
-    let mut canonical = fs::canonicalize(parent)
-        .map_err(|_| problem("unavailable", "workspace path cannot be canonicalized"))?;
+    let mut canonical = fs::canonicalize(parent).map_err(|_| {
+        problem(
+            ErrorCode::Unavailable,
+            "workspace path cannot be canonicalized",
+        )
+    })?;
     for component in missing.into_iter().rev() {
         canonical.push(component);
     }
@@ -2258,13 +2314,13 @@ fn destination_path(path: &str) -> Result<PathBuf> {
 fn create_private_worktree_parents(target: &Path) -> Result<()> {
     let project = target
         .parent()
-        .ok_or_else(|| problem("invalid", "managed worktree has no parent"))?;
+        .ok_or_else(|| problem(ErrorCode::Invalid, "managed worktree has no parent"))?;
     let root = project
         .parent()
-        .ok_or_else(|| problem("invalid", "managed worktree has no project parent"))?;
+        .ok_or_else(|| problem(ErrorCode::Invalid, "managed worktree has no project parent"))?;
     if root.file_name().and_then(|name| name.to_str()) != Some("worktrees") {
         return Err(problem(
-            "invalid",
+            ErrorCode::Invalid,
             "managed worktree is outside the managed worktree root",
         ));
     }
@@ -2276,14 +2332,14 @@ fn create_private_worktree_parents(target: &Path) -> Result<()> {
                 // checks above own admission.
                 if let Err(error) = crate::platform::windows::create_private_directory(parent) {
                     return Err(problem(
-                        "unavailable",
+                        ErrorCode::Unavailable,
                         &format!("managed worktree parent cannot be created: {error}"),
                     ));
                 }
             }
             Err(_) => {
                 return Err(problem(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "managed worktree parent cannot be inspected",
                 ));
             }
@@ -2296,17 +2352,22 @@ fn metadata_line(path: &Path) -> Result<String> {
     reject_links(path)?;
     if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return Err(problem(
-            "unavailable",
+            ErrorCode::Unavailable,
             "workspace Git metadata is not a regular file",
         ));
     }
     let mut bytes = Vec::new();
     fs::File::open(path)
         .and_then(|file| file.take(METADATA_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|_| problem("unavailable", "workspace Git backlink cannot be read"))?;
+        .map_err(|_| {
+            problem(
+                ErrorCode::Unavailable,
+                "workspace Git backlink cannot be read",
+            )
+        })?;
     if bytes.len() as u64 > METADATA_BYTES {
         return Err(problem(
-            "unavailable",
+            ErrorCode::Unavailable,
             "workspace Git backlink exceeds its bound",
         ));
     }
@@ -2314,14 +2375,18 @@ fn metadata_line(path: &Path) -> Result<String> {
 }
 
 fn line(bytes: &[u8]) -> Result<String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| problem("unavailable", "workspace Git readback is not UTF-8"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        problem(
+            ErrorCode::Unavailable,
+            "workspace Git readback is not UTF-8",
+        )
+    })?;
     let text = text
         .strip_suffix('\n')
         .filter(|text| !text.is_empty() && !text.contains('\0'))
         .ok_or_else(|| {
             problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace Git readback omitted its exact record",
             )
         })?;
@@ -2329,11 +2394,15 @@ fn line(bytes: &[u8]) -> Result<String> {
 }
 
 fn identity_lines(bytes: &[u8]) -> Result<(String, String, String)> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| problem("unavailable", "workspace Git readback is not UTF-8"))?;
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        problem(
+            ErrorCode::Unavailable,
+            "workspace Git readback is not UTF-8",
+        )
+    })?;
     let text = text.strip_suffix('\n').ok_or_else(|| {
         problem(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "workspace Git readback omitted its exact record",
         )
     })?;
@@ -2351,7 +2420,7 @@ fn identity_lines(bytes: &[u8]) -> Result<(String, String, String)> {
             ))
         }
         _ => Err(problem(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "workspace Git readback omitted its exact record",
         )),
     }
@@ -2360,9 +2429,9 @@ fn identity_lines(bytes: &[u8]) -> Result<(String, String, String)> {
 fn path_text(path: &Path) -> Result<String> {
     path.to_str()
         .map(str::to_owned)
-        .ok_or_else(|| problem("unavailable", "workspace path is not UTF-8"))
+        .ok_or_else(|| problem(ErrorCode::Unavailable, "workspace path is not UTF-8"))
 }
 
-fn problem(code: &str, message: &str) -> Error {
+fn problem(code: ErrorCode, message: &str) -> Error {
     Error::new(code, message)
 }

@@ -290,7 +290,7 @@ impl Router {
     }
 
     pub(super) async fn note_harness_auth_required(&self, harness: &str, code: Option<&str>) {
-        if code.as_str() != Some("auth_required")
+        if code != Some("auth_required")
             || !SUPPORTED_HARNESSES.contains(&harness)
             || self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN
         {

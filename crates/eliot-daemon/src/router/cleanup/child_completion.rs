@@ -163,8 +163,8 @@ impl Router {
             ));
         }
         if artifact.state != "registered" {
-            return Err(Error::new(
-                artifact.state,
+            return Err(super::super::error_from_wire_code(
+                &artifact.state,
                 "worktree artifact is not registered",
             ));
         }
@@ -268,7 +268,7 @@ impl Router {
             .reason
             .as_deref()
             .unwrap_or(outcome.outcome.as_str());
-        Err(Error::new(
+        Err(super::super::error_from_wire_code(
             code,
             outcome
                 .detail

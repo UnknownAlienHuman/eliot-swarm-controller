@@ -159,7 +159,7 @@ impl StandExternalCleanupReport {
             || !self.unusable_records.is_empty()
     }
 
-    pub fn first_blocker_reason(&self) -> (&'static str, &str) {
+    pub fn first_blocker_reason(&self) -> (ErrorCode, &str) {
         if let Some(reason) = self
             .worktrees
             .iter()
@@ -173,11 +173,11 @@ impl StandExternalCleanupReport {
             )
             .next()
         {
-            return ("unknown", reason);
+            return (ErrorCode::Unknown, reason);
         }
         for item in &self.worktrees {
             if item.outcome != "removed" {
-                let code = leak_static_known_reason(item.reason.as_deref());
+                let code = stand_cleanup_reason(item.reason.as_deref());
                 let detail = item
                     .detail
                     .as_deref()
@@ -187,7 +187,7 @@ impl StandExternalCleanupReport {
         }
         for item in &self.branches {
             if item.outcome != "removed" {
-                let code = leak_static_known_reason(item.reason.as_deref());
+                let code = stand_cleanup_reason(item.reason.as_deref());
                 let detail = item
                     .detail
                     .as_deref()
@@ -196,42 +196,42 @@ impl StandExternalCleanupReport {
             }
         }
         if let Some(message) = self.unusable_records.first() {
-            return ("not_allowed", message);
+            return (ErrorCode::NotAllowed, message);
         }
         (
-            "stand_external_retained",
+            ErrorCode::StandExternalRetained,
             "stand external Git resource retained",
         )
     }
 }
 
-fn leak_static_known_reason(reason: Option<&str>) -> &'static str {
+fn stand_cleanup_reason(reason: Option<&str>) -> ErrorCode {
     match reason {
-        Some("dirty") => "dirty",
-        Some("unmerged") => "unmerged",
-        Some("ahead") => "ahead",
-        Some("content_not_at_tip") => "content_not_at_tip",
-        Some("worktree_attached") => "worktree_attached",
-        Some("unregistered_worktree") => "unregistered_worktree",
-        Some("branch_checked_out") => "branch_checked_out",
-        Some("no_upstream_remote") => "no_upstream_remote",
-        Some("no_default_branch") => "no_default_branch",
-        Some("fetch_failed") => "fetch_failed",
-        Some("remote_check_failed") => "remote_check_failed",
-        Some("remote_transport_unsupported") => "remote_transport_unsupported",
-        Some("invalid_remote") => "invalid_remote",
-        Some("merge_check_failed") => "merge_check_failed",
-        Some("merge_scan_limit") => "merge_scan_limit",
-        Some("merge_scan_deadline") => "merge_scan_deadline",
-        Some("pending_write_guard") => "pending_write_guard",
-        Some("source_integrity") => "source_integrity",
-        Some("identity_changed") => "identity_changed",
-        Some("not_allowed") => "not_allowed",
-        Some("unavailable") => "unavailable",
-        Some("busy") => "busy",
-        Some("unsupported") => "unsupported",
-        Some("unknown") => "unknown",
-        _ => "stand_external_retained",
+        Some("dirty") => ErrorCode::Dirty,
+        Some("unmerged") => ErrorCode::Unmerged,
+        Some("ahead") => ErrorCode::Ahead,
+        Some("content_not_at_tip") => ErrorCode::ContentNotAtTip,
+        Some("worktree_attached") => ErrorCode::WorktreeAttached,
+        Some("unregistered_worktree") => ErrorCode::UnregisteredWorktree,
+        Some("branch_checked_out") => ErrorCode::BranchCheckedOut,
+        Some("no_upstream_remote") => ErrorCode::NoUpstreamRemote,
+        Some("no_default_branch") => ErrorCode::NoDefaultBranch,
+        Some("fetch_failed") => ErrorCode::FetchFailed,
+        Some("remote_check_failed") => ErrorCode::RemoteCheckFailed,
+        Some("remote_transport_unsupported") => ErrorCode::RemoteTransportUnsupported,
+        Some("invalid_remote") => ErrorCode::InvalidRemote,
+        Some("merge_check_failed") => ErrorCode::MergeCheckFailed,
+        Some("merge_scan_limit") => ErrorCode::MergeScanLimit,
+        Some("merge_scan_deadline") => ErrorCode::MergeScanDeadline,
+        Some("pending_write_guard") => ErrorCode::PendingWriteGuard,
+        Some("source_integrity") => ErrorCode::SourceIntegrity,
+        Some("identity_changed") => ErrorCode::IdentityChanged,
+        Some("not_allowed") => ErrorCode::NotAllowed,
+        Some("unavailable") => ErrorCode::Unavailable,
+        Some("busy") => ErrorCode::Busy,
+        Some("unsupported") => ErrorCode::Unsupported,
+        Some("unknown") => ErrorCode::Unknown,
+        _ => ErrorCode::StandExternalRetained,
     }
 }
 
@@ -945,9 +945,9 @@ pub fn check_directory_chain(path: &Path) -> Result<()> {
         let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
             Error::new(
                 if error.kind() == std::io::ErrorKind::NotFound {
-                    "not_found"
+                    ErrorCode::NotFound
                 } else {
-                    "platform_io"
+                    ErrorCode::PlatformIo
                 },
                 format!("inspect stand directory: {error}"),
             )
@@ -1730,7 +1730,15 @@ async fn branch_exists(
     deadline: Instant,
 ) -> Result<bool> {
     let branch_ref = format!("refs/heads/{branch}");
-    match branch_rev_parse(probe, common, &branch_ref, "branch_absent", deadline).await {
+    match branch_rev_parse(
+        probe,
+        common,
+        &branch_ref,
+        ErrorCode::BranchAbsent,
+        deadline,
+    )
+    .await
+    {
         Ok(_) => Ok(true),
         Err(error) if error.code == ErrorCode::BranchAbsent => Ok(false),
         Err(error) => Err(error),
@@ -2435,7 +2443,7 @@ async fn cleanup_stand_external_git_with_policy(
                         "kept"
                     }
                     .to_owned(),
-                    reason: Some(error.code),
+                    reason: Some(error.code.as_str().to_owned()),
                     detail: Some(*error.message),
                 });
             }

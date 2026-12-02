@@ -63,8 +63,10 @@ impl Router {
                         .as_str()
                         .or_else(|| outcome["reason"].as_str())
                         .unwrap_or("Native start refused before work");
-                    let code = outcome["code"].as_str().unwrap_or("start_refused");
-                    let mut error = Error::new(code, reason);
+                    let mut error = outcome["code"].as_str().map_or_else(
+                        || Error::new(ErrorCode::StartRefused, reason),
+                        |code| super::error_from_wire_code(code, reason),
+                    );
                     if let Some(location) = outcome["where"].as_str() {
                         error = error.with_where(location);
                     }

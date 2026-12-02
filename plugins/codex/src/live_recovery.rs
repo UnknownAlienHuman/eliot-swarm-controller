@@ -438,7 +438,7 @@ impl RecoveryPublisher {
             if safe_code {
                 error.code
             } else {
-                "unknown".to_owned()
+                ErrorCode::Unknown
             },
             format!("Codex {operation} failed"),
         )

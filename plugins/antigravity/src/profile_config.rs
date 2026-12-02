@@ -1,5 +1,6 @@
 //! Named profile settings for this adapter.
 
+use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{
     NativeProfileInput, NativeProfileMapping, NativeProfileResult, ProfileEffort,
 };
@@ -33,7 +34,7 @@ fn fields(
         entry.mode,
         &ANTIGRAVITY_MODES,
         "must be plan, auto, or accept-edits",
-        "profile_error",
+        ErrorCode::ProfileError,
     )?;
     let no_mapping = "the Antigravity slice has no mapping for this preset";
     reject_unmapped_native_fields(&[

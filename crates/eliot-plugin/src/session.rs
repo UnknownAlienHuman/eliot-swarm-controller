@@ -793,11 +793,7 @@ pub fn unknown_snapshot(params: &AgentSnapshotParams, reason: &str) -> Result<Va
 }
 
 /// Unknown outcomes stay verbatim; other errors get the caller code/message.
-pub fn contextual_error(
-    error: Error,
-    code: impl Into<String>,
-    message: impl Into<String>,
-) -> Error {
+pub fn contextual_error(error: Error, code: ErrorCode, message: impl Into<String>) -> Error {
     if error.code == ErrorCode::Unknown {
         return error;
     }
@@ -994,9 +990,9 @@ pub async fn register_native_process(
             // attempting to terminate the owned process.
             let code = if matches!(harness, "Muse" | "OpenCode") && error.code == ErrorCode::Timeout
             {
-                "unknown"
+                ErrorCode::Unknown
             } else {
-                "process_registration"
+                ErrorCode::ProcessRegistration
             };
             contextual_error(error, code, message)
         })?;

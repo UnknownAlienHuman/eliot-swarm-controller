@@ -223,7 +223,7 @@ pub(super) fn normalize_run_grant(
                 offset,
                 &field,
                 "interpreter reference must use letters, digits, hyphen and underscore",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         interpreter.validate().map_err(|_| {
@@ -232,7 +232,7 @@ pub(super) fn normalize_run_grant(
                 offset,
                 &field,
                 "must specify an absolute program path and a NUL-free argv_prefix",
-                "profile_error",
+                ErrorCode::ProfileError,
             )
         })?;
         normalized.insert(reference.clone(), interpreter.clone());
@@ -263,7 +263,7 @@ fn normalize_run_env(
             offset,
             field,
             "exceeds 64 entries",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
 
@@ -277,7 +277,7 @@ fn normalize_run_env(
                 offset,
                 field,
                 "names must use 1-256 letters, digits and underscores, starting with a letter or underscore",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         if forbidden_run_env_name(name, route_credential_env_names) {
@@ -286,7 +286,7 @@ fn normalize_run_env(
                 offset,
                 field,
                 "cannot include identity, credential, route, native-store, Git or reserved environment names",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         let key = if cfg!(windows) {
@@ -300,7 +300,7 @@ fn normalize_run_env(
                 offset,
                 field,
                 "contains a duplicate environment name",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         normalized.push(name.to_owned());

@@ -25,7 +25,7 @@ const OWNER_AUTOMATION: &str = "owner_automation";
 const CONTINUATION: &str = "continuation";
 const REQUESTED_BY: &str = "requested_by";
 const TARGET_PROJECT: &str = "switch_target_project";
-const PROVIDER_ROUTE_WITHHELD: &str = "provider_route_withheld";
+const PROVIDER_ROUTE_WITHHELD: ErrorCode = ErrorCode::ProviderRouteWithheld;
 
 pub type SwitchLiveCheckout = (String, i64, String, String);
 
@@ -527,7 +527,7 @@ pub(super) fn rejected_switch_waiting_tx(
     outcome: Option<&Value>,
     now: i64,
 ) -> Result<Option<Event>> {
-    if !outcome.is_some_and(|result| result["error"] == PROVIDER_ROUTE_WITHHELD) {
+    if !outcome.is_some_and(|result| result["error"] == PROVIDER_ROUTE_WITHHELD.as_str()) {
         return Ok(None);
     }
     let retained = decode_switch(command.args.clone())?;
@@ -2537,9 +2537,9 @@ impl Store {
                             | CommandState::Dispatched
                             | CommandState::Unknown
                     ) {
-                        "unknown"
+                        ErrorCode::Unknown
                     } else {
-                        "launch_not_ready"
+                        ErrorCode::LaunchNotReady
                     },
                     "launch has no proven readiness",
                 ))

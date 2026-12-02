@@ -4606,7 +4606,7 @@ fn valid_catalogue_variant(id: &str) -> bool {
 
 /// A frozen effort value: the trimmed string, non-empty, at most 128
 /// bytes, no controls. This checks the shape before any native I/O.
-fn checked_effort(raw: Option<&str>, code: &'static str) -> Result<Option<String>> {
+fn checked_effort(raw: Option<&str>, code: ErrorCode) -> Result<Option<String>> {
     let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
@@ -4627,7 +4627,10 @@ fn checked_effort(raw: Option<&str>, code: &'static str) -> Result<Option<String
 fn start_config_override(
     params: &AgentStartParams,
 ) -> Result<(Option<String>, Option<ModelRef>, Option<String>)> {
-    let effort = checked_effort(params.effort_override.as_deref(), "source_integrity")?;
+    let effort = checked_effort(
+        params.effort_override.as_deref(),
+        ErrorCode::SourceIntegrity,
+    )?;
     let Some(model) = params.model_override.as_deref() else {
         return Ok((None, None, effort));
     };
@@ -4655,7 +4658,7 @@ fn start_model_ref(
         .map(str::to_owned);
     let effort = checked_effort(
         profile.get("effort").and_then(Value::as_str),
-        "profile_error",
+        ErrorCode::ProfileError,
     )?;
     let Some(requested) = requested_model else {
         if effort.is_some() {

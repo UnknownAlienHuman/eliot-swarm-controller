@@ -947,7 +947,7 @@ pub(crate) fn lock_owner_process_alive(pid: u32) -> bool {
         let mut code: u32 = 0;
         let ok = GetExitCodeProcess(process, &mut code) != 0;
         CloseHandle(process);
-        ok && code.as_str() == STILL_ACTIVE as u32
+        ok && code == STILL_ACTIVE as u32
     }
 }
 

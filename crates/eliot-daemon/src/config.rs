@@ -315,7 +315,7 @@ fn require_stand_proxy(
 ) -> core::Result<()> {
     if !profile["route_binding"].is_object() {
         return Err(core::Error::new(
-            native.direct_login_refusal.0,
+            native.direct_login_refusal.0.clone(),
             native.direct_login_refusal.1,
         ));
     }
@@ -1956,7 +1956,7 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
                 entry.span().start,
                 "profiles",
                 "invalid profile name",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -1967,7 +1967,7 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
                 entry.span().start,
                 "accounts",
                 "invalid account name",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -1978,7 +1978,7 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
                 entry.span().start,
                 "proxies",
                 "invalid proxy name",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -2054,7 +2054,7 @@ fn freeze_profile_quota_policy(
         return Err(site.error(
             field,
             &format!("this harness does not provide read-only quota; {remove} from this profile"),
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     let defaulted = entry.quota_reserve_percent.is_none()
@@ -2068,14 +2068,14 @@ fn freeze_profile_quota_policy(
         return Err(site.error(
             "quota_reserve_percent",
             "must be an integer from 0 through 100",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     let reserve_percent = u64::try_from(reserve_percent).map_err(|_| {
         site.error(
             "quota_reserve_percent",
             "must be an integer from 0 through 100",
-            "profile_error",
+            ErrorCode::ProfileError,
         )
     })?;
     let quota_unknown = eliot_plugin::capabilities::validated_native_choice(
@@ -2083,7 +2083,7 @@ fn freeze_profile_quota_policy(
         entry.quota_unknown.as_deref(),
         &["admit", "hold"],
         "must be admit or hold",
-        "profile_error",
+        ErrorCode::ProfileError,
     )
     .map_err(|error| site.error(error.field, &error.reason, error.code))?
     .unwrap_or("admit");
@@ -2133,7 +2133,7 @@ fn freeze_child_profiles(
             profile_name,
             "child_profiles",
             message,
-            "profile_error",
+            ErrorCode::ProfileError,
         )
     };
     let Some(raw) = entry.child_profiles.as_deref() else {
@@ -2209,7 +2209,7 @@ fn freeze_native_subagents(
                     profile_name,
                     "native_subagents",
                     "must be allow or deny",
-                    "profile_error",
+                    ErrorCode::ProfileError,
                 ));
             }
             value.to_owned()
@@ -2222,7 +2222,7 @@ fn freeze_native_subagents(
                     profile_name,
                     "native_subagents",
                     "has no default mapping for this harness",
-                    "unsupported",
+                    ErrorCode::Unsupported,
                 )
             })?
             .to_owned(),
@@ -2638,7 +2638,7 @@ fn snapshot_from_entry(
     };
     let harness = entry.harness.trim();
     if !core::api::is_supported_harness(harness) {
-        return Err(site.error("harness", "unsupported harness", "unsupported"));
+        return Err(site.error("harness", "unsupported harness", ErrorCode::Unsupported));
     }
     if entry
         .context_ceiling_tokens
@@ -2647,7 +2647,7 @@ fn snapshot_from_entry(
         return Err(site.error(
             "context_ceiling_tokens",
             "must be a positive token count",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     reject_unmapped(
@@ -2669,7 +2669,7 @@ fn snapshot_from_entry(
     )?;
     let mapping = ProfileCapabilities::of(harness)
         .named_profile
-        .ok_or_else(|| site.error("harness", "unsupported harness", "unsupported"))?;
+        .ok_or_else(|| site.error("harness", "unsupported harness", ErrorCode::Unsupported))?;
     let native_refusal = |error: core::api::native_profile::NativeProfileRefusal| {
         site.error(error.field, &error.reason, error.code)
     };
@@ -2690,7 +2690,7 @@ fn snapshot_from_entry(
                     .filter(|value| !value.trim().is_empty()),
                 allowed,
                 refusal,
-                "profile_error",
+                ErrorCode::ProfileError,
             )
             .map_err(native_refusal)?
         }
@@ -2750,7 +2750,7 @@ fn validate_launch_models(
     if models.is_empty() {
         return Ok(());
     }
-    let invalid = |reason: &str| site.error("launch_models", reason, "profile_error");
+    let invalid = |reason: &str| site.error("launch_models", reason, ErrorCode::ProfileError);
     let scope = ProfileCapabilities::of(harness).launch_model_scope;
     if matches!(scope, LaunchModelScope::Unsupported) {
         return Err(invalid(
@@ -2833,7 +2833,14 @@ fn validate_profile_tail(
         Some(cmd) => {
             let cmd = validate_executable_name(cmd)
                 .map_err(|class| {
-                    profile_field_error(source, table_offset, name, "cmd", class, "profile_error")
+                    profile_field_error(
+                        source,
+                        table_offset,
+                        name,
+                        "cmd",
+                        class,
+                        ErrorCode::ProfileError,
+                    )
                 })?
                 .to_owned();
             let cmd = if ProfileCapabilities::of(harness).script_wrapper_cmd {
@@ -2850,7 +2857,7 @@ fn validate_profile_tail(
                     name,
                     "cmd",
                     message,
-                    "profile_error",
+                    ErrorCode::ProfileError,
                 ));
             }
             Some(cmd)
@@ -2868,7 +2875,7 @@ fn validate_profile_tail(
             name,
             "setup",
             &error.message,
-            "profile_error",
+            ErrorCode::ProfileError,
         )
     })?;
     let scratch = normalize_scratch(&entry.scratch).map_err(|error| {
@@ -2878,7 +2885,7 @@ fn validate_profile_tail(
             name,
             "scratch",
             &error.message,
-            "profile_error",
+            ErrorCode::ProfileError,
         )
     })?;
     Ok(ProfileTail {
@@ -3036,7 +3043,7 @@ fn bind_route_and_capacity(
             profile_name,
             field,
             message,
-            "profile_error",
+            ErrorCode::ProfileError,
         )
     };
     let mut scopes = vec![core::CapacityScope {
@@ -3228,7 +3235,7 @@ fn validate_model(profile: &str, model: &str, source: &str, offset: usize) -> co
             profile,
             "model",
             "must be a nonempty single token of at most 256 characters",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     Ok(())
@@ -3267,7 +3274,7 @@ fn validate_pass_env(
             profile,
             "pass_env",
             "exceeds 64 entries",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     let mut seen = HashSet::new();
@@ -3281,7 +3288,7 @@ fn validate_pass_env(
                 profile,
                 "pass_env",
                 "names must be 1-256 characters",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         if reserved_eliot_environment_name(name) {
@@ -3291,7 +3298,7 @@ fn validate_pass_env(
                 profile,
                 "pass_env",
                 "ELIOT_* names are reserved for Eliot-managed identity and scope",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         if !managed_native_update_environment_name(name) && seen.insert(name.to_owned()) {
@@ -3317,7 +3324,7 @@ fn validated_control<'a>(
             profile,
             "control",
             "must be self, tree, or project",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     Ok(control)
@@ -3346,29 +3353,29 @@ fn freeze_mcp_policy(
     let policy = match entry.mcp.as_deref() {
         None if !supports_minimal => core::McpPolicy::Inherit,
         raw => core::McpPolicy::parse(raw)
-            .map_err(|error| site.error("mcp", &error.message, "profile_error"))?,
+            .map_err(|error| site.error("mcp", &error.message, ErrorCode::ProfileError))?,
     };
     let allow = core::validate_allow_list(entry.mcp_allow.as_deref().unwrap_or(&[]))
-        .map_err(|error| site.error("mcp_allow", &error.message, "profile_error"))?;
+        .map_err(|error| site.error("mcp_allow", &error.message, ErrorCode::ProfileError))?;
     if !allow.is_empty() && policy == core::McpPolicy::Inherit {
         return Err(site.error(
             "mcp_allow",
             "mcp_allow requires mcp = \"minimal\"",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     if policy == core::McpPolicy::Minimal && !supports_minimal {
         return Err(site.error(
             "mcp",
             &format!("mcp = \"minimal\" has no {harness} mapping"),
-            "unsupported",
+            ErrorCode::Unsupported,
         ));
     }
     if !allow.is_empty() && !supports_allow {
         return Err(site.error(
             "mcp_allow",
             &format!("mcp_allow has no {harness} mapping"),
-            "unsupported",
+            ErrorCode::Unsupported,
         ));
     }
     snapshot.insert("mcp".to_owned(), Value::String(policy.as_str().to_owned()));
@@ -3396,7 +3403,7 @@ fn reject_script_wrapper(
             profile,
             "cmd",
             "must name one native executable path, not a .cmd/.bat/.ps1 wrapper",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     Ok(cmd)
@@ -3438,7 +3445,7 @@ fn profile_field_error(
     profile: &str,
     field: &str,
     class: &str,
-    code: &str,
+    code: ErrorCode,
 ) -> core::Error {
     config_error_at(
         source,
@@ -3457,7 +3464,7 @@ struct ProfileSite<'a> {
 }
 
 impl ProfileSite<'_> {
-    fn error(self, field: &str, message: &str, code: &str) -> core::Error {
+    fn error(self, field: &str, message: &str, code: ErrorCode) -> core::Error {
         profile_field_error(self.source, self.offset, self.name, field, message, code)
     }
 }
@@ -3465,7 +3472,7 @@ impl ProfileSite<'_> {
 /// Fails with `unsupported` for the first check whose field is present.
 fn reject_unmapped(site: ProfileSite<'_>, checks: &[(&str, bool, &str)]) -> core::Result<()> {
     match checks.iter().find(|(_, present, _)| *present) {
-        Some((field, _, message)) => Err(site.error(field, message, "unsupported")),
+        Some((field, _, message)) => Err(site.error(field, message, ErrorCode::Unsupported)),
         None => Ok(()),
     }
 }
@@ -3483,7 +3490,7 @@ fn validated_effort<'a>(
         return Err(site.error(
             "effort",
             "must be non-empty, at most 128 characters and contain no controls",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     Ok(effort)

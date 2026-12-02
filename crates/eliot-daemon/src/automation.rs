@@ -463,7 +463,7 @@ pub(crate) async fn project_registration_inputs(
             .await
             .map_err(|mut error| {
                 if error.code == ErrorCode::Unavailable {
-                    error.code = "invalid".to_owned();
+                    error.code = ErrorCode::Invalid;
                     *error.message = format!("project checkout cannot be used: {}", error.message);
                 }
                 error

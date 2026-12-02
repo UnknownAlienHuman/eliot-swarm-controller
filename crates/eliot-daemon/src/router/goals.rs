@@ -970,7 +970,7 @@ impl Router {
                 return claimed.complete(Err(retained));
             }
         };
-        if check.exit_code.as_str() != Some(0) {
+        if check.exit_code != Some(0) {
             // The next round's baseline includes whatever this check wrote.
             let fingerprint_after = work_fingerprint(probe.workspace.as_deref()).await;
             let (_, stage) = probe.view.counters.failure_stage(
@@ -2270,11 +2270,13 @@ fn shell_command_or_script(argv: &[String]) -> bool {
 /// custody is a check result. Known execution failures can block the Goal.
 fn goal_check_result(outcome: ProcessOutcome, policy: &SecretPolicy) -> Result<GoalCheckResult> {
     match outcome {
-        ProcessOutcome::NotSpawned(error) => {
-            Err(goal_start_error(error, CHECK_SPAWN_RETRYABLE, policy))
-        }
+        ProcessOutcome::NotSpawned(error) => Err(goal_start_error(
+            error,
+            ErrorCode::CheckSpawnRetryable,
+            policy,
+        )),
         ProcessOutcome::ProgramUnrunnable(error) => {
-            Err(goal_start_error(error, "check_unrunnable", policy))
+            Err(goal_start_error(error, ErrorCode::CheckUnrunnable, policy))
         }
         ProcessOutcome::Completed(capture)
         | ProcessOutcome::Failed {
@@ -2297,11 +2299,11 @@ fn goal_check_result(outcome: ProcessOutcome, policy: &SecretPolicy) -> Result<G
         }
         ProcessOutcome::Failed { reason, .. } => Err(Error::new(
             match reason {
-                ProcessFailure::InputLimit | ProcessFailure::InvalidTimeout => "invalid",
-                ProcessFailure::Timeout => "check_timeout",
-                ProcessFailure::OutputLimit => "check_output_limit",
-                ProcessFailure::Cancelled => "unavailable",
-                ProcessFailure::Exit => "unknown",
+                ProcessFailure::InputLimit | ProcessFailure::InvalidTimeout => ErrorCode::Invalid,
+                ProcessFailure::Timeout => ErrorCode::CheckTimeout,
+                ProcessFailure::OutputLimit => ErrorCode::CheckOutputLimit,
+                ProcessFailure::Cancelled => ErrorCode::Unavailable,
+                ProcessFailure::Exit => ErrorCode::Unknown,
             },
             failed_check_message(reason),
         )),
@@ -2312,7 +2314,7 @@ fn goal_check_result(outcome: ProcessOutcome, policy: &SecretPolicy) -> Result<G
     }
 }
 
-fn goal_start_error(mut error: Error, code: &str, policy: &SecretPolicy) -> Error {
+fn goal_start_error(mut error: Error, code: ErrorCode, policy: &SecretPolicy) -> Error {
     *error.message = truncate_bytes(&policy.redact_text(&error.message), 1024).0;
     error.with_code(code)
 }

@@ -25,7 +25,6 @@ const HANDOFF_BATCH: usize = 16;
 const DEFERRED_CHECKPOINT_BATCH: usize = 256;
 /// A turn this old with uncommitted files gets a reminder while it still runs.
 const UNCOMMITTED_REMINDER_MS: i64 = 10 * 60 * 1_000;
-const CHECKPOINT_OUTCOME_UNRECORDED: &str = "checkpoint_outcome_unrecorded";
 
 pub(crate) async fn run_work_truth(
     router: Router,
@@ -58,7 +57,7 @@ pub(crate) async fn run_work_truth(
                     return Ok(());
                 }
                 if let Err(error) = router.record_work_fact(&event).await {
-                    if error.code.as_str() == CHECKPOINT_OUTCOME_UNRECORDED {
+                    if error.code == ErrorCode::CheckpointOutcomeUnrecorded {
                         // Keep the already handled prefix without crossing
                         // the turn whose checkpoint outcome could not commit.
                         router
@@ -414,7 +413,7 @@ impl Router {
             let store = self.inner.store.lock().await;
             let row = store.get_agent(agent).map_err(|error| {
                 if completion.is_some() {
-                    error.with_code(CHECKPOINT_OUTCOME_UNRECORDED)
+                    error.with_code(ErrorCode::CheckpointOutcomeUnrecorded)
                 } else {
                     error
                 }
@@ -426,7 +425,7 @@ impl Router {
             let basis = completion
                 .map(|_| store.git_checkpoint_basis(agent, generation))
                 .transpose()
-                .map_err(|error| error.with_code(CHECKPOINT_OUTCOME_UNRECORDED))?;
+                .map_err(|error| error.with_code(ErrorCode::CheckpointOutcomeUnrecorded))?;
             (row, basis)
         };
         let workspace = row.workspace.clone().unwrap_or_default();
@@ -511,7 +510,7 @@ impl Router {
                         &failure,
                         now_ms(),
                     )
-                    .map_err(|error| error.with_code(CHECKPOINT_OUTCOME_UNRECORDED))?;
+                    .map_err(|error| error.with_code(ErrorCode::CheckpointOutcomeUnrecorded))?;
                 self.publish_locked(&events);
                 return Ok(None);
             }

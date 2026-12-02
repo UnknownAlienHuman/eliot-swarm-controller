@@ -137,7 +137,7 @@ pub fn validated_native_choice<'a>(
     value: Option<&'a str>,
     allowed: &[&str],
     refusal: &str,
-    code: &'static str,
+    code: ErrorCode,
 ) -> NativeProfileResult<Option<&'a str>> {
     let value = value.map(str::trim);
     if value.is_some_and(|value| !allowed.contains(&value)) {
@@ -150,7 +150,11 @@ pub fn reject_unmapped_native_fields(
     checks: &[(&'static str, bool, &str)],
 ) -> NativeProfileResult<()> {
     match checks.iter().find(|(_, present, _)| *present) {
-        Some((field, _, refusal)) => Err(NativeProfileRefusal::new(field, *refusal, "unsupported")),
+        Some((field, _, refusal)) => Err(NativeProfileRefusal::new(
+            field,
+            *refusal,
+            ErrorCode::Unsupported,
+        )),
         None => Ok(()),
     }
 }

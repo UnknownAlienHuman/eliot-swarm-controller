@@ -1,5 +1,6 @@
 //! Named profile settings for this adapter.
 
+use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{
     NativeProfileInput, NativeProfileMapping, NativeProfileResult, ProfileEffort,
     SandboxApprovalPolicy, SandboxPermissions,
@@ -32,7 +33,7 @@ fn fields(
         entry.approval.filter(|value| !value.trim().is_empty()),
         &CLAUDE_PERMISSION_MODES,
         "unknown Claude permission mode (acceptEdits, auto, bypassPermissions, manual, dontAsk, or plan)",
-        "profile_error",
+        ErrorCode::ProfileError,
     )?;
     reject_unmapped_native_fields(&[(
         "collaboration_mode",
@@ -44,14 +45,14 @@ fn fields(
         entry.permissions,
         &[SandboxPermissions::WorkspaceWrite.as_str()],
         "the Claude slice runs the CLI-default permission posture",
-        "unsupported",
+        ErrorCode::Unsupported,
     )?;
     validated_native_choice(
         "approval_policy",
         entry.approval_policy,
         &[SandboxApprovalPolicy::Never.as_str()],
         "the Claude slice leaves approvals unconnected",
-        "unsupported",
+        ErrorCode::Unsupported,
     )?;
     reject_unmapped_native_fields(&[
         (

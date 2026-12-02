@@ -207,24 +207,23 @@ async fn wait_for_applied(router: &Router, command_id: &str) -> Result<()> {
                         .as_ref()
                         .and_then(|command| command.outcome.as_ref())
                         .and_then(|outcome| outcome.get("code"))
-                        .and_then(Value::as_str)
-                        .filter(|code| {
-                            matches!(
-                                *code,
-                                "stale_generation" | "not_found" | "invalid" | "bad_state"
-                            )
-                        })
-                        .unwrap_or("unknown");
-                    if command
+                        .and_then(Value::as_str);
+                    let message = if command
                         .as_ref()
                         .is_some_and(|command| command.state == CommandState::Unknown)
                     {
-                        return Err(Error::new(
-                            code,
-                            "attention event commit outcome is unknown",
-                        ));
-                    }
-                    return Err(Error::new(code, "attention event did not commit"));
+                        "attention event commit outcome is unknown"
+                    } else {
+                        "attention event did not commit"
+                    };
+                    let code = match code {
+                        Some("stale_generation") => ErrorCode::StaleGeneration,
+                        Some("not_found") => ErrorCode::NotFound,
+                        Some("invalid") => ErrorCode::Invalid,
+                        Some("bad_state") => ErrorCode::BadState,
+                        _ => ErrorCode::Unknown,
+                    };
+                    return Err(Error::new(code, message));
                 }
                 _ => {}
             }

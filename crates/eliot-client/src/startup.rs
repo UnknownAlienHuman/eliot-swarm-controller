@@ -90,8 +90,14 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
             if daemon_ready(data_dir).await {
                 return Ok(acl_problem.is_some());
             }
+            let failure_code = ErrorCode::decode_wire(&failure.error_code).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::InvalidReply,
+                    "daemon startup failure has an invalid error code",
+                )
+            })?;
             if let Some(message) = failure.config_diagnostic {
-                return Err(Error::new(failure.error_code, message)
+                return Err(Error::new(failure_code, message)
                     .with_where(CONFIG_STARTUP_LOCATION)
                     .with_origin(
                         FailureOrigin::Swarm,
@@ -99,7 +105,7 @@ pub async fn ensure_running(data_dir: &Path, swarm_executable: &Path) -> Result<
                     ));
             }
             return Err(Error::new(
-                failure.error_code,
+                failure_code,
                 "daemon startup failed; read private daemon diagnostics",
             ));
         }

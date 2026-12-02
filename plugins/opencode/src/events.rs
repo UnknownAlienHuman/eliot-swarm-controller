@@ -2921,7 +2921,7 @@ impl EventProcessor {
     ) {
         match self.stop_drain.request(
             reply,
-            "bad_state",
+            ErrorCode::BadState,
             "OpenCode stop is already waiting for native output drain",
         ) {
             StopRequest::Ready(receipt) => receipt.finish(self.finish_stop().await),

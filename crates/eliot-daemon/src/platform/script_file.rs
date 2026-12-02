@@ -1137,8 +1137,7 @@ pub(crate) fn remove_guarded_cleanup_file(file: File) -> Result<()> {
 fn cleanup_open_error(error: std::io::Error) -> Error {
     use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
     if error.raw_os_error().is_some_and(|code| {
-        code.as_str() == ERROR_SHARING_VIOLATION as i32
-            || code.as_str() == ERROR_LOCK_VIOLATION as i32
+        code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_LOCK_VIOLATION as i32
     }) {
         Error::new(
             ErrorCode::Busy,

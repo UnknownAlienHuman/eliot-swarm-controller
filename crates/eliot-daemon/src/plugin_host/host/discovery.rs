@@ -573,7 +573,10 @@ impl PluginHost {
         });
         response.await.map_err(|_| {
             Error::new(
-                options.interruption_code.unwrap_or("unavailable"),
+                options
+                    .interruption_code
+                    .cloned()
+                    .unwrap_or(ErrorCode::Unavailable),
                 "model.list reader stopped",
             )
         })?
@@ -945,7 +948,11 @@ impl PluginHost {
         let result = tokio::select! {
             result = tokio::time::timeout_at(until, read) =>
                 result.unwrap_or_else(|_| Err(Error::new(
-                    HarnessCapabilities::of(&harness).model_reader.interruption_code.unwrap_or("unavailable"),
+                    HarnessCapabilities::of(&harness)
+                        .model_reader
+                        .interruption_code
+                        .cloned()
+                        .unwrap_or(ErrorCode::Unavailable),
                     "model.list deadline exceeded",
                 ))),
             _ = stop.changed() => Err(Error::new(ErrorCode::Cancelled, "model.list was cancelled")),

@@ -61,7 +61,15 @@ impl From<StoredAgentDeleteReceipt> for AgentDeleteReceipt {
             } => Self::Pending,
             StoredAgentDeleteReceipt::Staged {
                 stage: AgentDeleteStage::Refused { error },
-            } => Self::Refused(Error::new(error.code, error.message)),
+            } => {
+                let Some(code) = ErrorCode::decode_wire(&error.code) else {
+                    return Self::Refused(Error::new(
+                        ErrorCode::InvalidReply,
+                        "stored agent deletion error code is invalid",
+                    ));
+                };
+                Self::Refused(Error::new(code, error.message))
+            }
         }
     }
 }

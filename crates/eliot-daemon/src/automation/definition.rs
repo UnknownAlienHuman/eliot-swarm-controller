@@ -1861,9 +1861,9 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
     }
     if rule.actions.len() != 1 {
         let code = if rule.actions.is_empty() {
-            "invalid"
+            ErrorCode::Invalid
         } else {
-            "unsupported"
+            ErrorCode::Unsupported
         };
         return Err(Error::new(
             code,

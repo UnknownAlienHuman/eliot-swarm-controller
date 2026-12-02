@@ -2,6 +2,7 @@
 //! profile builders validate against it, the plugins decode it, and the
 //! desktop lists it. Frozen profiles keep the plain string values.
 
+use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -25,11 +26,11 @@ pub struct NativeProfileInput<'a> {
 pub struct NativeProfileRefusal {
     pub field: &'static str,
     pub reason: String,
-    pub code: &'static str,
+    pub code: ErrorCode,
 }
 
 impl NativeProfileRefusal {
-    pub fn new(field: &'static str, reason: impl Into<String>, code: &'static str) -> Self {
+    pub fn new(field: &'static str, reason: impl Into<String>, code: ErrorCode) -> Self {
         Self {
             field,
             reason: reason.into(),

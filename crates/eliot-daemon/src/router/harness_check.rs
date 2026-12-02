@@ -497,7 +497,7 @@ impl Router {
         let turn = turn.ok_or_else(|| {
             CheckEnd::fail(
                 "turn_with_tool_call",
-                "unknown",
+                ErrorCode::Unknown,
                 "harness check SEND left no provable turn outcome",
             )
         })?;
@@ -507,17 +507,13 @@ impl Router {
             store
                 .turn_tool_calls(&work.agent_id, turn.generation, &turn.turn_id)
                 .map_err(|error| {
-                    CheckEnd::fail(
-                        "turn_with_tool_call",
-                        error.code.as_str().to_owned(),
-                        *error.message,
-                    )
+                    CheckEnd::fail("turn_with_tool_call", error.code, *error.message)
                 })?
         };
         if calls < 1 {
             return Err(CheckEnd::fail(
                 "turn_with_tool_call",
-                "harness_vendor",
+                ErrorCode::HarnessVendor,
                 "the harness completed the scenario turn without a tool call",
             ));
         }
@@ -558,7 +554,7 @@ impl Router {
         let send = resume.linked_command.ok_or_else(|| {
             CheckEnd::fail(
                 "resume",
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "harness check resume did not admit its linked SEND",
             )
         })?;
@@ -569,7 +565,7 @@ impl Router {
         let resumed = resumed.ok_or_else(|| {
             CheckEnd::fail(
                 "resume",
-                "unknown",
+                ErrorCode::Unknown,
                 "harness check resume left no provable turn outcome",
             )
         })?;
@@ -582,12 +578,14 @@ impl Router {
         let store = self.inner.store.lock().await;
         store
             .get_agent(agent_id)
-            .map_err(|error| {
-                CheckEnd::fail("launch", error.code.as_str().to_owned(), *error.message)
-            })
+            .map_err(|error| CheckEnd::fail("launch", error.code, *error.message))
             .and_then(|agent| {
                 agent.ok_or_else(|| {
-                    CheckEnd::fail("launch", "unknown", "harness check Agent disappeared")
+                    CheckEnd::fail(
+                        "launch",
+                        ErrorCode::Unknown,
+                        "harness check Agent disappeared",
+                    )
                 })
             })
     }
@@ -610,7 +608,7 @@ impl Router {
         if Instant::now() >= deadline {
             return Err(CheckEnd::fail(
                 step,
-                "timeout",
+                ErrorCode::Timeout,
                 "harness check exceeded its time budget",
             ));
         }
@@ -623,15 +621,14 @@ impl Router {
         let prepared = self
             .prepare_submission(command, &Principal::Owner)
             .await
-            .map_err(|error| {
-                CheckEnd::fail(step, error.code.as_str().to_owned(), *error.message)
-            })?;
+            .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?;
         if *shutdown.borrow() {
             return Ok(None);
         }
-        let admission = self.admit_check_command(prepared).await.map_err(|error| {
-            CheckEnd::fail(step, error.code.as_str().to_owned(), *error.message)
-        })?;
+        let admission = self
+            .admit_check_command(prepared)
+            .await
+            .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?;
         Ok(Some(admission))
     }
 
@@ -655,7 +652,7 @@ impl Router {
             if Instant::now() >= arm_by.min(work.deadline) {
                 return Err(CheckEnd::fail(
                     "steer",
-                    "harness_vendor",
+                    ErrorCode::HarnessVendor,
                     "the harness started no live turn to steer",
                 ));
             }
@@ -664,32 +661,24 @@ impl Router {
                 let agent = store
                     .get_agent(&work.agent_id)
                     .map_err(|error| {
-                        CheckEnd::fail(
-                            "turn_with_tool_call",
-                            error.code.as_str().to_owned(),
-                            *error.message,
-                        )
+                        CheckEnd::fail("turn_with_tool_call", error.code, *error.message)
                     })?
                     .ok_or_else(|| {
                         CheckEnd::fail(
                             "turn_with_tool_call",
-                            "unknown",
+                            ErrorCode::Unknown,
                             "harness check Agent disappeared",
                         )
                     })?;
                 let send = store
                     .get_command(&work.send_command_id)
                     .map_err(|error| {
-                        CheckEnd::fail(
-                            "turn_with_tool_call",
-                            error.code.as_str().to_owned(),
-                            *error.message,
-                        )
+                        CheckEnd::fail("turn_with_tool_call", error.code, *error.message)
                     })?
                     .ok_or_else(|| {
                         CheckEnd::fail(
                             "turn_with_tool_call",
-                            "unknown",
+                            ErrorCode::Unknown,
                             "harness check SEND disappeared",
                         )
                     })?;
@@ -704,18 +693,14 @@ impl Router {
                         && let Some(turn) = store
                             .get_turn(&work.agent_id, generation, turn_id)
                             .map_err(|error| {
-                                CheckEnd::fail(
-                                    "turn_with_tool_call",
-                                    error.code.as_str().to_owned(),
-                                    *error.message,
-                                )
+                                CheckEnd::fail("turn_with_tool_call", error.code, *error.message)
                             })?
                     {
                         check_turn_verdict(&store, &turn, "turn_with_tool_call")?;
                     }
                     return Err(CheckEnd::fail(
                         "steer",
-                        "harness_vendor",
+                        ErrorCode::HarnessVendor,
                         "the scenario turn ended before the steer was accepted",
                     ));
                 } else {
@@ -778,13 +763,13 @@ impl Router {
             let marks = self.wait_unknown_marks().await;
             let readback = {
                 let store = self.inner.store.lock().await;
-                let Some(command) = store.get_command(command_id).map_err(|error| {
-                    CheckEnd::fail(step, error.code.as_str().to_owned(), *error.message)
-                })?
+                let Some(command) = store
+                    .get_command(command_id)
+                    .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?
                 else {
                     return Err(CheckEnd::fail(
                         step,
-                        "unknown",
+                        ErrorCode::Unknown,
                         "harness check command disappeared",
                     ));
                 };
@@ -803,16 +788,9 @@ impl Router {
                         command.generation,
                         command.turn_id.as_deref(),
                     ) {
-                        let fetched =
-                            store
-                                .get_turn(agent, generation, turn_id)
-                                .map_err(|error| {
-                                    CheckEnd::fail(
-                                        step,
-                                        error.code.as_str().to_owned(),
-                                        *error.message,
-                                    )
-                                })?;
+                        let fetched = store
+                            .get_turn(agent, generation, turn_id)
+                            .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?;
                         // A turn the SEND completed with a definite outcome is
                         // provable even when a later foreign command (like the
                         // scenario steer) sits unsettled on the same turn: the
@@ -837,18 +815,12 @@ impl Router {
                                     &turn_ids,
                                     &marks.memory,
                                 )
-                                .map_err(|error| {
-                                    CheckEnd::fail(
-                                        step,
-                                        error.code.as_str().to_owned(),
-                                        *error.message,
-                                    )
-                                })?
+                                .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?
                                 .contains(turn_id)
                             {
                                 return Err(CheckEnd::fail(
                                     step,
-                                    "unknown",
+                                    ErrorCode::Unknown,
                                     "harness check turn outcome is unknown",
                                 ));
                             }
@@ -872,7 +844,7 @@ impl Router {
             if Instant::now() >= deadline {
                 return Err(CheckEnd::fail(
                     step,
-                    "timeout",
+                    ErrorCode::Timeout,
                     "harness check exceeded its time budget",
                 ));
             }
@@ -887,12 +859,12 @@ impl Router {
                     }
                 }, if !command_settles => {
                     if matches!(completion, Err(broadcast::error::RecvError::Closed)) {
-                        return Err(CheckEnd::fail(step, "unavailable", "harness check event bus closed"));
+                        return Err(CheckEnd::fail(step, ErrorCode::Unavailable, "harness check event bus closed"));
                     }
                 }
                 changed = progress.changed() => {
                     if changed.is_err() {
-                        return Err(CheckEnd::fail(step, "unavailable", "harness check progress closed"));
+                        return Err(CheckEnd::fail(step, ErrorCode::Unavailable, "harness check progress closed"));
                     }
                 }
                 changed = shutdown.changed() => {
@@ -1069,9 +1041,10 @@ fn check_command_failure(command: &Command, step: &'static str) -> CheckEnd {
             .and_then(|outcome| outcome.get(field))
             .and_then(Value::as_str)
     };
-    let mut error = Error::new(
-        text("code").or_else(|| text("reason")).unwrap_or("unknown"),
-        text("message").unwrap_or("harness check command ended without a proven result"),
+    let message = text("message").unwrap_or("harness check command ended without a proven result");
+    let mut error = text("code").or_else(|| text("reason")).map_or_else(
+        || Error::new(ErrorCode::Unknown, message),
+        |code| super::error_from_wire_code(code, message),
     );
     error.origin = outcome
         .and_then(|outcome| outcome.get("origin"))
@@ -1094,7 +1067,7 @@ enum CheckEnd {
 }
 
 impl CheckEnd {
-    fn fail(step: &'static str, code: impl Into<String>, message: impl Into<String>) -> Self {
+    fn fail(step: &'static str, code: ErrorCode, message: impl Into<String>) -> Self {
         Self::Step {
             step,
             error: Box::new(Error::new(code, message)),
@@ -1123,25 +1096,27 @@ fn check_turn_verdict(
         "succeeded" => Ok(()),
         "still_running" => Err(CheckEnd::fail(
             step,
-            "internal",
+            ErrorCode::Internal,
             "harness check read a running turn as settled",
         )),
-        _ => Err(CheckEnd::fail(
-            step,
-            store
+        _ => {
+            let code = store
                 .harness_check_turn_error_code(turn)
-                .map_err(|error| {
-                    CheckEnd::fail(step, error.code.as_str().to_owned(), *error.message)
-                })?
-                .unwrap_or_else(|| "unconfirmed_turn".to_owned()),
-            turn.native_error_message
+                .map_err(|error| CheckEnd::fail(step, error.code, *error.message))?;
+            let message = turn
+                .native_error_message
                 .as_deref()
                 .filter(|message| !message.trim().is_empty())
-                .map_or_else(
-                    || "the harness ended the scenario turn without success".to_owned(),
-                    str::to_owned,
-                ),
-        )),
+                .unwrap_or("the harness ended the scenario turn without success");
+            let error = code.as_deref().map_or_else(
+                || Error::new(ErrorCode::UnconfirmedTurn, message),
+                |code| super::error_from_wire_code(code, message),
+            );
+            Err(CheckEnd::Step {
+                step,
+                error: Box::new(error),
+            })
+        }
     }
 }
 

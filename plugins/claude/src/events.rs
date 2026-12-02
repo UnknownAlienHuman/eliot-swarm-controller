@@ -964,7 +964,7 @@ async fn dispatch_control(
         Control::EndStop { reply } => {
             if let StopRequest::Ready(receipt) = processor.stop_drain.request(
                 reply,
-                "unknown",
+                ErrorCode::Unknown,
                 "Claude stop settlement is already pending",
             ) {
                 let result = processor.finish_stop().await;
@@ -1978,7 +1978,7 @@ impl EventProcessor {
         if main_thread {
             let native_error_kind = record.get("error").and_then(Value::as_str);
             self.native_failure =
-                native_error_kind.and_then(|kind| claude_api_failure(kind, &text));
+                native_error_kind.map(|kind| claude_api_failure(kind, &text, &self.secrets));
             self.native_provider_restriction =
                 native_error_kind.and_then(claude_provider_restriction);
             if has_tool_uses {
@@ -3738,14 +3738,20 @@ impl EventProcessor {
             {
                 data["native_error"] =
                     json!({"code":"quota_exhausted", "message":"provider billing/quota refusal"});
-            } else if let Some(error) = &error {
+            } else if let Some(error) = &error
+                && error.code != ErrorCode::Unknown
+            {
                 attach_native_error(&mut data, Some(error.message.as_str()), &secrets);
                 if let Some(native_error) = data["native_error"].as_object_mut() {
                     native_error.insert("code".to_owned(), json!(error.code));
                 }
             }
-            let failure_origin = error
+            // A classified restriction remains authoritative when the assistant
+            // only supplied an unknown API kind.
+            let attributed_error = error
                 .as_ref()
+                .filter(|error| error.code != ErrorCode::Unknown || provider_restriction.is_none());
+            let failure_origin = attributed_error
                 .and_then(|error| error.origin)
                 .or_else(|| {
                     provider_restriction
@@ -3753,8 +3759,7 @@ impl EventProcessor {
                         .map(|_| eliot_core::FailureOrigin::Provider)
                 })
                 .unwrap_or(eliot_core::FailureOrigin::Unknown);
-            let failure_evidence = error
-                .as_ref()
+            let failure_evidence = attributed_error
                 .and_then(|error| error.origin_evidence.as_deref())
                 .unwrap_or(if provider_restriction.is_some() {
                     "rate_limit_event reported rejected status for this session and turn"
@@ -4202,50 +4207,87 @@ fn claude_provider_restriction(kind: &str) -> Option<eliot_core::ProviderRestric
     })
 }
 
-fn claude_api_failure(kind: &str, text: &str) -> Option<Error> {
+fn claude_api_failure(kind: &str, text: &str, secrets: &[String]) -> Error {
     use eliot_core::FailureOrigin;
     if kind == "billing_error" {
-        return Some(Error::provider(
+        return Error::provider(
             eliot_core::ProviderRestrictionKind::Quota,
             "plugin.claude.turn",
             "assistant.error upstream billing/quota refusal",
-        ));
+        );
     }
-    let (origin, evidence) = match kind {
-        "authentication_failed" | "oauth_org_not_allowed" | "account_on_hold" => (
+    let (code, origin, evidence) = match kind {
+        "authentication_failed" => (
+            ErrorCode::AuthenticationFailed,
             FailureOrigin::Provider,
             "assistant.error upstream authentication refusal",
         ),
-        "rate_limit" | "overloaded" => (
+        "oauth_org_not_allowed" => (
+            ErrorCode::OauthOrgNotAllowed,
+            FailureOrigin::Provider,
+            "assistant.error upstream authentication refusal",
+        ),
+        "account_on_hold" => (
+            ErrorCode::AccountOnHold,
+            FailureOrigin::Provider,
+            "assistant.error upstream authentication refusal",
+        ),
+        "rate_limit" => (
+            ErrorCode::RateLimit,
+            FailureOrigin::Provider,
+            "assistant.error upstream rate/capacity refusal",
+        ),
+        "overloaded" => (
+            ErrorCode::Overloaded,
             FailureOrigin::Provider,
             "assistant.error upstream rate/capacity refusal",
         ),
         "model_not_found" => (
+            ErrorCode::ModelNotFound,
             FailureOrigin::Provider,
             "assistant.error upstream model refusal",
         ),
         "server_error" => (
+            ErrorCode::ServerError,
             FailureOrigin::Provider,
             "assistant.error upstream server failure",
         ),
         "cloud_credential_error" => (
+            ErrorCode::CloudCredentialError,
             FailureOrigin::Environment,
             "local AWS or Google credential acquisition failed before an upstream request",
         ),
-        "invalid_request" | "max_output_tokens" => (
+        "invalid_request" => (
+            ErrorCode::InvalidRequest,
+            FailureOrigin::Harness,
+            "native refusal without structured upstream evidence",
+        ),
+        "max_output_tokens" => (
+            ErrorCode::MaxOutputTokens,
             FailureOrigin::Harness,
             "native refusal without structured upstream evidence",
         ),
         "api_error" => (
+            ErrorCode::ApiError,
             FailureOrigin::Unknown,
             "assistant.error reported an unclassified API error",
         ),
-        _ => return None,
+        _ => {
+            return Error::new(
+                ErrorCode::Unknown,
+                "assistant reported an unclassified API error",
+            )
+            .with_origin(
+                FailureOrigin::Unknown,
+                format!("unclassified assistant API kind: {kind}"),
+            )
+            .sanitized(&SecretPolicy::new(secrets.iter().cloned()));
+        }
     };
     let message = if is_blank_native_text(text) {
         kind.to_owned()
     } else {
         format!("{kind}: {}", text.trim())
     };
-    Some(Error::new(kind, message).with_origin(origin, evidence))
+    Error::new(code, message).with_origin(origin, evidence)
 }

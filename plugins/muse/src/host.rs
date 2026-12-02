@@ -1383,7 +1383,7 @@ impl MusePlugin {
             Err(error) => {
                 return Err(contextual_error(
                     error,
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Muse session/setModel may have changed native state; it will not be repeated",
                 ));
             }
@@ -1721,7 +1721,7 @@ impl MusePlugin {
                 session.phase = SessionPhase::Unknown;
                 return Err(contextual_error(
                     error,
-                    "unknown",
+                    ErrorCode::Unknown,
                     "Muse turn/start may have applied; the input will not be repeated",
                 ));
             }

@@ -384,7 +384,10 @@ impl Store {
                     }
                     rejected.push((
                         action.event_seq,
-                        Error::new(code.clone(), bounded_rule_rejection_message(message, code)),
+                        Error::new(
+                            super::decode_rule_rejection_code(code)?,
+                            bounded_rule_rejection_message(message, code),
+                        ),
                     ));
                     continue;
                 }
@@ -403,8 +406,11 @@ impl Store {
                     }
                     rejected.push((
                         action.event_seq,
-                        Error::new(code.clone(), bounded_rule_rejection_message(message, code))
-                            .with_where(failure_where.clone()),
+                        Error::new(
+                            super::decode_rule_rejection_code(code)?,
+                            bounded_rule_rejection_message(message, code),
+                        )
+                        .with_where(failure_where.clone()),
                     ));
                     continue;
                 }
@@ -422,7 +428,7 @@ impl Store {
                 rule_action_binding_error(&trigger, action.event_seq, action_request)
             };
             if let Some(code) = binding_error {
-                rejected.push((action.event_seq, Error::new(code, code)));
+                rejected.push((action.event_seq, Error::new(code.clone(), code.as_str())));
                 continue;
             }
             if should_suppress_own_event_send_or_run_tx(

@@ -246,7 +246,7 @@ impl WorkspaceManager {
             .join(&pending);
         let target = target
             .to_str()
-            .ok_or_else(|| problem("invalid", "managed workspace path is not UTF-8"))?;
+            .ok_or_else(|| problem(ErrorCode::Invalid, "managed workspace path is not UTF-8"))?;
         let frozen = WorkspaceGit::new()?
             .freeze(
                 repo,
@@ -273,10 +273,12 @@ impl WorkspaceManager {
                 branch: generated_branch,
             }),
         };
-        self.check_nonsecret(
-            serde_json::to_value(&input)
-                .map_err(|_| problem("invalid", "workspace preparation cannot be encoded"))?,
-        )?;
+        self.check_nonsecret(serde_json::to_value(&input).map_err(|_| {
+            problem(
+                ErrorCode::Invalid,
+                "workspace preparation cannot be encoded",
+            )
+        })?)?;
         Ok(input)
     }
 
@@ -324,7 +326,7 @@ impl WorkspaceManager {
                     })
                 {
                     return Err(problem(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "workspace process custody has not drained",
                     ));
                 }
@@ -359,7 +361,7 @@ impl WorkspaceManager {
                 }
                 if !workspace_git_effect_quiescent(&slot) {
                     return Err(problem(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "workspace process custody has not drained",
                     ));
                 }
@@ -375,7 +377,7 @@ impl WorkspaceManager {
             let _gate = slot.gate.clone().lock_owned().await;
             if !workspace_git_effect_quiescent(&slot) {
                 return Err(problem(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "workspace process custody changed during cleanup",
                 ));
             }
@@ -463,7 +465,7 @@ impl WorkspaceManager {
                     .is_some()
                 {
                     return Err(problem(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "bounded worktree removal did not reach a verified terminal result",
                     ));
                 }
@@ -496,7 +498,7 @@ impl WorkspaceManager {
                     .is_some()
                 {
                     return Err(problem(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "bounded branch removal did not reach a verified terminal result",
                     ));
                 }
@@ -520,7 +522,7 @@ impl WorkspaceManager {
             Ok(WorkspaceLaunchCleanup::Removed)
         } else {
             Err(problem(
-                "unknown",
+                ErrorCode::Unknown,
                 "workspace path, Git registration, and branch are not all absent after rollback",
             ))
         }
@@ -573,13 +575,16 @@ impl WorkspaceManager {
         loop {
             let Some((agent, current)) = self.start(command_id).await? else {
                 return Err(problem(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "workspace preparation disappeared",
                 ));
             };
             require_same(preparation, &current)?;
             if cancelled(&current) {
-                return Err(problem("bad_state", "workspace cancellation is pending"));
+                return Err(problem(
+                    ErrorCode::BadState,
+                    "workspace cancellation is pending",
+                ));
             }
             match current.phase {
                 WorkspacePhase::Ready => {
@@ -590,7 +595,7 @@ impl WorkspaceManager {
                             return Err(error);
                         }
                         return Err(problem(
-                            "unknown",
+                            ErrorCode::Unknown,
                             "ready workspace identity is unavailable",
                         ));
                     }
@@ -736,7 +741,7 @@ impl WorkspaceManager {
                         WorkspaceCreationOutcome::Verified { .. }
                     ) {
                         return Err(problem(
-                            "unknown",
+                            ErrorCode::Unknown,
                             "workspace identity changed before setup",
                         ));
                     }
@@ -748,7 +753,10 @@ impl WorkspaceManager {
                         .frozen_setup
                         .get(current.setup_index)
                         .ok_or_else(|| {
-                            problem("source_integrity", "workspace setup index is invalid")
+                            problem(
+                                ErrorCode::SourceIntegrity,
+                                "workspace setup index is invalid",
+                            )
                         })?;
                     {
                         let mut store = self.inner.store.lock().await;
@@ -790,7 +798,10 @@ impl WorkspaceManager {
                                 now_ms(),
                             )?;
                             self.publish(&change.events);
-                            return Err(problem("failed", "frozen setup command was not started"));
+                            return Err(problem(
+                                ErrorCode::Failed,
+                                "frozen setup command was not started",
+                            ));
                         }
                     };
                     let result = self
@@ -808,13 +819,15 @@ impl WorkspaceManager {
                         )
                         .await;
                     let _gate = slot.gate.clone().lock_owned().await;
-                    let (_, fresh) = self
-                        .start(command_id)
-                        .await?
-                        .ok_or_else(|| problem("not_found", "workspace preparation disappeared"))?;
+                    let (_, fresh) = self.start(command_id).await?.ok_or_else(|| {
+                        problem(ErrorCode::NotFound, "workspace preparation disappeared")
+                    })?;
                     require_same(&current, &fresh)?;
                     if cancelled(&fresh) {
-                        return Err(problem("bad_state", "workspace cancellation is pending"));
+                        return Err(problem(
+                            ErrorCode::BadState,
+                            "workspace cancellation is pending",
+                        ));
                     }
                     let outcome = match result.state {
                         RunState::Exited(0) if result.quiescent => WorkspaceSetupOutcome::Succeeded,
@@ -841,9 +854,9 @@ impl WorkspaceManager {
                     ) {
                         return Err(problem(
                             if change.value.phase == WorkspacePhase::Unknown {
-                                "unknown"
+                                ErrorCode::Unknown
                             } else {
-                                "failed"
+                                ErrorCode::Failed
                             },
                             "workspace setup did not establish readiness",
                         ));
@@ -851,7 +864,7 @@ impl WorkspaceManager {
                 }
                 _ => {
                     return Err(problem(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "workspace phase does not authorize preparation replay",
                     ));
                 }
@@ -863,14 +876,14 @@ impl WorkspaceManager {
         let agent = command
             .target
             .as_deref()
-            .ok_or_else(|| problem("invalid", "workspace removal has no Agent"))?;
+            .ok_or_else(|| problem(ErrorCode::Invalid, "workspace removal has no Agent"))?;
         let preparation = self
             .inner
             .store
             .lock()
             .await
             .get_workspace(agent)?
-            .ok_or_else(|| problem("not_found", "managed workspace was not found"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "managed workspace was not found"))?;
         let result = self.remove_workspace(command, &preparation).await;
         self.retire_slots(agent).await;
         result
@@ -1007,7 +1020,7 @@ impl WorkspaceManager {
                 || !workspace_git_effect_quiescent(slot)
             {
                 return Err(problem(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "workspace resolution or custody changed before Git cleanup",
                 ));
             }
@@ -1063,7 +1076,10 @@ impl WorkspaceManager {
         for candidate in candidates {
             let file = self.checked_scratch_file(preparation, &scratch, &candidate)?;
             if !seen.insert(file.clone()) {
-                return Err(problem("not_allowed", "duplicate scratch file identity"));
+                return Err(problem(
+                    ErrorCode::NotAllowed,
+                    "duplicate scratch file identity",
+                ));
             }
             files.push(file);
         }
@@ -1114,7 +1130,7 @@ impl WorkspaceManager {
         self.publish(&change.events);
         let command = store
             .get_command(&command.id)?
-            .ok_or_else(|| problem("not_found", "removal command disappeared"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "removal command disappeared"))?;
         Ok(json!({"command_id": command.id, "state": command.state, "outcome": command.outcome}))
     }
 
@@ -1132,7 +1148,7 @@ impl WorkspaceManager {
         let path = Path::new(&preparation.worktree_path);
         let parent = path
             .parent()
-            .ok_or_else(|| problem("invalid", "managed worktree has no parent"))
+            .ok_or_else(|| problem(ErrorCode::Invalid, "managed worktree has no parent"))
             .and_then(crate::platform::script_file::Directory::open);
         let _parent = match parent {
             Ok(parent) => parent,
@@ -1159,7 +1175,7 @@ impl WorkspaceManager {
                 if command.args.get("observe_missing").and_then(Value::as_bool) == Some(true) =>
             {
                 return removal_refused(
-                    "worktree_present",
+                    ErrorCode::WorktreePresent.as_str(),
                     "the managed worktree directory exists at reconciliation",
                     "missing_path",
                 );
@@ -1546,9 +1562,12 @@ impl WorkspaceManager {
                 store.has_open_git_sources_within(&preparation.worktree_path)
             })
             .await
-            .map_err(|_| problem("unknown", "Git source drain deadline elapsed"))??;
+            .map_err(|_| problem(ErrorCode::Unknown, "Git source drain deadline elapsed"))??;
             if Instant::now() >= deadline {
-                return Err(problem("unknown", "Git source drain deadline elapsed"));
+                return Err(problem(
+                    ErrorCode::Unknown,
+                    "Git source drain deadline elapsed",
+                ));
             }
             if !open {
                 return Ok(());
@@ -1567,14 +1586,14 @@ impl WorkspaceManager {
         let store = self.inner.store.lock().await;
         let current = store
             .get_workspace(&expected.agent)?
-            .ok_or_else(|| problem("not_found", "workspace preparation disappeared"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
         require_same(expected, &current)?;
         let retained = store
             .get_command(&command.id)?
-            .ok_or_else(|| problem("not_found", "removal command disappeared"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "removal command disappeared"))?;
         let owner = store
             .get_agent(&expected.agent)?
-            .ok_or_else(|| problem("not_found", "workspace owner disappeared"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace owner disappeared"))?;
         if current.phase != WorkspacePhase::Removing
             || cancelled(&current)
             || retained.verb != "worktree.remove"
@@ -1596,7 +1615,7 @@ impl WorkspaceManager {
                 != Some(command.id.as_str())
         {
             return Err(problem(
-                "unknown",
+                ErrorCode::Unknown,
                 "workspace removal marker or authority changed",
             ));
         }
@@ -1610,11 +1629,10 @@ impl WorkspaceManager {
         candidate: &Path,
     ) -> Result<PathBuf> {
         let managed = self.inner.data_root.join("worktrees");
-        let managed = canonical_root(
-            managed
-                .to_str()
-                .ok_or_else(|| problem("invalid", "managed workspace root is not UTF-8"))?,
-        )?;
+        let managed =
+            canonical_root(managed.to_str().ok_or_else(|| {
+                problem(ErrorCode::Invalid, "managed workspace root is not UTF-8")
+            })?)?;
         let workspace = canonical_root(&preparation.worktree_path)?;
         let source = canonical_root(&preparation.repo_path)?;
         if workspace == managed
@@ -1623,24 +1641,27 @@ impl WorkspaceManager {
             || !candidate.is_absolute()
         {
             return Err(problem(
-                "invalid",
+                ErrorCode::Invalid,
                 "scratch file is outside its managed worktree",
             ));
         }
         reject_path_components(candidate)?;
         reject_links(candidate)?;
         let metadata = fs::symlink_metadata(candidate)
-            .map_err(|_| problem("unknown", "scratch file cannot be inspected"))?;
+            .map_err(|_| problem(ErrorCode::Unknown, "scratch file cannot be inspected"))?;
         if !metadata.file_type().is_file() {
             return Err(problem(
-                "invalid",
+                ErrorCode::Invalid,
                 "scratch candidate is not a regular file",
             ));
         }
         let file = fs::canonicalize(candidate)
-            .map_err(|_| problem("unknown", "scratch file cannot be resolved"))?;
+            .map_err(|_| problem(ErrorCode::Unknown, "scratch file cannot be resolved"))?;
         if !file.starts_with(&workspace) || file == workspace {
-            return Err(problem("invalid", "scratch file escaped its worktree"));
+            return Err(problem(
+                ErrorCode::Invalid,
+                "scratch file escaped its worktree",
+            ));
         }
         for directory in scratch {
             let path = workspace.join(directory);
@@ -1656,7 +1677,7 @@ impl WorkspaceManager {
             }
         }
         Err(problem(
-            "invalid",
+            ErrorCode::Invalid,
             "file is outside admitted scratch directories",
         ))
     }
@@ -1705,7 +1726,7 @@ impl WorkspaceManager {
                 || recorded["head"].as_str() != Some(head))
         {
             return Err(problem(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 &format!(
                     "workspace changed after resume verification: original branch '{}' and observed branch '{}'",
                     preparation.requested_branch, branch
@@ -1726,10 +1747,10 @@ impl WorkspaceManager {
         let store = self.inner.store.lock().await;
         let command = store
             .get_command(&preparation.start_command_id)?
-            .ok_or_else(|| problem("source_integrity", "workspace start is missing"))?;
+            .ok_or_else(|| problem(ErrorCode::SourceIntegrity, "workspace start is missing"))?;
         let agent = store
             .get_agent(&preparation.agent)?
-            .ok_or_else(|| problem("not_found", "workspace Agent disappeared"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace Agent disappeared"))?;
         Ok(
             matches!(command.state, CommandState::Accepted | CommandState::Queued)
                 && agent.generation.checked_add(1) == Some(preparation.target_generation)
@@ -1815,7 +1836,10 @@ impl WorkspaceManager {
                         .and_then(|value| value.get("command_id"))
                         .and_then(Value::as_str)
                         .ok_or_else(|| {
-                            problem("source_integrity", "unknown removal has no command id")
+                            problem(
+                                ErrorCode::SourceIntegrity,
+                                "unknown removal has no command id",
+                            )
                         })?;
                     if preparation.outcome.as_ref().is_some_and(|outcome| {
                         outcome["result"]["code"] == "identity_changed"
@@ -1869,7 +1893,7 @@ impl WorkspaceManager {
         let store = self.inner.store.lock().await;
         let current = store
             .get_workspace(&preparation.agent)?
-            .ok_or_else(|| problem("not_found", "workspace disappeared during recovery"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace disappeared during recovery"))?;
         drop(store);
         if self.pending_start(&current).await?
             && self.verify_ready_start(&git, &current).await.is_ok()
@@ -2052,17 +2076,17 @@ impl WorkspaceManager {
         let store = self.inner.store.lock().await;
         let command = store
             .get_command(id)?
-            .ok_or_else(|| problem("not_found", "workspace command was not found"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace command was not found"))?;
         let target = command
             .target
             .as_deref()
-            .ok_or_else(|| problem("invalid", "workspace command has no Agent"))?;
+            .ok_or_else(|| problem(ErrorCode::Invalid, "workspace command has no Agent"))?;
         let Some(preparation) = store.get_workspace(target)? else {
             return Ok(None);
         };
         let agent = store
             .get_agent(target)?
-            .ok_or_else(|| problem("not_found", "workspace Agent was not found"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace Agent was not found"))?;
         if preparation.start_command_id != id
             || !is_start_verb(command.verb.as_str())
             || !matches!(
@@ -2072,7 +2096,7 @@ impl WorkspaceManager {
             || agent.generation.checked_add(1) != Some(preparation.target_generation)
         {
             return Err(problem(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "workspace no longer precedes its exact start",
             ));
         }
@@ -2091,7 +2115,7 @@ impl WorkspaceManager {
         let store = self.inner.store.lock().await;
         let actual = store
             .get_workspace(&expected.agent)?
-            .ok_or_else(|| problem("not_found", "workspace preparation disappeared"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
         require_same(expected, &actual)?;
         Ok(actual.phase == WorkspacePhase::Creating
             && actual
@@ -2110,12 +2134,12 @@ impl WorkspaceManager {
         let store = self.inner.store.lock().await;
         let actual = store
             .get_workspace(&expected.agent)?
-            .ok_or_else(|| problem("not_found", "workspace preparation disappeared"))?;
+            .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
         require_same(expected, &actual)?;
         if actual.phase != phase || actual.setup_index != expected.setup_index || cancelled(&actual)
         {
             return Err(problem(
-                "bad_state",
+                ErrorCode::BadState,
                 "workspace marker changed or cancellation is pending",
             ));
         }
@@ -2134,28 +2158,33 @@ impl WorkspaceManager {
             WorkspacePhase::SetupReady | WorkspacePhase::Ready
         ) {
             return Err(problem(
-                "bad_state",
+                ErrorCode::BadState,
                 "worktree ACL repair is outside a managed workspace lifecycle boundary",
             ));
         }
         if slot.removal_write_guard.lock_recover().is_some() {
             return Err(problem(
-                "bad_state",
+                ErrorCode::BadState,
                 "worktree ACL repair is blocked by the active removal fence",
             ));
         }
 
         let path = Path::new(&preparation.worktree_path);
         reject_links(path)?;
-        let managed_root = fs::canonicalize(self.inner.data_root.join("worktrees"))
-            .map_err(|_| problem("unavailable", "managed worktree root is unavailable"))?;
+        let managed_root =
+            fs::canonicalize(self.inner.data_root.join("worktrees")).map_err(|_| {
+                problem(
+                    ErrorCode::Unavailable,
+                    "managed worktree root is unavailable",
+                )
+            })?;
         reject_links(&managed_root)?;
         let path = fs::canonicalize(path)
-            .map_err(|_| problem("unavailable", "managed worktree is unavailable"))?;
+            .map_err(|_| problem(ErrorCode::Unavailable, "managed worktree is unavailable"))?;
         reject_links(&path)?;
         if path == managed_root || !path.starts_with(&managed_root) {
             return Err(problem(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "worktree ACL repair is limited to daemon-managed worktrees",
             ));
         }
@@ -2189,7 +2218,10 @@ impl WorkspaceManager {
     async fn register_slot(&self, preparation: &WorkspacePreparation) -> Result<Arc<Slot>> {
         let _startup = self.inner.startup_gate.lock().await;
         if self.inner.startup_closed.load(Ordering::SeqCst) {
-            return Err(problem("unavailable", "workspace startup is closed"));
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "workspace startup is closed",
+            ));
         }
         self.retire_slots_locked(&preparation.agent).await;
         Ok(self.slot(preparation))
@@ -2267,7 +2299,7 @@ impl WorkspaceManager {
         let secrets: Vec<_> = self.inner.secrets.lock_recover().iter().cloned().collect();
         if SecretPolicy::new(secrets).contains_value(&value) {
             return Err(problem(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "workspace preparation contains a known credential",
             ));
         }
@@ -2279,10 +2311,10 @@ impl WorkspaceManager {
             let store = self.inner.store.lock().await;
             let stop = store
                 .get_command(stop_command_id)?
-                .ok_or_else(|| problem("not_found", "stop command was not found"))?;
+                .ok_or_else(|| problem(ErrorCode::NotFound, "stop command was not found"))?;
             if stop.verb != "stop" {
                 return Err(problem(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "workspace cancellation requires a stop command",
                 ));
             }
@@ -2294,7 +2326,7 @@ impl WorkspaceManager {
             };
             let start = store
                 .get_command(&preparation.start_command_id)?
-                .ok_or_else(|| problem("source_integrity", "workspace start is missing"))?;
+                .ok_or_else(|| problem(ErrorCode::SourceIntegrity, "workspace start is missing"))?;
             if !matches!(
                 start.state,
                 CommandState::Accepted | CommandState::Queued | CommandState::Unknown
@@ -2322,12 +2354,12 @@ impl WorkspaceManager {
             let mut store = self.inner.store.lock().await;
             let current = store
                 .get_workspace(&preparation.agent)?
-                .ok_or_else(|| problem("not_found", "workspace preparation disappeared"))?;
+                .ok_or_else(|| problem(ErrorCode::NotFound, "workspace preparation disappeared"))?;
             require_same(preparation, &current)?;
             if cancelled(&current) {
                 if stop_id(&current) != Some(stop_command_id) {
                     return Err(problem(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "another workspace cancellation is unresolved",
                     ));
                 }
@@ -2635,14 +2667,14 @@ async fn drain_bounded<R: AsyncRead + Unpin>(mut stream: R) -> Result<()> {
         let count = stream
             .read(&mut buffer)
             .await
-            .map_err(|_| problem("unknown", "workspace output read failed"))?;
+            .map_err(|_| problem(ErrorCode::Unknown, "workspace output read failed"))?;
         if count == 0 {
             return Ok(());
         }
         total = total.saturating_add(count);
         if total > OUTPUT_BYTES {
             return Err(problem(
-                "unknown",
+                ErrorCode::Unknown,
                 "workspace output exceeds its capture bound",
             ));
         }
@@ -2695,7 +2727,7 @@ fn require_same(expected: &WorkspacePreparation, actual: &WorkspacePreparation) 
         || expected.start_command_id != actual.start_command_id
     {
         return Err(problem(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "workspace preparation identity changed",
         ));
     }
@@ -2719,7 +2751,7 @@ fn stop_id(preparation: &WorkspacePreparation) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-fn problem(code: &str, message: &str) -> Error {
+fn problem(code: ErrorCode, message: &str) -> Error {
     Error::new(code, message)
 }
 
@@ -2727,13 +2759,18 @@ fn frozen_scratch(profile: &Value) -> Result<Vec<String>> {
     let directories = match profile.get("scratch") {
         None => return Ok(vec!["target/".to_owned(), "node_modules/".to_owned()]),
         Some(Value::Array(values)) if values.len() <= 64 => values,
-        _ => return Err(problem("invalid", "frozen scratch directories are invalid")),
+        _ => {
+            return Err(problem(
+                ErrorCode::Invalid,
+                "frozen scratch directories are invalid",
+            ));
+        }
     };
     let mut scratch = Vec::with_capacity(directories.len());
     for directory in directories {
         let directory = directory
             .as_str()
-            .ok_or_else(|| problem("invalid", "frozen scratch directory is not text"))?;
+            .ok_or_else(|| problem(ErrorCode::Invalid, "frozen scratch directory is not text"))?;
         let relative = directory.trim_end_matches('/');
         if relative.is_empty()
             || directory.len() > 4096
@@ -2743,7 +2780,7 @@ fn frozen_scratch(profile: &Value) -> Result<Vec<String>> {
             })
         {
             return Err(problem(
-                "invalid",
+                ErrorCode::Invalid,
                 "frozen scratch directory is not a safe relative path",
             ));
         }
@@ -2756,15 +2793,18 @@ fn reject_path_components(path: &Path) -> Result<()> {
     for component in path.components() {
         match component {
             Component::ParentDir | Component::CurDir => {
-                return Err(problem("invalid", "scratch path contains traversal"));
+                return Err(problem(
+                    ErrorCode::Invalid,
+                    "scratch path contains traversal",
+                ));
             }
             Component::Normal(part) => {
                 let part = part
                     .to_str()
-                    .ok_or_else(|| problem("invalid", "scratch path is not UTF-8"))?;
+                    .ok_or_else(|| problem(ErrorCode::Invalid, "scratch path is not UTF-8"))?;
                 if part.contains([':', '\0']) || part.eq_ignore_ascii_case(".git") {
                     return Err(problem(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "scratch path contains Git metadata or an alternate stream",
                     ));
                 }
@@ -2802,7 +2842,7 @@ pub(crate) fn require_managed_cleanup_path(data_root: &Path, path: &Path) -> Res
     let path = crate::platform::script_file::CleanupPath::open(path)?;
     if !path.in_root(&data_root.join("worktrees"))? {
         return Err(problem(
-            "worktree_root_foreign",
+            ErrorCode::WorktreeRootForeign,
             "worktree is outside this daemon's managed root",
         ));
     }
@@ -2861,6 +2901,12 @@ fn workspace_creation_error(outcome: &WorkspaceCreationOutcome) -> Option<Error>
             origin,
             origin_evidence,
         } => (code, message, failure_where, origin, origin_evidence),
+    };
+    let Some(code) = ErrorCode::decode_wire(code) else {
+        return Some(problem(
+            ErrorCode::InvalidReply,
+            "stored workspace creation error code is invalid",
+        ));
     };
     let mut error = problem(code, message).with_where(
         failure_where

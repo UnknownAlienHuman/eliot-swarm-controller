@@ -178,11 +178,11 @@ pub(crate) async fn supervise_with<F, Fut, H>(
             Some(Ok(outcome)) => outcome,
             Some(Err(error)) => {
                 let code = if error.is_panic() {
-                    "worker_panicked"
+                    ErrorCode::WorkerPanicked
                 } else if error.is_cancelled() {
-                    "worker_cancelled"
+                    ErrorCode::WorkerCancelled
                 } else {
-                    "worker_task_failed"
+                    ErrorCode::WorkerTaskFailed
                 };
                 WorkerOutcome::Failed(Error::new(code, "background worker task failed"))
             }

@@ -1820,26 +1820,26 @@ impl Store {
     /// `unknown` across a restart. Retirement planning must consult this
     /// before any preflight; the apply-time recheck stays as the second
     /// gate.
-    pub fn retirement_plan_gate(&self, artifact: &ArtifactView) -> Result<Option<&'static str>> {
+    pub fn retirement_plan_gate(&self, artifact: &ArtifactView) -> Result<Option<ErrorCode>> {
         if artifact.state == "unknown" {
-            return Ok(Some("owner_review_required"));
+            return Ok(Some(ErrorCode::OwnerReviewRequired));
         }
         if !self.cleanup_agent_quiescent(artifact)? {
-            return Ok(Some("agent_not_quiescent"));
+            return Ok(Some(ErrorCode::AgentNotQuiescent));
         }
         self.cleanup_worktree_blocker(artifact)
     }
 
-    fn cleanup_worktree_blocker(&self, artifact: &ArtifactView) -> Result<Option<&'static str>> {
+    fn cleanup_worktree_blocker(&self, artifact: &ArtifactView) -> Result<Option<ErrorCode>> {
         self.ensure_committed_reads()?;
         if artifact.kind != ArtifactKind::Worktree {
             return Ok(None);
         }
         if project_assignment::workspace_path_bound(&self.connection, &artifact.path)? {
-            return Ok(Some("assignment_bound"));
+            return Ok(Some(ErrorCode::AssignmentBound));
         }
         if workspace::workspace_has_borrowers(&self.connection, &artifact.agent, &artifact.path)? {
-            return Ok(Some("workspace_borrowed"));
+            return Ok(Some(ErrorCode::WorkspaceBorrowed));
         }
         Ok(None)
     }

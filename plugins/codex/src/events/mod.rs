@@ -529,7 +529,7 @@ impl EventProcessor {
             Control::EndStop { reply } => {
                 if let StopRequest::Ready(receipt) = self.stop_drain.request(
                     reply,
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Codex stop is already waiting for native output drain",
                 ) {
                     receipt.finish(self.finish_stop().await);

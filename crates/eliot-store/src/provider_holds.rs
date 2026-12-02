@@ -494,9 +494,9 @@ impl Store {
                 super::agent_lifecycle::custody_blocker_tx(&tx, num, false, None)?
             {
                 let code = if blocker.unknown_artifact {
-                    "provider_probe_artifact_unknown"
+                    ErrorCode::ProviderProbeArtifactUnknown
                 } else {
-                    "busy"
+                    ErrorCode::Busy
                 };
                 return Err(Error::new(
                     code,

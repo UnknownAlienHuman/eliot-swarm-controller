@@ -704,7 +704,7 @@ impl Store {
                         &stored.view,
                         revision,
                         cursor + 1..=through,
-                        &Error::new(code, message),
+                        &Error::new(decode_rule_rejection_code(&code)?, message),
                         now,
                     )?);
                 }
@@ -725,7 +725,8 @@ impl Store {
                         &stored.view,
                         revision,
                         cursor + 1..=through,
-                        &Error::new(code, message).with_where(failure_where),
+                        &Error::new(decode_rule_rejection_code(&code)?, message)
+                            .with_where(failure_where),
                         now,
                     )?);
                 }
@@ -1034,13 +1035,13 @@ impl Store {
             &request,
         )? {
             (!bound || validated_rule_inject_point(&request).is_none())
-                .then_some("rule_action_binding_invalid")
+                .then_some(ErrorCode::RuleActionBindingInvalid)
         } else {
             rule_action_binding_error(&trigger, event_seq, &request)
         };
         if let Some(code) = binding_error {
             request.id = key.child_id.clone();
-            let error = Error::new(code, code);
+            let error = Error::new(code.clone(), code.as_str());
             return reject_rule_event(tx, &self.write_faulted, &key, &error, now);
         }
         validate_rule_key_inputs(
@@ -2516,9 +2517,9 @@ pub(super) fn rule_run_action_binding_error(
     revision: i64,
     event_seq: i64,
     request: &SubmitCommand,
-) -> Result<Option<&'static str>> {
+) -> Result<Option<ErrorCode>> {
     if !valid_targetless_rule_run_request(request) {
-        return Ok(Some("rule_action_binding_invalid"));
+        return Ok(Some(ErrorCode::RuleActionBindingInvalid));
     }
     match scripts::validate_rule_run_context_tx(
         tx,
@@ -2529,7 +2530,9 @@ pub(super) fn rule_run_action_binding_error(
         &request.args,
     ) {
         Ok(()) => Ok(None),
-        Err(error) if error.code == ErrorCode::Invalid => Ok(Some("rule_action_binding_invalid")),
+        Err(error) if error.code == ErrorCode::Invalid => {
+            Ok(Some(ErrorCode::RuleActionBindingInvalid))
+        }
         Err(error) => Err(error),
     }
 }
@@ -2986,16 +2989,16 @@ fn rule_action_binding_error(
     event: &StoredRuleTrigger,
     event_seq: i64,
     request: &SubmitCommand,
-) -> Option<&'static str> {
+) -> Option<ErrorCode> {
     let needs_turn = if request.verb == "inject" {
         let Some(point) = validated_rule_inject_point(request) else {
-            return Some("rule_action_binding_invalid");
+            return Some(ErrorCode::RuleActionBindingInvalid);
         };
         // The retained `at` alias has always required the event's turn binding.
         request.args.get("point").is_none() || point != core::InjectPoint::NextInput
     } else {
         if !valid_event_rule_action_request(request) {
-            return Some("rule_action_binding_invalid");
+            return Some(ErrorCode::RuleActionBindingInvalid);
         }
         matches!(
             request.verb.as_str(),
@@ -3006,13 +3009,13 @@ fn rule_action_binding_error(
         let Ok(frozen) =
             serde_json::from_value::<core::api::FrozenGitPublish>(request.args.clone())
         else {
-            return Some("rule_action_binding_invalid");
+            return Some(ErrorCode::RuleActionBindingInvalid);
         };
         return (event.kind != "project.check.passed"
             || frozen.source_event_seq != event_seq
             || event.agent.map(format_agent_id).as_deref() != Some(frozen.agent.as_str())
             || event.generation != Some(frozen.generation))
-        .then_some("rule_action_binding_invalid");
+        .then_some(ErrorCode::RuleActionBindingInvalid);
     }
     if matches!(
         request.verb.as_str(),
@@ -3034,7 +3037,7 @@ fn rule_action_binding_error(
             && (event.kind != "request.opened"
                 || request.request_id.as_deref() != event.request_id.as_deref()))
     {
-        return Some("rule_action_binding_invalid");
+        return Some(ErrorCode::RuleActionBindingInvalid);
     }
     None
 }
@@ -3277,6 +3280,15 @@ fn rule_min_interval_reached(
 
 fn rule_limit_reached(count: i64, max: u64) -> bool {
     u64::try_from(count).is_ok_and(|count| count >= max)
+}
+
+fn decode_rule_rejection_code(code: &str) -> Result<ErrorCode> {
+    ErrorCode::decode_wire(code).ok_or_else(|| {
+        Error::new(
+            ErrorCode::InvalidReply,
+            "stored rule rejection code is invalid",
+        )
+    })
 }
 
 fn validate_rule_rejection_code(code: &str) -> Result<()> {

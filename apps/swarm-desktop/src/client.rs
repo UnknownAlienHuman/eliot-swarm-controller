@@ -213,7 +213,7 @@ pub async fn list_agents_by_row(
 /// instead of acting again, see [`crate::state::uncertain`]).
 pub fn invalid_reply(method: &str, what: &str) -> Error {
     Error::new(
-        crate::live::INVALID_REPLY,
+        ErrorCode::InvalidReply,
         format!("Swarm's {method} reply did not match the request: {what}"),
     )
 }

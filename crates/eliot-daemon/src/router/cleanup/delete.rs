@@ -337,19 +337,19 @@ fn require_agent_delete_cleanup(plan: &CleanupPlan, response: &CleanupApplyRespo
         .filter(|(_, outcome)| outcome.outcome != "removed")
         .min_by_key(|(item, _)| item.artifact.kind != ArtifactKind::NativeSession)
     {
-        let reason = outcome.reason.as_deref().unwrap_or("cleanup_refused");
         let object = match item.artifact.kind {
             ArtifactKind::NativeSession => "native chat",
             ArtifactKind::Other => "provider probe directory",
             _ => "managed worktree",
         };
-        return Err(Error::new(
-            reason,
-            format!(
-                "{} {object} cleanup was refused. Swarm kept the task.",
-                item.artifact.agent
-            ),
-        ));
+        let message = format!(
+            "{} {object} cleanup was refused. Swarm kept the task.",
+            item.artifact.agent
+        );
+        return Err(match outcome.reason.as_deref() {
+            Some(code) => super::super::error_from_wire_code(code, &message),
+            None => Error::new(ErrorCode::CleanupRefused, message),
+        });
     }
     Ok(())
 }

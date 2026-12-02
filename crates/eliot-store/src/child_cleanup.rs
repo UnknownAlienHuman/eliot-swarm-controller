@@ -174,8 +174,14 @@ pub(super) fn require_automatic_removal_tx(
         ));
     };
     if state != "registered" {
+        let Some(code) = ErrorCode::decode_wire(&state) else {
+            return Err(Error::new(
+                ErrorCode::InvalidReply,
+                "stored worktree artifact state is invalid",
+            ));
+        };
         return Err(Error::new(
-            state,
+            code,
             "the worktree artifact is no longer registered",
         ));
     }

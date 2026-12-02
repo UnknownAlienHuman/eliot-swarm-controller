@@ -2289,7 +2289,7 @@ async fn read_nul_records(
 
 fn listing_limit(records: usize, bytes: usize, limit: &str) -> Error {
     Error::new(
-        GIT_LISTING_LIMIT,
+        ErrorCode::GitListingLimit,
         format!("Git listing reached {records} records and {bytes} bytes and exceeded {limit}"),
     )
 }
