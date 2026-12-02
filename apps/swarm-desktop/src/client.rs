@@ -16,6 +16,11 @@ use std::{
 };
 
 use eliot_core::api::HarnessListResponse;
+#[cfg(windows)]
+use eliot_core::api::auth_login::{
+    MAX_NATIVE_AUTH_HELPER_FRAME_BYTES, NATIVE_AUTH_HELPER_PROTOCOL_VERSION, NativeAuthHelperReply,
+    NativeAuthHelperRequest, NativeAuthOperation,
+};
 use eliot_core::api::{
     AgentArchiveRequest, AgentDeleteRequest, AgentGetRequest, AgentGetResponse, AgentListRequest,
     AgentListResponse, AgentResultRequest, AgentResultResponse, AgentTreeResponse, ArchivedFilter,
@@ -36,9 +41,7 @@ use eliot_core::api::{
     auth_login::{
         AuthDesktopClaimRequest, AuthDesktopClaimResponse, AuthDesktopPollRequest,
         AuthDesktopPollResponse, AuthDesktopReportRequest, AuthDesktopReportResponse,
-        AuthLoginRequest, AuthLoginResponse, MAX_NATIVE_AUTH_HELPER_FRAME_BYTES,
-        NATIVE_AUTH_HELPER_PROTOCOL_VERSION, NativeAuthHelperReply, NativeAuthHelperRequest,
-        NativeAuthOperation,
+        AuthLoginRequest, AuthLoginResponse,
     },
 };
 use eliot_core::{Command, Error, Result};
