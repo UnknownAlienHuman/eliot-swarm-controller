@@ -184,6 +184,8 @@ pub(crate) enum CliCommand {
     Checkpoint(CheckpointArgs),
     /// Read Git task records bound to an Agent generation.
     Binding(BindingArgs),
+    /// Create, edit or read durable Task definitions.
+    Task(TaskArgs),
     /// Read the current Git snapshot for an Agent's workspace.
     GitStatus(GitStatusArgs),
     /// Digest an Agent's patch for review: files, packages, new
@@ -908,6 +910,73 @@ pub(crate) struct CheckpointArgs {
 pub(crate) struct BindingArgs {
     #[command(subcommand)]
     pub(crate) command: BindingCommand,
+}
+
+#[derive(Args)]
+pub(crate) struct TaskArgs {
+    #[command(subcommand)]
+    pub(crate) command: TaskCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TaskCommand {
+    /// Create a Task from a complete JSON definition.
+    Create {
+        /// Caller-retained ULID for the mutation.
+        #[arg(
+            long,
+            conflicts_with = "definition_json",
+            required_unless_present = "definition_json"
+        )]
+        definition: Option<PathBuf>,
+        /// Complete TaskDefinition JSON, bounded to the standard CLI input limit.
+        #[arg(
+            long,
+            conflicts_with = "definition",
+            required_unless_present = "definition"
+        )]
+        definition_json: Option<String>,
+    },
+    /// Edit a ready Task with a complete JSON definition.
+    Edit {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        expected_rev: i64,
+        #[arg(
+            long,
+            conflicts_with = "definition_json",
+            required_unless_present = "definition_json"
+        )]
+        definition: Option<PathBuf>,
+        /// Complete TaskDefinition JSON, bounded to the standard CLI input limit.
+        #[arg(
+            long,
+            conflicts_with = "definition",
+            required_unless_present = "definition"
+        )]
+        definition_json: Option<String>,
+    },
+    /// List durable Tasks after an opaque cursor.
+    List {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    /// Read one Task section at an optional revision and byte offset.
+    Get {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, default_value = "task.md")]
+        section: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        rev: Option<i64>,
+        #[arg(long)]
+        content_digest: Option<String>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
