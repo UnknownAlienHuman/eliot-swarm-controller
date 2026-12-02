@@ -1,11 +1,12 @@
 use super::{MODE_OPEN, Principal, Router, insertion_facts::InsertionFact};
+use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::{
     CommandState, ContextWaitRequest, Error, Event, GitUpstreamMoved, Result,
     api::{HandoffResponse, MailMode, MailSendRequest, SWARM_MAIL_SENDER},
 };
 use eliot_store::Store;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::Ordering;
 use tokio::sync::{broadcast, watch};
@@ -567,13 +568,17 @@ impl Router {
         }
     }
 
-    pub(super) async fn inject_wait(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: ContextWaitRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    pub(super) async fn inject_wait(
+        &self,
+        params: RpcParams<'_, eliot_core::ContextWaitRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::Command>> {
+        let request: ContextWaitRequest = params.decode()?;
         let read = json!({"id": request.id});
         let mut poll = self.long_poll(request.wait_ms);
         loop {
-            let value = self.command_get(&read, principal).await?;
+            let response = self.command_get(RpcParams::new(&read), principal).await?;
+            let value = response.as_value();
             if value["verb"] != "inject" {
                 return Err(Error::new(
                     "invalid",
@@ -593,7 +598,7 @@ impl Router {
                     })
                     .await?
             {
-                return Ok(value);
+                return Ok(response);
             }
         }
     }

@@ -604,12 +604,11 @@ pub(super) fn authorize_retained_work_read(
 impl Router {
     pub(super) async fn swarm_reparent(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ReparentRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::ReparentResponse>> {
         require_owner(principal)?;
-        let request: eliot_core::api::ReparentRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: eliot_core::api::ReparentRequest = params.decode()?;
         request.validate()?;
         let mut store = self.inner.store.lock().await;
         let change = store.reparent(
@@ -618,7 +617,7 @@ impl Router {
             crate::common::now_ms(),
         )?;
         self.publish_locked(&change.events);
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "cannot encode reparent response"))
     }
 
@@ -641,11 +640,10 @@ impl Router {
 
     pub(super) async fn command_children(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::CommandChildrenRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: CommandChildrenRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::CommandChildrenResponse>> {
+        let request: CommandChildrenRequest = params.decode()?;
         request.validate()?;
         let id = request.id.as_str();
         let store = self.inner.store.lock().await;
@@ -682,7 +680,7 @@ impl Router {
             children: page.children,
             next: page.next,
         };
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|error| Error::new("internal", format!("encode command children: {error}")))
     }
 }

@@ -1,18 +1,20 @@
 # Eliot Swarm reference
 
-Call the inherited `swarm` MCP tool as `{"method":"...","params":{...}}`. Use canonical method names. Call `api.identity` when identity or scope is unclear; use `api.methods` or `api.help` only when a method or field is unclear. If MCP is unavailable, use the approved `swarm` executable and its help; never pass credentials.
+Use `swarm_search` with `{"query":"..."}` to find visible canonical methods and their full argument schemas. Call `swarm_run` as `{"command":"...","args":{...}}`. Call `api.identity` through `swarm_run` when identity or scope is unclear. If MCP is unavailable, use the approved `swarm` executable and its help. Keep credentials out of tool arguments.
 
 Use `swarm show AGENT --json` and `swarm result AGENT --json` for machine
 readback. Add `--metadata` to result when you need the current Agent metadata.
 
 ## Call shapes
 
-Pass only documented fields; anything else is rejected. Minimal shapes:
-`agent.get` takes only `id`; `api.help` takes `method`. A `mail.send` needs
-`to` (canonical `a<number>` ids) and `text`; a `child.run` launch needs `text`.
-New mutations omit `id` on MCP and reuse the minted value for retries; a
-`child.run` continuation passes that `id` with `wait_ms`. Use `api.help` for
-the full DTO before guessing a field.
+Pass only documented fields. Supply `id` to `agent.get`, `to` (canonical
+`a<number>` ids) and `text` to `mail.send`, and `text` to launch with `child.run`.
+New mutations may omit `id` on MCP and reuse the returned value for readback.
+A `child.run` continuation passes that `id` with `wait_ms`. Use `swarm_search` to
+inspect the full argument schema before guessing a field. A caller-supplied
+mutation id is forwarded unchanged and echoed in success or structured error
+results. After an uncertain mutation, read back with that same id before
+deciding whether another action is necessary.
 
 ## Delegation
 
@@ -41,7 +43,7 @@ Inline `Mail from` entries include sender, topic, delivery id and body. `Mail fr
 
 `who` reports Git-backed attribution and advisory claims. Use `claim.set` with a project-relative glob when coordinating shared files, and release the claim when finished. Claims do not grant write access.
 
-Read a variable and its version before computing a write. Use `var.set` with `expect_version`; after a version conflict, reread and recompute. An uncertain write needs exact retained readback or a retry with the same id, caller, method and payload.
+Read a variable and its version before computing a write. Use `var.set` with `expect_version`; after a version conflict, reread and recompute. For an uncertain write, read back the exact retained outcome with the same id, caller and method.
 
 ## Artifacts
 

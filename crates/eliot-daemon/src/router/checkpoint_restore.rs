@@ -1,4 +1,4 @@
-use super::*;
+use super::{RpcParams, RpcReply, *};
 use eliot_core::api::{CheckpointRestoreRequest, CheckpointRestoreResponse};
 use eliot_store::{CheckpointRestoreAdmission, CheckpointRestoreIntent};
 
@@ -14,12 +14,11 @@ struct RestoreDecision {
 impl Router {
     pub(super) async fn checkpoint_restore(
         &self,
-        params: &Value,
+        params: RpcParams<'_, CheckpointRestoreRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<CheckpointRestoreResponse>> {
         require_owner(principal)?;
-        let mut request: CheckpointRestoreRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let mut request: CheckpointRestoreRequest = params.decode()?;
         request.validate()?;
         let retained = self
             .inner
@@ -279,7 +278,9 @@ impl Router {
     }
 }
 
-fn encode_outcome(outcome: CheckpointRestoreResponse) -> Result<Value> {
-    serde_json::to_value(outcome)
+fn encode_outcome(
+    outcome: CheckpointRestoreResponse,
+) -> Result<RpcReply<CheckpointRestoreResponse>> {
+    RpcReply::encode(outcome)
         .map_err(|_| Error::new("internal", "checkpoint restore result cannot be encoded"))
 }

@@ -1,25 +1,24 @@
 use super::load_patch_agent;
+use super::{RpcParams, RpcReply};
 use crate::router::{Principal, Router};
 use crate::{git_monitor::GitProbe, platform::script_file::Directory, workspace_git::DiffCheckout};
 use eliot_core::{
     Error, Result, SecretPolicy,
     api::{
         AgentDiffRequest, AgentDiffResponse, GitDiffFile, GitDiffSource, GitView,
-        MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, discovery::decode_params,
-        valid_diff_path,
+        MAX_DIFF_TEXT_BYTES, MAX_DIFF_TEXT_FILES, MAX_DIFF_TEXT_HUNKS, valid_diff_path,
     },
 };
 use eliot_plugin::edit_path::CanonicalEditRoot;
-use serde_json::Value;
 use std::{collections::BTreeSet, fmt::Write as _, io::Read, path::Path};
 
 impl Router {
     pub(in crate::router) async fn agent_diff(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::AgentDiffRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: AgentDiffRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::AgentDiffResponse>> {
+        let request: AgentDiffRequest = params.decode()?;
         request.validate()?;
         let (agent, workspace, prepared, turn) = {
             let store = self.inner.store.lock().await;
@@ -181,8 +180,7 @@ impl Router {
             truncated: diff.truncated,
         };
         request.validate_response(&response)?;
-        serde_json::to_value(response)
-            .map_err(|_| Error::new("internal", "diff could not be encoded"))
+        RpcReply::encode(response).map_err(|_| Error::new("internal", "diff could not be encoded"))
     }
 }
 

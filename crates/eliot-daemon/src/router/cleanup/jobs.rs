@@ -19,15 +19,17 @@ impl Drop for CleanupWorker {
 impl Router {
     pub(in crate::router) async fn cleanup_apply(
         &self,
-        params: &Value,
+        params: RpcParams<'_, CleanupApplyRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: CleanupApplyRequest = coordination::decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            APPLY,
-            CleanupApplyRequest::validate,
-        )?;
+    ) -> Result<RpcReply<CleanupApplyResponse>> {
+        let request = params.decode_with(|raw| {
+            coordination::decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                APPLY,
+                CleanupApplyRequest::validate,
+            )
+        })?;
         if request.delete_remote {
             require_owner(principal)?;
         }
@@ -43,12 +45,12 @@ impl Router {
                 // worktree command whose durable applied result arrived late.
                 (_, retained, _) = store.begin_cleanup_apply(&name, &request, now_ms(), true)?;
             }
-            return encoded(visible_apply(retained, active));
+            return cleanup_reply(visible_apply(retained, active));
         }
         self.check_cleanup_admission()?;
         let (plan, mut response, attempt) =
             store.begin_cleanup_apply(&name, &request, now_ms(), true)?;
-        let accepted = encoded(visible_apply(response.clone(), true))?;
+        let accepted = visible_apply(response.clone(), true);
         let worker = self.claim_cleanup_worker(&request.id);
         tokio::spawn(async move {
             let _attempt = attempt;
@@ -72,27 +74,29 @@ impl Router {
             );
             router.log_cleanup_error(&request.id, result.and(settle));
         });
-        Ok(accepted)
+        cleanup_reply(accepted)
     }
 
     pub(in crate::router) async fn cleanup_apply_all(
         &self,
-        params: &Value,
+        params: RpcParams<'_, CleanupApplyAllRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<CleanupJobStatus>> {
         require_owner(principal)?;
-        let request: CleanupApplyAllRequest = coordination::decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            APPLY_ALL,
-            CleanupApplyAllRequest::validate,
-        )?;
+        let request = params.decode_with(|raw| {
+            coordination::decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                APPLY_ALL,
+                CleanupApplyAllRequest::validate,
+            )
+        })?;
         let payload = encoded(&request)?;
         let mut store = self.inner.store.lock().await;
         if let Some(status) =
             store.cleanup_replay::<CleanupJobStatus>(OWNER, &request.id, APPLY_ALL, &payload)?
         {
-            return encoded(self.visible_bulk_status(
+            return cleanup_reply(self.visible_bulk_status(
                 &store,
                 OWNER,
                 status,
@@ -108,10 +112,18 @@ impl Router {
             current_apply_id: None,
             reason: None,
         };
-        let accepted = encoded(&status)?;
+        let accepted = status.clone();
+        let accepted_value = encoded(&accepted)?;
         // The ordinary Store admission validates the ULID retry window on a
         // receipt miss, including after write-history retention prunes it.
-        store.record_write(&request.id, OWNER, APPLY_ALL, &payload, &accepted, now_ms())?;
+        store.record_write(
+            &request.id,
+            OWNER,
+            APPLY_ALL,
+            &payload,
+            &accepted_value,
+            now_ms(),
+        )?;
         let worker = self.claim_cleanup_worker(&request.id);
         tokio::spawn(async move {
             let router = &worker.0;
@@ -123,22 +135,24 @@ impl Router {
             let settle = router.persist_bulk_status(&status).await;
             router.log_cleanup_error(&status.id, result.and(settle));
         });
-        Ok(accepted)
+        cleanup_reply(accepted)
     }
 
     pub(in crate::router) async fn cleanup_status(
         &self,
-        params: &Value,
+        params: RpcParams<'_, CleanupStatusRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: CleanupStatusRequest = coordination::decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "cleanup.status",
-            CleanupStatusRequest::validate,
-        )?;
+    ) -> Result<RpcReply<CleanupJobStatus>> {
+        let request = params.decode_with(|raw| {
+            coordination::decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "cleanup.status",
+                CleanupStatusRequest::validate,
+            )
+        })?;
         let store = self.inner.store.lock().await;
-        encoded(self.read_cleanup_status(&store, &principal_name(principal), &request.id)?)
+        cleanup_reply(self.read_cleanup_status(&store, &principal_name(principal), &request.id)?)
     }
 
     pub(super) fn check_cleanup_admission(&self) -> Result<()> {
@@ -227,10 +241,9 @@ impl Router {
         let mut native_kept = HashSet::new();
         let inventory = loop {
             self.check_cleanup_worker_shutdown()?;
-            let params = encoded(&request)?;
             let mut page = match self
                 .cleanup_plan_page(
-                    &params,
+                    request.clone(),
                     &Principal::Owner,
                     None,
                     false,

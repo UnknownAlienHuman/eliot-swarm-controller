@@ -1,6 +1,6 @@
 //! One-call Agent child launch, first input, durable wait and compact result.
 
-use super::{Principal, Router, hierarchy, principal_name};
+use super::{Principal, Router, RpcParams, RpcReply, hierarchy, principal_name};
 use eliot_core::{
     Command, CommandState, Error, Result, SubmitCommand,
     api::{
@@ -17,10 +17,17 @@ use std::collections::{BTreeSet, HashMap};
 const CHILD_RUN_CHANGED_FILES_READ: usize = MAX_CHILD_RUN_CHANGED_FILES + 1;
 
 impl Router {
-    pub(super) async fn child_run(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: eliot_core::api::ChildRunRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
-        request.validate()?;
+    pub(super) async fn child_run(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ChildRunRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<ChildRunResponse>> {
+        let request = params.decode_with(|raw| {
+            let request: eliot_core::api::ChildRunRequest =
+                eliot_core::api::discovery::decode_params(raw.clone())?;
+            request.validate()?;
+            Ok(request)
+        })?;
         if request.is_continuation() {
             self.continue_child_run(&request, principal).await
         } else {
@@ -32,7 +39,7 @@ impl Router {
         &self,
         request: &eliot_core::api::ChildRunRequest,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<ChildRunResponse>> {
         let (parent, _) = require_agent(principal)?;
         let text = request
             .text
@@ -104,7 +111,7 @@ impl Router {
         &self,
         request: &eliot_core::api::ChildRunRequest,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<ChildRunResponse>> {
         let (launch, linked) = self.load_child_run_commands(&request.id, principal).await?;
         if linked.is_none() && launch.state == CommandState::Applied {
             return Err(Error::new(
@@ -177,7 +184,7 @@ impl Router {
         principal: &Principal,
         wait_ms: u64,
         register_zero_wait: bool,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<ChildRunResponse>> {
         let Some(linked) = linked else {
             let response = ChildRunResponse {
                 id: id.to_owned(),
@@ -200,9 +207,12 @@ impl Router {
             SwarmWaitRequest::new(vec![linked.id.clone()], Vec::new(), "all", wait_ms);
         let wait_params = serde_json::to_value(&wait_request)
             .map_err(|_| Error::new("internal", "child.run wait could not be encoded"))?;
-        let wait_response: SwarmWaitResponse =
-            serde_json::from_value(self.swarm_wait(&wait_params, principal).await?)
-                .map_err(|_| Error::new("internal", "child.run wait reply was invalid"))?;
+        let wait_response: SwarmWaitResponse = serde_json::from_value(
+            self.swarm_wait(RpcParams::new(&wait_params), principal)
+                .await?
+                .into_value(),
+        )
+        .map_err(|_| Error::new("internal", "child.run wait reply was invalid"))?;
         wait_request
             .validate_response(&wait_response)
             .map_err(|_| Error::new("internal", "child.run wait reply did not match its input"))?;
@@ -330,9 +340,12 @@ impl Router {
         );
         let params = serde_json::to_value(&request)
             .map_err(|_| Error::new("internal", "child.run digest could not be encoded"))?;
-        let response: SwarmDigestResponse =
-            serde_json::from_value(self.swarm_digest(&params, principal).await?)
-                .map_err(|_| Error::new("internal", "child.run digest reply was invalid"))?;
+        let response: SwarmDigestResponse = serde_json::from_value(
+            self.swarm_digest(RpcParams::new(&params), principal)
+                .await?
+                .into_value(),
+        )
+        .map_err(|_| Error::new("internal", "child.run digest reply was invalid"))?;
         request.validate_response(&response).map_err(|_| {
             Error::new("internal", "child.run digest reply did not match its input")
         })?;
@@ -587,7 +600,7 @@ fn status_from_wait(entry: &WaitEntryResult) -> Result<ChildRunStatus> {
     }
 }
 
-fn encode_child_run(response: ChildRunResponse) -> Result<Value> {
-    serde_json::to_value(response)
+fn encode_child_run(response: ChildRunResponse) -> Result<RpcReply<ChildRunResponse>> {
+    RpcReply::encode(response)
         .map_err(|_| Error::new("internal", "child.run response could not be encoded"))
 }

@@ -9,7 +9,7 @@
 pub(super) mod program;
 
 use super::{
-    Principal, Router,
+    Principal, Router, RpcParams, RpcReply,
     coordination::decode_coordination_request,
     goal_scope::{
         ScopeFinding, changed_check_inputs, finding, outside_scope, scope_reminder, with_finding,
@@ -30,9 +30,10 @@ use eliot_core::{
     api::{
         CHECK_SPAWN_RETRYABLE, GoalCheckDeadlineStatus, GoalClearRequest, GoalContinuationStage,
         GoalDefinition, GoalGetRequest, GoalMode, GoalPauseRequest, GoalResumeRequest,
-        GoalRoundRequest, GoalSetRequest, GoalStatus, MAX_GOAL_CHECK_DEADLINE_STATUS,
-        MAX_GOAL_CHECK_TIMEOUT_MS, MAX_GOAL_OBSERVATION_BYTES, derive_goal_check_deadline_ms,
-        goal_check_digest, inference::sha256_hex, truncate_bytes,
+        GoalRoundCloseRequest, GoalRoundRequest, GoalRoundResponse, GoalSetRequest, GoalStatus,
+        GoalView, MAX_GOAL_CHECK_DEADLINE_STATUS, MAX_GOAL_CHECK_TIMEOUT_MS,
+        MAX_GOAL_OBSERVATION_BYTES, derive_goal_check_deadline_ms, goal_check_digest,
+        inference::sha256_hex, truncate_bytes,
     },
     limits::MAX_FRAME_BYTES,
 };
@@ -292,14 +293,20 @@ impl Router {
         self.inner.goal_reconcile.subscribe()
     }
 
-    pub(super) async fn goal_set(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: GoalSetRequest = decode_goal_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "goal.set",
-            GoalSetRequest::validate,
-        )?;
+    pub(super) async fn goal_set(
+        &self,
+        params: RpcParams<'_, GoalSetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<GoalView>> {
+        let request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.set",
+                GoalSetRequest::validate,
+            )
+        })?;
         require_eliot_mode(request.mode)?;
         let principal = super::principal_name(principal);
         // A retry is answered from the retained result before the workspace
@@ -363,18 +370,24 @@ impl Router {
             self.notify_goal_reconcile();
         }
         request.validate_response(&view)?;
-        serde_json::to_value(view)
+        RpcReply::encode(view)
             .map_err(|_| Error::new("internal", "goal state could not be encoded"))
     }
 
-    pub(super) async fn goal_get(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: GoalGetRequest = decode_goal_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "goal.get",
-            GoalGetRequest::validate,
-        )?;
+    pub(super) async fn goal_get(
+        &self,
+        params: RpcParams<'_, GoalGetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<Option<GoalView>>> {
+        let request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.get",
+                GoalGetRequest::validate,
+            )
+        })?;
         require_eliot_mode(request.mode)?;
         // A missing Goal reads as none, never as an error.
         let view = self
@@ -384,7 +397,7 @@ impl Router {
             .await
             .goal_get(&request.agent, request.mode.as_str())?;
         request.validate_response(&view)?;
-        serde_json::to_value(view)
+        RpcReply::encode(view)
             .map_err(|_| Error::new("internal", "goal state could not be encoded"))
     }
 
@@ -477,14 +490,20 @@ impl Router {
         Ok(statuses)
     }
 
-    pub(super) async fn goal_pause(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: GoalPauseRequest = decode_goal_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "goal.pause",
-            GoalPauseRequest::validate,
-        )?;
+    pub(super) async fn goal_pause(
+        &self,
+        params: RpcParams<'_, GoalPauseRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<GoalView>> {
+        let request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.pause",
+                GoalPauseRequest::validate,
+            )
+        })?;
         require_eliot_mode(request.mode)?;
         let view = {
             let mut store = self.inner.store.lock().await;
@@ -511,18 +530,24 @@ impl Router {
             view
         };
         request.validate_response(&view)?;
-        serde_json::to_value(view)
+        RpcReply::encode(view)
             .map_err(|_| Error::new("internal", "goal state could not be encoded"))
     }
 
-    pub(super) async fn goal_clear(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: GoalClearRequest = decode_goal_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "goal.clear",
-            GoalClearRequest::validate,
-        )?;
+    pub(super) async fn goal_clear(
+        &self,
+        params: RpcParams<'_, GoalClearRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<GoalView>> {
+        let request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.clear",
+                GoalClearRequest::validate,
+            )
+        })?;
         require_eliot_mode(request.mode)?;
         let view = {
             let mut store = self.inner.store.lock().await;
@@ -549,18 +574,24 @@ impl Router {
             view
         };
         request.validate_response(&view)?;
-        serde_json::to_value(view)
+        RpcReply::encode(view)
             .map_err(|_| Error::new("internal", "goal state could not be encoded"))
     }
 
-    pub(super) async fn goal_resume(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: GoalResumeRequest = decode_goal_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "goal.resume",
-            GoalResumeRequest::validate,
-        )?;
+    pub(super) async fn goal_resume(
+        &self,
+        params: RpcParams<'_, GoalResumeRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<GoalView>> {
+        let request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.resume",
+                GoalResumeRequest::validate,
+            )
+        })?;
         require_eliot_mode(request.mode)?;
         let view = {
             let mut store = self.inner.store.lock().await;
@@ -577,33 +608,53 @@ impl Router {
             self.notify_goal_reconcile();
         }
         request.validate_response(&view)?;
-        serde_json::to_value(view)
+        RpcReply::encode(view)
             .map_err(|_| Error::new("internal", "goal state could not be encoded"))
     }
 
     pub(super) async fn goal_round_close(
         &self,
-        params: &Value,
+        params: RpcParams<'_, GoalRoundCloseRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: eliot_core::api::GoalRoundCloseRequest = decode_goal_request(
-            params,
-            principal,
-            &self.inner.secrets,
-            "goal.round.close",
-            eliot_core::api::GoalRoundCloseRequest::validate,
-        )?;
+    ) -> Result<RpcReply<eliot_core::api::GoalRoundCloseResponse>> {
+        let request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.round.close",
+                GoalRoundCloseRequest::validate,
+            )
+        })?;
         let mut store = self.inner.store.lock().await;
         let change = store.goal_round_close(&request, now_ms())?;
         self.publish_locked(&change.events);
         request.validate_response(&change.value)?;
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "Goal round close receipt could not be encoded"))
     }
 
-    pub(super) async fn goal_round(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        self.goal_round_with(params, principal, real_goal_check)
-            .await
+    pub(super) async fn goal_round(
+        &self,
+        params: RpcParams<'_, GoalRoundRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<GoalRoundResponse>> {
+        let _request = params.decode_with(|raw| {
+            decode_goal_request(
+                raw,
+                principal,
+                &self.inner.secrets,
+                "goal.round",
+                GoalRoundRequest::validate,
+            )
+        })?;
+        let response = self
+            .goal_round_with(params.as_value(), principal, real_goal_check)
+            .await?;
+        let response: GoalRoundResponse = serde_json::from_value(response)
+            .map_err(|_| Error::new("internal", "goal.round result could not be encoded"))?;
+        RpcReply::encode(response)
+            .map_err(|_| Error::new("internal", "goal.round result could not be encoded"))
     }
 
     async fn goal_round_with(

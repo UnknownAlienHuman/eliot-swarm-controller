@@ -11,6 +11,7 @@ use super::{
     Principal, Router, UnknownMarks, WaitScope, coordination::decode_coordination_request,
     principal_name,
 };
+use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::{
     Error, Result,
@@ -21,7 +22,6 @@ use eliot_core::{
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::DigestRow;
-use serde_json::Value;
 use tokio::{
     sync::watch,
     time::{Duration, MissedTickBehavior, interval},
@@ -185,11 +185,10 @@ fn delivered_response(
 impl Router {
     pub(super) async fn swarm_digest(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::SwarmDigestRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: SwarmDigestRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::SwarmDigestResponse>> {
+        let request: SwarmDigestRequest = params.decode()?;
         request.validate()?;
         match principal {
             Principal::Owner | Principal::Agent { .. } => {}
@@ -269,7 +268,7 @@ impl Router {
                     pending_response(&request, snapshot)?
                 };
                 request.validate_response(&response)?;
-                return serde_json::to_value(response).map_err(|_| {
+                return RpcReply::encode(response).map_err(|_| {
                     Error::new("internal", "swarm.digest response could not be encoded")
                 });
             }
@@ -277,7 +276,7 @@ impl Router {
                 let results = digest_results_locked(&store, &row, &marks)?;
                 let response = delivered_response(&row, mail_id, results)?;
                 request.validate_response(&response)?;
-                return serde_json::to_value(response).map_err(|_| {
+                return RpcReply::encode(response).map_err(|_| {
                     Error::new("internal", "swarm.digest response could not be encoded")
                 });
             }
@@ -287,7 +286,7 @@ impl Router {
             match self.deliver_digest(&row.id).await {
                 Ok(Some(response)) => {
                     request.validate_response(&response)?;
-                    return serde_json::to_value(response).map_err(|_| {
+                    return RpcReply::encode(response).map_err(|_| {
                         Error::new("internal", "swarm.digest response could not be encoded")
                     });
                 }
@@ -299,12 +298,12 @@ impl Router {
             // with the settled snapshot; the driver retries.
             let pending = pending_response(&request, snapshot)?;
             request.validate_response(&pending)?;
-            return serde_json::to_value(pending)
+            return RpcReply::encode(pending)
                 .map_err(|_| Error::new("internal", "swarm.digest response could not be encoded"));
         }
         let pending = pending_response(&request, snapshot)?;
         request.validate_response(&pending)?;
-        serde_json::to_value(pending)
+        RpcReply::encode(pending)
             .map_err(|_| Error::new("internal", "swarm.digest response could not be encoded"))
     }
 

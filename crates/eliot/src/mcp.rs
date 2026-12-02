@@ -11,14 +11,14 @@
 //!
 //! Auth boundary: the `_auth`/`_payload` envelope is built server-side by
 //! the daemon client from the inherited environment. Tool arguments
-//! (`method`, `params`) can never inject or override credentials, and no
+//! (`command`, `args`) can never inject or override credentials, and no
 //! credential, token, or raw environment value is echoed to tool output or
-//! logs. The tool is intentionally generic: `{ method, params }` maps 1:1 to
-//! the existing management client; discovery and DTO schemas come from the daemon.
-//! A mutation call may omit `params.id`: this frontend mints one fresh ULID
+//! logs. `swarm_search` reads caller-visible methods and full argument schemas;
+//! `swarm_run` maps `{ command, args }` to the existing management client.
+//! A mutation call may omit `args.id`: this frontend mints one fresh ULID
 //! for that call, forwards it, and returns it as top-level `id` on both success
 //! and structured error. A caller that needs to recover after losing the whole
-//! response supplies its own stable id, forwarded untouched for daemon validation. This frontend never auto-retries a call,
+//! response supplies its own stable id, forwarded untouched for dispatcher validation. This frontend never auto-retries a call,
 //! never pretends rollback on cancel, and never replays.
 //! Incoming stdio frames are bounded by the SDK's own transport limit; the
 //! peer-facing `params` size reuses the daemon 4 MiB frame limit.
@@ -39,6 +39,7 @@ pub use http::run_http;
 use std::path::{Path, PathBuf};
 
 use eliot_core::Event;
+use eliot_core::api::discovery::is_mutation_id_method;
 use eliot_core::api::{
     EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsSubscribeRequest,
     EventsSubscribeResponse,
@@ -64,17 +65,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
 
-const TOOL_NAME: &str = "swarm";
-const TOOL_DESCRIPTION: &str = "Call a Swarm method with inherited authentication. Use api.methods or api.help when you need a name or example. Omit a mutation id to mint one. Keep it for exact retries.";
-const REQUIRE_AGENT_INSTRUCTIONS: &str = "Use the swarm MCP tool and the eliot-swarm skill when your task needs coordination. Call known methods directly. Use api.identity if you need your identity or scope. Retain mutation IDs for exact retries. Never mint a new one after an uncertain outcome. Never put credentials or tokens in tool arguments.";
+const SEARCH_TOOL: &str = "swarm_search";
+const RUN_TOOL: &str = "swarm_run";
+const SEARCH_LIMIT: usize = 10;
+const SEARCH_DESCRIPTION: &str = "Find registered Swarm operations visible to your identity, with summaries and full argument schemas.";
+const RUN_DESCRIPTION: &str = "Call a registered Swarm operation with inherited authentication. Omit a mutation id to mint one; retain it for same-id readback after an uncertain outcome. Never retry a mutation automatically.";
+const REQUIRE_AGENT_INSTRUCTIONS: &str = "Use swarm_search(query) to find registered methods and their argument schemas, then swarm_run(command,args) to call one. Identity is inherited; never pass credentials. Keep caller-provided mutation ids. After an uncertain mutation outcome, read back using the same id; never automatically retry.";
 
-const INVALID_ARGS_MESSAGE: &str = "tool arguments must be an object with method and params";
+const INVALID_ARGS_MESSAGE: &str = "tool arguments do not match the selected Swarm tool schema";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ToolArgs {
-    method: String,
-    params: Map<String, Value>,
+struct SearchArgs {
+    query: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunArgs {
+    command: String,
+    args: Map<String, Value>,
 }
 
 /// MCP stdio entry point. The `data_dir` already comes from `--data-dir` /
@@ -230,7 +240,10 @@ impl ServerHandler for EliotMcpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, McpError>> + MaybeSendFuture + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(vec![tool_definition()])))
+        std::future::ready(Ok(ListToolsResult::with_all_items(vec![
+            search_tool_definition(),
+            run_tool_definition(),
+        ])))
     }
 
     fn call_tool(
@@ -254,83 +267,76 @@ impl ServerHandler for EliotMcpHandler {
                     None,
                 ));
             }
-            if request.name.as_ref() != TOOL_NAME {
+            if !matches!(request.name.as_ref(), SEARCH_TOOL | RUN_TOOL) {
                 return Err(McpError::invalid_params("tool not found", None));
             }
             let args = request
                 .arguments
                 .map(Value::Object)
                 .ok_or_else(|| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?;
-            let parsed: ToolArgs = serde_json::from_value(args)
+            if request.name.as_ref() == SEARCH_TOOL {
+                let parsed: SearchArgs = serde_json::from_value(args)
+                    .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?;
+                if parsed.query.len() > 128 {
+                    return Err(McpError::invalid_params(INVALID_ARGS_MESSAGE, None));
+                }
+                let result = search_methods(
+                    &data_dir,
+                    &parsed.query,
+                    remote.as_ref(),
+                    require_agent,
+                    agent_http,
+                    agent_identity.as_ref(),
+                )
+                .await;
+                return match result {
+                    Ok(value) => Ok(CallToolResult::structured(value).into()),
+                    Err(error) => Ok(CallToolResult::structured_error(mcp_error_value(
+                        &error,
+                        &request_id,
+                        None,
+                    ))
+                    .into()),
+                };
+            }
+            let parsed: RunArgs = serde_json::from_value(args)
                 .map_err(|_| McpError::invalid_params(INVALID_ARGS_MESSAGE, None))?;
-            if parsed.method.trim().is_empty() {
+            if parsed.command.trim().is_empty() {
                 return Err(McpError::invalid_params(INVALID_ARGS_MESSAGE, None));
             }
-            let mut params_map = parsed.params;
-            let minted_id = mint_missing_mutation_id(&parsed.method, &mut params_map);
+            let mut params_map = parsed.args;
+            let output_id = mutation_caller_id(&parsed.command, &mut params_map);
             let params = Value::Object(params_map);
             if let Ok(encoded) = serde_json::to_string(&params)
                 && encoded.len().saturating_add(1) > eliot_client::MAX_RPC_FRAME_BYTES
             {
-                return Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(
-                    "frame_too_large",
-                )])
+                let error = eliot_core::Error::new("frame_too_large", "frame_too_large");
+                return Ok(CallToolResult::structured_error(mcp_error_value(
+                    &error,
+                    &request_id,
+                    output_id.as_ref(),
+                ))
                 .into());
             }
-            let result = match remote.as_ref() {
-                Some(remote) => {
-                    eliot_client::client_call_with_remote_mcp_tool(
-                        Path::new(&data_dir),
-                        &parsed.method,
-                        params,
-                        remote,
-                    )
-                    .await
-                }
-                None if require_agent => {
-                    let call_id = ulid::Ulid::new().to_string();
-                    if agent_http {
-                        match agent_identity.as_ref() {
-                            Some(identity) => {
-                                eliot_client::client_call_with_explicit_agent_mcp_tool(
-                                    Path::new(&data_dir),
-                                    &parsed.method,
-                                    params,
-                                    &call_id,
-                                    &identity.agent_id,
-                                    identity.generation,
-                                    &identity.token,
-                                )
-                                .await
-                            }
-                            None => Err(eliot_core::Error::new(
-                                "not_allowed",
-                                "Agent MCP request identity is missing",
-                            )),
-                        }
-                    } else {
-                        eliot_client::client_call_with_agent_mcp_tool(
-                            Path::new(&data_dir),
-                            &parsed.method,
-                            params,
-                            &call_id,
-                        )
-                        .await
-                    }
-                }
-                None => {
-                    eliot_client::client_call(Path::new(&data_dir), &parsed.method, params).await
-                }
-            };
+            let result = authenticated_tool_call(
+                &data_dir,
+                &parsed.command,
+                params,
+                remote.as_ref(),
+                require_agent,
+                agent_http,
+                agent_identity.as_ref(),
+            )
+            .await;
             match result {
                 Ok(value) => {
-                    let output = success_output(&parsed.method, &value, minted_id.as_deref(), http);
+                    let output = success_output(&parsed.command, &value, output_id.as_ref(), http);
                     Ok(CallToolResult::structured(output).into())
                 }
                 Err(error) => Ok(CallToolResult::structured_error(mcp_error_value(
                     &error,
                     &request_id,
-                    minted_id.as_deref(),
+                    output_id.as_ref(),
                 ))
                 .into()),
             }
@@ -354,26 +360,28 @@ fn context_agent_http_identity(context: &RequestContext<RoleServer>) -> Option<A
         .cloned()
 }
 
-/// Mint one fresh ULID into `params` when a mutation call omits `id`
-/// (absent or null). Returns the minted id so the caller can retain it for
-/// exact retry. An explicit id is never touched; non-mutation methods and
-/// unknown methods pass through unchanged.
-fn mint_missing_mutation_id(method: &str, params: &mut Map<String, Value>) -> Option<String> {
-    if !eliot_daemon::is_mutation_id_method(method) {
+/// Mint one fresh ULID into `args` when a registered mutation call omits `id`
+/// (absent or null). Return the explicit or minted caller id for response
+/// readback. Non-mutation methods and unknown methods pass through unchanged.
+fn mutation_caller_id(method: &str, params: &mut Map<String, Value>) -> Option<Value> {
+    if !is_mutation_id_method(method) {
         return None;
     }
-    if !matches!(params.get("id"), None | Some(Value::Null)) {
-        return None;
+    match params.get("id") {
+        Some(Value::String(id)) if id.len() <= eliot_core::limits::MAX_COMMAND_ID_BYTES => {
+            return Some(Value::String(id.clone()));
+        }
+        Some(Value::Null) | None => {}
+        _ => return None,
     }
     let id = ulid::Ulid::new().to_string();
     params.insert("id".to_owned(), Value::String(id.clone()));
-    Some(id)
+    Some(Value::String(id))
 }
 
-/// Build the success `structuredContent` envelope. A minted mutation id is
-/// returned as top-level `id` so the caller retains it for exact retry;
-/// explicit ids need no echo because the caller already holds them.
-fn success_output(method: &str, value: &Value, minted_id: Option<&str>, http: bool) -> Value {
+/// Preserve the underlying method result envelope and echo a mutation caller
+/// id at top-level so the caller can retain it for exact readback.
+fn success_output(method: &str, value: &Value, caller_id: Option<&Value>, http: bool) -> Value {
     let mut output = if http {
         json!({"method": method, "result": value["result"], "remote_call": value["remote_call"]})
     } else {
@@ -384,7 +392,7 @@ fn success_output(method: &str, value: &Value, minted_id: Option<&str>, http: bo
         // The daemon example is valid for direct RPC. Only this bridge can mint its id.
         if help.get("request_schema").is_none()
             && help["method"].as_str().is_some_and(|method| {
-                !method.starts_with("inference.") && eliot_daemon::is_mutation_id_method(method)
+                !method.starts_with("inference.") && is_mutation_id_method(method)
             })
             && let Some(params) = help
                 .get_mut("example")
@@ -394,10 +402,10 @@ fn success_output(method: &str, value: &Value, minted_id: Option<&str>, http: bo
             params.remove("id");
         }
     }
-    if let Some(id) = minted_id
+    if let Some(id) = caller_id
         && let Some(map) = output.as_object_mut()
     {
-        map.insert("id".to_owned(), Value::String(id.to_owned()));
+        map.insert("id".to_owned(), id.clone());
     }
     output
 }
@@ -413,11 +421,11 @@ fn success_output(method: &str, value: &Value, minted_id: Option<&str>, http: bo
 /// encoded response (id plus duplicated text plus envelope): tails are
 /// shortened with `truncated` set, or dropped entirely, until the line
 /// (plus newline) fits [`eliot_client::MAX_RPC_FRAME_BYTES`]. The primary
-/// code, message and minted mutation id take priority over optional diagnostics.
+/// code, message and caller mutation id take priority over optional diagnostics.
 fn mcp_error_value(
     error: &eliot_core::Error,
     request_id: &Value,
-    minted_id: Option<&str>,
+    caller_id: Option<&Value>,
 ) -> Value {
     let mut budget = eliot_core::MAX_STDERR_DIAGNOSTIC_BYTES;
     loop {
@@ -431,8 +439,8 @@ fn mcp_error_value(
                 "message": error.message,
             })
         });
-        if let Some(id) = minted_id {
-            value["id"] = Value::String(id.to_owned());
+        if let Some(id) = caller_id {
+            value["id"] = id.clone();
         }
         if mcp_error_response_fits(&value, request_id) {
             return value;
@@ -462,20 +470,142 @@ fn mcp_error_response_fits(error_value: &Value, request_id: &Value) -> bool {
         .is_ok_and(|bytes| bytes.len().saturating_add(1) <= eliot_client::MAX_RPC_FRAME_BYTES)
 }
 
-fn tool_definition() -> Tool {
+/// Search only methods visible to this authenticated caller. `api.methods`
+/// and each `api.help` pass through the same local/Agent/remote client path as
+/// `swarm_run`; full schemas are fetched only for a bounded result page.
+async fn search_methods(
+    data_dir: &Path,
+    query: &str,
+    remote: Option<&eliot_core::RemoteCallContext>,
+    require_agent: bool,
+    agent_http: bool,
+    agent_identity: Option<&AgentHttpIdentity>,
+) -> eliot_core::Result<Value> {
+    let page = authenticated_tool_call(
+        data_dir,
+        "api.methods",
+        json!({ "query": query, "limit": SEARCH_LIMIT, "full": true }),
+        remote,
+        require_agent,
+        agent_http,
+        agent_identity,
+    )
+    .await?;
+    let page = unwrap_remote_result(page);
+    let methods = page
+        .get("methods")
+        .and_then(Value::as_array)
+        .ok_or_else(|| eliot_core::Error::new("unknown", "method search response is invalid"))?;
+    let mut found = Vec::with_capacity(methods.len().min(SEARCH_LIMIT));
+    for method in methods.iter().take(SEARCH_LIMIT) {
+        let Some(name) = method.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        let help = authenticated_tool_call(
+            data_dir,
+            "api.help",
+            json!({ "method": name, "full": true }),
+            remote,
+            require_agent,
+            agent_http,
+            agent_identity,
+        )
+        .await?;
+        let help = unwrap_remote_result(help);
+        found.push(json!({
+            "name": name,
+            "summary": help.get("summary").cloned().unwrap_or_else(|| method.get("summary").cloned().unwrap_or(Value::Null)),
+            "arguments": help.get("request_schema").cloned().unwrap_or(Value::Null),
+        }));
+    }
+    let result = json!({ "methods": found, "truncated": page["next"].is_string() });
+    if serde_json::to_vec(&CallToolResult::structured(result.clone()))
+        .is_ok_and(|bytes| bytes.len().saturating_add(4096) <= eliot_client::MAX_RPC_FRAME_BYTES)
+    {
+        Ok(result)
+    } else {
+        Err(eliot_core::Error::new(
+            "frame_too_large",
+            "method search result exceeds the MCP frame limit",
+        ))
+    }
+}
+
+fn unwrap_remote_result(value: Value) -> Value {
+    value.get("result").cloned().unwrap_or(value)
+}
+
+async fn authenticated_tool_call(
+    data_dir: &Path,
+    method: &str,
+    params: Value,
+    remote: Option<&eliot_core::RemoteCallContext>,
+    require_agent: bool,
+    agent_http: bool,
+    agent_identity: Option<&AgentHttpIdentity>,
+) -> eliot_core::Result<Value> {
+    match remote {
+        Some(remote) => {
+            eliot_client::client_call_with_remote_mcp_tool(data_dir, method, params, remote).await
+        }
+        None if require_agent => {
+            let call_id = ulid::Ulid::new().to_string();
+            if agent_http {
+                match agent_identity {
+                    Some(identity) => {
+                        eliot_client::client_call_with_explicit_agent_mcp_tool(
+                            data_dir,
+                            method,
+                            params,
+                            &call_id,
+                            &identity.agent_id,
+                            identity.generation,
+                            &identity.token,
+                        )
+                        .await
+                    }
+                    None => Err(eliot_core::Error::new(
+                        "not_allowed",
+                        "Agent MCP request identity is missing",
+                    )),
+                }
+            } else {
+                eliot_client::client_call_with_agent_mcp_tool(data_dir, method, params, &call_id)
+                    .await
+            }
+        }
+        None => eliot_client::client_call(data_dir, method, params).await,
+    }
+}
+
+fn search_tool_definition() -> Tool {
     let schema = Arc::new(
         serde_json::from_value(json!({
             "type": "object",
-            "properties": {
-                "method": { "type": "string", "description": "Canonical Eliot method, such as mail.inbox." },
-                "params": { "type": "object", "description": "Method params object; auth is inherited server-side and cannot be overridden here" }
-            },
-            "required": ["method", "params"],
+            "properties": { "query": { "type": "string", "maxLength": 128 } },
+            "required": ["query"],
             "additionalProperties": false
         }))
         .unwrap_or_default(),
     );
-    Tool::new(TOOL_NAME, TOOL_DESCRIPTION, schema)
+    Tool::new(SEARCH_TOOL, SEARCH_DESCRIPTION, schema)
+        .with_annotations(ToolAnnotations::new().read_only(true).open_world(false))
+}
+
+fn run_tool_definition() -> Tool {
+    let schema = Arc::new(
+        serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "Canonical registered Eliot method." },
+                "args": { "type": "object", "description": "Method arguments; authentication is inherited and cannot be overridden." }
+            },
+            "required": ["command", "args"],
+            "additionalProperties": false
+        }))
+        .unwrap_or_default(),
+    );
+    Tool::new(RUN_TOOL, RUN_DESCRIPTION, schema)
         .with_annotations(ToolAnnotations::new().read_only(false).open_world(false))
 }
 

@@ -5,7 +5,7 @@ description: Delegate work to child Agents or coordinate through addressed mail,
 
 # Eliot Swarm
 
-Skip Swarm when your task needs no child, mail, shared state or shared-file coordination. Otherwise call the inherited `swarm` MCP tool with canonical `method` and `params`, using only what the task needs. Identity is inherited; never pass credentials. See [reference.md](reference.md) for examples and details.
+Skip Swarm when your task needs no child, mail, shared state or shared-file coordination. Otherwise use `swarm_search(query)` to discover caller-visible operations and their argument schemas, then call `swarm_run(command, args)` with the canonical method name and only the documented fields. Identity is inherited. Keep credentials out of tool arguments. See [reference.md](reference.md) for examples and details.
 
 ## Swarm does this for you
 
@@ -36,4 +36,4 @@ Your worktree is the task's state and your session is disposable. Commit on your
 
 Use `who` when Git-backed attribution matters. Claims use project-relative globs and are advisory; release claims when done. Use `expect_version` for variable compare-and-swap. Register only directories you own under your bound `ELIOT_ARTIFACT_ROOT`.
 
-After an uncertain write, read its exact retained outcome. Retry only with the same id, caller, method and payload; otherwise report `unknown`. Owner-only operations require Owner authority: ask the Owner with the resource and reason.
+After an uncertain write, read its exact retained outcome with the same id, caller and method. The Owner can act on an Owner-only request when you provide the resource and reason.

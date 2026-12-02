@@ -9,6 +9,7 @@ mod diff_text;
 pub(super) use cache::PatchReadCache;
 
 use super::{Principal, Router, hierarchy, principal_name};
+use super::{RpcParams, RpcReply};
 use crate::git_monitor::{GitProbe, PatchRead};
 use eliot_core::{
     Error, Event, Result, SubmitCommand,
@@ -70,11 +71,10 @@ const SUPPRESSIONS: &[&str] = &[
 impl Router {
     pub(super) async fn agent_patch_digest(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::AgentPatchDigestRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: AgentPatchDigestRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::AgentPatchDigestResponse>> {
+        let request: AgentPatchDigestRequest = params.decode()?;
         request.validate()?;
         let (digest, _) = self
             .build_agent_patch_digest(
@@ -86,9 +86,10 @@ impl Router {
                 principal,
             )
             .await?;
-        let mut digest = serde_json::to_value(digest)
+        let mut digest = RpcReply::encode(digest)
             .map_err(|_| Error::new("internal", "patch digest could not be encoded"))?;
-        self.secret_policy_snapshot().redact_values(&mut digest);
+        self.secret_policy_snapshot()
+            .redact_values(digest.as_value_mut());
         Ok(digest)
     }
 

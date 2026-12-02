@@ -14,6 +14,7 @@ use super::{
     contains_known_secret_including_keys, require_owner, rule_principal,
     validate_rule_launch_preparation, validate_rule_resume_preparation,
 };
+use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::{
     Command, Error, Event, FrozenScriptRun, Result, ScriptTimerInvocation,
@@ -25,7 +26,6 @@ use eliot_core::{
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::{RuleCatchUpAction, RuleCatchUpAdmission, TimerSlotAdmission};
-use serde_json::Value;
 use std::{collections::HashSet, path::Path, sync::atomic::Ordering};
 
 pub(super) fn timer_readback(
@@ -92,22 +92,21 @@ impl Router {
 
     pub(super) async fn rule_catch_up(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::RuleCatchUpRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::Command>> {
         require_owner(principal)?;
-        let request: RuleCatchUpRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: RuleCatchUpRequest = params.decode()?;
         request.validate()?;
         let rule_principal = rule_principal(request.project.as_deref());
         if let Some(parent) = self
             .retained_rule_catch_up(&rule_principal, &request)
             .await?
         {
-            return serde_json::to_value(parent)
+            return RpcReply::encode(parent)
                 .map_err(|_| Error::new("internal", "rule.catch_up result could not be encoded"));
         }
-        if contains_known_secret_including_keys(params, &self.inner.secrets) {
+        if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return Err(Error::new(
                 "secret_in_payload",
                 "rule.catch_up request contains a known credential",
@@ -118,7 +117,7 @@ impl Router {
                 .retained_rule_catch_up(&rule_principal, &request)
                 .await?
             {
-                return serde_json::to_value(parent).map_err(|_| {
+                return RpcReply::encode(parent).map_err(|_| {
                     Error::new("internal", "rule.catch_up result could not be encoded")
                 });
             }
@@ -207,14 +206,14 @@ impl Router {
                 .retained_rule_catch_up(&rule_principal, &request)
                 .await?
             {
-                return serde_json::to_value(parent).map_err(|_| {
+                return RpcReply::encode(parent).map_err(|_| {
                     Error::new("internal", "rule.catch_up result could not be encoded")
                 });
             }
             return Err(Error::new("unavailable", "automation is draining"));
         };
         request.validate_response(&admission.parent)?;
-        serde_json::to_value(admission.parent)
+        RpcReply::encode(admission.parent)
             .map_err(|_| Error::new("internal", "rule.catch_up result could not be encoded"))
     }
 
@@ -266,9 +265,13 @@ impl Router {
         Ok(events)
     }
 
-    pub(super) async fn timer_run(&self, params: &Value, principal: &Principal) -> Result<Value> {
+    pub(super) async fn timer_run(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TimerRunRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::Command>> {
         require_owner(principal)?;
-        let request: TimerRunRequest = eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: TimerRunRequest = params.decode()?;
         request.validate()?;
         let rule_principal = rule_principal(request.project.as_deref());
 
@@ -276,10 +279,10 @@ impl Router {
         // or target-generation gates are evaluated again.
         if let Some(parent) = self.replay_timer_run(&rule_principal, &request).await? {
             request.validate_response(&parent)?;
-            return serde_json::to_value(parent)
+            return RpcReply::encode(parent)
                 .map_err(|_| Error::new("internal", "timer.run result could not be encoded"));
         }
-        if contains_known_secret_including_keys(params, &self.inner.secrets) {
+        if contains_known_secret_including_keys(params.as_value(), &self.inner.secrets) {
             return self
                 .timer_run_error_after_replay(
                     &rule_principal,
@@ -467,7 +470,7 @@ impl Router {
             .parent
             .ok_or_else(|| Error::new("internal", "timer.run admission omitted its parent"))?;
         request.validate_response(&parent)?;
-        serde_json::to_value(parent)
+        RpcReply::encode(parent)
             .map_err(|_| Error::new("internal", "timer.run result could not be encoded"))
     }
 
@@ -488,12 +491,12 @@ impl Router {
         principal: &str,
         request: &TimerRunRequest,
         error: Error,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<Command>> {
         let Some(parent) = self.replay_timer_run(principal, request).await? else {
             return Err(error);
         };
         request.validate_response(&parent)?;
-        serde_json::to_value(parent)
+        RpcReply::encode(parent)
             .map_err(|_| Error::new("internal", "timer.run result could not be encoded"))
     }
 

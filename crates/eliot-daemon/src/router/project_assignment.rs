@@ -3,19 +3,18 @@ use eliot_core::api::{
     ProjectAssignmentClaimRequest, ProjectAssignmentGetRequest, ProjectAssignmentLaunchRequest,
     ProjectAssignmentReleaseRequest, ProjectAssignmentUsageRequest, ProjectManagerIdentity,
     ProjectTransferAction, ProjectTransferOutcome, ProjectTransferRequest, ProjectTransferResult,
-    discovery::decode_params,
 };
 use eliot_store::Store;
 
 impl Router {
     pub(super) async fn project_transfer(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProjectTransferRequest>,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::ProjectTransferResult>> {
         require_owner(principal)?;
-        let request: ProjectTransferRequest = decode_params(params.clone())?;
+        let request: ProjectTransferRequest = params.decode()?;
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let source = {
@@ -131,10 +130,10 @@ impl Router {
 
     pub(super) async fn project_assignment_get(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProjectAssignmentGetRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: ProjectAssignmentGetRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::ProjectAssignment>> {
+        let request: ProjectAssignmentGetRequest = params.decode()?;
         request.validate()?;
         let store = self.inner.store.lock().await;
         if let Principal::RemoteManager(grant) = principal {
@@ -145,10 +144,10 @@ impl Router {
 
     pub(super) async fn project_assignment_claim(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProjectAssignmentClaimRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: ProjectAssignmentClaimRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::ProjectAssignmentResult>> {
+        let request: ProjectAssignmentClaimRequest = params.decode()?;
         let mut store = self.inner.store.lock().await;
         let name = principal_name(principal);
         let change = if matches!(
@@ -178,11 +177,11 @@ impl Router {
 
     pub(super) async fn project_assignment_usage(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProjectAssignmentUsageRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::ProjectAssignmentUsageResponse>> {
         require_owner(principal)?;
-        let request: ProjectAssignmentUsageRequest = decode_params(params.clone())?;
+        let request: ProjectAssignmentUsageRequest = params.decode()?;
         let response = self
             .inner
             .store
@@ -190,16 +189,16 @@ impl Router {
             .await
             .read_project_assignment_usage(&request)?;
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "project assignment usage could not be encoded"))
     }
 
     pub(super) async fn project_assignment_release(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProjectAssignmentReleaseRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: ProjectAssignmentReleaseRequest = decode_params(params.clone())?;
+    ) -> Result<RpcReply<eliot_core::api::ProjectAssignmentResult>> {
+        let request: ProjectAssignmentReleaseRequest = params.decode()?;
         let mut store = self.inner.store.lock().await;
         let change =
             store.release_project_manager(&principal_name(principal), &request, now_ms())?;
@@ -211,12 +210,12 @@ impl Router {
 
     pub(super) async fn project_assignment_launch(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ProjectAssignmentLaunchRequest>,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::ProjectAssignmentResult>> {
         require_owner(principal)?;
-        let request: ProjectAssignmentLaunchRequest = decode_params(params.clone())?;
+        let request: ProjectAssignmentLaunchRequest = params.decode()?;
         request.validate()?;
         let registration = {
             let store = self.inner.store.lock().await;
@@ -329,7 +328,7 @@ impl Router {
     }
 }
 
-fn encode_assignment(value: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(value)
+fn encode_assignment<T: serde::Serialize>(value: T) -> Result<RpcReply<T>> {
+    RpcReply::encode(value)
         .map_err(|_| Error::new("internal", "assignment result could not be encoded"))
 }

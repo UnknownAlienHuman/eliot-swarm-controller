@@ -148,7 +148,12 @@ impl Router {
                 (true, Some(action)) => {
                     match eliot_core::provider_switch_authority(&agent.profile_snapshot) {
                         Ok(authority) => self
-                            .swarm_switch(action, &Principal::Owner, None, Some(authority))
+                            .swarm_switch(
+                                super::RpcParams::new(action),
+                                &Principal::Owner,
+                                None,
+                                Some(authority),
+                            )
                             .await
                             .map(|_| ()),
                         Err(error) => Err(error),
@@ -238,8 +243,13 @@ impl Router {
                     .await?;
             } else {
                 let authority = eliot_core::provider_switch_authority(&agent.profile_snapshot)?;
-                self.swarm_switch(&action, &Principal::Owner, None, Some(authority))
-                    .await?;
+                self.swarm_switch(
+                    super::RpcParams::new(&action),
+                    &Principal::Owner,
+                    None,
+                    Some(authority),
+                )
+                .await?;
             }
         }
         self.report_session_growth(agent, &reaction).await

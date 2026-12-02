@@ -3,16 +3,18 @@ use super::*;
 impl Router {
     pub(in crate::router) async fn artifact_reconcile(
         &self,
-        params: &Value,
+        params: RpcParams<'_, ArtifactReconcileRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<ArtifactView>> {
         require_owner(principal)?;
-        let request: ArtifactReconcileRequest = coordination::decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "artifact.reconcile",
-            ArtifactReconcileRequest::validate,
-        )?;
+        let request = params.decode_with(|raw| {
+            coordination::decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "artifact.reconcile",
+                ArtifactReconcileRequest::validate,
+            )
+        })?;
         let payload = encoded(&request)?;
         let artifact = {
             let store = self.inner.store.lock().await;
@@ -22,7 +24,7 @@ impl Router {
                 "artifact.reconcile",
                 &payload,
             )? {
-                return encoded(replay);
+                return cleanup_reply(replay);
             }
             self.check_cleanup_admission()?;
             let artifact = store.unknown_cleanup_artifact(&request.artifact)?;
@@ -81,7 +83,7 @@ impl Router {
         if let Some(path) = &present {
             path.require_identity(&artifact.identity)?;
         }
-        encoded(store.reconcile_cleanup_artifact(
+        cleanup_reply(store.reconcile_cleanup_artifact(
             &artifact,
             &request,
             absence.is_some(),

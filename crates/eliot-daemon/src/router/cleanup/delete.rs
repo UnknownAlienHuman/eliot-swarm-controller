@@ -4,12 +4,11 @@ use super::*;
 impl Router {
     pub(in crate::router) async fn agent_delete(
         &self,
-        params: &Value,
+        params: RpcParams<'_, AgentDeleteRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<AgentTreeResponse>> {
         require_owner(principal)?;
-        let request: AgentDeleteRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request = params.decode()?;
         request.validate()?;
 
         let (replay, agents) = self.inner.store.lock().await.inspect_agent_delete(
@@ -18,7 +17,7 @@ impl Router {
             now_ms(),
         )?;
         if let Some(replay) = replay {
-            return encoded(replay);
+            return cleanup_reply(replay);
         }
         let plan = self.plan_agent_deletion(&agents).await?;
         let mut store = self.inner.store.lock().await;
@@ -77,7 +76,7 @@ impl Router {
         })
         .await
         .map_err(|_| Error::new("unknown", "Agent deletion did not report a settlement"))??;
-        encoded(outcome)
+        cleanup_reply(outcome)
     }
 
     async fn finish_agent_deletion(

@@ -13,6 +13,7 @@ use super::{
     EVENT_RESPONSE_ENTRIES_MAX_BYTES, Principal, Router, coordination::decode_coordination_request,
     principal_name,
 };
+use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use eliot_core::{
     Agent, Error, GitPathStatus, Result,
@@ -23,7 +24,7 @@ use eliot_core::{
     },
 };
 use eliot_store::WhoWorkerRow;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn truncate_paths(mut paths: Vec<String>) -> Vec<String> {
@@ -52,13 +53,19 @@ struct WhoInputs {
 }
 
 impl Router {
-    pub(super) async fn claim_set(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: ClaimSetRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "claim.set",
-            ClaimSetRequest::validate,
-        )?;
+    pub(super) async fn claim_set(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ClaimSetRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ClaimSetResponse>> {
+        let request: ClaimSetRequest = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "claim.set",
+                ClaimSetRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         let change = {
             let mut store = self.inner.store.lock().await;
@@ -79,17 +86,23 @@ impl Router {
             )
             .await;
         }
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "claim could not be encoded"))
     }
 
-    pub(super) async fn claim_list(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: ClaimListRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "claim.list",
-            ClaimListRequest::validate,
-        )?;
+    pub(super) async fn claim_list(
+        &self,
+        params: RpcParams<'_, eliot_core::api::ClaimListRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::ClaimListResponse>> {
+        let request: ClaimListRequest = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "claim.list",
+                ClaimListRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         // The Store proves the response binding before returning it.
         let response: ClaimListResponse =
@@ -98,21 +111,23 @@ impl Router {
                 .lock()
                 .await
                 .claim_list(&name, &request, now_ms())?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "claim list could not be encoded"))
     }
 
     pub(super) async fn claim_release(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ClaimReleaseRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
-        let request: ClaimReleaseRequest = decode_coordination_request(
-            params,
-            &self.inner.secrets,
-            "claim.release",
-            ClaimReleaseRequest::validate,
-        )?;
+    ) -> Result<RpcReply<eliot_core::api::ClaimReleaseResponse>> {
+        let request: ClaimReleaseRequest = params.decode_with(|raw| {
+            decode_coordination_request(
+                raw,
+                &self.inner.secrets,
+                "claim.release",
+                ClaimReleaseRequest::validate,
+            )
+        })?;
         let name = principal_name(principal);
         let change = {
             let mut store = self.inner.store.lock().await;
@@ -122,13 +137,18 @@ impl Router {
         };
         self.signal_progress();
         // The Store proves the response binding before retaining it.
-        serde_json::to_value(change.value)
+        RpcReply::encode(change.value)
             .map_err(|_| Error::new("internal", "claim release could not be encoded"))
     }
 
-    pub(super) async fn who(&self, params: &Value, principal: &Principal) -> Result<Value> {
-        let request: WhoRequest =
-            decode_coordination_request(params, &self.inner.secrets, "who", WhoRequest::validate)?;
+    pub(super) async fn who(
+        &self,
+        params: RpcParams<'_, eliot_core::api::WhoRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<eliot_core::api::WhoResponse>> {
+        let request: WhoRequest = params.decode_with(|raw| {
+            decode_coordination_request(raw, &self.inner.secrets, "who", WhoRequest::validate)
+        })?;
         let name = principal_name(principal);
         let inputs = self
             .gather_who_inputs(&name, request.project.as_deref(), now_ms())
@@ -200,7 +220,7 @@ impl Router {
             truncated,
         };
         request.validate_response(&response)?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "who response could not be encoded"))
     }
 

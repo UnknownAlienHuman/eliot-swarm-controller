@@ -615,7 +615,8 @@ impl Router {
                 Err(error) => return Err(error),
             }
         }
-        self.agent_delete(&params, &Principal::Owner).await?;
+        self.agent_delete(super::RpcParams::new(&params), &Principal::Owner)
+            .await?;
         Ok(())
     }
 

@@ -5,6 +5,7 @@
 //! private process environment. Public scope labels contain only route names.
 
 use super::{MODE_OPEN, Principal, Router, catalog, now_ms, require_owner};
+use super::{RpcParams, RpcReply};
 use crate::adhoc::{DISCOVERY_RETRY_INTERVAL, DISCOVERY_RETRY_MAX, DiscoveryFailure};
 use eliot_core::api::harness::{
     ModelsCatalogWatchRequest, ModelsCatalogWatchResponse, NativeRoute, QuotaEvidence,
@@ -45,12 +46,11 @@ struct ModelReadOptions {
 impl Router {
     pub(super) async fn models_catalog_watch(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::harness::ModelsCatalogWatchRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::harness::ModelsCatalogWatchResponse>> {
         require_owner(principal)?;
-        let request: ModelsCatalogWatchRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ModelsCatalogWatchRequest = params.decode()?;
         request.validate()?;
         let mut updates = self.inner.catalog_updates.subscribe();
         let wait = async {
@@ -80,23 +80,22 @@ impl Router {
         let revision = tokio::time::timeout(Duration::from_secs(20), wait)
             .await
             .unwrap_or(Ok(None))?;
-        serde_json::to_value(ModelsCatalogWatchResponse { revision })
+        RpcReply::encode(ModelsCatalogWatchResponse { revision })
             .map_err(|_| Error::new("internal", "catalogue revision could not be encoded"))
     }
 
     /// Read-only harness installation facts: no model turn, no inference.
     pub(super) async fn harness_list(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::HarnessListRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::HarnessListResponse>> {
         require_owner(principal)?;
-        let request: eliot_core::api::HarnessListRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: eliot_core::api::HarnessListRequest = params.decode()?;
         request.validate()?;
         let response =
             Self::harness_inventory(Instant::now() + crate::adhoc::DISCOVERY_BUDGET).await?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "harness list could not be encoded"))
     }
 
@@ -312,20 +311,19 @@ impl Router {
     /// documented aliases when its native inventory is unavailable.
     pub(super) async fn harness_models(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::HarnessModelsRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::HarnessModelsResponse>> {
         let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         require_owner(principal)?;
-        let request: HarnessModelsRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: HarnessModelsRequest = params.decode()?;
         let mode = if request.workspace.is_some() {
             ModelReadMode::Exact
         } else {
             ModelReadMode::Serve
         };
         let response = self.harness_models_until(request, deadline, mode).await?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "harness models could not be encoded"))
     }
 
@@ -808,13 +806,12 @@ impl Router {
     /// never selects another model or account.
     pub(super) async fn harness_quota(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::HarnessQuotaRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::HarnessQuotaResponse>> {
         let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         require_owner(principal)?;
-        let request: HarnessQuotaRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: HarnessQuotaRequest = params.decode()?;
         let (harness, snapshot, label) = self.resolve_quota_target(request, deadline).await?;
         let evidence = self
             .quota_for_snapshot(harness, snapshot.clone(), label.clone(), deadline)
@@ -853,7 +850,7 @@ impl Router {
             }
         }
         response.validate()?;
-        serde_json::to_value(response).map_err(|_| Error::new("internal", "quota encoding failed"))
+        RpcReply::encode(response).map_err(|_| Error::new("internal", "quota encoding failed"))
     }
 
     async fn harness_quota_until(
@@ -1180,15 +1177,14 @@ impl Router {
     /// Page the installed harness catalogues for the current settings revision.
     pub(super) async fn models_catalog(
         &self,
-        params: &Value,
+        params: RpcParams<'_, eliot_core::api::ModelsCatalogRequest>,
         principal: &Principal,
-    ) -> Result<Value> {
+    ) -> Result<RpcReply<eliot_core::api::ModelsCatalogResponse>> {
         let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
         require_owner(principal)?;
-        let request: ModelsCatalogRequest =
-            eliot_core::api::discovery::decode_params(params.clone())?;
+        let request: ModelsCatalogRequest = params.decode()?;
         let response = self.models_catalog_until(&request, deadline).await?;
-        serde_json::to_value(response)
+        RpcReply::encode(response)
             .map_err(|_| Error::new("internal", "unified catalogue could not be encoded"))
     }
 

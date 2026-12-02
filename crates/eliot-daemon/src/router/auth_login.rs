@@ -1,14 +1,13 @@
 use super::{MODE_OPEN, Principal, Router, require_owner};
+use super::{RpcParams, RpcReply};
 use crate::common::now_ms;
 use crate::platform::custody::LocalPeer;
 use eliot_core::{
     Error, Event, Result,
-    api::{
-        HarnessCapabilities, auth_login::*, discovery::decode_params, harness::SUPPORTED_HARNESSES,
-    },
+    api::{HarnessCapabilities, auth_login::*, harness::SUPPORTED_HARNESSES},
 };
 use eliot_plugin::sync::LockExt;
-use serde_json::{Value, json};
+use serde_json::Value;
 #[cfg(windows)]
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -225,9 +224,15 @@ impl Router {
         Ok(())
     }
 
-    pub(super) async fn auth_login(&self, params: &Value) -> Result<Value> {
-        let request: AuthLoginRequest = decode_params(params.clone())?;
-        Ok(json!(self.request_auth_login(request, false).await?))
+    pub(super) async fn auth_login(
+        &self,
+        params: RpcParams<'_, eliot_core::api::auth_login::AuthLoginRequest>,
+    ) -> Result<RpcReply<eliot_core::api::auth_login::AuthLoginResponse>> {
+        let request: AuthLoginRequest = params.decode()?;
+        Ok(
+            RpcReply::encode(self.request_auth_login(request, false).await?)
+                .expect("serializable auth response"),
+        )
     }
 
     pub(super) async fn request_auth_login(
@@ -294,8 +299,11 @@ impl Router {
         };
     }
 
-    pub(super) async fn auth_desktop_poll(&self, params: &Value) -> Result<Value> {
-        decode_params::<AuthDesktopPollRequest>(params.clone())?;
+    pub(super) async fn auth_desktop_poll(
+        &self,
+        params: RpcParams<'_, eliot_core::api::auth_login::AuthDesktopPollRequest>,
+    ) -> Result<RpcReply<eliot_core::api::auth_login::AuthDesktopPollResponse>> {
+        params.decode()?;
         let _write = self.inner.restart_writes.read().await;
         if self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN && !self.is_restart_requested() {
             self.recover_auth_attempts().await?;
@@ -306,11 +314,19 @@ impl Router {
             .lock()
             .await
             .harness_auth_pending(now_ms())?;
-        Ok(json!(AuthDesktopPollResponse { pending }))
+        RpcReply::encode(AuthDesktopPollResponse { pending }).map_err(|_| {
+            Error::new(
+                "internal",
+                "auth desktop poll response could not be encoded",
+            )
+        })
     }
 
-    pub(super) async fn auth_desktop_claim(&self, params: &Value) -> Result<Value> {
-        let request: AuthDesktopClaimRequest = decode_params(params.clone())?;
+    pub(super) async fn auth_desktop_claim(
+        &self,
+        params: RpcParams<'_, eliot_core::api::auth_login::AuthDesktopClaimRequest>,
+    ) -> Result<RpcReply<eliot_core::api::auth_login::AuthDesktopClaimResponse>> {
+        let request: AuthDesktopClaimRequest = params.decode()?;
         let response = if supports_login(&request.harness)
             && self.inner.mode.load(Ordering::SeqCst) == MODE_OPEN
         {
@@ -330,17 +346,23 @@ impl Router {
                 start_by_ms: None,
             }
         };
-        Ok(json!(response))
+        Ok(RpcReply::encode(response).expect("serializable auth response"))
     }
 
-    pub(super) async fn auth_desktop_report(&self, params: &Value) -> Result<Value> {
-        let request: AuthDesktopReportRequest = decode_params(params.clone())?;
+    pub(super) async fn auth_desktop_report(
+        &self,
+        params: RpcParams<'_, eliot_core::api::auth_login::AuthDesktopReportRequest>,
+    ) -> Result<RpcReply<eliot_core::api::auth_login::AuthDesktopReportResponse>> {
+        let request: AuthDesktopReportRequest = params.decode()?;
         #[cfg(windows)]
         if let (AuthDesktopState::Prepared, Some(console)) = (request.state, request.console) {
             let start_time = u64::try_from(console.start_time)
                 .map_err(|_| Error::new("invalid", "invalid console creation time"))?;
             if !eliot_client::platform::windows::recorded_process_alive(console.pid, start_time)? {
-                return Ok(json!(AuthDesktopReportResponse { accepted: false }));
+                return Ok(
+                    RpcReply::encode(AuthDesktopReportResponse { accepted: false })
+                        .expect("serializable auth response"),
+                );
             }
         }
         let (response, resolved) = {
@@ -362,6 +384,6 @@ impl Router {
         if resolved {
             self.signal_launch_arbitration();
         }
-        Ok(json!(response))
+        Ok(RpcReply::encode(response).expect("serializable auth response"))
     }
 }
