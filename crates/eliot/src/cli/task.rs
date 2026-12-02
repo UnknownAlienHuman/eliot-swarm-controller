@@ -25,6 +25,24 @@ pub(crate) async fn run(
     json_output: bool,
     supplied_id: Option<String>,
 ) -> Result<u8, Failure> {
+    let result = run_command(args, data_dir, json_output, supplied_id).await;
+    result.map_err(|mut failure| {
+        if matches!(
+            failure.code.as_deref(),
+            Some("id_conflict" | "id_expired" | "stale_revision" | "transition_not_allowed")
+        ) {
+            failure.exit_code = 3;
+        }
+        failure
+    })
+}
+
+async fn run_command(
+    args: TaskArgs,
+    data_dir: PathBuf,
+    json_output: bool,
+    supplied_id: Option<String>,
+) -> Result<u8, Failure> {
     let required_id = || {
         supplied_id
             .clone()

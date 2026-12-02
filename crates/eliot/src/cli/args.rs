@@ -920,11 +920,12 @@ pub(crate) struct TaskArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum TaskCommand {
-    /// Create a Task from a complete JSON definition.
+    /// Create a Task from a complete JSON definition. Requires --id.
     Create {
-        /// Caller-retained ULID for the mutation.
+        /// Read the JSON definition from FILE. Use - to read stdin.
         #[arg(
             long,
+            value_name = "FILE",
             conflicts_with = "definition_json",
             required_unless_present = "definition_json"
         )]
@@ -937,14 +938,16 @@ pub(crate) enum TaskCommand {
         )]
         definition_json: Option<String>,
     },
-    /// Edit a ready Task with a complete JSON definition.
+    /// Edit a ready Task with a complete JSON definition. Requires --id.
     Edit {
         #[arg(long)]
         task_id: String,
-        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: i64,
+        /// Read the JSON definition from FILE. Use - to read stdin.
         #[arg(
             long,
+            value_name = "FILE",
             conflicts_with = "definition_json",
             required_unless_present = "definition_json"
         )]
@@ -970,7 +973,7 @@ pub(crate) enum TaskCommand {
         task_id: String,
         #[arg(long, default_value = "task.md")]
         section: String,
-        #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         rev: Option<i64>,
         #[arg(long)]
         content_digest: Option<String>,
