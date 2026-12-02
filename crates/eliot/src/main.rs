@@ -38,7 +38,12 @@ fn main() -> ExitCode {
     };
     let protocol_mode = matches!(
         &cli.command,
-        Some(CliCommand::Mcp(_) | CliCommand::Plugin(_) | CliCommand::NativeAuthHelper { .. })
+        Some(
+            CliCommand::Mcp(_)
+                | CliCommand::Plugin(_)
+                | CliCommand::NativeAuthHelper { .. }
+                | CliCommand::DesktopRecoveryHelper { .. }
+        )
     ) || cli::foreground_daemon(cli.command.as_ref());
     render::configure(cli.json && !protocol_mode, cli.color);
     if !cli.operator_release_info && cli.operator_check_store.is_none() {
@@ -69,6 +74,19 @@ fn main() -> ExitCode {
                 }
                 return report_exit(
                     eliot::native_auth_helper_stdio()
+                        .map(|()| 0)
+                        .map_err(Failure::for_read),
+                );
+            }
+            Some(CliCommand::DesktopRecoveryHelper { stdio }) => {
+                if !*stdio {
+                    return report_failure(Failure::new(
+                        2,
+                        "desktop-recovery-helper requires --stdio",
+                    ));
+                }
+                return report_exit(
+                    eliot::desktop_recovery_helper_stdio()
                         .map(|()| 0)
                         .map_err(Failure::for_read),
                 );

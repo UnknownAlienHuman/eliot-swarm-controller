@@ -35,6 +35,11 @@ pub(crate) use projects::{
     load_project_registration_config, validate_chats_location,
 };
 
+use eliot_core::api::{
+    config_error_at, default_attention_suspicion_secs, desktop_window_in_bounds, source_location,
+    validate_absolute_setting_path,
+};
+
 const MAX_CONFIG_BYTES: usize = 128 * 1024;
 const MAX_PROFILE_NAME_LEN: usize = 128;
 const MAX_PROFILES: usize = 256;
@@ -704,27 +709,6 @@ struct DesktopWindow {
     y: Option<i32>,
     #[serde(default)]
     maximized: bool,
-}
-
-/// `[desktop] window` bounds: the client size in DIPs and the outer
-/// top-left in physical screen pixels. The minimum is also the smallest
-/// client size the desktop window can be resized to.
-pub const DESKTOP_WINDOW_MIN: (u32, u32) = (640, 480);
-const DESKTOP_WINDOW_MAX_SIZE: u32 = 32_768;
-const DESKTOP_WINDOW_MAX_COORDINATE: u32 = 32_768;
-
-/// Whether a `[desktop] window` is within bounds: a size from 640 by 480 to
-/// 32768 by 32768, coordinates within +-32768. The desktop applies the same
-/// check when it reads the file before its window exists.
-pub fn desktop_window_in_bounds(width: u32, height: u32, x: Option<i32>, y: Option<i32>) -> bool {
-    let size = |value: u32, min: u32| (min..=DESKTOP_WINDOW_MAX_SIZE).contains(&value);
-    let coordinate = |value: Option<i32>| {
-        value.is_none_or(|value| value.unsigned_abs() <= DESKTOP_WINDOW_MAX_COORDINATE)
-    };
-    size(width, DESKTOP_WINDOW_MIN.0)
-        && size(height, DESKTOP_WINDOW_MIN.1)
-        && coordinate(x)
-        && coordinate(y)
 }
 
 /// `[desktop] panels`: the desktop's sidebar and context pane widths in
@@ -1423,10 +1407,6 @@ fn default_checkpoint_max_total_bytes() -> i64 {
 const MAX_CHECKPOINT_TOTAL_BYTES: i64 = 1024 * 1024 * 1024;
 const CHECKPOINT_GENERATION_FACTOR: u64 = 8;
 
-fn default_attention_suspicion_secs() -> i64 {
-    15 * 60
-}
-
 fn default_heavy_wall_secs() -> i64 {
     core::DEFAULT_HEAVY_WALL_SECS as i64
 }
@@ -1449,19 +1429,6 @@ fn default_session_file_bytes() -> i64 {
 
 fn default_background_wake_max_wait_secs() -> i64 {
     core::DEFAULT_BACKGROUND_WAKE_MAX_WAIT_SECS
-}
-
-fn validate_absolute_setting_path(path: &str) -> std::result::Result<(), &'static str> {
-    if path.len() > 4096 {
-        return Err("exceeds 4096 bytes");
-    }
-    if path.chars().any(char::is_control) {
-        return Err("contains a control character");
-    }
-    if !Path::new(path).is_absolute() {
-        return Err("must be an absolute path");
-    }
-    Ok(())
 }
 
 impl DaemonConfig {
@@ -3485,21 +3452,6 @@ fn validated_effort<'a>(
     Ok(effort)
 }
 
-fn config_error_at(source: &str, offset: usize, key: &str, class: &str, code: &str) -> core::Error {
-    core::Error::new(
-        code,
-        format!("{}: {key}: {class}", source_location(source, Some(offset))),
-    )
-}
-fn source_location(source: &str, offset: Option<usize>) -> String {
-    let Some(offset) = offset else {
-        return "config.toml:unknown location".to_owned();
-    };
-    let prefix = source.get(..offset.min(source.len())).unwrap_or("");
-    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
-    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-    format!("config.toml:{line}:{column}")
-}
 fn map_toml_error(source: &str, error: toml::de::Error) -> core::Error {
     let span = error.span();
     let location = source_location(source, span.as_ref().map(|range| range.start));

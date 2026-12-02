@@ -44,7 +44,7 @@ target = "cli-mcp.md"
 take = "client_call, client_call_typed, wait_command, wait_terminal, data_dir, Checked/METHODS идут через eliot-client/core; кешировать HarnessEntry UI projection по canonical data_dir + полной DaemonInfo identity (boot_id, pid, process_birth) + protocol version; дать typed bounded local-helper и generic prepared-console API без plugin callbacks"
 why = "макрос на 55 методов заменяется генерацией из реестра; desktop capability vocabulary и local native auth должны работать без регистрации/линковки plugin root"
 src = "reuse-map"
-edits = [{ stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation. Exchange one bounded native-auth request and reply with the exact sibling swarm executable.", symbols = ["harness_ui", "native_auth_helper"] }]
+edits = [{ stage = 1, what = "Read the compatible harness UI snapshot through eliot-client. Use pure Core reply validation and the shared bounded sibling transport for native auth.", symbols = ["harness_ui", "native_auth_helper"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/live.rs"
@@ -239,6 +239,7 @@ target = "cli-mcp.md"
 take = "чтение старой Material-темы убрать, когда Fluent покроет экраны; импорты eliot_daemon уходят на этапе 1 (клиент) и этапе 1 (настройки, профили, окно)"
 why = "экраны Material заморожены и удаляются на этапе 7 (migration.md)"
 src = "migration"
+edits = [{ stage = 1, what = "Validate saved desktop placement with the shared Core window bounds.", symbols = ["desktop_window_in_bounds"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/startup.rs"
@@ -257,7 +258,7 @@ target = "cli-mcp.md"
 take = "retain WinUI/Reactor shell and typed client/config_client/feed workers; preserve Fluent chat.organization/project overview, ordinary Agent/gen/turn chat and handoff/switch, while adding Task/rev/Attempt screens. Keep BoundAction, selection epoch and MutationLedger"
 why = "RPC stays off UI thread and epoch fences stale responses; ordinary noTask chat remains Agent-scoped while Task screens use Task identity"
 src = "checked"
-edits = [{ stage = 7, what = "mod inbox_ui; (ui.rs:50) убирается: экран owner inbox уходит на этапе 7" }, { stage = 12, what = "mod automation_ui; (ui.rs:41), mod scripts_ui; (ui.rs:62) и use eliot_core::api::{script_edit} (ui.rs:33) убираются на этапе 12 вместе с файлами" }]
+edits = [{ stage = 1, what = "Validate desktop placement on close with the shared Core window bounds.", symbols = ["desktop_window_in_bounds"] }, { stage = 7, what = "mod inbox_ui; (ui.rs:50) убирается: экран owner inbox уходит на этапе 7" }, { stage = 12, what = "mod automation_ui; (ui.rs:41), mod scripts_ui; (ui.rs:62) и use eliot_core::api::{script_edit} (ui.rs:33) убираются на этапе 12 вместе с файлами" }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/automation_ui.rs"
@@ -302,6 +303,7 @@ target = "cli-mcp.md"
 take = "подключение через eliot-client; перезапуск остаётся явной последовательностью stop/start отдельного демона с ограниченным ожиданием готовности"
 why = "десктоп не держит демон (этап 1)"
 src = "migration"
+edits = [{ stage = 1, what = "Use the sibling recovery helper to create and remember private data directories.", symbols = ["fresh_confirmed", "link_ready"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/menu_ui.rs"
@@ -353,7 +355,7 @@ target = "cli-mcp.md"
 take = "ensure_running и eliot_daemon::startup заменяются на eliot-client; организацию вырезать на этапе 7"
 why = "первая правка: отвязка от демона (этап 1)"
 src = "migration"
-edits = [{ stage = 7, what = "Inbox(super::inbox_ui::InboxMsg) (shell_ui.rs:186): экран inbox уходит на этапе 7" }]
+edits = [{ stage = 1, what = "Start the sibling swarm through eliot-client and use Core window dimensions.", symbols = ["start_connection", "DESKTOP_WINDOW_MIN"] }, { stage = 7, what = "Inbox(super::inbox_ui::InboxMsg) (shell_ui.rs:186): экран inbox уходит на этапе 7" }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/sidebar_ui.rs"
@@ -467,6 +469,15 @@ take = "retain Owner native-login poll/claim/report DTO and exact console identi
 why = "native sign-in is an Owner-session capability independent of Task execution; desktop row keeps Prepared receipt-before-start semantics"
 src = "checked"
 edits = [{ stage = 1, what = "Define the independent versioned native-auth helper request and reply with platform-native executable and argv encoding." }]
+
+[[entry]]
+path = "crates/eliot-core/src/api/desktop_recovery.rs"
+fate = "keep"
+stage = 1
+target = "cli-mcp.md"
+take = "Keep one bounded, versioned request and reply for the sibling desktop recovery helper."
+why = "Versioned wire types for offline settings and private data directory operations in sibling swarm."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-core/src/api/checkpoint.rs"
@@ -4131,7 +4142,7 @@ target = "cli-mcp.md"
 take = "UI и вид остаются; импорты eliot_daemon и eliot заменяются на eliot-client; убрать eliot::register_harness_capabilities из desktop, capability data идёт через cached harness.list projection"
 why = "десктоп линкует демон и крейт eliot; импорты остаются исключениями ratchet.toml до этапа 1 (backlog.md, строка 30)"
 src = "migration"
-edits = [{ stage = 1, what = "удалить desktop root-plugin registration; UI capability data получать из daemon HarnessEntry projection", refs = ["apps/swarm-desktop/src/main.rs:121-123"], symbols = ["register_harness_capabilities"] }, { stage = 7, what = "mod autonomy_view; (main.rs:23) убирается: экран автономии уходит на этапе 7" }]
+edits = [{ stage = 1, what = "Remove desktop plugin registration. Read UI capability data from the daemon HarnessEntry projection." }, { stage = 7, what = "mod autonomy_view; (main.rs:23) убирается: экран автономии уходит на этапе 7" }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/chat_ui.rs"
@@ -4341,7 +4352,7 @@ target = "cli-mcp.md"
 take = "UI и вид остаются; импорты eliot_daemon и eliot заменяются на eliot-client на этапе 1 (S1-10)"
 why = "десктоп линкует демон и крейт eliot; импорты остаются исключениями ratchet.toml до этапа 1 (backlog.md, строка 30)"
 src = "migration"
-edits = [{ stage = 12, what = "mod automations; (settings_ui.rs:22) убирается на этапе 12 вместе с файлом" }]
+edits = [{ stage = 1, what = "Compare settings readbacks with the shared normalization and run offline repair in sibling swarm.", symbols = ["saved_here", "load_settings", "start_settings_save"] }, { stage = 12, what = "mod automations; (settings_ui.rs:22) убирается на этапе 12 вместе с файлом" }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/config_client.rs"
@@ -4351,7 +4362,7 @@ target = "cli-mcp.md"
 take = "UI и вид остаются; импорты eliot_daemon и eliot заменяются на eliot-client на этапе 1 (S1-10)"
 why = "десктоп линкует демон и крейт eliot; импорты остаются исключениями ratchet.toml до этапа 1 (backlog.md, строка 30)"
 src = "migration"
-edits = [{ stage = 12, what = "use eliot_core::api::{script_edit, timers} (config_client.rs:21), RuleReadResponse с rule_edit (config_client.rs:436) и RuleShowView с rules (config_client.rs:482) уходят на этапе 12" }]
+edits = [{ stage = 1, what = "Validate typed offline settings and data-directory replies from the sibling recovery helper.", symbols = ["desktop_recovery", "read_settings_for_repair", "save_settings_for_repair", "create_private_data_dir", "persist_selected_root"] }, { stage = 12, what = "use eliot_core::api::{script_edit, timers} (config_client.rs:21), RuleReadResponse с rule_edit (config_client.rs:436) и RuleShowView с rules (config_client.rs:482) уходят на этапе 12" }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/config_view.rs"

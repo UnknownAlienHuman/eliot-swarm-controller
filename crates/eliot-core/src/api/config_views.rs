@@ -11,10 +11,651 @@
 //! stored rule states with their canonical definitions and timer states.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map as JsonMap, Value};
+use std::path::Path;
 
 use super::{RuleStateView, TimerStateView};
 use crate::{Error, Result, is_lowercase_hex};
+
+/// `[desktop] window` bounds: the client size in DIPs and the outer
+/// top-left in physical screen pixels. The minimum is also the smallest
+/// client size the desktop window can be resized to.
+pub const DESKTOP_WINDOW_MIN: (u32, u32) = (640, 480);
+const DESKTOP_WINDOW_MAX_SIZE: u32 = 32_768;
+const DESKTOP_WINDOW_MAX_COORDINATE: u32 = 32_768;
+
+/// Whether a `[desktop] window` is within bounds: a size from 640 by 480 to
+/// 32768 by 32768, coordinates within +-32768. The desktop applies the same
+/// check when it reads the file before its window exists.
+pub fn desktop_window_in_bounds(width: u32, height: u32, x: Option<i32>, y: Option<i32>) -> bool {
+    let size = |value: u32, min: u32| (min..=DESKTOP_WINDOW_MAX_SIZE).contains(&value);
+    let coordinate = |value: Option<i32>| {
+        value.is_none_or(|value| value.unsigned_abs() <= DESKTOP_WINDOW_MAX_COORDINATE)
+    };
+    size(width, DESKTOP_WINDOW_MIN.0)
+        && size(height, DESKTOP_WINDOW_MIN.1)
+        && coordinate(x)
+        && coordinate(y)
+}
+
+pub fn validate_absolute_setting_path(path: &str) -> std::result::Result<(), &'static str> {
+    if path.len() > 4096 {
+        return Err("exceeds 4096 bytes");
+    }
+    if path.chars().any(char::is_control) {
+        return Err("contains a control character");
+    }
+    if !Path::new(path).is_absolute() {
+        return Err("must be an absolute path");
+    }
+    Ok(())
+}
+
+pub fn default_attention_suspicion_secs() -> i64 {
+    15 * 60
+}
+
+pub fn config_error_at(source: &str, offset: usize, key: &str, class: &str, code: &str) -> Error {
+    Error::new(
+        code,
+        format!("{}: {key}: {class}", source_location(source, Some(offset))),
+    )
+}
+pub fn source_location(source: &str, offset: Option<usize>) -> String {
+    let Some(offset) = offset else {
+        return "config.toml:unknown location".to_owned();
+    };
+    let prefix = source.get(..offset.min(source.len())).unwrap_or("");
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    format!("config.toml:{line}:{column}")
+}
+const MAX_PROJECT_CHECK_ROUNDS: i64 = 16;
+const DEFAULT_PROJECT_CHECK_ROUNDS: i64 = 3;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectPolicyConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<ProjectPolicyCheck>,
+    pub budget: ProjectPolicyBudget,
+    pub scope: Vec<String>,
+    pub check_inputs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPolicyCheck {
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "project_policy_false")]
+    pub check_timeout_retry_safe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_turn_end: Option<bool>,
+}
+
+impl ProjectPolicyCheck {
+    /// Project checks outside a Goal round use the fixed default.
+    pub fn fixed_deadline_ms(&self) -> i64 {
+        self.deadline_ms
+            .unwrap_or(super::DEFAULT_GOAL_CHECK_TIMEOUT_MS)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectPolicyBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<i64>,
+    #[serde(default = "default_max_audits")]
+    pub max_audits: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost: Option<super::GoalCostLimit>,
+}
+
+fn default_max_audits() -> i64 {
+    2
+}
+
+impl Default for ProjectPolicyBudget {
+    fn default() -> Self {
+        Self {
+            max_rounds: None,
+            max_audits: default_max_audits(),
+            max_cost: None,
+        }
+    }
+}
+
+impl ProjectPolicyBudget {
+    pub const fn effective_max_audits(&self) -> i64 {
+        self.max_audits
+    }
+}
+
+/// The settings boundary also accepts the former top-level #879 fields so it
+/// can migrate them into the canonical policy before saving the section.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct ProjectPolicySettingsInput {
+    policy: Option<ProjectPolicyConfig>,
+    check: Vec<String>,
+    check_at_turn_end: bool,
+    max_rounds: Option<i64>,
+}
+
+fn project_policy_false(value: &bool) -> bool {
+    !value
+}
+
+/// Normalize the canonical policy and the legacy #879 project fields into
+/// one typed value. When both forms are present, canonical policy fields win.
+pub fn normalize_project_policy(
+    id: &str,
+    policy: Option<ProjectPolicyConfig>,
+    legacy_check: &[String],
+    legacy_at_turn_end: bool,
+    legacy_max_rounds: Option<i64>,
+    source: &str,
+    offset: usize,
+) -> Result<Option<ProjectPolicyConfig>> {
+    let has_legacy = !legacy_check.is_empty() || legacy_at_turn_end || legacy_max_rounds.is_some();
+    if policy.is_none() && !has_legacy {
+        return Ok(None);
+    }
+
+    let policy = policy.unwrap_or_default();
+    let legacy_check_used = policy.check.is_none() && !legacy_check.is_empty();
+    let mut check = match policy.check {
+        Some(mut check) => {
+            if check.at_turn_end.is_none() && legacy_at_turn_end {
+                check.at_turn_end = Some(true);
+            }
+            Some(check)
+        }
+        None if !legacy_check.is_empty() => Some(ProjectPolicyCheck {
+            argv: legacy_check.to_vec(),
+            deadline_ms: None,
+            check_timeout_retry_safe: false,
+            at_turn_end: legacy_at_turn_end.then_some(true),
+        }),
+        None => None,
+    };
+
+    if let Some(configured) = &mut check {
+        let field = if legacy_check_used {
+            "check"
+        } else {
+            "policy.check.argv"
+        };
+        if configured.argv.is_empty() {
+            return Err(config_error_at(
+                source,
+                offset,
+                &format!("projects.{id}.{field}"),
+                "must contain 1 to 32 nonempty arguments",
+                "profile_error",
+            ));
+        }
+        configured.argv =
+            normalize_project_command_argv(&configured.argv, source, offset, id, field)?;
+        if configured.deadline_ms.is_some_and(|deadline_ms| {
+            !(super::MIN_GOAL_CHECK_TIMEOUT_MS..=super::MAX_GOAL_CHECK_TIMEOUT_MS)
+                .contains(&deadline_ms)
+        }) {
+            return Err(config_error_at(
+                source,
+                offset,
+                &format!("projects.{id}.policy.check.deadline_ms"),
+                "must be between 1000 and 600000 milliseconds",
+                "profile_error",
+            ));
+        }
+    }
+
+    let legacy_rounds_used = policy.budget.max_rounds.is_none() && legacy_max_rounds.is_some();
+    let mut max_rounds = policy.budget.max_rounds.or(legacy_max_rounds);
+    if check.is_none() {
+        let check_required_by = if legacy_rounds_used {
+            Some("max_rounds")
+        } else if policy.budget.max_rounds.is_some() {
+            Some("policy.budget.max_rounds")
+        } else if policy.budget.max_cost.is_some() {
+            Some("policy.budget.max_cost")
+        } else if !policy.scope.is_empty() {
+            Some("policy.scope")
+        } else if !policy.check_inputs.is_empty() {
+            Some("policy.check_inputs")
+        } else {
+            None
+        };
+        if let Some(field) = check_required_by {
+            return Err(config_error_at(
+                source,
+                offset,
+                &format!("projects.{id}.{field}"),
+                "requires a project check command",
+                "profile_error",
+            ));
+        }
+    }
+    if check.is_some() && max_rounds.is_none() {
+        max_rounds = Some(DEFAULT_PROJECT_CHECK_ROUNDS);
+    }
+    if max_rounds.is_some_and(|rounds| !(1..=MAX_PROJECT_CHECK_ROUNDS).contains(&rounds)) {
+        let field = if legacy_rounds_used {
+            "max_rounds"
+        } else {
+            "policy.budget.max_rounds"
+        };
+        return Err(config_error_at(
+            source,
+            offset,
+            &format!("projects.{id}.{field}"),
+            "must be between 1 and 16",
+            "profile_error",
+        ));
+    }
+
+    let max_audits = policy.budget.effective_max_audits();
+    if !(0..=8).contains(&max_audits) {
+        return Err(config_error_at(
+            source,
+            offset,
+            &format!("projects.{id}.policy.budget.max_audits"),
+            "must be between 0 and 8",
+            "profile_error",
+        ));
+    }
+
+    if let Some(limit) = &policy.budget.max_cost {
+        limit.validate().map_err(|error| {
+            config_error_at(
+                source,
+                offset,
+                &format!("projects.{id}.policy.budget.max_cost"),
+                &error.message,
+                "profile_error",
+            )
+        })?;
+    }
+
+    for (name, globs) in [
+        ("scope", &policy.scope),
+        ("check_inputs", &policy.check_inputs),
+    ] {
+        if globs.len() > super::MAX_GOAL_SCOPE_GLOBS
+            || globs
+                .iter()
+                .any(|glob| super::normalize_claim_glob(glob).is_err())
+        {
+            return Err(config_error_at(
+                source,
+                offset,
+                &format!("projects.{id}.policy.{name}"),
+                "must contain at most 32 valid project-relative globs",
+                "profile_error",
+            ));
+        }
+    }
+
+    Ok(Some(ProjectPolicyConfig {
+        check,
+        budget: ProjectPolicyBudget {
+            max_rounds,
+            max_audits,
+            max_cost: policy.budget.max_cost,
+        },
+        scope: policy.scope,
+        check_inputs: policy.check_inputs,
+    }))
+}
+
+/// Convert a projects settings value to its one canonical policy shape.
+/// Invalid data remains readable for repair, but cannot be saved in legacy
+/// form or silently lose fields.
+fn canonicalize_project_settings(value: &mut serde_json::Value, strict: bool) -> Result<()> {
+    let Some(projects) = value.as_object_mut() else {
+        return Err(Error::new("invalid", "projects settings must be an object"));
+    };
+
+    for (id, project_value) in projects {
+        let input = serde_json::from_value::<ProjectPolicySettingsInput>(project_value.clone());
+        let Some(project) = project_value.as_object_mut() else {
+            if strict {
+                return Err(Error::new(
+                    "profile_error",
+                    format!("projects.{id} must be a table"),
+                ));
+            }
+            continue;
+        };
+        let normalized = input
+            .map_err(|_| {
+                Error::new(
+                    "profile_error",
+                    format!("projects.{id} policy fields are invalid"),
+                )
+            })
+            .and_then(|input| {
+                normalize_project_policy(
+                    id,
+                    input.policy,
+                    &input.check,
+                    input.check_at_turn_end,
+                    input.max_rounds,
+                    "",
+                    0,
+                )
+            });
+        let normalized = match normalized {
+            Ok(normalized) => normalized,
+            Err(_) if !strict => continue,
+            Err(error) => return Err(error),
+        };
+
+        project.remove("check");
+        project.remove("check_at_turn_end");
+        project.remove("max_rounds");
+        match normalized {
+            Some(policy) => {
+                let policy = serde_json::to_value(policy)
+                    .map_err(|_| Error::new("internal", "project policy could not be encoded"))?;
+                project.insert("policy".to_owned(), policy);
+            }
+            None => {
+                project.remove("policy");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn normalize_project_command_argv(
+    argv: &[String],
+    source: &str,
+    offset: usize,
+    project_id: &str,
+    field: &str,
+) -> Result<Vec<String>> {
+    if argv.is_empty() {
+        return Ok(Vec::new());
+    }
+    if argv.len() > super::MAX_GOAL_CHECK_ARGS
+        || argv.iter().any(|arg| {
+            arg.is_empty()
+                || arg.len() > super::MAX_GOAL_CHECK_ARG_BYTES
+                || arg.chars().any(char::is_control)
+        })
+    {
+        return Err(config_error_at(
+            source,
+            offset,
+            &format!("projects.{project_id}.{field}"),
+            "must be explicit argv with 1 to 32 nonempty arguments of at most 4 KiB and no control characters",
+            "profile_error",
+        ));
+    }
+    Ok(argv.to_vec())
+}
+
+pub fn section_name(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::Profiles => "profiles",
+        SettingsSection::Routing => "routing",
+        SettingsSection::Projects => "projects",
+        SettingsSection::Daemon => "daemon",
+        SettingsSection::Automation => "automation",
+        SettingsSection::Mail => "mail",
+        SettingsSection::CloudMcp => "cloud_mcp",
+        SettingsSection::Desktop => "desktop",
+        SettingsSection::Accounts => "accounts",
+        SettingsSection::Proxies => "proxies",
+        SettingsSection::OwnerRules => "owner_rules",
+    }
+}
+
+fn empty_object() -> Value {
+    Value::Object(JsonMap::new())
+}
+
+/// One section of an already-parsed file as the settings reader shows it.
+pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
+    let Some(value) = parsed.get(name) else {
+        let mut value = match name {
+            "routing" => serde_json::json!({"default": [], "auto_handoff": true}),
+            "desktop" => desktop_default(),
+            _ => empty_object(),
+        };
+        if name == "daemon" {
+            add_attention_settings_defaults(&mut value, default_attention_suspicion_secs());
+        }
+        return Ok(value);
+    };
+    let mut value = serde_json::to_value(value)
+        .map_err(|_| Error::new("internal", "settings section could not be encoded"))?;
+    if name == "projects" {
+        canonicalize_project_settings(&mut value, false)?;
+    }
+    if name == "routing" {
+        value
+            .as_object_mut()
+            .ok_or_else(|| Error::new("source_integrity", "routing settings are not an object"))?
+            .entry("auto_handoff")
+            .or_insert(Value::Bool(true));
+    }
+    if name == "daemon" {
+        add_attention_settings_defaults(&mut value, default_attention_suspicion_secs());
+    }
+    if name == "desktop" {
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| Error::new("source_integrity", "desktop settings are not an object"))?;
+        // Every field reads with its default, except `theme`, which an
+        // older file may omit and the reader keeps verbatim.
+        if let Value::Object(defaults) = desktop_default() {
+            for (key, default) in defaults {
+                if key != "theme" {
+                    object.entry(key).or_insert(default);
+                }
+            }
+        }
+    }
+    if name == "automation" {
+        let automation = value.as_object_mut().ok_or_else(|| {
+            Error::new("source_integrity", "automation settings are not an object")
+        })?;
+        automation
+            .entry("auto_cleanup_after")
+            .or_insert(Value::String("7d".to_owned()));
+    }
+    Ok(value)
+}
+
+/// Add the validated effective defaults used by the daemon for attention settings.
+fn add_attention_settings_defaults(value: &mut Value, legacy_secs: i64) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let legacy_secs = object
+        .get("attention_suspicion_secs")
+        .and_then(Value::as_i64)
+        .unwrap_or(legacy_secs);
+    let attention = object
+        .entry("attention")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(attention) = attention.as_object_mut() else {
+        return;
+    };
+    for (name, timed) in [
+        ("no_progress", true),
+        ("no_code_progress", true),
+        ("children_unattended", true),
+        ("source_unhealthy", false),
+        ("agent_lost", false),
+        ("provider_refusal", false),
+        ("session_growth", false),
+        ("repeated_command_failure", false),
+    ] {
+        let config = attention
+            .entry(name)
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(config) = config.as_object_mut() else {
+            continue;
+        };
+        config.entry("enabled").or_insert(Value::Bool(true));
+        if timed {
+            config
+                .entry("threshold_secs")
+                .or_insert(Value::from(legacy_secs));
+        }
+    }
+    if let Some(no_progress) = attention
+        .get_mut("no_progress")
+        .and_then(Value::as_object_mut)
+    {
+        no_progress.entry("interrupt").or_insert(Value::Bool(false));
+    }
+    if let Some(session_growth) = attention
+        .get_mut("session_growth")
+        .and_then(Value::as_object_mut)
+    {
+        session_growth.entry("switch").or_insert(Value::Bool(false));
+    }
+}
+/// The desktop section a file without one reads as.
+fn desktop_default() -> Value {
+    serde_json::json!({
+        "theme": "system",
+        "window": null,
+        "startup": "new_task",
+        "favorite_models": [],
+        "recent_models": [],
+        "collapsed_projects": [],
+        "last_access": null,
+        "model_visibility": [],
+        "collapsed_model_groups": [],
+        "display_names": [],
+        "panels": null,
+    })
+}
+
+fn is_default_section(section: SettingsSection, value: &Value) -> bool {
+    match section {
+        SettingsSection::Routing => value == &serde_json::json!({"default": []}),
+        SettingsSection::OwnerRules => {
+            value == &serde_json::json!({}) || value == &serde_json::json!({"text": ""})
+        }
+        SettingsSection::Desktop => {
+            value == &desktop_default()
+                || value == &serde_json::json!({"theme": "system", "window": null})
+        }
+        _ => false,
+    }
+}
+
+pub const DEFAULT_CHATS_ROOT: &str = "default_chats_root";
+
+/// The displayed path which still represents the implicit default. An edit
+/// to chats_root that differs from it requests an explicit path.
+fn implicit_chats_root(
+    value: &Value,
+    equivalent_chat_roots: fn(&str, &str) -> bool,
+) -> Option<&Value> {
+    let default = value.get(DEFAULT_CHATS_ROOT)?;
+    let proposed = value.get("chats_root")?.as_str()?;
+    equivalent_chat_roots(proposed, default.as_str()?).then_some(default)
+}
+
+/// One section's replacement TOML; empty when the section is removed (an
+/// empty or default section reads as its default).
+pub fn section_source(
+    section: SettingsSection,
+    value: &Value,
+    desktop_present: bool,
+    equivalent_chat_roots: fn(&str, &str) -> bool,
+) -> Result<String> {
+    if value.as_object().is_none() {
+        return Err(Error::new("invalid", "settings sections must be objects"));
+    }
+    if (is_default_section(section, value)
+        && (section != SettingsSection::Desktop || !desktop_present))
+        || value.as_object().is_some_and(JsonMap::is_empty)
+    {
+        return Ok(String::new());
+    }
+    let mut normalized = value.clone();
+    if section == SettingsSection::Daemon {
+        let daemon = normalized.as_object_mut().expect("section object checked");
+        if daemon
+            .remove(DEFAULT_CHATS_ROOT)
+            .is_some_and(|value| !value.is_string())
+        {
+            return Err(Error::new(
+                "profile_error",
+                "daemon.default_chats_root must be a string",
+            ));
+        }
+        if implicit_chats_root(value, equivalent_chat_roots).is_some() {
+            daemon.remove("chats_root");
+        }
+    }
+    if section == SettingsSection::Projects {
+        canonicalize_project_settings(&mut normalized, true)?;
+    }
+    if section == SettingsSection::Desktop
+        && let Some(object) = normalized.as_object_mut()
+    {
+        // TOML has no null: omit the optional fields the reader shows as
+        // null, so a JSON null round-trips.
+        for field in ["window", "last_access", "panels"] {
+            if object.get(field).is_some_and(Value::is_null) {
+                object.remove(field);
+            }
+        }
+    }
+    let section_value = toml::Value::try_from(normalized).map_err(|_| {
+        Error::new(
+            "profile_error",
+            "settings section contains a non-TOML value",
+        )
+    })?;
+    let name = section_name(section).to_owned();
+    let mut root = toml::map::Map::new();
+    root.insert(name, section_value);
+    toml::to_string(&toml::Value::Table(root)).map_err(|_| {
+        Error::new(
+            "profile_error",
+            "settings section could not be encoded as TOML",
+        )
+    })
+}
+
+/// A section as the settings reader shows it once a save stored `value`
+/// (TOML has no null; an empty or default section reads as its default).
+/// An editor compares a read with this to tell its own save from another
+/// writer's (the stale-revision rule in `docs/spec/configuration.md`).
+/// `None` when `value` cannot be stored. Preserve the draft's default-root
+/// display metadata when the draft keeps that root implicit.
+pub fn stored_settings_section(
+    section: SettingsSection,
+    value: &Value,
+    equivalent_chat_roots: fn(&str, &str) -> bool,
+) -> Option<Value> {
+    let source = section_source(section, value, true, equivalent_chat_roots).ok()?;
+    let parsed = toml::from_str::<toml::Table>(&source).ok()?;
+    let mut stored = section_value(&parsed, section_name(section)).ok()?;
+    if section == SettingsSection::Daemon
+        && stored.get("chats_root").is_none()
+        && value.get("chats_root").is_some()
+        && let Some(default) = value.get(DEFAULT_CHATS_ROOT)
+    {
+        stored["chats_root"] = default.clone();
+        stored[DEFAULT_CHATS_ROOT] = default.clone();
+    }
+    Some(stored)
+}
 
 /// Lowercase hexadecimal SHA-256 of the `config.toml` bytes.
 pub const CONFIG_REVISION_HEX_LEN: usize = 64;

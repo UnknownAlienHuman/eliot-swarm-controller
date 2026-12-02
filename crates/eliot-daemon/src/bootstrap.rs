@@ -13,12 +13,6 @@ use eliot_core::{
 use eliot_store::{ProjectRegistrationInput, Store};
 use serde_json::{Value, json};
 
-/// Where a new private data directory named `name` goes for this process:
-/// beside `current`, unless Windows would redirect that location.
-pub fn fresh_data_dir(current: &Path, name: &str) -> Result<PathBuf> {
-    eliot_client::data_dir::fresh_data_dir(current, name)
-}
-
 /// Explicitly create or validate a user-selected private data directory.
 ///
 /// Passing a fresh path is the safe remedy for an unsafe default root. This

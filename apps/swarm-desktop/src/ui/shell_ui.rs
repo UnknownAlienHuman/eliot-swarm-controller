@@ -2083,14 +2083,7 @@ impl DesktopApp {
             }
             let started = client::block_on(feed::cancellable(
                 async {
-                    let executable = std::env::current_exe()
-                        .map_err(|_| {
-                            eliot_core::Error::new(
-                                "platform_io",
-                                "cannot locate desktop executable",
-                            )
-                        })?
-                        .with_file_name("swarm.exe");
+                    let executable = eliot_client::process::sibling_swarm_executable()?;
                     let acl_repaired =
                         eliot_client::startup::ensure_running(&data_dir, &executable).await?;
                     let mut discovered = None;
@@ -2476,7 +2469,7 @@ impl DesktopApp {
         // §6.2) and no further: Windows enforces it in every resize, drag or
         // programmatic. Reactor applies only visuals that differ from the
         // default, so this declaration also carries the title-bar theme.
-        let (min_width, min_height) = eliot_daemon::DESKTOP_WINDOW_MIN;
+        let (min_width, min_height) = eliot_core::api::DESKTOP_WINDOW_MIN;
         let visuals = WindowVisuals::new()
             .client_size(
                 self.preferred_window

@@ -293,7 +293,7 @@ impl DesktopApp {
             && let Ok(root) = self.data_dir.clone()
         {
             let _task = context.spawn_background(move |_| {
-                let remembered = eliot_daemon::persist_selected_root(&root)
+                let remembered = client::block_on(config_client::persist_selected_root(&root))
                     .map_err(|error| error.user_message());
                 Message::Shell(ShellMsg::RootRemembered(root, remembered))
             });
@@ -417,20 +417,20 @@ impl DesktopApp {
             return;
         }
         let _task = context.spawn_background(move |_| {
-            let checked = client::data_dir()
-                .and_then(|original| {
-                    eliot_daemon::bootstrap::fresh_data_dir(
-                        &original,
-                        &format!("Eliot-private-{}", client::new_mutation_id()),
-                    )
-                })
-                .and_then(eliot_daemon::bootstrap::ensure_private_data_dir)
-                .map_err(|error| {
-                    format!(
-                        "A new data directory was not created: {}",
-                        error.user_message()
-                    )
-                });
+            let checked = client::block_on(async {
+                let original = client::data_dir()?;
+                let path = eliot_client::data_dir::fresh_data_dir(
+                    &original,
+                    &format!("Eliot-private-{}", client::new_mutation_id()),
+                )?;
+                config_client::create_private_data_dir(&path).await
+            })
+            .map_err(|error| {
+                format!(
+                    "Could not prepare the new data directory: {}",
+                    error.user_message()
+                )
+            });
             Message::Shell(ShellMsg::CandidateChecked(checked))
         });
     }
@@ -441,7 +441,7 @@ impl DesktopApp {
         match remembered {
             Ok(()) => self.set_status(format!("Swarm uses {} from now on", root.display())),
             Err(error) => self.alert(format!(
-                "Swarm runs in {}, but it was not remembered for the next start: {error}",
+                "Swarm runs in {}. Could not confirm the data directory for the next start: {error}",
                 root.display()
             )),
         }

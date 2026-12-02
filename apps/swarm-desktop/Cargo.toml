@@ -19,10 +19,7 @@ eliot-client.workspace = true
 # chrono already resolves with `clock` (no new crate in the lockfile).
 chrono = { workspace = true, features = ["clock"] }
 clap.workspace = true
-# Native sign-in still uses the installed adapters until the sibling helper lands.
-eliot = { path = "../../crates/eliot" }
 eliot-core.workspace = true
-eliot-daemon.workspace = true
 futures-util.workspace = true
 # First code import of pulldown-cmark 0.13.1
 # (https://github.com/pulldown-cmark/pulldown-cmark), MIT, rust-version 1.71.1.

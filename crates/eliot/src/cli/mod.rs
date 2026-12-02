@@ -173,7 +173,9 @@ pub(crate) async fn dispatch(
             unreachable!("daemon commands bypass general CLI dispatch")
         }
         CliCommand::Mcp(args) => daemon::run_mcp(args, data_dir, json_output).await,
-        CliCommand::Completion { .. } | CliCommand::NativeAuthHelper { .. } => {
+        CliCommand::Completion { .. }
+        | CliCommand::NativeAuthHelper { .. }
+        | CliCommand::DesktopRecoveryHelper { .. } => {
             unreachable!("local commands are handled before dispatch")
         }
         CliCommand::Status => daemon::run_status(data_dir, json_output).await,

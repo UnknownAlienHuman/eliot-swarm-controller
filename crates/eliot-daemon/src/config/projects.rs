@@ -6,7 +6,13 @@ use super::{
     configured_route_credential_env_names, read_config, validate_profile_name,
 };
 use crate::command_guard::ProjectCommandGuard;
+use eliot_client::data_dir::{
+    chats_root_error, path_comparison_key, resolve_chat_directory, resolve_existing_prefix,
+};
 use eliot_core as core;
+use eliot_core::api::{
+    ProjectPolicyConfig, normalize_project_command_argv, normalize_project_policy,
+};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -14,9 +20,6 @@ use std::{
 };
 
 const MAX_GIT_ENDPOINT_LEN: usize = 4096;
-const MAX_PROJECT_CHECK_ROUNDS: i64 = 16;
-const DEFAULT_PROJECT_CHECK_ROUNDS: i64 = 3;
-
 /// Managed-worktree policy for top-level launches in a registered project.
 /// `worktree` (the default) prepares one standard worktree per top-level
 /// launch without any flag; `shared` keeps sharing the registered checkout.
@@ -41,82 +44,6 @@ pub(crate) struct ProjectRegistrationConfig {
     pub policy: Option<ProjectPolicyConfig>,
     pub command_guards: Vec<ProjectCommandGuard>,
     pub workspace: ProjectWorkspaceMode,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct ProjectPolicyConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub check: Option<ProjectPolicyCheck>,
-    pub budget: ProjectPolicyBudget,
-    pub scope: Vec<String>,
-    pub check_inputs: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ProjectPolicyCheck {
-    pub argv: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "project_policy_false")]
-    pub check_timeout_retry_safe: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at_turn_end: Option<bool>,
-}
-
-impl ProjectPolicyCheck {
-    /// Project checks outside a Goal round use the fixed default.
-    pub(crate) fn fixed_deadline_ms(&self) -> i64 {
-        self.deadline_ms
-            .unwrap_or(core::api::DEFAULT_GOAL_CHECK_TIMEOUT_MS)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ProjectPolicyBudget {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_rounds: Option<i64>,
-    #[serde(default = "default_max_audits")]
-    pub max_audits: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_cost: Option<core::api::GoalCostLimit>,
-}
-
-fn default_max_audits() -> i64 {
-    2
-}
-
-impl Default for ProjectPolicyBudget {
-    fn default() -> Self {
-        Self {
-            max_rounds: None,
-            max_audits: default_max_audits(),
-            max_cost: None,
-        }
-    }
-}
-
-impl ProjectPolicyBudget {
-    pub(crate) const fn effective_max_audits(&self) -> i64 {
-        self.max_audits
-    }
-}
-
-/// The settings boundary also accepts the former top-level #879 fields so it
-/// can migrate them into the canonical policy before saving the section.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct ProjectPolicySettingsInput {
-    policy: Option<ProjectPolicyConfig>,
-    check: Vec<String>,
-    check_at_turn_end: bool,
-    max_rounds: Option<i64>,
-}
-
-fn project_policy_false(value: &bool) -> bool {
-    !value
 }
 
 /// The account home: USERPROFILE on Windows; HOME, else the passwd entry,
@@ -257,19 +184,6 @@ fn same_resolved_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Keep filesystem spelling for opens. Drive aliases, separators and casing
-/// must compare consistently for all Windows chat-root containment checks.
-fn path_comparison_key(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        PathBuf::from(core::workspace_path_key(&path.to_string_lossy()).as_ref())
-    }
-    #[cfg(not(windows))]
-    {
-        path.to_path_buf()
-    }
-}
-
 /// Directories every chat root must stay disjoint from, in addition to
 /// the Owner's chats where applicable.
 fn protected_paths(data_root: &Path) -> Vec<PathBuf> {
@@ -297,22 +211,6 @@ fn protected_paths(data_root: &Path) -> Vec<PathBuf> {
     protected
 }
 
-/// Match an alternate spelling of the displayed default without accepting
-/// paths that fail the ordinary chat-root component checks.
-pub(super) fn equivalent_chat_roots(left: &str, right: &str) -> bool {
-    match (
-        resolve_chat_directory(Path::new(left)),
-        resolve_chat_directory(Path::new(right)),
-    ) {
-        (Ok(left), Ok(right)) => path_comparison_key(&left) == path_comparison_key(&right),
-        _ => false,
-    }
-}
-
-fn chats_root_error(reason: &str) -> core::Error {
-    core::Error::new("profile_error", format!("daemon.chats_root {reason}"))
-}
-
 fn validate_chats_root(root: &Path, protected: &[PathBuf]) -> core::Result<PathBuf> {
     let root = resolve_chat_directory(root)?;
     let normalized_root = path_comparison_key(&root);
@@ -328,96 +226,6 @@ fn validate_chats_root(root: &Path, protected: &[PathBuf]) -> core::Result<PathB
         }
     }
     Ok(root)
-}
-
-fn resolve_chat_directory(root: &Path) -> core::Result<PathBuf> {
-    use std::path::Component;
-
-    let text = root
-        .to_str()
-        .ok_or_else(|| chats_root_error("must be valid UTF-8"))?;
-    super::validate_absolute_setting_path(text).map_err(chats_root_error)?;
-
-    // Inspect the supplied spelling before canonicalization can erase a link
-    // or junction. Nonexistent suffixes are allowed for exclusive creation.
-    let mut prefix = PathBuf::new();
-    for component in root.components() {
-        match component {
-            Component::ParentDir | Component::CurDir => {
-                return Err(chats_root_error("must not contain traversal components"));
-            }
-            #[cfg(windows)]
-            Component::Prefix(drive) => {
-                if !matches!(
-                    drive.kind(),
-                    std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
-                ) {
-                    return Err(chats_root_error("must use a local Windows drive"));
-                }
-                // A drive prefix by itself is not a filesystem location.
-                // Inspect it once the root separator has been appended.
-                prefix.push(component);
-                continue;
-            }
-            #[cfg(windows)]
-            Component::Normal(name)
-                if name
-                    .to_str()
-                    .is_none_or(|name| name.ends_with(['.', ' ']) || name.contains(':')) =>
-            {
-                return Err(chats_root_error(
-                    "contains an invalid Windows path component",
-                ));
-            }
-            _ => prefix.push(component),
-        }
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(metadata)
-                if metadata.file_type().is_symlink()
-                    || crate::platform::is_reparse_point(&metadata) =>
-            {
-                return Err(chats_root_error("traverses a link or reparse point"));
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                return Err(chats_root_error(
-                    "contains a component that is not a directory",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(chats_root_error(&format!(
-                    "could not be inspected: {error}"
-                )));
-            }
-        }
-    }
-
-    resolve_existing_prefix(root)
-        .map_err(|error| chats_root_error(&format!("could not be resolved: {error}")))
-}
-
-fn resolve_existing_prefix(path: &Path) -> std::io::Result<PathBuf> {
-    let mut existing = std::path::absolute(path)?;
-    let mut suffix = Vec::new();
-    loop {
-        match std::fs::canonicalize(&existing) {
-            Ok(mut resolved) => {
-                resolved.extend(suffix.into_iter().rev());
-                return Ok(resolved);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = existing.file_name() else {
-                    return Err(error);
-                };
-                suffix.push(name.to_owned());
-                if !existing.pop() {
-                    return Err(error);
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -595,264 +403,6 @@ pub(super) fn project_registrations_in(
     }
     projects.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(projects)
-}
-
-/// Normalize the canonical policy and the legacy #879 project fields into
-/// one typed value. When both forms are present, canonical policy fields win.
-fn normalize_project_policy(
-    id: &str,
-    policy: Option<ProjectPolicyConfig>,
-    legacy_check: &[String],
-    legacy_at_turn_end: bool,
-    legacy_max_rounds: Option<i64>,
-    source: &str,
-    offset: usize,
-) -> core::Result<Option<ProjectPolicyConfig>> {
-    let has_legacy = !legacy_check.is_empty() || legacy_at_turn_end || legacy_max_rounds.is_some();
-    if policy.is_none() && !has_legacy {
-        return Ok(None);
-    }
-
-    let policy = policy.unwrap_or_default();
-    let legacy_check_used = policy.check.is_none() && !legacy_check.is_empty();
-    let mut check = match policy.check {
-        Some(mut check) => {
-            if check.at_turn_end.is_none() && legacy_at_turn_end {
-                check.at_turn_end = Some(true);
-            }
-            Some(check)
-        }
-        None if !legacy_check.is_empty() => Some(ProjectPolicyCheck {
-            argv: legacy_check.to_vec(),
-            deadline_ms: None,
-            check_timeout_retry_safe: false,
-            at_turn_end: legacy_at_turn_end.then_some(true),
-        }),
-        None => None,
-    };
-
-    if let Some(configured) = &mut check {
-        let field = if legacy_check_used {
-            "check"
-        } else {
-            "policy.check.argv"
-        };
-        if configured.argv.is_empty() {
-            return Err(config_error_at(
-                source,
-                offset,
-                &format!("projects.{id}.{field}"),
-                "must contain 1 to 32 nonempty arguments",
-                "profile_error",
-            ));
-        }
-        configured.argv =
-            normalize_project_command_argv(&configured.argv, source, offset, id, field)?;
-        if configured.deadline_ms.is_some_and(|deadline_ms| {
-            !(core::api::MIN_GOAL_CHECK_TIMEOUT_MS..=core::api::MAX_GOAL_CHECK_TIMEOUT_MS)
-                .contains(&deadline_ms)
-        }) {
-            return Err(config_error_at(
-                source,
-                offset,
-                &format!("projects.{id}.policy.check.deadline_ms"),
-                "must be between 1000 and 600000 milliseconds",
-                "profile_error",
-            ));
-        }
-    }
-
-    let legacy_rounds_used = policy.budget.max_rounds.is_none() && legacy_max_rounds.is_some();
-    let mut max_rounds = policy.budget.max_rounds.or(legacy_max_rounds);
-    if check.is_none() {
-        let check_required_by = if legacy_rounds_used {
-            Some("max_rounds")
-        } else if policy.budget.max_rounds.is_some() {
-            Some("policy.budget.max_rounds")
-        } else if policy.budget.max_cost.is_some() {
-            Some("policy.budget.max_cost")
-        } else if !policy.scope.is_empty() {
-            Some("policy.scope")
-        } else if !policy.check_inputs.is_empty() {
-            Some("policy.check_inputs")
-        } else {
-            None
-        };
-        if let Some(field) = check_required_by {
-            return Err(config_error_at(
-                source,
-                offset,
-                &format!("projects.{id}.{field}"),
-                "requires a project check command",
-                "profile_error",
-            ));
-        }
-    }
-    if check.is_some() && max_rounds.is_none() {
-        max_rounds = Some(DEFAULT_PROJECT_CHECK_ROUNDS);
-    }
-    if max_rounds.is_some_and(|rounds| !(1..=MAX_PROJECT_CHECK_ROUNDS).contains(&rounds)) {
-        let field = if legacy_rounds_used {
-            "max_rounds"
-        } else {
-            "policy.budget.max_rounds"
-        };
-        return Err(config_error_at(
-            source,
-            offset,
-            &format!("projects.{id}.{field}"),
-            "must be between 1 and 16",
-            "profile_error",
-        ));
-    }
-
-    let max_audits = policy.budget.effective_max_audits();
-    if !(0..=8).contains(&max_audits) {
-        return Err(config_error_at(
-            source,
-            offset,
-            &format!("projects.{id}.policy.budget.max_audits"),
-            "must be between 0 and 8",
-            "profile_error",
-        ));
-    }
-
-    if let Some(limit) = &policy.budget.max_cost {
-        limit.validate().map_err(|error| {
-            config_error_at(
-                source,
-                offset,
-                &format!("projects.{id}.policy.budget.max_cost"),
-                &error.message,
-                "profile_error",
-            )
-        })?;
-    }
-
-    for (name, globs) in [
-        ("scope", &policy.scope),
-        ("check_inputs", &policy.check_inputs),
-    ] {
-        if globs.len() > core::api::MAX_GOAL_SCOPE_GLOBS
-            || globs
-                .iter()
-                .any(|glob| core::api::normalize_claim_glob(glob).is_err())
-        {
-            return Err(config_error_at(
-                source,
-                offset,
-                &format!("projects.{id}.policy.{name}"),
-                "must contain at most 32 valid project-relative globs",
-                "profile_error",
-            ));
-        }
-    }
-
-    Ok(Some(ProjectPolicyConfig {
-        check,
-        budget: ProjectPolicyBudget {
-            max_rounds,
-            max_audits,
-            max_cost: policy.budget.max_cost,
-        },
-        scope: policy.scope,
-        check_inputs: policy.check_inputs,
-    }))
-}
-
-/// Convert a projects settings value to its one canonical policy shape.
-/// Invalid data remains readable for repair, but cannot be saved in legacy
-/// form or silently lose fields.
-pub(super) fn canonicalize_project_settings(
-    value: &mut serde_json::Value,
-    strict: bool,
-) -> core::Result<()> {
-    let Some(projects) = value.as_object_mut() else {
-        return Err(core::Error::new(
-            "invalid",
-            "projects settings must be an object",
-        ));
-    };
-
-    for (id, project_value) in projects {
-        let input = serde_json::from_value::<ProjectPolicySettingsInput>(project_value.clone());
-        let Some(project) = project_value.as_object_mut() else {
-            if strict {
-                return Err(core::Error::new(
-                    "profile_error",
-                    format!("projects.{id} must be a table"),
-                ));
-            }
-            continue;
-        };
-        let normalized = input
-            .map_err(|_| {
-                core::Error::new(
-                    "profile_error",
-                    format!("projects.{id} policy fields are invalid"),
-                )
-            })
-            .and_then(|input| {
-                normalize_project_policy(
-                    id,
-                    input.policy,
-                    &input.check,
-                    input.check_at_turn_end,
-                    input.max_rounds,
-                    "",
-                    0,
-                )
-            });
-        let normalized = match normalized {
-            Ok(normalized) => normalized,
-            Err(_) if !strict => continue,
-            Err(error) => return Err(error),
-        };
-
-        project.remove("check");
-        project.remove("check_at_turn_end");
-        project.remove("max_rounds");
-        match normalized {
-            Some(policy) => {
-                let policy = serde_json::to_value(policy).map_err(|_| {
-                    core::Error::new("internal", "project policy could not be encoded")
-                })?;
-                project.insert("policy".to_owned(), policy);
-            }
-            None => {
-                project.remove("policy");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn normalize_project_command_argv(
-    argv: &[String],
-    source: &str,
-    offset: usize,
-    project_id: &str,
-    field: &str,
-) -> core::Result<Vec<String>> {
-    if argv.is_empty() {
-        return Ok(Vec::new());
-    }
-    if argv.len() > core::api::MAX_GOAL_CHECK_ARGS
-        || argv.iter().any(|arg| {
-            arg.is_empty()
-                || arg.len() > core::api::MAX_GOAL_CHECK_ARG_BYTES
-                || arg.chars().any(char::is_control)
-        })
-    {
-        return Err(config_error_at(
-            source,
-            offset,
-            &format!("projects.{project_id}.{field}"),
-            "must be explicit argv with 1 to 32 nonempty arguments of at most 4 KiB and no control characters",
-            "profile_error",
-        ));
-    }
-    Ok(argv.to_vec())
 }
 
 fn validate_project_command_guards(

@@ -616,7 +616,7 @@ pub fn saved_desktop(data_dir: &Path) -> SavedDesktop {
         window: field("window")
             .and_then(|window| window.try_into().ok())
             .filter(|window: &WindowPlacement| {
-                eliot_daemon::desktop_window_in_bounds(
+                eliot_core::api::desktop_window_in_bounds(
                     window.width,
                     window.height,
                     window.x,
