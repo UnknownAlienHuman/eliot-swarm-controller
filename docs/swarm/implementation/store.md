@@ -93,7 +93,7 @@ Runtime journals — файлы с возрастающим физическим
 
 ### Work-truth.git
 
-Экспортёр последовательно коммитит ревизии с родителями; сбой между COMMIT Store и Git восстанавливается из export_pending. Проверка текущего task/rev и содержимого не даёт второму исполнению экспортёра добавить дубликат. Прямая правка файлов отклоняется сверкой и не меняет задачу. Копия `.swarm/task.md` в worktree односторонняя и исключена из Git проекта.
+Экспортёр последовательно коммитит ревизии с родителями; сбой между COMMIT Store и Git восстанавливается из export_pending. Проверка текущего task/rev и содержимого не даёт второму исполнению экспортёра добавить дубликат. The exporter publishes revisions in order by compare-and-swap of the Task ref from the commit of the parent revision. After a lost response it reads the ref: a tip with the same task, rev, parent and content digest acknowledges the pending row; a tip still at the parent revision means the export is published again; any other tip keeps the row pending, stops the exporter for this Task and shows the owner the reason. Прямая правка файлов отклоняется сверкой и не меняет задачу. Копия `.swarm/task.md` в worktree односторонняя и исключена из Git проекта.
 
 Workflow и routes имеют один записываемый источник. Их правка проходит проверку схемы и тот же механизм сохранения ревизии. Перенос задачи между машинами и отдельная cache.db отложены до конкретного потребителя.
 
