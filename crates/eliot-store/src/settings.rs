@@ -1,8 +1,34 @@
 use super::*;
 use eliot_core::ErrorCode;
-use eliot_core::api::{SettingsHistoryEntry, SettingsHistoryStatus, SettingsSection};
+use eliot_core::api::{
+    RoutesDefinition, SettingsHistoryEntry, SettingsHistoryStatus, SettingsSection,
+};
 
 pub const SETTINGS_HISTORY_LIMIT: usize = 100;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SettingsRouteUpdate {
+    pub expected_rev: i64,
+    pub definition: RoutesDefinition,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum SettingsChange {
+    Sections(Vec<SettingsSection>),
+    ProfileRoutes {
+        sections: Vec<SettingsSection>,
+        routes: SettingsRouteUpdate,
+    },
+}
+
+impl SettingsChange {
+    fn into_sections(self) -> Vec<SettingsSection> {
+        match self {
+            Self::Sections(sections) | Self::ProfileRoutes { sections, .. } => sections,
+        }
+    }
+}
 
 impl Store {
     /// Persist metadata before publishing a settings file revision. The pending
@@ -14,6 +40,7 @@ impl Store {
         changed_sections: &[SettingsSection],
         author: &str,
         created_at: i64,
+        route_update: Option<SettingsRouteUpdate>,
     ) -> Result<i64> {
         self.ensure_writer_healthy()?;
         if !valid_revision(current_revision)
@@ -29,8 +56,15 @@ impl Store {
                 "settings history metadata is invalid",
             ));
         }
-        let changed_sections_json = serde_json::to_string(changed_sections)
-            .map_err(|_| Error::new(ErrorCode::Invalid, "settings history sections are invalid"))?;
+        let sections = changed_sections.to_vec();
+        let change = match route_update {
+            Some(routes) => {
+                routes.definition.validate()?;
+                SettingsChange::ProfileRoutes { sections, routes }
+            }
+            None => SettingsChange::Sections(sections),
+        };
+        let changed_sections_json = encode_json(&change)?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -91,13 +125,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        let changed = tx
-            .execute(
-                "UPDATE settings_history SET status = ?1 WHERE revision = ?2 AND status = 'pending'",
-                params![value, revision],
-            )
-            .map_err(sql_error)?;
-        if changed == 0 {
+        if !settle_history_tx(&tx, revision, value)? {
             let existing: Option<String> = tx
                 .query_row(
                     "SELECT status FROM settings_history WHERE revision = ?1",
@@ -155,11 +183,7 @@ impl Store {
             } else {
                 "unknown"
             };
-            tx.execute(
-                "UPDATE settings_history SET status = ?1 WHERE revision = ?2 AND status = 'pending'",
-                params![status, id],
-            )
-            .map_err(sql_error)?;
+            settle_history_tx(&tx, id, status)?;
         }
         commit_transaction(tx, &self.write_faulted)
     }
@@ -203,12 +227,7 @@ impl Store {
                 created_at,
                 status,
             ) = row.map_err(sql_error)?;
-            let changed_sections = serde_json::from_str(&sections).map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "stored settings history sections are invalid",
-                )
-            })?;
+            let changed_sections = decode_change(&sections)?.into_sections();
             Ok(SettingsHistoryEntry {
                 revision,
                 previous_revision,
@@ -221,6 +240,42 @@ impl Store {
         })
         .collect()
     }
+}
+
+fn decode_change(raw: &str) -> Result<SettingsChange> {
+    serde_json::from_str(raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored settings history sections are invalid",
+        )
+    })
+}
+
+fn settle_history_tx(tx: &Transaction<'_>, revision: i64, status: &str) -> Result<bool> {
+    let change: Option<String> = tx.query_row(
+        "SELECT changed_sections FROM settings_history WHERE revision = ?1 AND status = 'pending'",
+        [revision],
+        |row| row.get(0),
+    ).optional().map_err(sql_error)?;
+    let Some(change) = change else {
+        return Ok(false);
+    };
+    let sections = match decode_change(&change)? {
+        SettingsChange::Sections(sections) => sections,
+        SettingsChange::ProfileRoutes { sections, routes } => {
+            if status == "applied" {
+                definitions::accept_profile_routes_tx(tx, routes.expected_rev, &routes.definition)?;
+            }
+            sections
+        }
+    };
+    tx.execute(
+        "UPDATE settings_history SET status = ?1, changed_sections = ?2
+         WHERE revision = ?3 AND status = 'pending'",
+        params![status, encode_json(&sections)?, revision],
+    )
+    .map_err(sql_error)?;
+    Ok(true)
 }
 
 fn valid_revision(revision: &str) -> bool {

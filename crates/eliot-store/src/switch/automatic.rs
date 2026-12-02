@@ -533,17 +533,15 @@ struct OwedWork {
 }
 
 pub(super) fn hold_is_current(tx: &Connection, agent: &Agent, held_since: i64) -> Result<bool> {
-    let scope = core::frozen_provider_scope(agent)?;
-    let current: Option<i64> = tx
-        .query_row(
-            "SELECT held_since FROM provider_holds
-             WHERE scope = ?1 AND kind IN ('quota','rate_limit')",
-            [scope],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error)?;
-    Ok(current == Some(held_since))
+    Ok(provider_holds::applicable_holds(tx, agent)?
+        .into_values()
+        .any(|hold| {
+            hold.held_since == held_since
+                && matches!(
+                    hold.kind,
+                    core::ProviderRestrictionKind::Quota | core::ProviderRestrictionKind::RateLimit
+                )
+        }))
 }
 
 fn current_withheld_turn(

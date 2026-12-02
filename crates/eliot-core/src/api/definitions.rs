@@ -1,0 +1,996 @@
+//! Typed Owner definitions for the accepted workflow and route policies.
+
+use super::{Error, ErrorCode, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+const MAX_DEFINITION_ENTRIES: usize = 256;
+const MAX_ROUTING_ENTRIES: usize = 512;
+const MAX_ID_BYTES: usize = 128;
+const MAX_TEXT_BYTES: usize = 4096;
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_ID_BYTES
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn require_id(value: &str, field: &str) -> Result<()> {
+    if valid_id(value) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::Invalid,
+            format!("{field} is not a valid bounded identifier"),
+        ))
+    }
+}
+
+fn require_text(value: &str, field: &str) -> Result<()> {
+    if !value.is_empty() && value.len() <= MAX_TEXT_BYTES && !value.contains('\0') {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorCode::Invalid,
+            format!("{field} is empty or exceeds its bound"),
+        ))
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutesGetRequest {}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutesGetResponse {
+    pub routes_rev: i64,
+    pub definition: Option<RoutesDefinition>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutesEditRequest {
+    pub id: String,
+    pub expected_rev: i64,
+    pub definition: RoutesDefinition,
+}
+
+pub type RoutesEditResponse = RoutesGetResponse;
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowGetRequest {}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowGetResponse {
+    pub workflow_rev: i64,
+    pub definition: Option<WorkflowDefinition>,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowEditRequest {
+    pub id: String,
+    pub expected_rev: i64,
+    pub definition: WorkflowDefinition,
+}
+
+pub type WorkflowEditResponse = WorkflowGetResponse;
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutesDefinition {
+    #[serde(default)]
+    pub account: BTreeMap<String, AccountDefinition>,
+    #[serde(default)]
+    pub route: Vec<RouteDefinition>,
+    #[serde(default)]
+    pub legacy_account: Vec<LegacyAccountMapping>,
+    #[serde(default)]
+    pub probe: Option<ProbeDefinition>,
+}
+
+impl RoutesDefinition {
+    pub fn from_toml(source: &str) -> Result<Self> {
+        let definition: Self = toml::from_str(source)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "routes.toml is invalid"))?;
+        definition.validate()?;
+        Ok(definition)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.account.is_empty() || self.account.len() > MAX_ROUTING_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "routes must define bounded accounts",
+            ));
+        }
+        if self.route.is_empty() || self.route.len() > MAX_ROUTING_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "routes must define a bounded set of routes",
+            ));
+        }
+        if self.legacy_account.len() > MAX_ROUTING_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "too many legacy account mappings",
+            ));
+        }
+        for (id, account) in &self.account {
+            require_id(id, "account id")?;
+            account.validate()?;
+        }
+        let mut ids = BTreeSet::new();
+        let mut legacy_profiles = BTreeSet::new();
+        for route in &self.route {
+            route.validate(&self.account, &mut ids)?;
+            if let Some(profile) = &route.legacy_profile
+                && !legacy_profiles.insert((&route.harness, profile, &route.account))
+            {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "duplicate legacy profile route",
+                ));
+            }
+            for fallback in &route.fallback {
+                if !ids.contains(fallback)
+                    && !self.route.iter().any(|candidate| candidate.id == *fallback)
+                {
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "fallback references an unknown route",
+                    ));
+                }
+            }
+        }
+        for mapping in &self.legacy_account {
+            mapping.validate(&self.account)?;
+        }
+        let mut mappings = BTreeSet::new();
+        for mapping in &self.legacy_account {
+            if !mappings.insert((&mapping.harness, &mapping.legacy_account)) {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "legacy account mappings must be unique",
+                ));
+            }
+        }
+        let fallback = self
+            .route
+            .iter()
+            .map(|route| {
+                (
+                    route.id.as_str(),
+                    route
+                        .fallback
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        fn visit<'a>(
+            node: &'a str,
+            graph: &BTreeMap<&'a str, Vec<&'a str>>,
+            active: &mut BTreeSet<&'a str>,
+            done: &mut BTreeSet<&'a str>,
+        ) -> bool {
+            if active.contains(node) {
+                return true;
+            }
+            if !done.insert(node) {
+                return false;
+            }
+            active.insert(node);
+            let cycle = graph
+                .get(node)
+                .is_some_and(|edges| edges.iter().any(|next| visit(next, graph, active, done)));
+            active.remove(node);
+            cycle
+        }
+        let mut active = BTreeSet::new();
+        let mut done = BTreeSet::new();
+        if fallback
+            .keys()
+            .any(|node| visit(node, &fallback, &mut active, &mut done))
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "route fallback contains a cycle",
+            ));
+        }
+        if let Some(probe) = &self.probe {
+            probe.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountDefinition {
+    pub max_live: u64,
+    #[serde(default)]
+    pub reserve: u64,
+}
+
+impl AccountDefinition {
+    fn validate(&self) -> Result<()> {
+        if self.max_live > i64::MAX as u64 || self.reserve > self.max_live {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "account max_live must be bounded, and reserve must not exceed max_live",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteDefinition {
+    pub id: String,
+    pub harness: String,
+    pub model: String,
+    pub family: String,
+    pub account: String,
+    pub priority: i64,
+    #[serde(default)]
+    pub fallback: Vec<String>,
+    pub price: serde_json::Value,
+    pub verified_version: String,
+    #[serde(default)]
+    pub turn_max_min: Option<u64>,
+    /// A migrated profile retains its native model selection until the Owner
+    /// replaces this route with a concrete definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_profile: Option<String>,
+}
+
+impl RouteDefinition {
+    fn validate(
+        &self,
+        accounts: &BTreeMap<String, AccountDefinition>,
+        ids: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        require_id(&self.id, "route id")?;
+        if !ids.insert(self.id.clone()) {
+            return Err(Error::new(ErrorCode::Invalid, "route ids must be unique"));
+        }
+        require_text(&self.harness, "route harness")?;
+        if !super::is_supported_harness(&self.harness) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "route harness is unsupported",
+            ));
+        }
+        require_text(&self.model, "route model")?;
+        require_text(&self.family, "route family")?;
+        require_id(&self.account, "route account")?;
+        if !accounts.contains_key(&self.account) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "route references an unknown account",
+            ));
+        }
+        if self.priority < 0 || self.fallback.len() > MAX_DEFINITION_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "route priority or fallback is invalid",
+            ));
+        }
+        for fallback in &self.fallback {
+            require_id(fallback, "fallback route id")?;
+            if fallback == &self.id {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "route cannot fall back to itself",
+                ));
+            }
+        }
+        require_text(&self.verified_version, "verified_version")?;
+        if let Some(profile) = &self.legacy_profile {
+            require_id(profile, "legacy profile")?;
+            if self.verified_version != UNVERIFIED_ROUTE_VERSION {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "a legacy profile route cannot declare a verified version",
+                ));
+            }
+        }
+        if self.turn_max_min == Some(0) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "turn_max_min must be positive",
+            ));
+        }
+        validate_price(&self.price)
+    }
+}
+
+pub const UNVERIFIED_ROUTE_VERSION: &str = "unverified";
+pub const NATIVE_DEFAULT_ROUTE_MODEL: &str = "native-default";
+
+pub fn default_legacy_account_id(harness: &str, account: &str) -> String {
+    let digest = super::inference::sha256_hex(format!("{harness}\0{account}").as_bytes());
+    format!("legacy-{digest}")
+}
+
+pub fn default_legacy_profile_account_id(harness: &str, profile: &str) -> String {
+    let digest = super::inference::sha256_hex(format!("{harness}\0{profile}").as_bytes());
+    format!("profile-{digest}")
+}
+
+impl RoutesDefinition {
+    /// Seed a profile and its historical capacity principal, using only
+    /// nonsecret fields. An existing configuration entry wins over a retained
+    /// snapshot of the same profile.
+    pub fn seed_legacy_profile(
+        &mut self,
+        profile: &str,
+        harness: &str,
+        model: Option<&str>,
+        legacy_account: Option<&str>,
+        max_live: Option<u64>,
+    ) -> &mut RouteDefinition {
+        let account = if let Some(name) = legacy_account {
+            if let Some(mapping) = self
+                .legacy_account
+                .iter()
+                .find(|mapping| mapping.harness == harness && mapping.legacy_account == name)
+            {
+                mapping.account.clone()
+            } else {
+                let id = default_legacy_account_id(harness, name);
+                self.legacy_account.push(LegacyAccountMapping {
+                    harness: harness.to_owned(),
+                    legacy_account: name.to_owned(),
+                    account: id.clone(),
+                });
+                id
+            }
+        } else {
+            default_legacy_profile_account_id(harness, profile)
+        };
+        self.account
+            .entry(account.clone())
+            .or_insert(AccountDefinition {
+                max_live: max_live.unwrap_or(i64::MAX as u64),
+                reserve: 0,
+            });
+        if let Some(index) = self.route.iter().position(|route| {
+            route.legacy_profile.as_deref() == Some(profile)
+                && route.harness == harness
+                && route.account == account
+        }) {
+            return &mut self.route[index];
+        }
+        let digest =
+            super::inference::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
+        let family = model
+            .and_then(super::model_family)
+            .unwrap_or_else(|| harness.to_owned());
+        let model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned();
+        let index = self.route.len();
+        self.route.push(RouteDefinition {
+            id: format!("legacy-route-{digest}"),
+            harness: harness.to_owned(),
+            model,
+            family,
+            account,
+            priority: 1,
+            fallback: Vec::new(),
+            price: serde_json::Value::String("unknown".into()),
+            verified_version: UNVERIFIED_ROUTE_VERSION.into(),
+            turn_max_min: None,
+            legacy_profile: Some(profile.to_owned()),
+        });
+        &mut self.route[index]
+    }
+}
+
+impl RouteDefinition {
+    pub fn set_legacy_model(&mut self, model: Option<&str>) {
+        self.model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned();
+        self.family = model
+            .and_then(super::model_family)
+            .unwrap_or_else(|| self.harness.clone());
+    }
+}
+
+fn validate_price(value: &serde_json::Value) -> Result<()> {
+    match value {
+        serde_json::Value::String(value) if value == "unknown" => Ok(()),
+        serde_json::Value::Array(values) if values.len() == 2 => {
+            if values.iter().all(|value| {
+                value
+                    .as_f64()
+                    .is_some_and(|number| number.is_finite() && number >= 0.0)
+            }) {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorCode::Invalid,
+                    "route price values must be finite and nonnegative",
+                ))
+            }
+        }
+        _ => Err(Error::new(
+            ErrorCode::Invalid,
+            "route price must be unknown or [input, output]",
+        )),
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeDefinition {
+    #[serde(default = "default_probe_min")]
+    pub probe_min: u64,
+    #[serde(default = "default_probe_max")]
+    pub probe_max_min: u64,
+    #[serde(default = "default_breaker_turns")]
+    pub breaker_turns: u64,
+}
+fn default_probe_min() -> u64 {
+    15
+}
+fn default_probe_max() -> u64 {
+    120
+}
+fn default_breaker_turns() -> u64 {
+    3
+}
+impl ProbeDefinition {
+    fn validate(&self) -> Result<()> {
+        if self.probe_min == 0 || self.probe_max_min < self.probe_min || self.breaker_turns == 0 {
+            Err(Error::new(ErrorCode::Invalid, "probe bounds are invalid"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyAccountMapping {
+    pub harness: String,
+    pub legacy_account: String,
+    pub account: String,
+}
+
+impl LegacyAccountMapping {
+    fn validate(&self, accounts: &BTreeMap<String, AccountDefinition>) -> Result<()> {
+        require_text(&self.harness, "legacy harness")?;
+        require_id(&self.legacy_account, "legacy account")?;
+        require_id(&self.account, "mapped account")?;
+        if !accounts.contains_key(&self.account) {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "legacy mapping references an unknown account",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowDefinition {
+    #[serde(default)]
+    pub checks: BTreeMap<String, CheckDefinition>,
+    #[serde(default)]
+    pub review: ReviewDefinition,
+    #[serde(default)]
+    pub plan: PlanDefinition,
+    #[serde(default)]
+    pub merge: MergeDefinition,
+    #[serde(default)]
+    pub gate: GateDefinition,
+    #[serde(default)]
+    pub budget: BudgetDefinition,
+    #[serde(default)]
+    pub limits: LimitsDefinition,
+}
+
+impl WorkflowDefinition {
+    pub fn from_toml(source: &str) -> Result<Self> {
+        let definition: Self = toml::from_str(source)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "workflow.toml is invalid"))?;
+        definition.validate()?;
+        Ok(definition)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.checks.len() > MAX_DEFINITION_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "workflow has too many checks",
+            ));
+        }
+        for (name, check) in &self.checks {
+            require_id(name, "check id")?;
+            check.validate()?;
+        }
+        self.review.validate()?;
+        self.plan.validate()?;
+        self.merge.validate()?;
+        self.gate.validate()?;
+        self.budget.validate()?;
+        self.limits.validate()
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckDefinition {
+    pub run: String,
+    pub gate: String,
+    pub artifact: String,
+    #[serde(default)]
+    pub exclusive: Option<String>,
+}
+
+impl CheckDefinition {
+    fn validate(&self) -> Result<()> {
+        require_text(&self.run, "check run")?;
+        if !matches!(
+            self.gate.as_str(),
+            "claim"
+                | "replace_executor"
+                | "accept_review"
+                | "merge"
+                | "cleanup"
+                | "deploy"
+                | "analysis_verdict"
+                | "budget_extend"
+                | "dependency"
+        ) || self.artifact != "subject.commit"
+            || self.run.trim().is_empty()
+            || self.run.contains(['{', '}'])
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "workflow check requires a supported gate, subject.commit, and a complete command",
+            ));
+        }
+        if let Some(resource) = &self.exclusive {
+            require_id(resource, "check exclusive resource")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewDefinition {
+    pub enabled: bool,
+    pub independence: String,
+}
+impl Default for ReviewDefinition {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            independence: "prefer".into(),
+        }
+    }
+}
+impl ReviewDefinition {
+    fn validate(&self) -> Result<()> {
+        if matches!(self.independence.as_str(), "prefer" | "require") {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorCode::Invalid,
+                "review independence is invalid",
+            ))
+        }
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanDefinition {
+    pub manager: String,
+}
+impl Default for PlanDefinition {
+    fn default() -> Self {
+        Self {
+            manager: "auto".into(),
+        }
+    }
+}
+impl PlanDefinition {
+    fn validate(&self) -> Result<()> {
+        if matches!(self.manager.as_str(), "auto" | "owner") {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorCode::Invalid, "plan manager is invalid"))
+        }
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeDefinition {
+    pub mode: String,
+}
+impl Default for MergeDefinition {
+    fn default() -> Self {
+        Self {
+            mode: "squash".into(),
+        }
+    }
+}
+impl MergeDefinition {
+    fn validate(&self) -> Result<()> {
+        if self.mode == "squash" {
+            Ok(())
+        } else {
+            Err(Error::new(ErrorCode::Invalid, "merge mode is invalid"))
+        }
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateDefinition {
+    #[serde(default = "auto")]
+    pub claim: String,
+    #[serde(default = "auto")]
+    pub replace_executor: String,
+    #[serde(default = "auto")]
+    pub accept_review: String,
+    #[serde(default = "auto")]
+    pub merge: String,
+    #[serde(default = "auto")]
+    pub cleanup: String,
+    #[serde(default = "owner")]
+    pub deploy: String,
+    #[serde(default = "auto")]
+    pub analysis_verdict: String,
+    #[serde(default = "auto")]
+    pub budget_extend: String,
+    #[serde(default = "auto")]
+    pub dependency: String,
+}
+fn auto() -> String {
+    "auto".into()
+}
+fn owner() -> String {
+    "owner".into()
+}
+impl Default for GateDefinition {
+    fn default() -> Self {
+        Self {
+            claim: auto(),
+            replace_executor: auto(),
+            accept_review: auto(),
+            merge: auto(),
+            cleanup: auto(),
+            deploy: owner(),
+            analysis_verdict: auto(),
+            budget_extend: auto(),
+            dependency: auto(),
+        }
+    }
+}
+impl GateDefinition {
+    fn validate(&self) -> Result<()> {
+        for value in [
+            &self.claim,
+            &self.replace_executor,
+            &self.accept_review,
+            &self.merge,
+            &self.cleanup,
+            &self.deploy,
+            &self.analysis_verdict,
+            &self.budget_extend,
+            &self.dependency,
+        ] {
+            if !matches!(value.as_str(), "auto" | "owner") {
+                return Err(Error::new(ErrorCode::Invalid, "gate must be auto or owner"));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetDefinition {
+    pub attempts: u64,
+    pub wall_hours: u64,
+    pub usd: serde_json::Value,
+    #[serde(default = "default_extend_attempts")]
+    pub extend_attempts: u64,
+    #[serde(default = "default_extend_wall_hours")]
+    pub extend_wall_hours: u64,
+    #[serde(default = "default_max_auto_extends")]
+    pub max_auto_extends: u64,
+    #[serde(default = "default_child_attempts")]
+    pub child_attempts: u64,
+    #[serde(default = "default_child_wall_hours")]
+    pub child_wall_hours: u64,
+}
+fn default_extend_attempts() -> u64 {
+    3
+}
+fn default_extend_wall_hours() -> u64 {
+    4
+}
+fn default_max_auto_extends() -> u64 {
+    2
+}
+fn default_child_attempts() -> u64 {
+    4
+}
+fn default_child_wall_hours() -> u64 {
+    2
+}
+impl Default for BudgetDefinition {
+    fn default() -> Self {
+        Self {
+            attempts: 6,
+            wall_hours: 8,
+            usd: serde_json::Value::String("unknown".into()),
+            extend_attempts: default_extend_attempts(),
+            extend_wall_hours: default_extend_wall_hours(),
+            max_auto_extends: default_max_auto_extends(),
+            child_attempts: default_child_attempts(),
+            child_wall_hours: default_child_wall_hours(),
+        }
+    }
+}
+impl BudgetDefinition {
+    fn validate(&self) -> Result<()> {
+        if self.usd.as_str() != Some("unknown")
+            && !self
+                .usd
+                .as_f64()
+                .is_some_and(|usd| usd.is_finite() && usd >= 0.0)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "workflow budget usd must be unknown or a finite nonnegative amount",
+            ));
+        }
+        if self.attempts == 0
+            || self.wall_hours == 0
+            || self.extend_attempts == 0
+            || self.extend_wall_hours == 0
+            || self.child_attempts == 0
+            || self.child_wall_hours == 0
+        {
+            Err(Error::new(
+                ErrorCode::Invalid,
+                "budget limits must be positive",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsDefinition {
+    pub turn_max_min: u64,
+    pub tool_max_min: u64,
+    #[serde(default = "default_daemon_lost")]
+    pub daemon_lost_min: u64,
+    pub claim_ttl_min: u64,
+    #[serde(default = "default_check_ttl")]
+    pub check_ttl_min: u64,
+    #[serde(default = "default_check_output")]
+    pub check_output_max_mib: u64,
+    #[serde(default = "default_review_ttl")]
+    pub review_ttl_min: u64,
+    #[serde(default = "default_integrate_ttl")]
+    pub integrate_ttl_min: u64,
+    #[serde(default = "default_held_ttl")]
+    pub held_ttl_min: u64,
+    #[serde(default = "default_disk_reserve")]
+    pub disk_reserve_mb: u64,
+}
+fn default_check_ttl() -> u64 {
+    30
+}
+fn default_daemon_lost() -> u64 {
+    10
+}
+fn default_check_output() -> u64 {
+    64
+}
+fn default_review_ttl() -> u64 {
+    120
+}
+fn default_integrate_ttl() -> u64 {
+    30
+}
+fn default_held_ttl() -> u64 {
+    240
+}
+fn default_disk_reserve() -> u64 {
+    256
+}
+impl Default for LimitsDefinition {
+    fn default() -> Self {
+        Self {
+            turn_max_min: 60,
+            tool_max_min: 20,
+            daemon_lost_min: default_daemon_lost(),
+            claim_ttl_min: 10,
+            check_ttl_min: default_check_ttl(),
+            check_output_max_mib: default_check_output(),
+            review_ttl_min: default_review_ttl(),
+            integrate_ttl_min: default_integrate_ttl(),
+            held_ttl_min: default_held_ttl(),
+            disk_reserve_mb: default_disk_reserve(),
+        }
+    }
+}
+impl LimitsDefinition {
+    fn validate(&self) -> Result<()> {
+        let minutes = [
+            self.turn_max_min,
+            self.tool_max_min,
+            self.daemon_lost_min,
+            self.claim_ttl_min,
+            self.check_ttl_min,
+            self.review_ttl_min,
+            self.integrate_ttl_min,
+            self.held_ttl_min,
+        ];
+        if minutes
+            .iter()
+            .any(|value| !(1..=i64::MAX as u64 / 60_000).contains(value))
+            || [self.check_output_max_mib, self.disk_reserve_mb]
+                .iter()
+                .any(|value| !(1..=i64::MAX as u64 / (1024 * 1024)).contains(value))
+        {
+            Err(Error::new(
+                ErrorCode::Invalid,
+                "workflow limits must be positive and fit runtime units",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl RoutesGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+    pub fn validate_response(&self, r: &RoutesGetResponse) -> Result<()> {
+        if r.routes_rev < 0 || (r.routes_rev == 0) != r.definition.is_none() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "routes revision does not match definition presence",
+            ));
+        }
+        if let Some(d) = &r.definition {
+            d.validate()?;
+        }
+        Ok(())
+    }
+}
+impl RoutesEditRequest {
+    pub fn validate(&self) -> Result<()> {
+        super::agent_lifecycle::validate_ulid(&self.id)?;
+        if self.expected_rev < 0 {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "expected revision is negative",
+            ));
+        }
+        self.definition.validate()
+    }
+    pub fn validate_response(&self, r: &RoutesEditResponse) -> Result<()> {
+        RoutesGetRequest {}.validate_response(r)?;
+        if self.expected_rev.checked_add(1) != Some(r.routes_rev)
+            || r.definition.as_ref() != Some(&self.definition)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "routes edit receipt differs from the submitted revision",
+            ));
+        }
+        Ok(())
+    }
+}
+impl WorkflowGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+    pub fn validate_response(&self, r: &WorkflowGetResponse) -> Result<()> {
+        if r.workflow_rev < 0 || (r.workflow_rev == 0) != r.definition.is_none() {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "workflow revision does not match definition presence",
+            ));
+        }
+        if let Some(d) = &r.definition {
+            d.validate()?;
+        }
+        Ok(())
+    }
+}
+impl WorkflowEditRequest {
+    pub fn validate(&self) -> Result<()> {
+        super::agent_lifecycle::validate_ulid(&self.id)?;
+        if self.expected_rev < 0 {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "expected revision is negative",
+            ));
+        }
+        self.definition.validate()
+    }
+    pub fn validate_response(&self, r: &WorkflowEditResponse) -> Result<()> {
+        WorkflowGetRequest {}.validate_response(r)?;
+        if self.expected_rev.checked_add(1) != Some(r.workflow_rev)
+            || r.definition.as_ref() != Some(&self.definition)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "workflow edit receipt differs from the submitted revision",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl super::discovery::Checked for RoutesGetRequest {
+    type Reply = RoutesGetResponse;
+    const METHOD: &'static str =
+        super::discovery::METHODS[super::discovery::MethodHandler::RoutesGet as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+}
+
+impl super::discovery::Checked for RoutesEditRequest {
+    type Reply = RoutesEditResponse;
+    const METHOD: &'static str =
+        super::discovery::METHODS[super::discovery::MethodHandler::RoutesEdit as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+}
+
+impl super::discovery::Checked for WorkflowGetRequest {
+    type Reply = WorkflowGetResponse;
+    const METHOD: &'static str =
+        super::discovery::METHODS[super::discovery::MethodHandler::WorkflowGet as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+}
+
+impl super::discovery::Checked for WorkflowEditRequest {
+    type Reply = WorkflowEditResponse;
+    const METHOD: &'static str =
+        super::discovery::METHODS[super::discovery::MethodHandler::WorkflowEdit as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+        self.validate_response(reply)
+    }
+}

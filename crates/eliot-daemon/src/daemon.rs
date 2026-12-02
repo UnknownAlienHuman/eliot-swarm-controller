@@ -443,9 +443,8 @@ async fn initialize_runtime(
         Error::new(ErrorCode::Internal, "startup Store open did not complete")
     })??;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
-    let provider_scopes = crate::config::configured_provider_account_scopes(data_dir.path())
+    crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;
-    store.attribute_legacy_provider_holds(&provider_scopes)?;
     let now = now_ms();
     for (harness, capabilities) in eliot_core::api::HarnessCapabilities::declarations() {
         if capabilities.retired_text_quota_holds {

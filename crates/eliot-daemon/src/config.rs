@@ -1634,8 +1634,9 @@ impl DaemonConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountEntry {
-    #[serde(default)]
-    max_live: Option<u64>,
+    // Import once into the accepted Account policy.
+    #[serde(default, rename = "max_live")]
+    legacy_max_live: Option<u64>,
 }
 /// Owner-set bounds for the daemon-wide, per-project and per-assignment
 /// admission scopes (`global:swarm`, `project:<id>`, `manager_assignment:<id>`).
@@ -1731,14 +1732,14 @@ struct ProfileEntry {
     proxy: Option<String>,
     #[serde(default)]
     account: Option<String>,
-    #[serde(default)]
-    max_live: Option<u64>,
+    #[serde(default, rename = "max_live")]
+    legacy_max_live: Option<u64>,
     #[serde(default)]
     context_ceiling_tokens: Option<i64>,
-    #[serde(default)]
-    quota_reserve_percent: Option<i64>,
-    #[serde(default)]
-    quota_unknown: Option<String>,
+    #[serde(default, rename = "quota_reserve_percent")]
+    _legacy_quota_reserve: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "quota_unknown")]
+    _legacy_quota_unknown: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     cmd: Option<String>,
     #[serde(default)]
@@ -1798,36 +1799,6 @@ fn decode_local_provider<'de, D: serde::Deserializer<'de>>(
         (schema.check_shape)(&payload).map_err(serde::de::Error::custom)?;
     }
     Ok(Some(payload))
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum QuotaUnknownPolicy {
-    #[default]
-    Admit,
-    Hold,
-}
-
-const DEFAULT_OWNER_QUOTA_RESERVE_PERCENT: i64 = 20;
-pub(crate) const DEFAULTED_QUOTA_RESERVE_FIELD: &str = "_quota_reserve_defaulted";
-
-/// Read the frozen percentage, defaulting older profile snapshots to zero.
-pub(crate) fn profile_quota_reserve_percent(snapshot: &Value) -> u8 {
-    snapshot
-        .get("quota_reserve_percent")
-        .and_then(Value::as_u64)
-        .and_then(|value| u8::try_from(value).ok())
-        .filter(|value| *value <= 100)
-        .unwrap_or_default()
-}
-
-/// Read the frozen unknown-quota policy, defaulting older snapshots to admit.
-pub(crate) fn profile_quota_unknown_policy(snapshot: &Value) -> QuotaUnknownPolicy {
-    match snapshot.get("quota_unknown") {
-        None => QuotaUnknownPolicy::Admit,
-        Some(Value::String(value)) if value == "admit" => QuotaUnknownPolicy::Admit,
-        Some(Value::String(value)) if value == "hold" => QuotaUnknownPolicy::Hold,
-        Some(_) => QuotaUnknownPolicy::Hold,
-    }
 }
 
 fn configured_route_credential_env_names(
@@ -1997,7 +1968,6 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
     if let Some(ceiling) = entry.get_ref().context_ceiling_tokens {
         snapshot["context_ceiling_tokens"] = json!(ceiling);
     }
-    freeze_profile_quota_policy(&mut snapshot, site, entry.get_ref())?;
     // Freeze the configured cloud MCP hostname (if any) beside the MCP
     // policy so harness plugins can apply the owner-identity HTTP arm
     // without reading owner config. Snapshots that predate the field read
@@ -2024,91 +1994,6 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
         source,
         snapshot,
     )
-}
-
-/// Freeze the daemon's routing quota policy with every resolved profile.
-fn freeze_profile_quota_policy(
-    snapshot: &mut Value,
-    site: ProfileSite<'_>,
-    entry: &ProfileEntry,
-) -> core::Result<()> {
-    let has_hold_unknown = entry
-        .quota_unknown
-        .as_deref()
-        .is_some_and(|value| value.trim() == "hold");
-    let has_explicit_reserve = entry.quota_reserve_percent.is_some();
-    let no_quota_readback = core::api::HarnessCapabilities::for_harness(entry.harness.trim())
-        .is_some_and(|capabilities| capabilities.quota_readback.is_none());
-    if no_quota_readback && (has_hold_unknown || has_explicit_reserve) {
-        let field = if has_hold_unknown {
-            "quota_unknown"
-        } else {
-            "quota_reserve_percent"
-        };
-        let remove = match (has_hold_unknown, has_explicit_reserve) {
-            (true, true) => "remove `quota_unknown` and `quota_reserve_percent`",
-            (true, false) => "remove `quota_unknown`",
-            (false, true) => "remove `quota_reserve_percent`",
-            (false, false) => unreachable!(),
-        };
-        return Err(site.error(
-            field,
-            &format!("this harness does not provide read-only quota; {remove} from this profile"),
-            ErrorCode::ProfileError,
-        ));
-    }
-    let defaulted = entry.quota_reserve_percent.is_none()
-        && ProfileCapabilities::of(entry.harness.trim()).owner_subscription_reserve;
-    let reserve_percent = entry.quota_reserve_percent.unwrap_or(if defaulted {
-        DEFAULT_OWNER_QUOTA_RESERVE_PERCENT
-    } else {
-        0
-    });
-    if !(0..=100).contains(&reserve_percent) {
-        return Err(site.error(
-            "quota_reserve_percent",
-            "must be an integer from 0 through 100",
-            ErrorCode::ProfileError,
-        ));
-    }
-    let reserve_percent = u64::try_from(reserve_percent).map_err(|_| {
-        site.error(
-            "quota_reserve_percent",
-            "must be an integer from 0 through 100",
-            ErrorCode::ProfileError,
-        )
-    })?;
-    let quota_unknown = eliot_plugin::capabilities::validated_native_choice(
-        "quota_unknown",
-        entry.quota_unknown.as_deref(),
-        &["admit", "hold"],
-        "must be admit or hold",
-        ErrorCode::ProfileError,
-    )
-    .map_err(|error| site.error(error.field, &error.reason, error.code))?
-    .unwrap_or("admit");
-    let snapshot = snapshot.as_object_mut().ok_or_else(|| {
-        core::Error::new(
-            ErrorCode::Internal,
-            "resolved profile snapshot must be an object",
-        )
-    })?;
-    if reserve_percent > 0 {
-        snapshot.insert(
-            "quota_reserve_percent".to_owned(),
-            Value::from(reserve_percent),
-        );
-        if defaulted {
-            snapshot.insert(DEFAULTED_QUOTA_RESERVE_FIELD.to_owned(), Value::Bool(true));
-        }
-    }
-    if quota_unknown != "admit" {
-        snapshot.insert(
-            "quota_unknown".to_owned(),
-            Value::String(quota_unknown.to_owned()),
-        );
-    }
-    Ok(())
 }
 
 /// Freeze the owner-configured Agent child allow-list for this profile.
@@ -2364,13 +2249,17 @@ pub(crate) fn validate_routing_role(role: &str) -> core::Result<()> {
 
 /// Raw `config.toml` text within the size bound; `None` when absent.
 fn read_config_source(data_root: &Path) -> core::Result<Option<String>> {
-    let file = match std::fs::File::open(data_root.join("config.toml")) {
+    read_definition_source(data_root, "config.toml")
+}
+
+fn read_definition_source(data_root: &Path, name: &str) -> core::Result<Option<String>> {
+    let file = match std::fs::File::open(data_root.join(name)) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(core::Error::new(
                 ErrorCode::ProfileError,
-                "config.toml: cannot read configuration file",
+                format!("{name}: cannot read configuration file"),
             ));
         }
     };
@@ -2379,50 +2268,129 @@ fn read_config_source(data_root: &Path) -> core::Result<Option<String>> {
     reader.read_to_end(&mut bytes).map_err(|_| {
         core::Error::new(
             ErrorCode::ProfileError,
-            "config.toml: cannot read configuration file",
+            format!("{name}: cannot read configuration file"),
         )
     })?;
     if bytes.len() > MAX_CONFIG_BYTES {
         return Err(core::Error::new(
             ErrorCode::ProfileError,
-            "config.toml: file exceeds the 128 KiB bound",
+            format!("{name}: file exceeds the 128 KiB bound"),
         ));
     }
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|_| core::Error::new(ErrorCode::ProfileError, "config.toml: invalid UTF-8"))
+        .map_err(|_| core::Error::new(ErrorCode::ProfileError, format!("{name}: invalid UTF-8")))
+}
+
+pub(crate) fn require_definition_safe(
+    definition: &impl Serialize,
+    policy: &core::SecretPolicy,
+) -> core::Result<()> {
+    let value = serde_json::to_value(definition)
+        .map_err(|_| core::Error::new(ErrorCode::Invalid, "definition could not be encoded"))?;
+    if policy.contains_value(&value) {
+        return Err(core::Error::new(
+            ErrorCode::SecretInPayload,
+            "definition contains a protected value",
+        ));
+    }
+    if serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() > MAX_CONFIG_BYTES) {
+        return Err(core::Error::new(
+            ErrorCode::Invalid,
+            "definition exceeds the 128 KiB bound",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn bootstrap_definitions(
+    data_root: &Path,
+    store: &mut eliot_store::Store,
+    policy: &core::SecretPolicy,
+) -> core::Result<()> {
+    use core::api::{RoutesDefinition, WorkflowDefinition};
+    let workflow = if store.workflow_definition()?.workflow_rev == 0 {
+        Some(
+            read_definition_source(data_root, "workflow.toml")?
+                .as_deref()
+                .map(WorkflowDefinition::from_toml)
+                .transpose()?
+                .unwrap_or_default(),
+        )
+    } else {
+        None
+    };
+    let (routes, seed_retained_routes) = if store.routes_definition()?.routes_rev == 0 {
+        match read_definition_source(data_root, "routes.toml")? {
+            Some(source) => (Some(RoutesDefinition::from_toml(&source)?), false),
+            None => (Some(seed_configured_routes(data_root)?), true),
+        }
+    } else {
+        (None, false)
+    };
+    if let Some(workflow) = &workflow {
+        require_definition_safe(workflow, policy)?;
+    }
+    if let Some(routes) = &routes {
+        require_definition_safe(routes, policy)?;
+    }
+    store.bootstrap_definitions(workflow.as_ref(), routes, seed_retained_routes)
+}
+
+fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDefinition> {
+    let mut routes = core::api::RoutesDefinition::default();
+    if let Some(source) = read_config_source(data_root)? {
+        let config = parse_config(&settings::project_source_sections(
+            &source,
+            &["profiles", "accounts"],
+        ))?;
+        let mut profiles: Vec<_> = config.profiles.iter().collect();
+        profiles.sort_unstable_by_key(|(name, _)| name.as_str());
+        for (name, entry) in profiles {
+            seed_configured_profile(&mut routes, &config, name, entry.get_ref());
+        }
+    }
+    // Existing Owner ad-hoc entry points use these profile identities.
+    // Native discovery still runs through ordinary launch preparation.
+    for &harness in core::api::SUPPORTED_HARNESSES {
+        let profile = crate::adhoc::adhoc_profile_name(harness);
+        routes.seed_legacy_profile(&profile, harness, None, None, None);
+    }
+    Ok(routes)
+}
+
+fn seed_configured_profile(
+    routes: &mut core::api::RoutesDefinition,
+    config: &FileConfig,
+    name: &str,
+    profile: &ProfileEntry,
+) {
+    let harness = profile.harness.trim();
+    if !core::api::is_supported_harness(harness) || validate_profile_name(name).is_err() {
+        return;
+    }
+    let account = profile.account.as_deref();
+    let max_live = match account {
+        Some(account) => config
+            .accounts
+            .get(account)
+            .and_then(|entry| entry.get_ref().legacy_max_live),
+        None => profile.legacy_max_live,
+    };
+    let model = profile
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    routes
+        .seed_legacy_profile(name, harness, model, account, max_live)
+        .set_legacy_model(model);
 }
 
 pub(crate) fn load_routing_config(data_root: &Path) -> core::Result<RoutingConfig> {
     Ok(read_config(data_root)?
         .map(|(config, _)| config.routing)
         .unwrap_or_default())
-}
-
-pub(crate) fn configured_provider_account_scopes(
-    data_root: &Path,
-) -> core::Result<BTreeMap<String, String>> {
-    let Some((config, _)) = read_config(data_root)? else {
-        return Ok(BTreeMap::new());
-    };
-    Ok(config
-        .profiles
-        .iter()
-        .filter_map(|(name, entry)| {
-            let entry = entry.get_ref();
-            let account = entry.account.as_ref()?;
-            if !config.accounts.contains_key(account) {
-                return None;
-            }
-            let scope = core::frozen_provider_scope_for(
-                name,
-                &entry.harness,
-                &serde_json::json!({"account": account}),
-            )
-            .ok()?;
-            Some((name.clone(), scope))
-        })
-        .collect())
 }
 
 pub(crate) fn missing_profile_commands(data_root: &Path) -> Vec<(String, String, String)> {
@@ -3048,20 +3016,12 @@ fn bind_route_and_capacity(
     };
     let mut scopes = vec![core::CapacityScope {
         scope: format!("profile:{profile_name}"),
-        max_live: entry.max_live,
+        max_live: None,
     }];
 
     if let Some(account_name) = entry.account.as_deref() {
         validate_profile_name(account_name)
             .map_err(|_| fail("account", "invalid account reference"))?;
-        let account = config
-            .accounts
-            .get(account_name)
-            .ok_or_else(|| fail("account", "named account was not found"))?;
-        scopes.push(core::CapacityScope {
-            scope: format!("account:{account_name}"),
-            max_live: account.get_ref().max_live,
-        });
         snapshot["account"] = json!(account_name);
     }
 

@@ -9,7 +9,7 @@ pub(super) struct AgentStatusLookup {
     pub(super) generation: i64,
     pub(super) active_turn: Option<String>,
     pub(super) last_progress_at: Option<i64>,
-    pub(super) provider_scope: String,
+    pub(super) provider_scopes: Vec<String>,
     pub(super) model_hold_scope: String,
 }
 
@@ -35,12 +35,8 @@ impl Store {
             generation: agent.generation,
             active_turn: agent.active_turn.clone(),
             last_progress_at,
-            model_hold_scope: core::model_hold_scope(&agent.profile),
-            provider_scope: core::frozen_provider_scope_for(
-                &agent.profile,
-                &agent.harness,
-                &agent.profile_snapshot,
-            )?,
+            model_hold_scope: provider_holds::model_scope(&self.connection, agent)?,
+            provider_scopes: provider_holds::applicable_scopes(&self.connection, agent)?,
         };
         let mut projections = self.project_agent_statuses(std::slice::from_ref(&lookup))?;
         let projection = projections
@@ -62,10 +58,11 @@ impl Store {
         let scopes: Vec<String> = lookups
             .iter()
             .flat_map(|lookup| {
-                [
-                    lookup.provider_scope.clone(),
-                    lookup.model_hold_scope.clone(),
-                ]
+                lookup
+                    .provider_scopes
+                    .iter()
+                    .cloned()
+                    .chain([lookup.model_hold_scope.clone()])
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -85,7 +82,12 @@ impl Store {
             .map(|(lookup, native_notice)| {
                 let mut provider_hold = holds
                     .get(&lookup.model_hold_scope)
-                    .or_else(|| holds.get(&lookup.provider_scope))
+                    .or_else(|| {
+                        lookup
+                            .provider_scopes
+                            .iter()
+                            .find_map(|scope| holds.get(scope))
+                    })
                     .cloned();
                 if let Some(hold) = &mut provider_hold {
                     hold.waiting_for_active_turn = lookup.active_turn.is_some()

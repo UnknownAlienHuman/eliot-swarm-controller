@@ -13,6 +13,7 @@ mod checkpoint;
 mod cleanup;
 mod coord;
 mod daemon;
+mod definitions;
 mod git;
 mod operator;
 mod organization;
@@ -166,6 +167,10 @@ pub(crate) async fn dispatch(
         CliCommand::Cleanup(args) => cleanup::run_cleanup(args, data_dir, json_output, id).await,
         CliCommand::Artifact(args) => cleanup::run_artifact(args, data_dir, json_output, id).await,
         CliCommand::Settings(args) => settings::run(args, data_dir, json_output).await,
+        CliCommand::Routes(args) => definitions::run_routes(args, data_dir, json_output, id).await,
+        CliCommand::Workflow(args) => {
+            definitions::run_workflow(args, data_dir, json_output, id).await
+        }
         CliCommand::Auth(args) => match args.command {
             AuthCommand::Login { harness } => auth::login(harness, data_dir, json_output).await,
         },

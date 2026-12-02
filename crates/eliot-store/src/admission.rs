@@ -1247,13 +1247,11 @@ fn admit_launch_tx(
     let agent = load_agent_by_num(tx, agent_num)?
         .ok_or_else(|| Error::new(ErrorCode::Internal, "new launch Agent disappeared"))?;
     let probe_linked_send = if provider_probe {
-        let scope = core::frozen_provider_scope(&agent)?;
         if principal != "owner"
             || !chat
             || parent_num.is_some()
             || preparation.is_some()
             || text != Some(core::PROVIDER_PROBE_PROMPT)
-            || provider_probe_scope != Some(scope.as_str())
             || request
                 .args
                 .get("registered_project")
@@ -1264,7 +1262,9 @@ fn admit_launch_tx(
                 "provider probes require an isolated daemon-owned chat launch",
             ));
         }
-        provider_holds::require_automatic_probe_due_tx(tx, &agent, now)?;
+        if let Some(scope) = provider_probe_scope {
+            provider_holds::require_automatic_probe_due_tx(tx, &agent, scope, now)?;
+        }
         true
     } else {
         provider_holds::launch_probe(tx, &agent, text.as_ref().map(|_| now))?
@@ -2257,6 +2257,10 @@ pub(super) fn admit_control_tx(
 /// Start-command postlude shared by `launch` and `resume`: frozen
 /// workspace preparation, reload of the admitted command, and the
 /// capacity reservation for the next generation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The shared start admission keeps its transaction inputs and reserve permission explicit."
+)]
 fn admit_start_postlude_tx(
     tx: &Transaction<'_>,
     request: &SubmitCommand,
@@ -2265,6 +2269,7 @@ fn admit_start_postlude_tx(
     now: i64,
     events: &mut Vec<Event>,
     policy: Option<&capacity::PolicyLoader>,
+    interactive_owner_launch: bool,
 ) -> Result<(Command, Option<Command>)> {
     if is_start_verb(request.verb.as_str()) {
         workspace::admit_workspace_preparation(tx, request, preparation.as_ref(), now, events)?;
@@ -2296,7 +2301,7 @@ fn admit_start_postlude_tx(
                 .checked_add(1)
                 .ok_or_else(|| Error::new(ErrorCode::BadState, "generation overflow"))?
         };
-        capacity::reserve_tx(tx, &agent, generation, policy)?;
+        capacity::reserve_tx(tx, &agent, generation, policy, interactive_owner_launch)?;
     }
     Ok((command, linked_command))
 }
@@ -2662,6 +2667,18 @@ fn submit_tx_mode(
         }
     };
 
+    let interactive_owner_launch = request.verb == "launch"
+        && principal == "owner"
+        && !derived_rule
+        && !linked_switch_launch
+        && request.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_none()
+        && request
+            .args
+            .get(project_assignment::MANAGER_LAUNCH_ARG)
+            .is_none()
+        && request.args.get("assignment").is_none()
+        && request.args.pointer("/profile_choice/owner_automation") != Some(&Value::Bool(true))
+        && request.args["_automatic_launch"] != true;
     let (command, linked_command) = admit_start_postlude_tx(
         tx,
         &request,
@@ -2670,6 +2687,7 @@ fn submit_tx_mode(
         now,
         &mut events,
         policy,
+        interactive_owner_launch,
     )
     .map_err(|error| {
         if implicit_resume {

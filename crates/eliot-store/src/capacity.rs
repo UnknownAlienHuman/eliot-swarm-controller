@@ -1,10 +1,17 @@
 //! Durable Store reservations for configured live Agent capacity.
 use super::*;
 use eliot_core::ErrorCode;
-use eliot_core::api::ScopeLimits;
-use eliot_core::{CapacityScope, ScriptCustody};
+use eliot_core::api::{AccountDefinition, RoutesDefinition, ScopeLimits};
+use eliot_core::{AcceptedRouteBinding, CapacityScope, ScriptCustody};
 
 pub(super) type PolicyLoader = dyn Fn() -> Result<ScopeLimits> + Send + Sync;
+
+/// Capacity ownership is disjoint between Agent generations and Task Attempts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CapacityIdentity {
+    AgentGeneration { agent_id: i64, generation: i64 },
+    TaskAttempt(String),
+}
 
 const MIGRATION_BATCH_SIZE: i64 = 128;
 const RETAINED_PAGE_SIZE: i64 = 128;
@@ -933,6 +940,7 @@ pub(super) fn reserve_tx(
     agent: &Agent,
     generation: i64,
     policy: Option<&PolicyLoader>,
+    interactive_owner_launch: bool,
 ) -> Result<()> {
     if agent.observe_only {
         return Ok(());
@@ -945,6 +953,8 @@ pub(super) fn reserve_tx(
     }
 
     let id = parse_agent_id(&agent.id)?;
+    let (revision, routes) = definitions::require_routing_policy(tx)?;
+    let binding = definitions::resolve_route(revision, &routes, agent)?;
     match reservation_generation_tx(tx, id)? {
         Some(reserved) if reserved == generation => return Ok(()),
         Some(reserved) => {
@@ -958,6 +968,17 @@ pub(super) fn reserve_tx(
         None => {}
     }
 
+    require_account_room(
+        tx,
+        &binding.account_id,
+        &routes.account[&binding.account_id],
+        Some(&CapacityIdentity::AgentGeneration {
+            agent_id: id,
+            generation,
+        }),
+        [],
+        interactive_owner_launch,
+    )?;
     require_free(tx, agent, id)?;
     if let Some(load) = policy {
         let limits = load()?;
@@ -996,7 +1017,108 @@ pub(super) fn reserve_tx(
             }
         }
     }
+    bind_agent_account_tx(tx, id, &binding)?;
     set_reservation_generation_tx(tx, id, None, generation)
+}
+
+/// The union keeps the same Agent generation in one slot as its reservation
+/// becomes a live process. The owner key remains occupied if custody is unknown.
+pub(super) fn require_account_room(
+    conn: &Connection,
+    account: &str,
+    limits: &AccountDefinition,
+    requested: Option<&CapacityIdentity>,
+    task_occupancy: impl IntoIterator<Item = CapacityIdentity>,
+    interactive_owner_launch: bool,
+) -> Result<()> {
+    let mut statement = conn
+        .prepare(
+            "SELECT id, capacity_generation FROM agents
+         WHERE routing_account = ?1 AND capacity_generation IS NOT NULL
+         UNION
+         SELECT a.id, CAST(substr(p.owner, length('agent:a' || a.id || '#') + 1) AS INTEGER)
+         FROM agents a JOIN processes p ON p.owner GLOB 'agent:a' || a.id || '#*'
+         WHERE a.routing_account = ?1 AND p.state IN ('running', 'unknown')",
+        )
+        .map_err(sql_error)?;
+    let mut occupied = statement
+        .query_map([account], |row| {
+            Ok(CapacityIdentity::AgentGeneration {
+                agent_id: row.get(0)?,
+                generation: row.get(1)?,
+            })
+        })
+        .map_err(sql_error)?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .map_err(sql_error)?;
+    // Item 5 supplies its durable reservations and unreleased Runtime
+    // identities from the claim transaction. Both facts use the same key.
+    occupied.extend(task_occupancy);
+    let allowance = if interactive_owner_launch {
+        limits.max_live
+    } else {
+        limits.max_live - limits.reserve
+    };
+    if requested.is_some_and(|owner| occupied.contains(owner))
+        || (occupied.len() as u64) < allowance
+    {
+        return Ok(());
+    }
+    Err(core::AdmissionRefusal::Capacity.error(format!(
+        "configured capacity bound account:{account} max_live={allowance} is reserved; Owner can edit the Account with routes.edit"
+    )))
+}
+
+pub(super) fn migrate_account_bindings_tx(
+    tx: &Transaction<'_>,
+    routes: &RoutesDefinition,
+) -> Result<()> {
+    let mut select = tx
+        .prepare("SELECT id FROM agents WHERE observe_only = 0 AND routing_account IS NULL")
+        .map_err(sql_error)?;
+    let records = select
+        .query_map([], |row| row.get(0))
+        .map_err(sql_error)?
+        .collect::<rusqlite::Result<Vec<i64>>>()
+        .map_err(sql_error)?;
+    for id in records {
+        let Some(agent) = load_agent_by_num(tx, id)? else {
+            continue;
+        };
+        match definitions::resolve_route(1, routes, &agent) {
+            Ok(binding) => bind_agent_account_tx(tx, id, &binding)?,
+            Err(error) if error.code == ErrorCode::ProfileError => {
+                if let Some(account) = agent.profile_snapshot["account"].as_str() {
+                    tx.execute(
+                        "UPDATE agents SET routing_account = ?1 WHERE id = ?2",
+                        params![
+                            definitions::legacy_account(routes, &agent.harness, account),
+                            id
+                        ],
+                    )
+                    .map_err(sql_error)?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn bind_agent_account_tx(
+    tx: &Transaction<'_>,
+    id: i64,
+    binding: &AcceptedRouteBinding,
+) -> Result<()> {
+    let encoded = encode_json(binding)?;
+    tx.execute(
+        "UPDATE agents SET routing_account = ?1,
+             profile_snapshot = json_set(profile_snapshot, '$.accepted_route_binding', json(?2))
+         WHERE id = ?3",
+        params![binding.account_id, encoded, id],
+    )
+    .map_err(sql_error)?;
+    Ok(())
 }
 
 /// Whether `agent` occupies any scope in `blocked_scopes` under the current
@@ -1013,9 +1135,14 @@ pub(super) fn agent_uses_any_scope_tx(
         return Ok(false);
     }
     let id = parse_agent_id(&agent.id)?;
+    if let Some(binding) = definitions::frozen_binding(agent)?
+        && blocked_scopes.contains(&format!("account:{}", binding.account_id))
+    {
+        return Ok(true);
+    }
     for scope in scopes(agent)? {
         if scope.max_live.is_some()
-            && !CapacityScope::is_daemon_owned(&scope.scope)
+            && scope.scope.starts_with("proxy:")
             && blocked_scopes.contains(&scope.scope)
         {
             return Ok(true);
@@ -1153,6 +1280,7 @@ fn require_free(conn: &Connection, agent: &Agent, id: i64) -> Result<()> {
     for scope in scopes(agent)? {
         if let Some(max_live) = scope.max_live
             && !CapacityScope::is_daemon_owned(&scope.scope)
+            && scope.scope.starts_with("proxy:")
         {
             let usage = frozen_scope_usage(conn, id, &scope.scope)?;
             require_scope_free(&scope.scope, max_live, usage)?;
@@ -1227,9 +1355,30 @@ impl Store {
         snapshot: &Value,
         probe_at: Option<i64>,
     ) -> Result<Option<Error>> {
+        self.routing_refusal_with_reserve(profile, harness, snapshot, probe_at, false)
+    }
+
+    pub fn routing_refusal_with_reserve(
+        &self,
+        profile: &str,
+        harness: &str,
+        snapshot: &Value,
+        probe_at: Option<i64>,
+        interactive_owner_launch: bool,
+    ) -> Result<Option<Error>> {
         self.ensure_committed_reads()?;
         let mut candidate = Agent::new("a1", "routing", harness, profile, 0);
         candidate.profile_snapshot = snapshot.clone();
+        let (revision, routes) = definitions::require_routing_policy(&self.connection)?;
+        let binding = match definitions::resolve_route(revision, &routes, &candidate) {
+            Ok(binding) => binding,
+            Err(error) if error.code == ErrorCode::ProfileError => return Ok(Some(error)),
+            Err(error) => return Err(error),
+        };
+        candidate.profile_snapshot[AcceptedRouteBinding::SNAPSHOT_FIELD] =
+            serde_json::to_value(&binding).map_err(|_| {
+                Error::new(ErrorCode::Internal, "route binding could not be encoded")
+            })?;
         if let Err(error) = provider_holds::launch_probe(&self.connection, &candidate, probe_at) {
             return if error.code == ErrorCode::ProviderHeld {
                 Ok(Some(error))
@@ -1237,7 +1386,17 @@ impl Store {
                 Err(error)
             };
         }
-        match require_free(&self.connection, &candidate, 0) {
+        let account = &routes.account[&binding.account_id];
+        match require_account_room(
+            &self.connection,
+            &binding.account_id,
+            account,
+            None,
+            [],
+            interactive_owner_launch,
+        )
+        .and_then(|()| require_free(&self.connection, &candidate, 0))
+        {
             Ok(()) => Ok(None),
             Err(error) if error.code == ErrorCode::CapacityUnavailable => Ok(Some(error)),
             Err(error) => Err(error),

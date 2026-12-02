@@ -1,0 +1,115 @@
+//! CLI access to the accepted routing and workflow definitions.
+use std::{fs::File, io::Read, path::Path};
+
+use eliot_core::api::{
+    RoutesDefinition, RoutesEditRequest, RoutesGetRequest, RoutesGetResponse, WorkflowDefinition,
+    WorkflowEditRequest, WorkflowGetRequest, WorkflowGetResponse,
+};
+
+use super::{
+    args::{DefinitionsArgs, DefinitionsCommand},
+    support::{Failure, mutation_id, print_value},
+};
+
+const MAX_DEFINITION_BYTES: usize = 128 * 1024;
+
+pub(crate) async fn run_routes(
+    args: DefinitionsArgs,
+    data_dir: impl AsRef<Path>,
+    json_output: bool,
+    id: Option<String>,
+) -> Result<u8, Failure> {
+    match args.command {
+        DefinitionsCommand::Get => {
+            let request = RoutesGetRequest::default();
+            let response: RoutesGetResponse =
+                crate::cli::support::call_typed(data_dir.as_ref(), "routes.get", &request)
+                    .await
+                    .map_err(Failure::for_read)?;
+            print_value(
+                &serde_json::to_value(response)
+                    .map_err(|_| Failure::new(4, "invalid routes response"))?,
+                json_output,
+            );
+        }
+        DefinitionsCommand::Edit { file, expected_rev } => {
+            let definition = RoutesDefinition::from_toml(&read_toml(&file)?)
+                .map_err(|error| Failure::new(2, error.to_string()))?;
+            let request = RoutesEditRequest {
+                id: retained_id(id)?,
+                expected_rev,
+                definition,
+            };
+            let response: RoutesGetResponse =
+                crate::cli::support::call_typed(data_dir.as_ref(), "routes.edit", &request)
+                    .await
+                    .map_err(Failure::for_mutation)?;
+            print_value(
+                &serde_json::to_value(response)
+                    .map_err(|_| Failure::new(4, "invalid routes response"))?,
+                json_output,
+            );
+        }
+    }
+    Ok(0)
+}
+
+pub(crate) async fn run_workflow(
+    args: DefinitionsArgs,
+    data_dir: impl AsRef<Path>,
+    json_output: bool,
+    id: Option<String>,
+) -> Result<u8, Failure> {
+    match args.command {
+        DefinitionsCommand::Get => {
+            let request = WorkflowGetRequest::default();
+            let response: WorkflowGetResponse =
+                crate::cli::support::call_typed(data_dir.as_ref(), "workflow.get", &request)
+                    .await
+                    .map_err(Failure::for_read)?;
+            print_value(
+                &serde_json::to_value(response)
+                    .map_err(|_| Failure::new(4, "invalid workflow response"))?,
+                json_output,
+            );
+        }
+        DefinitionsCommand::Edit { file, expected_rev } => {
+            let definition = WorkflowDefinition::from_toml(&read_toml(&file)?)
+                .map_err(|error| Failure::new(2, error.to_string()))?;
+            let request = WorkflowEditRequest {
+                id: retained_id(id)?,
+                expected_rev,
+                definition,
+            };
+            let response: WorkflowGetResponse =
+                crate::cli::support::call_typed(data_dir.as_ref(), "workflow.edit", &request)
+                    .await
+                    .map_err(Failure::for_mutation)?;
+            print_value(
+                &serde_json::to_value(response)
+                    .map_err(|_| Failure::new(4, "invalid workflow response"))?,
+                json_output,
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn retained_id(id: Option<String>) -> Result<String, Failure> {
+    let id = id.ok_or_else(|| Failure::new(2, "definition edit requires --id for replay"))?;
+    mutation_id(Some(id))
+}
+
+fn read_toml(path: &Path) -> Result<String, Failure> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take((MAX_DEFINITION_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| Failure::new(2, format!("read definition TOML: {error}")))?;
+    if bytes.len() > MAX_DEFINITION_BYTES {
+        return Err(Failure::new(2, "definition TOML exceeds 128 KiB"));
+    }
+    String::from_utf8(bytes).map_err(|_| Failure::new(2, "definition TOML is not UTF-8"))
+}

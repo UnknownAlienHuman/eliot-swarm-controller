@@ -16,7 +16,7 @@ use eliot_core::{
     api::{ProviderClearHoldRequest, ProviderClearHoldResponse, ProviderHoldsResponse},
     parse_agent_id,
 };
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -25,6 +25,159 @@ const INTERVENING_RESTRICTION_BATCH: i64 = 64;
 const AUTOMATIC_PROBE_BACKOFF_MS: [i64; 3] = [60_000, 300_000, 1_800_000];
 const BACKGROUND_PROBE_DEFER_MS: i64 = 300_000;
 const PROVIDER_HOLD_RELEASE_BATCH: usize = 64;
+
+/// Project only the route evidenced by the refusal that established the
+/// uninterrupted legacy Hold. The old scope still fences any admitted probe.
+pub(super) fn migrate_route_holds_tx(
+    tx: &Transaction<'_>,
+    revision: i64,
+    routes: &core::api::RoutesDefinition,
+) -> Result<()> {
+    let mut rows = tx
+        .prepare(
+            "SELECT h.scope, h.probe_command, e.agent, e.generation
+         FROM provider_holds h JOIN events e ON e.seq = (
+             SELECT MAX(event.seq) FROM events event
+             WHERE event.kind = 'provider.hold_updated'
+               AND json_extract(event.data, '$.scope') = h.scope
+               AND json_extract(event.data, '$.held_since') = h.held_since
+               AND json_type(event.data, '$.turn_id') = 'text'
+         )
+            WHERE h.scope LIKE 'profile:%' OR h.scope LIKE 'account:%'
+               OR h.scope LIKE 'model:%'",
+        )
+        .map_err(sql_error)?;
+    let attributed = rows
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .map_err(sql_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)?;
+    for (scope, probe, agent, generation) in attributed {
+        let Some(agent) = agent
+            .map(|id| load_agent_by_num(tx, id))
+            .transpose()?
+            .flatten()
+        else {
+            continue;
+        };
+        if generation != Some(agent.generation) {
+            continue;
+        }
+        let model_hold = scope.starts_with("model:");
+        let original = if model_hold {
+            core::model_hold_scope(&agent.profile)
+        } else {
+            core::frozen_provider_scope(&agent)?
+        };
+        if scope != original
+            && !original
+                .strip_suffix(&format!(".{}", agent.harness))
+                .is_some_and(|attributed| attributed == scope)
+        {
+            continue;
+        }
+        let Ok(binding) = super::definitions::resolve_route(revision, routes, &agent) else {
+            continue;
+        };
+        let mapped = if model_hold {
+            model_route_scope(&binding)?
+        } else {
+            binding.scope()?
+        };
+        // Auth login and live probes retain exact references to the old key.
+        // A projected row still represents one Hold and keeps those receipts.
+        let hold = get(tx, &scope)?
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "migration Hold disappeared"))?;
+        let move_row = probe.is_none()
+            && hold.kind != ProviderRestrictionKind::Auth
+            && !hold.uses_passive_quota_readback()
+            && get(tx, &mapped)?.is_none();
+        if move_row {
+            tx.execute(
+                "UPDATE provider_holds SET scope = ?1 WHERE scope = ?2",
+                params![mapped, scope],
+            )
+            .map_err(sql_error)?;
+        } else {
+            tx.execute(
+                "UPDATE provider_holds SET mapped_scope = ?1 WHERE scope = ?2",
+                params![mapped, scope],
+            )
+            .map_err(sql_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn route_binding(
+    connection: &Connection,
+    agent: &Agent,
+) -> Result<Option<core::AcceptedRouteBinding>> {
+    if let Some(binding) = super::definitions::frozen_binding(agent)? {
+        return Ok(Some(binding));
+    }
+    let accepted = super::definitions::routes(connection)?;
+    let Some(routes) = accepted.definition else {
+        return Ok(None);
+    };
+    match super::definitions::resolve_route(accepted.routes_rev, &routes, agent) {
+        Ok(binding) => Ok(Some(binding)),
+        Err(error) if error.code == ErrorCode::ProfileError => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn applicable_holds(
+    connection: &Connection,
+    agent: &Agent,
+) -> Result<BTreeMap<String, ProviderHold>> {
+    get_many(connection, &applicable_scopes(connection, agent)?)
+}
+
+pub(super) fn applicable_scopes(connection: &Connection, agent: &Agent) -> Result<Vec<String>> {
+    if let Some(binding) = route_binding(connection, agent)? {
+        Ok(vec![
+            core::AcceptedRouteBinding::account_scope(&binding.account_id),
+            binding.scope()?,
+        ])
+    } else {
+        Ok(vec![format!("profile:{}", agent.profile)])
+    }
+}
+
+fn model_route_scope(binding: &core::AcceptedRouteBinding) -> Result<String> {
+    let scope = binding.scope()?;
+    Ok(core::model_hold_scope(scope.trim_start_matches("route:")))
+}
+
+pub(super) fn model_scope(connection: &Connection, agent: &Agent) -> Result<String> {
+    match route_binding(connection, agent)? {
+        Some(binding) => model_route_scope(&binding),
+        None => Ok(core::model_hold_scope(&agent.profile)),
+    }
+}
+
+fn probe_hold(connection: &Connection, command: &str) -> Result<Option<ProviderHold>> {
+    let scope: Option<String> = connection
+        .query_row(
+            "SELECT scope FROM provider_holds WHERE probe_command = ?1 AND state = 'probing'",
+            [command],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    match scope {
+        Some(scope) => get(connection, &scope),
+        None => Ok(None),
+    }
+}
 
 pub(super) fn migrate_legacy_holds(tx: &Transaction<'_>) -> Result<()> {
     tx.execute(
@@ -84,53 +237,6 @@ pub(super) fn migrate_legacy_holds(tx: &Transaction<'_>) -> Result<()> {
 }
 
 impl Store {
-    /// Use unambiguous configured accounts for unclaimed legacy holds whose
-    /// original refusal could not be attributed from retained evidence.
-    pub fn attribute_legacy_provider_holds(
-        &mut self,
-        configured_scopes: &BTreeMap<String, String>,
-    ) -> Result<()> {
-        if configured_scopes.is_empty() {
-            return Ok(());
-        }
-        self.ensure_writer_healthy()?;
-        let updated = self
-            .connection
-            .execute(
-                "WITH candidates AS (
-                SELECT hold.scope, MIN(profile.value) AS new_scope,
-                       COALESCE(MAX(CASE WHEN profile.key = hold.probe_profile
-                                         THEN profile.key END), MIN(profile.key)) AS probe_profile
-                FROM provider_holds hold
-                JOIN json_each(?1) profile
-                  ON substr(profile.value, 1, instr(profile.value, '.') - 1) = hold.scope
-                WHERE hold.state = 'held' AND hold.probe_command IS NULL
-                GROUP BY hold.scope HAVING COUNT(DISTINCT profile.value) = 1
-             )
-             UPDATE provider_holds AS hold
-             SET scope = candidates.new_scope,
-                 probe_profile = candidates.probe_profile,
-                 next_probe_at = CASE WHEN hold.kind IN ('rate_limit', 'quota')
-                     AND hold.retry_after IS NULL AND hold.probe_outcome_unknown = 0
-                     AND hold.automatic_probes < ?2
-                     THEN hold.updated_at + CASE hold.probe_attempts
-                         WHEN 0 THEN ?3 WHEN 1 THEN ?4 ELSE ?5 END END
-             FROM candidates WHERE hold.scope = candidates.scope
-               AND NOT EXISTS (SELECT 1 FROM provider_holds WHERE scope = candidates.new_scope)",
-                params![
-                    encode_json(configured_scopes)?,
-                    core::MAX_AUTOMATIC_PROVIDER_PROBES,
-                    AUTOMATIC_PROBE_BACKOFF_MS[0],
-                    AUTOMATIC_PROBE_BACKOFF_MS[1],
-                    AUTOMATIC_PROBE_BACKOFF_MS[2],
-                ],
-            )
-            .map(|_| ())
-            .map_err(sql_error);
-        self.fault_on_persistence_error(&updated);
-        updated
-    }
-
     /// Bind the final owner notice to the live hold in the same transaction
     /// that admits its ordinary local notify command.
     pub fn admit_provider_attention_notices(
@@ -218,34 +324,31 @@ impl Store {
         get_many(&self.connection, scopes)
     }
 
-    pub fn model_mismatch_hold(&self, profile: &str) -> Result<Option<ProviderHold>> {
+    pub fn model_mismatch_hold(
+        &self,
+        profile: &str,
+        harness: &str,
+        snapshot: &Value,
+    ) -> Result<Option<ProviderHold>> {
         self.ensure_committed_reads()?;
-        Ok(get(&self.connection, &core::model_hold_scope(profile))?
-            .filter(|hold| hold.kind == ProviderRestrictionKind::ModelMismatch))
+        let mut candidate = Agent::new("a1", "", harness, profile, 0);
+        candidate.profile_snapshot = snapshot.clone();
+        model_hold(&self.connection, &candidate)
     }
 
     /// Hydrate a target only when its frozen profile has a mismatch hold.
     pub fn model_hold_target(&self, id: &str, generation: Option<i64>) -> Result<Option<Agent>> {
         self.ensure_committed_reads()?;
         let id = parse_agent_id(id)?;
-        let held = self
-            .connection
-            .query_row(
-                "SELECT EXISTS (
-                SELECT 1 FROM agents AS a
-                JOIN provider_holds AS h ON h.scope = ?3 || a.profile
-                WHERE a.id = ?1 AND (?2 IS NULL OR a.generation = ?2)
-                  AND a.observe_only = 0 AND h.kind = 'model_mismatch'
-            )",
-                params![id, generation, core::model_hold_scope("")],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql_error)?;
-        if held {
-            load_agent_by_num(&self.connection, id)
-        } else {
-            Ok(None)
+        if has_model_holds(&self.connection)?
+            && let Some(agent) = load_agent_by_num(&self.connection, id)?
+            && generation.is_none_or(|expected| expected == agent.generation)
+            && !agent.observe_only
+            && model_hold(&self.connection, &agent)?.is_some()
+        {
+            return Ok(Some(agent));
         }
+        Ok(None)
     }
 
     /// Check for a held selector member before hydrating the authorized tree.
@@ -256,37 +359,25 @@ impl Store {
         selector: &str,
     ) -> Result<Vec<Agent>> {
         self.ensure_committed_reads()?;
-        let root = core::api::parse_tree_selector(selector)?;
-        let ids = super::hierarchy::subtree_member_nums(
-            &self.connection,
-            root,
-            self.hierarchy_limits.max_selector_targets,
-        )?;
-        let held = self
-            .connection
-            .query_row(
-                "SELECT EXISTS (
-                SELECT 1 FROM json_each(?1) AS member
-                JOIN agents AS a ON a.id = member.value
-                JOIN provider_holds AS h ON h.scope = ?2 || a.profile
-                WHERE a.observe_only = 0 AND a.state NOT IN ('stopped', 'failed', 'lost')
-                  AND h.kind = 'model_mismatch'
-            )",
-                params![encode_json(&ids)?, core::model_hold_scope("")],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(sql_error)?;
-        if !held {
+        if !has_model_holds(&self.connection)? {
             return Ok(Vec::new());
         }
-        let mut agents = super::hierarchy::snapshot_selector_members(
+        let agents = super::hierarchy::snapshot_selector_members(
             &self.connection,
             principal,
             selector,
             self.hierarchy_limits,
         )?;
-        agents.retain(|agent| !agent.state.is_terminal() && !agent.observe_only);
-        Ok(agents)
+        let mut held = Vec::new();
+        for agent in agents {
+            if !agent.state.is_terminal()
+                && !agent.observe_only
+                && model_hold(&self.connection, &agent)?.is_some()
+            {
+                held.push(agent);
+            }
+        }
+        Ok(held)
     }
 
     /// Refresh only the exact mismatch row read before checking the
@@ -523,10 +614,16 @@ impl Store {
                         &mut events,
                     )?;
                 }
-                let scope = core::frozen_provider_scope(&agent)?;
-                events.extend(pause_unknown_probe_tx(
-                    &tx, &scope, &id, agent_id, generation, now,
-                )?);
+                if let Some(hold) = probe_hold(&tx, &id)? {
+                    events.extend(pause_unknown_probe_tx(
+                        &tx,
+                        &hold.scope,
+                        &id,
+                        agent_id,
+                        generation,
+                        now,
+                    )?);
+                }
             }
             commit_transaction(tx, &self.write_faulted)?;
             Ok(events)
@@ -623,7 +720,9 @@ impl Store {
                     .prepare(
                         "SELECT scope, kind, retry_after FROM provider_holds
                          WHERE state = 'held' AND kind IN ('rate_limit','quota')
-                           AND NOT (scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0)
+                           AND (mapped_scope IS NOT NULL OR NOT (
+                              scope LIKE 'account:%' AND instr(substr(scope, 9), '.') = 0
+                           ))
                            AND retry_after IS NOT NULL AND retry_after <= ?1
                          ORDER BY retry_after, scope LIMIT ?2",
                     )
@@ -746,10 +845,14 @@ impl Store {
         let Some((agent, generation)) = binding else {
             return Ok(None);
         };
-        Ok(load_agent_by_num(&self.connection, agent)?.filter(|agent| {
-            agent.generation == generation
-                && core::frozen_provider_scope(agent).is_ok_and(|scope| scope == hold.scope)
-        }))
+        let candidate = load_agent_by_num(&self.connection, agent)?;
+        if let Some(candidate) = candidate
+            && candidate.generation == generation
+            && applicable_holds(&self.connection, &candidate)?.contains_key(&hold.scope)
+        {
+            return Ok(Some(candidate));
+        }
+        Ok(None)
     }
 
     /// Commit a passive quota release only against the unchanged held row.
@@ -867,7 +970,7 @@ impl Store {
         &self,
         scopes: &[String],
     ) -> Result<BTreeMap<String, AgentProviderHold>> {
-        Ok(get_many(&self.connection, scopes)?
+        Ok(admin::projected_scopes(&self.connection, scopes)?
             .into_iter()
             .map(|(scope, hold)| {
                 (
@@ -1017,8 +1120,8 @@ impl Store {
 
 pub(super) fn require_unheld_tx(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
     require_model_unheld(tx, agent)?;
-    let scope = core::frozen_provider_scope(agent)?;
-    if get(tx, &scope)?.is_some() {
+    if let Some(hold) = applicable_holds(tx, agent)?.into_values().next() {
+        let scope = hold.scope;
         return Err(Error::new(
             ErrorCode::ProviderHeld,
             format!("provider scope {scope} is held pending owner correction or an eligible probe"),
@@ -1027,8 +1130,27 @@ pub(super) fn require_unheld_tx(tx: &Transaction<'_>, agent: &Agent) -> Result<(
     Ok(())
 }
 
+fn has_model_holds(connection: &Connection) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM provider_holds WHERE kind = 'model_mismatch')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)
+}
+
+fn model_hold(connection: &Connection, agent: &Agent) -> Result<Option<ProviderHold>> {
+    Ok(
+        admin::projected_scopes(connection, &[model_scope(connection, agent)?])?
+            .into_values()
+            .next()
+            .filter(|hold| hold.kind == ProviderRestrictionKind::ModelMismatch),
+    )
+}
+
 pub(super) fn require_model_unheld(connection: &rusqlite::Connection, agent: &Agent) -> Result<()> {
-    if let Some(hold) = get(connection, &core::model_hold_scope(&agent.profile))?
+    if let Some(hold) = model_hold(connection, agent)?
         && let Some(mismatch) = hold.source.and_then(|source| source.model_mismatch)
     {
         return Err(Error::new(ErrorCode::ProviderHeld, mismatch.reason())
@@ -1040,17 +1162,22 @@ pub(super) fn require_model_unheld(connection: &rusqlite::Connection, agent: &Ag
 pub(super) fn require_automatic_probe_due_tx(
     tx: &Transaction<'_>,
     agent: &Agent,
+    scope: &str,
     now: i64,
 ) -> Result<()> {
     require_model_unheld(tx, agent)?;
-    let scope = core::frozen_provider_scope(agent)?;
-    if !get(tx, &scope)?.is_some_and(|hold| automatic_probe_due(&hold, now)) {
+    let holds = applicable_holds(tx, agent)?;
+    if holds.len() != 1
+        || !holds
+            .get(scope)
+            .is_some_and(|hold| automatic_probe_due(hold, now))
+    {
         return Err(provider_held());
     }
     let probe_profile: Option<String> = tx
         .query_row(
             "SELECT probe_profile FROM provider_holds WHERE scope = ?1",
-            [&scope],
+            [scope],
             |row| row.get(0),
         )
         .optional()
@@ -1070,13 +1197,16 @@ pub(super) fn launch_probe(
     at: Option<i64>,
 ) -> Result<bool> {
     require_model_unheld(connection, agent)?;
-    let scope = core::frozen_provider_scope(agent)?;
-    match get(connection, &scope)? {
+    let holds = applicable_holds(connection, agent)?;
+    if holds.len() > 1 {
+        return Err(provider_held());
+    }
+    match holds.into_values().next() {
         None => Ok(false),
         Some(hold) if at.is_some_and(|now| automatic_probe_due(&hold, now)) => Ok(true),
         Some(_) => Err(Error::new(
             ErrorCode::ProviderHeld,
-            format!("provider scope {scope} is held pending owner correction or an eligible probe"),
+            "provider route is held pending owner correction or an eligible probe",
         )),
     }
 }
@@ -1095,8 +1225,8 @@ fn automatic_probe_due(hold: &ProviderHold, now: i64) -> bool {
 
 pub(super) fn profile_held(connection: &rusqlite::Connection, agent: &Agent) -> Result<bool> {
     Ok(
-        get(connection, &core::model_hold_scope(&agent.profile))?.is_some()
-            || get(connection, &core::frozen_provider_scope(agent)?)?.is_some(),
+        model_hold(connection, agent)?.is_some()
+            || !applicable_holds(connection, agent)?.is_empty(),
     )
 }
 
@@ -1123,8 +1253,11 @@ pub(super) fn admit_send_tx(
             "provider probe sessions accept only their bound input",
         ));
     }
-    let scope = core::frozen_provider_scope(agent)?;
-    let Some(hold) = get(tx, &scope)? else {
+    let holds = applicable_holds(tx, agent)?;
+    if holds.len() > 1 {
+        return Err(provider_held());
+    }
+    let Some(hold) = holds.into_values().next() else {
         return if probe {
             Err(Error::new(
                 ErrorCode::BadState,
@@ -1138,6 +1271,7 @@ pub(super) fn admit_send_tx(
     if !probe {
         return Err(provider_held());
     }
+    let scope = &hold.scope;
     if !matches!(
         hold.kind,
         ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
@@ -1274,20 +1408,30 @@ pub(super) fn require_dispatch_tx(
     command: &Command,
 ) -> Result<()> {
     require_model_unheld(tx, agent)?;
-    let scope = core::frozen_provider_scope(agent)?;
     let background_launch =
         command.verb == "launch" && command.args.get(core::PROVIDER_PROBE_LAUNCH_ARG).is_some();
-    if background_launch
-        && (command.principal != "owner"
-            || !agent.chat
-            || command.args[core::PROVIDER_PROBE_LAUNCH_ARG].as_str() != Some(scope.as_str()))
-    {
+    if background_launch && (command.principal != "owner" || !agent.chat) {
         return Err(Error::new(
             ErrorCode::NotAllowed,
             "provider probe launch lost its daemon-owned chat binding",
         ));
     }
-    let Some(hold) = get(tx, &scope)? else {
+    let mut holds = applicable_holds(tx, agent)?;
+    if command.probe
+        && let Some(hold) = probe_hold(tx, &command.id)?
+    {
+        holds.insert(hold.scope.clone(), hold);
+    }
+    if background_launch
+        && let Some(scope) = command.args[core::PROVIDER_PROBE_LAUNCH_ARG].as_str()
+        && let Some(hold) = get(tx, scope)?
+    {
+        holds.insert(hold.scope.clone(), hold);
+    }
+    if holds.len() > 1 {
+        return Err(provider_held());
+    }
+    let Some(hold) = holds.into_values().next() else {
         if command.probe || background_launch {
             return Err(Error::new(
                 ErrorCode::BadState,
@@ -1296,6 +1440,11 @@ pub(super) fn require_dispatch_tx(
         }
         return Ok(());
     };
+    if background_launch
+        && command.args[core::PROVIDER_PROBE_LAUNCH_ARG].as_str() != Some(hold.scope.as_str())
+    {
+        return Err(provider_held());
+    }
 
     if hold.state == ProviderHoldState::Probing
         && matches!(
@@ -1403,8 +1552,13 @@ pub(super) fn terminal_tx(
                 && restriction.validate().is_ok()
         });
     let mut events = Vec::new();
+    let probe_command = command
+        .as_ref()
+        .filter(|(_, record)| record.command.probe)
+        .map(|(id, _)| *id);
     if let Some(restriction) = &restriction
-        && let Some(event) = record_restriction_tx(tx, agent, turn_id, restriction, None, now)?
+        && let Some(event) =
+            record_restriction_tx(tx, agent, turn_id, restriction, None, probe_command, now)?
     {
         let reaction = core::AttentionStep {
             incident_id: format!("provider-refusal-{}", event.seq),
@@ -1423,15 +1577,10 @@ pub(super) fn terminal_tx(
         return Ok(events);
     };
     if command.command.probe {
-        let scope = core::frozen_provider_scope(agent)?;
-        let Some(hold) = get(tx, &scope)? else {
+        let Some(hold) = probe_hold(tx, command_id)? else {
             return Ok(events);
         };
-        if hold.state != ProviderHoldState::Probing
-            || hold.probe_command.as_deref() != Some(command_id)
-        {
-            return Ok(events);
-        }
+        let scope = hold.scope;
 
         let successful = *state == TurnState::Completed
             && status.as_deref() == Some("completed")
@@ -1622,7 +1771,7 @@ pub(super) fn model_mismatch_tx(
         code: Some("model_mismatch".to_owned()),
         http_status: None,
     };
-    record_restriction_tx(tx, agent, turn_id, &restriction, Some(mismatch), now)
+    record_restriction_tx(tx, agent, turn_id, &restriction, Some(mismatch), None, now)
 }
 
 fn record_restriction_tx(
@@ -1631,13 +1780,32 @@ fn record_restriction_tx(
     turn_id: &str,
     restriction: &ProviderRestriction,
     model_mismatch: Option<core::ProviderModelMismatch>,
+    probe_command: Option<&str>,
     now: i64,
 ) -> Result<Option<core::Event>> {
-    let scope = if model_mismatch.is_some() {
-        core::model_hold_scope(&agent.profile)
+    let mut scope = if model_mismatch.is_some() {
+        model_scope(tx, agent)?
+    } else if let Some(binding) = route_binding(tx, agent)? {
+        binding.scope()?
     } else {
-        core::frozen_provider_scope(agent)?
+        format!("profile:{}", agent.profile)
     };
+    if let Some(command) = probe_command {
+        // Update the same Hold if a migrated probe proves the selected
+        // route is still restricted. Its original scope fences settlement.
+        if let Some(original) = tx
+            .query_row(
+                "SELECT scope FROM provider_holds
+             WHERE mapped_scope = ?1 AND probe_command = ?2 AND state = 'probing'",
+                params![scope, command],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?
+        {
+            scope = original;
+        }
+    }
     let current = get(tx, &scope)?;
     if model_mismatch.is_some() && current.is_some() {
         return Ok(None);
@@ -2055,10 +2223,7 @@ fn has_intervening_same_scope_restriction_tx(
                 continue;
             };
             if super::observer::require_controlled(&candidate_agent).is_ok()
-                && core::frozen_provider_scope(&candidate_agent)
-                    .ok()
-                    .as_deref()
-                    == Some(scope)
+                && applicable_holds(tx, &candidate_agent)?.contains_key(scope)
             {
                 return Ok(true);
             }

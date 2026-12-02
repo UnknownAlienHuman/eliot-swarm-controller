@@ -326,20 +326,24 @@ impl Store {
             ));
         }
         let mut lookups = Vec::with_capacity(records.len());
-        let mut provider_scopes: HashMap<_, String> = HashMap::new();
+        let mut provider_scopes: HashMap<_, (Vec<String>, String)> = HashMap::new();
         for (record, &last_progress_at) in records.iter().zip(&progress) {
             let key = (
                 record.profile.as_str(),
                 record.harness.as_str(),
                 record.profile_snapshot.as_str(),
             );
-            let provider_scope = match provider_scopes.entry(key) {
+            let (scopes, model_scope) = match provider_scopes.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let scope =
-                        core::frozen_provider_scope_for(key.0, key.1, &decode_json(key.2)?)?;
-                    entry.insert(scope.clone());
-                    scope
+                    let mut agent = Agent::new("a1", "", key.1, key.0, 0);
+                    agent.profile_snapshot = decode_json(key.2)?;
+                    let scopes = (
+                        provider_holds::applicable_scopes(&self.connection, &agent)?,
+                        provider_holds::model_scope(&self.connection, &agent)?,
+                    );
+                    entry.insert(scopes.clone());
+                    scopes
                 }
             };
             lookups.push(AgentStatusLookup {
@@ -347,8 +351,8 @@ impl Store {
                 generation: record.generation,
                 active_turn: record.active_turn.clone(),
                 last_progress_at,
-                model_hold_scope: core::model_hold_scope(&record.profile),
-                provider_scope,
+                model_hold_scope: model_scope,
+                provider_scopes: scopes,
             });
         }
         let statuses = self.project_agent_statuses(&lookups)?;

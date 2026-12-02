@@ -4861,3 +4861,30 @@ take = "общие capability helpers остаются; external route не пр
 why = "quota_readback конструирует NativeQuotaReadback с route_refusal None; caller переносится вместе с общим типом"
 src = "checked"
 edits = [{ stage = 0, what = "убрать route_refusal None из quota constructor; отсутствие external classifier задаётся HarnessCapabilities.external_route", refs = ["crates/eliot-plugin/src/capabilities.rs:15-30"], symbols = ["eliot_plugin::capabilities::quota_readback"] }]
+
+[[entry]]
+path = "crates/eliot-core/src/api/definitions.rs"
+fate = "keep"
+stage = 2
+target = "config.md"
+take = "Validate the complete workflow and routes policy for Owner admission."
+why = "Shared bounded definitions and revision contracts for CLI, MCP, daemon and Store."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/definitions.rs"
+fate = "keep"
+stage = 2
+target = "store.md"
+take = "Commit accepted definitions and revision receipts in the Store."
+why = "The Store owns revision checks, immutable definitions and the migration transaction."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot/src/cli/definitions.rs"
+fate = "keep"
+stage = 2
+target = "cli-mcp.md"
+take = "Read and replace accepted workflow and routes definitions through eliot-client."
+why = "The Owner CLI uses the same revision and mutation id contracts as the API."
+src = "checked"

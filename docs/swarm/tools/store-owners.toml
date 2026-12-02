@@ -1,6 +1,12 @@
 # Paths are relative to crates/eliot-store for writers and crates/eliot-daemon for callers.
 
 [[table]]
+name = "accepted_definitions"
+owner = "src/definitions.rs"
+legacy_writers = []
+callers = ["src/config.rs", "src/router/config_ops.rs"]
+
+[[table]]
 name = "agent_config"
 owner = "src/config_overlay.rs"
 legacy_writers = ["src/agent_lifecycle.rs", "src/dispatch.rs", "src/native_events.rs"]

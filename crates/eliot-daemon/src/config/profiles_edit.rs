@@ -224,7 +224,7 @@ pub(crate) fn list(data_root: &Path, policy: &SecretPolicy) -> core::Result<Prof
                 control: entry.control.clone(),
                 proxy: entry.proxy.clone(),
                 account: entry.account.clone(),
-                max_live: entry.max_live,
+                max_live: None,
                 child_profiles: entry.child_profiles.clone().unwrap_or_default(),
                 launchable: resolved.is_ok(),
                 error: resolved.err().map(|error| error.to_string()),

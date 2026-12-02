@@ -836,15 +836,13 @@ impl Router {
             eliot_core::api::harness::QuotaReserveReadback {
                 status: quota.status,
                 unmapped: quota.unmapped,
-                hold_unknown: crate::config::profile_quota_unknown_policy(snapshot)
-                    == crate::config::QuotaUnknownPolicy::Hold,
+                hold_unknown: false,
             }
         });
         let mut response = evidence.response;
         response.reserve_readback = reserve_readback;
         if let Some(snapshot) = snapshot {
-            response.effective_reserve_percent =
-                crate::config::profile_quota_reserve_percent(&snapshot);
+            response.effective_reserve_percent = 0;
             if evidence.route_verified && quota_fresh(response.fetched_at_ms, response.ttl_ms, now)
             {
                 let windows = quota_usage_windows(&response, now);

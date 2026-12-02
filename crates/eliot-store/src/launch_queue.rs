@@ -405,6 +405,9 @@ impl Store {
             }
             request.id = ulid::Ulid::new().to_string();
             request.args["admission_mode"] = json!("arbitrated");
+            if intent.owner_automation {
+                request.args["_automatic_launch"] = Value::Bool(true);
+            }
             let previous = intent
                 .remote
                 .as_ref()

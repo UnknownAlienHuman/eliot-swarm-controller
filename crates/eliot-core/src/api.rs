@@ -15,6 +15,8 @@ pub use child_run::*;
 pub use cleanup::*;
 pub mod auth_login;
 mod config_views;
+pub mod definitions;
+pub use definitions::*;
 mod coordination;
 pub mod desktop_recovery;
 mod digests;
