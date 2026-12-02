@@ -3,6 +3,7 @@
 //! (`opencode.cmd`) must never be frozen.
 
 use eliot_core as core;
+use eliot_core::ErrorCode;
 use eliot_plugin::install::{
     InstallDiscovery, InstallStrategy, find_on_path, is_native_executable, is_script_wrapper,
     path_search_dirs, roaming_roots, user_profile,
@@ -188,7 +189,7 @@ fn searched_locations() -> Vec<String> {
 
 fn not_found_error(_any_candidates: bool, searched: &[String]) -> core::Error {
     core::Error::new(
-        "unsupported",
+        ErrorCode::Unsupported,
         format!(
             "opencode native executable was not found; searched {}",
             searched.join(", ")

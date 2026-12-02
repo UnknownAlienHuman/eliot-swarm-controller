@@ -20,6 +20,7 @@
 //! a stale server from a lost generation can only idle (its plugin is dead)
 //! and the resume preflight refuses a non-idle retained session.
 
+use eliot_core::ErrorCode;
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -76,13 +77,13 @@ pub(crate) fn validate_local_provider(
         .transpose()
         .map_err(|_| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode retained pass_env must be an array of names",
             )
         })?
         .unwrap_or_default();
     crate::local_provider::validate(provider, &pass_env)
-        .map_err(|message| Error::new("profile_error", message))
+        .map_err(|message| Error::new(ErrorCode::ProfileError, message))
 }
 
 pub(crate) fn validate_local_provider_environment(
@@ -107,7 +108,7 @@ pub(crate) fn validate_local_provider_environment(
                 && !text.chars().any(char::is_control)
         }) {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode local provider requires a non-empty API key safe for native config substitution",
             ));
         }
@@ -383,7 +384,7 @@ impl OwnedServer {
         // directory headers so a Windows verbatim alias cannot split routing.
         let native_directory = server_native_directory(&launch.workspace).map_err(|_| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 "OpenCode workspace directory could not be canonicalized",
             )
         })?;
@@ -398,19 +399,19 @@ impl OwnedServer {
         let canonical_config_dir = launch.instance_dir.join("auth-config");
         std::fs::create_dir_all(&canonical_config_dir).map_err(|error| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("OpenCode per-Agent auth config directory could not be created: {error}"),
             )
         })?;
         std::fs::create_dir_all(&config_dir).map_err(|error| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("OpenCode per-Agent config directory could not be created: {error}"),
             )
         })?;
         std::fs::create_dir_all(&data_dir).map_err(|error| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("OpenCode per-Agent data directory could not be created: {error}"),
             )
         })?;
@@ -422,14 +423,14 @@ impl OwnedServer {
             // directory. XDG_CONFIG_HOME below binds it to this instance.
             std::fs::write(config_dir.join("AGENTS.md"), rules).map_err(|_| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     "OpenCode could not write the private owner rules file",
                 )
             })?;
         }
         if launch.local_provider.is_some() && launch.model.is_none() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode provider fragment requires an explicit model with the fragment provider segment",
             ));
         }
@@ -448,15 +449,21 @@ impl OwnedServer {
         // a relative executable or data root into the per-Agent document.
         if !launch.swarm_executable.is_absolute() || !launch.swarm_data_dir.is_absolute() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode Agent MCP requires the absolute Swarm executable and data directory",
             ));
         }
         let swarm_executable = launch.swarm_executable.to_str().ok_or_else(|| {
-            Error::new("invalid", "OpenCode Agent MCP executable path is not UTF-8")
+            Error::new(
+                ErrorCode::Invalid,
+                "OpenCode Agent MCP executable path is not UTF-8",
+            )
         })?;
         let swarm_data_dir = launch.swarm_data_dir.to_str().ok_or_else(|| {
-            Error::new("invalid", "OpenCode Agent MCP data-root path is not UTF-8")
+            Error::new(
+                ErrorCode::Invalid,
+                "OpenCode Agent MCP data-root path is not UTF-8",
+            )
         })?;
         std::fs::write(
             &config_path,
@@ -473,7 +480,7 @@ impl OwnedServer {
         )
         .map_err(|error| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("OpenCode per-Agent config could not be written: {error}"),
             )
         })?;
@@ -486,7 +493,7 @@ impl OwnedServer {
             let plugins_dir = config_dir.join("plugins");
             std::fs::create_dir_all(&plugins_dir).map_err(|error| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     format!("OpenCode per-Agent plugins directory could not be created: {error}"),
                 )
             })?;
@@ -496,7 +503,7 @@ impl OwnedServer {
             )
             .map_err(|error| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     format!("OpenCode per-Agent plugin could not be written: {error}"),
                 )
             })?;
@@ -510,7 +517,7 @@ impl OwnedServer {
             let skill_dir = config_dir.join("skills").join(skill::SKILL_NAME);
             std::fs::create_dir_all(&skill_dir).map_err(|error| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     format!("OpenCode per-Agent skills directory could not be created: {error}"),
                 )
             })?;
@@ -520,13 +527,13 @@ impl OwnedServer {
                 )
                 .map_err(|_| {
                     Error::new(
-                        "native_spawn",
+                        ErrorCode::NativeSpawn,
                         "OpenCode skill source is unavailable; the daemon did not materialize it",
                     )
                 })?;
                 std::fs::write(skill_dir.join(file), text).map_err(|error| {
                     Error::new(
-                        "native_spawn",
+                        ErrorCode::NativeSpawn,
                         format!("OpenCode per-Agent skill could not be written: {error}"),
                     )
                     .with_where("plugin.opencode.start.spawn")
@@ -552,7 +559,7 @@ impl OwnedServer {
         if launch.local_provider.is_none() {
             let auth = launch.auth.as_ref().ok_or_else(|| {
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "OpenCode profile requires an explicit auth_integration selector",
                 )
             })?;
@@ -582,7 +589,7 @@ impl OwnedServer {
                 // evidence; uncertainty about an import remains explicit.
                 let mut error = error.with_where("plugin.opencode.start.auth_transfer");
                 if error.origin.is_none() {
-                    if error.code == "unknown" {
+                    if error.code == ErrorCode::Unknown {
                         error = error.with_origin(
                             FailureOrigin::Unknown,
                             "credential transfer outcome uncertain; isolated store may be written",
@@ -608,7 +615,7 @@ impl OwnedServer {
             .await
             .map_err(|error| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     format!("OpenCode loopback port could not be reserved: {error}"),
                 )
                 .with_where("plugin.opencode.start.spawn")
@@ -620,7 +627,7 @@ impl OwnedServer {
             .local_addr()
             .map_err(|error| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     format!("OpenCode loopback port could not be read: {error}"),
                 )
                 .with_where("plugin.opencode.start.spawn")
@@ -673,7 +680,7 @@ impl OwnedServer {
         eliot_plugin::native_cli::detach_from_console(&mut command);
         let mut child = command.spawn().map_err(|error| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 capture.redact_text(&format!(
                     "could not start the configured OpenCode serve: {error}"
                 )),
@@ -688,13 +695,18 @@ impl OwnedServer {
         drop(spawn_timing);
         let ready_timing = super::startup::Step::new("serve_readiness");
         let stdout = child.stdout.take().ok_or_else(|| {
-            Error::new("native_spawn", "OpenCode serve stdout was not piped")
-                .with_where("plugin.opencode.start.spawn")
+            Error::new(
+                ErrorCode::NativeSpawn,
+                "OpenCode serve stdout was not piped",
+            )
+            .with_where("plugin.opencode.start.spawn")
         })?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| Error::new("native_spawn", "OpenCode serve stderr was not piped"))?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeSpawn,
+                "OpenCode serve stderr was not piped",
+            )
+        })?;
         // Both pipes drain continuously with the shared redacting tail;
         // stdout carries the `server listening` line and MCP spawn notes.
         let capture = std::sync::Arc::new(capture);
@@ -777,7 +789,7 @@ impl OwnedServer {
         .await
         .unwrap_or_else(|| {
             Err(Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 "OpenCode serve did not become ready before its deadline",
             ))
         })
@@ -788,7 +800,7 @@ impl OwnedServer {
             Ok(status) => status,
             Err(error) => {
                 return Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     format!("OpenCode serve exit readback failed: {error}"),
                 );
             }
@@ -805,7 +817,7 @@ impl OwnedServer {
             .map(|line| format!(": {line}"))
             .unwrap_or_default();
         Error::new(
-            "native_spawn",
+            ErrorCode::NativeSpawn,
             format!("OpenCode serve exited during startup ({status}){detail}"),
         )
         .with_where("plugin.opencode.start.spawn")
@@ -832,7 +844,7 @@ impl OwnedServer {
     ) -> Result<Self> {
         let native_directory = server_native_directory(&launch.workspace).map_err(|_| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 "OpenCode archive workspace directory could not be canonicalized",
             )
         })?;
@@ -843,13 +855,13 @@ impl OwnedServer {
         // fresh store a delete could then be pointed at.
         if !data_dir.is_dir() {
             return Err(Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 "OpenCode archive reader has no retained per-Agent store",
             ));
         }
         std::fs::create_dir_all(&config_dir).map_err(|error| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("OpenCode archive reader config directory could not be created: {error}"),
             )
         })?;
@@ -859,7 +871,7 @@ impl OwnedServer {
         )
         .map_err(|error| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 format!("OpenCode archive reader config could not be written: {error}"),
             )
         })?;
@@ -867,14 +879,14 @@ impl OwnedServer {
             .await
             .map_err(|error| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     format!("OpenCode loopback port could not be reserved: {error}"),
                 )
             })?
             .local_addr()
             .map_err(|error| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     format!("OpenCode loopback port could not be read: {error}"),
                 )
             })?
@@ -913,7 +925,7 @@ impl OwnedServer {
             .kill_on_drop(true);
         let mut child = command.spawn().map_err(|error| {
             Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 capture.redact_text(&format!(
                     "could not start the configured OpenCode serve: {error}"
                 )),
@@ -925,12 +937,18 @@ impl OwnedServer {
             )
         })?;
         let stdout = child.stdout.take().ok_or_else(|| {
-            Error::new("native_spawn", "OpenCode serve stdout was not piped")
-                .with_where("plugin.opencode.archive.spawn")
+            Error::new(
+                ErrorCode::NativeSpawn,
+                "OpenCode serve stdout was not piped",
+            )
+            .with_where("plugin.opencode.archive.spawn")
         })?;
         let stderr = child.stderr.take().ok_or_else(|| {
-            Error::new("native_spawn", "OpenCode serve stderr was not piped")
-                .with_where("plugin.opencode.archive.spawn")
+            Error::new(
+                ErrorCode::NativeSpawn,
+                "OpenCode serve stderr was not piped",
+            )
+            .with_where("plugin.opencode.archive.spawn")
         })?;
         let capture = std::sync::Arc::new(capture);
         let stdout = spawn_stderr(stdout, capture.clone());
@@ -1000,7 +1018,7 @@ impl OwnedServer {
             .try_wait()
             .map_err(|error| {
                 Error::new(
-                    "native_process",
+                    ErrorCode::NativeProcess,
                     format!("OpenCode serve exit readback failed: {error}"),
                 )
             })?
@@ -1024,7 +1042,7 @@ impl OwnedServer {
             return Ok(());
         }
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             if kill_timed_out {
                 "OpenCode serve termination outcome is unknown"
             } else {
@@ -1050,7 +1068,7 @@ impl OwnedServer {
 fn stable_store_dir(store_root: &Path, agent_id: &str) -> Result<PathBuf> {
     if !store_root.is_absolute() || store_root.as_os_str().is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "OpenCode store root must be an absolute path",
         ));
     }
@@ -1061,7 +1079,7 @@ fn stable_store_dir(store_root: &Path, agent_id: &str) -> Result<PathBuf> {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "OpenCode Agent id cannot name a stable session store",
         ));
     }

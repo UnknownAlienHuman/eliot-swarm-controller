@@ -1,6 +1,7 @@
 //! Named profile settings for this adapter.
 
 use crate::local_provider::LocalProvider;
+use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{
     NativeProfileInput, NativeProfileMapping, NativeProfileRefusal, NativeProfileResult,
     ProfileEffort,
@@ -122,7 +123,7 @@ pub(super) fn launch_model_stays_on_route(
         .local_provider
         .map(LocalProvider::decode)
         .transpose()
-        .map_err(|_| Error::new("profile_error", "invalid frozen local provider"))?;
+        .map_err(|_| Error::new(ErrorCode::ProfileError, "invalid frozen local provider"))?;
     let Some((provider, model)) = split_provider_model(selected) else {
         return Ok(false);
     };

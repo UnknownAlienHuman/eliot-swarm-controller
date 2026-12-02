@@ -7,6 +7,7 @@
 //! is the server's `OPENCODE_PASSWORD`. The client never retries (a repeat
 //! would be a second native write) and never follows redirects.
 
+use eliot_core::ErrorCode;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -124,8 +125,12 @@ pub struct OpenCodeHttp {
 impl OpenCodeHttp {
     /// Bind every native request to the server-native directory used for cwd.
     pub fn new(port: u16, password: String, directory: &Path) -> Result<Self> {
-        let directory = server_native_directory(directory)
-            .map_err(|_| Error::new("invalid", "OpenCode directory could not be canonicalized"))?;
+        let directory = server_native_directory(directory).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "OpenCode directory could not be canonicalized",
+            )
+        })?;
         let directory = directory.to_string_lossy().into_owned();
         // OpenCode 2.2.7 URI-decodes this header. Raw UTF-8 is read as
         // Latin-1 by its HTTP stack (observed on Linux), changing the location.
@@ -133,7 +138,7 @@ impl OpenCodeHttp {
         let directory_header =
             HeaderValue::from_str(&encode_component(&directory)).map_err(|_| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "OpenCode directory cannot be used as an HTTP header",
                 )
             })?;
@@ -142,7 +147,12 @@ impl OpenCodeHttp {
             .redirect(redirect::Policy::none())
             .retry(retry::never())
             .build()
-            .map_err(|_| Error::new("internal", "OpenCode HTTP client could not be built"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "OpenCode HTTP client could not be built",
+                )
+            })?;
         Ok(Self {
             client,
             base: format!("http://127.0.0.1:{port}"),
@@ -166,8 +176,12 @@ impl OpenCodeHttp {
         if response.status != 200 {
             return Err(readback_error("config", &response));
         }
-        serde_json::from_slice(&response.body)
-            .map_err(|_| Error::new("native_readback", "OpenCode config readback was invalid"))
+        serde_json::from_slice(&response.body).map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "OpenCode config readback was invalid",
+            )
+        })
     }
 
     /// `POST /api/session`: create a session without input. An omitted
@@ -327,8 +341,9 @@ impl OpenCodeHttp {
     pub async fn get_session(&self, session_id: &str, deadline: Instant) -> Result<SessionInfo> {
         let path = format!(
             "/api/session/{}",
-            verified_segment(session_id)
-                .map_err(|_| { Error::new("invalid", "OpenCode session identity is invalid") })?
+            verified_segment(session_id).map_err(|_| {
+                Error::new(ErrorCode::Invalid, "OpenCode session identity is invalid")
+            })?
         );
         let response = self
             .send(reqwest::Method::GET, &path, &[], None, deadline)
@@ -337,7 +352,10 @@ impl OpenCodeHttp {
         if response.status == 200 {
             let envelope: DataEnvelope<SessionInfo> = serde_json::from_slice(&response.body)
                 .map_err(|_| {
-                    Error::new("native_readback", "OpenCode session readback was invalid")
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "OpenCode session readback was invalid",
+                    )
                 })?;
             return Ok(envelope.data);
         }
@@ -352,8 +370,9 @@ impl OpenCodeHttp {
     pub async fn session_absent(&self, session_id: &str, deadline: Instant) -> Result<bool> {
         let path = format!(
             "/api/session/{}",
-            verified_segment(session_id)
-                .map_err(|_| { Error::new("invalid", "OpenCode session identity is invalid") })?
+            verified_segment(session_id).map_err(|_| {
+                Error::new(ErrorCode::Invalid, "OpenCode session identity is invalid")
+            })?
         );
         let response = self
             .send(reqwest::Method::GET, &path, &[], None, deadline)
@@ -385,8 +404,12 @@ impl OpenCodeHttp {
         if response.status != 200 {
             return Err(readback_error("session list", &response));
         }
-        serde_json::from_slice(&response.body)
-            .map_err(|_| Error::new("native_readback", "OpenCode session list was invalid"))
+        serde_json::from_slice(&response.body).map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "OpenCode session list was invalid",
+            )
+        })
     }
 
     /// Read the exact retained session. A 404 is only a candidate absence;
@@ -398,8 +421,10 @@ impl OpenCodeHttp {
     ) -> Result<bool> {
         let path = format!(
             "/api/session/{}",
-            verified_segment(session_id)
-                .map_err(|_| Error::new("invalid", "OpenCode session identity is invalid"))?
+            verified_segment(session_id).map_err(|_| Error::new(
+                ErrorCode::Invalid,
+                "OpenCode session identity is invalid"
+            ))?
         );
         let response = self
             .send(reqwest::Method::GET, &path, &[], None, deadline)
@@ -411,11 +436,16 @@ impl OpenCodeHttp {
         if response.status != 200 {
             return Err(readback_error("session archive lookup", &response));
         }
-        let envelope: DataEnvelope<SessionInfo> = serde_json::from_slice(&response.body)
-            .map_err(|_| Error::new("native_readback", "OpenCode session readback was invalid"))?;
+        let envelope: DataEnvelope<SessionInfo> =
+            serde_json::from_slice(&response.body).map_err(|_| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "OpenCode session readback was invalid",
+                )
+            })?;
         if envelope.data.id != session_id || !self.session_matches_directory(&envelope.data) {
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "OpenCode session readback did not match the retained id and directory",
             ));
         }
@@ -435,7 +465,7 @@ impl OpenCodeHttp {
     ) -> Result<ArchiveSessionInventory> {
         if verified_segment(session_id).is_err() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode session identity is invalid",
             ));
         }
@@ -452,7 +482,7 @@ impl OpenCodeHttp {
             for session in page.data {
                 if verified_segment(&session.id).is_err() || !seen_ids.insert(session.id.clone()) {
                     return Err(Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "OpenCode session list contained an invalid or duplicate identity",
                     ));
                 }
@@ -462,13 +492,13 @@ impl OpenCodeHttp {
                     .is_some_and(|parent| verified_segment(parent).is_err())
                 {
                     return Err(Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "OpenCode session list contained an invalid parent identity",
                     ));
                 }
                 let Some(location) = session.location.as_ref() else {
                     return Err(Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "OpenCode session list omitted a required directory location",
                     ));
                 };
@@ -477,14 +507,14 @@ impl OpenCodeHttp {
                     || !Path::new(&location.directory).is_absolute()
                 {
                     return Err(Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "OpenCode session list contained an invalid directory location",
                     ));
                 }
                 if session.id == session_id {
                     if !self.session_matches_directory(&session) {
                         return Err(Error::new(
-                            "native_readback",
+                            ErrorCode::NativeReadback,
                             "OpenCode session list id did not match the retained directory",
                         ));
                     }
@@ -503,7 +533,7 @@ impl OpenCodeHttp {
                         || !seen_cursors.insert(next.clone()) =>
                 {
                     return Err(Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "OpenCode session list cursor was empty or repeated",
                     ));
                 }
@@ -666,8 +696,10 @@ impl OpenCodeHttp {
     ) -> Result<Vec<PermissionRequest>> {
         let path = format!(
             "/api/session/{}/permission",
-            verified_segment(session_id)
-                .map_err(|_| Error::new("invalid", "OpenCode session identity is invalid"))?
+            verified_segment(session_id).map_err(|_| Error::new(
+                ErrorCode::Invalid,
+                "OpenCode session identity is invalid"
+            ))?
         );
         let response = self
             .send(reqwest::Method::GET, &path, &[], None, deadline)
@@ -677,7 +709,7 @@ impl OpenCodeHttp {
             let envelope: DataEnvelope<Vec<PermissionRequest>> =
                 serde_json::from_slice(&response.body).map_err(|_| {
                     Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         "OpenCode permission readback was invalid",
                     )
                 })?;
@@ -723,8 +755,10 @@ impl OpenCodeHttp {
     pub async fn list_forms(&self, session_id: &str, deadline: Instant) -> Result<Vec<FormInfo>> {
         let path = format!(
             "/api/session/{}/form",
-            verified_segment(session_id)
-                .map_err(|_| Error::new("invalid", "OpenCode session identity is invalid"))?
+            verified_segment(session_id).map_err(|_| Error::new(
+                ErrorCode::Invalid,
+                "OpenCode session identity is invalid"
+            ))?
         );
         let response = self
             .send(reqwest::Method::GET, &path, &[], None, deadline)
@@ -732,7 +766,12 @@ impl OpenCodeHttp {
             .map_err(readback_outcome_as_error)?;
         if response.status == 200 {
             let envelope: DataEnvelope<Vec<FormInfo>> = serde_json::from_slice(&response.body)
-                .map_err(|_| Error::new("native_readback", "OpenCode form readback was invalid"))?;
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "OpenCode form readback was invalid",
+                    )
+                })?;
             return Ok(envelope.data);
         }
         Err(readback_error("form list", &response))
@@ -812,8 +851,10 @@ impl OpenCodeHttp {
     ) -> Result<Vec<serde_json::Value>> {
         let path = format!(
             "/api/session/{}/inbox",
-            verified_segment(session_id)
-                .map_err(|_| Error::new("invalid", "OpenCode session identity is invalid"))?
+            verified_segment(session_id).map_err(|_| Error::new(
+                ErrorCode::Invalid,
+                "OpenCode session identity is invalid"
+            ))?
         );
         let response = self
             .send(reqwest::Method::GET, &path, &[], None, deadline)
@@ -821,7 +862,10 @@ impl OpenCodeHttp {
             .map_err(readback_outcome_as_error)?;
         if response.status == 200 {
             let page: InboxPage = serde_json::from_slice(&response.body).map_err(|_| {
-                Error::new("native_readback", "OpenCode inbox readback was invalid")
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "OpenCode inbox readback was invalid",
+                )
             })?;
             return Ok(page.data);
         }
@@ -888,7 +932,10 @@ impl OpenCodeHttp {
         if response.status == 200 {
             let envelope: DataEnvelope<Vec<McpServerReadback>> =
                 serde_json::from_slice(&response.body).map_err(|_| {
-                    Error::new("native_readback", "OpenCode MCP readback was invalid")
+                    Error::new(
+                        ErrorCode::NativeReadback,
+                        "OpenCode MCP readback was invalid",
+                    )
                 })?;
             return Ok(envelope.data);
         }
@@ -905,7 +952,10 @@ impl OpenCodeHttp {
             .map_err(readback_outcome_as_error)?;
         if response.status == 200 {
             let list: AgentList = serde_json::from_slice(&response.body).map_err(|_| {
-                Error::new("native_readback", "OpenCode agent readback was invalid")
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "OpenCode agent readback was invalid",
+                )
             })?;
             return Ok(list.data.into_iter().map(|entry| entry.id).collect());
         }
@@ -930,7 +980,7 @@ impl OpenCodeHttp {
                 return Ok(models);
             }
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "OpenCode model readback was invalid",
             ));
         }
@@ -956,7 +1006,7 @@ impl OpenCodeHttp {
             .map(|envelope| envelope.data)
             .map_err(|_| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     "OpenCode default model response was invalid",
                 )
             })
@@ -973,8 +1023,10 @@ impl OpenCodeHttp {
     ) -> Result<MessagePage> {
         let path = format!(
             "/api/session/{}/message",
-            verified_segment(session_id)
-                .map_err(|_| Error::new("invalid", "OpenCode session identity is invalid"))?
+            verified_segment(session_id).map_err(|_| Error::new(
+                ErrorCode::Invalid,
+                "OpenCode session identity is invalid"
+            ))?
         );
         let query: Vec<(&str, &str)> = match cursor {
             Some(cursor) => vec![("limit", "100"), ("cursor", cursor)],
@@ -986,7 +1038,10 @@ impl OpenCodeHttp {
             .map_err(readback_outcome_as_error)?;
         if response.status == 200 {
             let page: MessagePage = serde_json::from_slice(&response.body).map_err(|_| {
-                Error::new("native_readback", "OpenCode message readback was invalid")
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "OpenCode message readback was invalid",
+                )
             })?;
             return Ok(page);
         }
@@ -1108,10 +1163,15 @@ impl OpenCodeHttp {
             .header(OPENCODE_DIRECTORY_HEADER, self.directory_header.clone());
         let response = timeout_at(deadline, request.send())
             .await
-            .map_err(|_| Error::new("native_readback", "OpenCode event subscribe timed out"))?
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::NativeReadback,
+                    "OpenCode event subscribe timed out",
+                )
+            })?
             .map_err(|error| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     format!(
                         "OpenCode event subscribe failed: {}",
                         transport_noun(&error)
@@ -1120,7 +1180,7 @@ impl OpenCodeHttp {
             })?;
         if response.status() != reqwest::StatusCode::OK {
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 format!(
                     "OpenCode event subscribe was refused with HTTP {}",
                     response.status()
@@ -1134,7 +1194,7 @@ impl OpenCodeHttp {
             .is_some_and(|content| content.starts_with("text/event-stream"));
         if !sse {
             return Err(Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 "OpenCode event subscribe did not return an event stream",
             ));
         }
@@ -1273,11 +1333,12 @@ fn map_write_error(method: &str, response: &RawResponse) -> HttpOutcome {
 
 fn readback_outcome_as_error(outcome: HttpOutcome) -> Error {
     match outcome {
-        HttpOutcome::Rejected { reason, .. } => {
-            Error::new("native_readback", format!("OpenCode readback: {reason}"))
-        }
+        HttpOutcome::Rejected { reason, .. } => Error::new(
+            ErrorCode::NativeReadback,
+            format!("OpenCode readback: {reason}"),
+        ),
         HttpOutcome::Unknown { reason } | HttpOutcome::NotDispatched { reason } => {
-            Error::new("native_readback", reason)
+            Error::new(ErrorCode::NativeReadback, reason)
         }
     }
 }
@@ -1315,7 +1376,7 @@ fn readback_error(what: &str, response: &RawResponse) -> Error {
         .and_then(|body| body.tag)
         .unwrap_or_else(|| "unclassified error".to_owned());
     Error::new(
-        "native_readback",
+        ErrorCode::NativeReadback,
         format!(
             "OpenCode {what} readback answered HTTP {} ({tag})",
             response.status

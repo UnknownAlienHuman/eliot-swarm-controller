@@ -22,6 +22,7 @@
 //! refresh and workspace binding apply unchanged. No inference probe is
 //! ever issued and no secret is logged. Selectors without a verified
 //! read-only path stay `unsupported`.
+use eliot_core::ErrorCode;
 use eliot_core::Result;
 use eliot_core::api::harness::{QuotaEvidence, QuotaMapping};
 use eliot_plugin::quota as q;
@@ -65,15 +66,15 @@ async fn read_console(profile: &Value, environment: &Value) -> Result<Value> {
     )
     .await
     .map_err(|error| {
-        let spawned = error.code == "native_spawn";
+        let spawned = error.code == ErrorCode::NativeSpawn;
         let message = *error.message;
         if spawned {
-            eliot_core::Error::new("quota_unavailable", message).with_origin(
+            eliot_core::Error::new(ErrorCode::QuotaUnavailable, message).with_origin(
                 eliot_core::FailureOrigin::Environment,
                 "native credential read unavailable",
             )
         } else {
-            eliot_core::Error::new("quota_unavailable", message).with_origin(
+            eliot_core::Error::new(ErrorCode::QuotaUnavailable, message).with_origin(
                 eliot_core::FailureOrigin::Provider,
                 "provider quota read failed",
             )

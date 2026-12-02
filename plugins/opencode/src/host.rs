@@ -18,6 +18,7 @@ use crate::{
         },
     },
 };
+use eliot_core::ErrorCode;
 use eliot_core::api::HarnessModelEntry;
 use eliot_core::{ContextItem, Error, FailureOrigin, InjectPoint, McpPolicy, Result, SecretPolicy};
 use eliot_plugin::start_classification::{StartPoint, is_proven_no_effect, start_failure};
@@ -241,9 +242,12 @@ fn retained_session<'a>(
     command_id: &str,
 ) -> Result<&'a mut AgentSession> {
     validate_identity(agent_id, generation, command_id, "OpenCode")?;
-    let session = slot
-        .as_mut()
-        .ok_or_else(|| Error::new("not_found", "OpenCode Agent session is not retained"))?;
+    let session = slot.as_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotFound,
+            "OpenCode Agent session is not retained",
+        )
+    })?;
     validate_binding(
         &session.agent_id,
         session.generation,
@@ -259,9 +263,12 @@ fn ready_session<'a>(
     slot: &'a mut Option<AgentSession>,
     params: &AgentCommandParams,
 ) -> Result<&'a mut AgentSession> {
-    let session = slot
-        .as_mut()
-        .ok_or_else(|| Error::new("bad_state", "OpenCode Agent session has not started"))?;
+    let session = slot.as_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::BadState,
+            "OpenCode Agent session has not started",
+        )
+    })?;
     validate_binding(
         &session.agent_id,
         session.generation,
@@ -271,7 +278,7 @@ fn ready_session<'a>(
     )?;
     if session.phase != SessionPhase::Ready || native_io_blocked(session) {
         return Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "OpenCode session or event source outcome is unresolved",
         ));
     }
@@ -418,7 +425,7 @@ pub(crate) async fn run() -> Result<()> {
                             session.events.drain_native().await?;
                             session.events.close().await;
                             Ok(())
-                        }).await.unwrap_or_else(|_| Err(Error::new("unknown", "OpenCode native event tail settlement timed out")));
+                        }).await.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unknown, "OpenCode native event tail settlement timed out")));
                         session.server.finish_diagnostics(deadline).await;
                     }
                     native_endpoint_retired = true;
@@ -444,7 +451,7 @@ pub(crate) async fn run() -> Result<()> {
                         .respond(
                             request.id.clone(),
                             Err(Error::new(
-                                "busy",
+                                ErrorCode::Busy,
                                 format!("{} read was preempted by a host request", request.method),
                             )),
                             Instant::now() + RPC_TIMEOUT,
@@ -484,7 +491,7 @@ pub(crate) async fn run() -> Result<()> {
         Ok(())
     } else {
         Err(Error::new(
-            "transport_closed",
+            ErrorCode::TransportClosed,
             "OpenCode plugin input closed before shutdown completed",
         ))
     }
@@ -505,7 +512,7 @@ impl OpenCodePlugin {
             "agent.stop" => self.stop(&request.params).await,
             "shutdown" => self.shutdown().await,
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "OpenCode plugin method is not implemented",
             )),
         };
@@ -523,7 +530,7 @@ impl OpenCodePlugin {
             |error| session.server.diagnostic_error(error),
             |value| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     value
                         .get("reason")
                         .and_then(Value::as_str)
@@ -548,7 +555,7 @@ impl OpenCodePlugin {
             || store_root.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode plugin initialize requires protocol, private instance directory, absolute store root, and credential",
             ));
         }
@@ -558,7 +565,7 @@ impl OpenCodePlugin {
                 || existing.store_root != store_root
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "OpenCode plugin is already initialized for another instance",
                 ));
             }
@@ -569,8 +576,12 @@ impl OpenCodePlugin {
                 store_root,
             });
         }
-        serde_json::to_value(opencode_manifest())
-            .map_err(|_| Error::new("internal", "OpenCode plugin manifest could not be encoded"))
+        serde_json::to_value(opencode_manifest()).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "OpenCode plugin manifest could not be encoded",
+            )
+        })
     }
 
     /// Remove one terminal Swarm-created OpenCode session through the
@@ -596,7 +607,7 @@ impl OpenCodePlugin {
             || params.native_ref.chars().any(char::is_control)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode native.archive needs a native session reference",
             ));
         }
@@ -606,7 +617,7 @@ impl OpenCodePlugin {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "OpenCode native.archive needs the retained Agent id",
                 )
             })?;
@@ -616,13 +627,13 @@ impl OpenCodePlugin {
             .filter(|scope| !scope.is_empty())
             .ok_or_else(|| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "OpenCode native.archive needs the retained native scope",
                 )
             })?;
         let workspace = params.workspace.as_deref().ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode native.archive needs the retained Agent workspace",
             )
         })?;
@@ -665,7 +676,7 @@ impl OpenCodePlugin {
         match (result, stopped) {
             (Ok(value), Ok(())) => Ok(value),
             (Ok(_), Err(error)) => Err(server.diagnostic_error(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!(
                     "OpenCode native.archive server cleanup is unconfirmed ({})",
                     error.message
@@ -691,7 +702,7 @@ impl OpenCodePlugin {
     ) -> Result<Value> {
         if opencode_scope(server.data_dir()) != native_scope {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "OpenCode archive reader store differs from the retained native scope",
             ));
         }
@@ -701,7 +712,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode archive session readback is unconfirmed ({}); no replay",
                         error.message
@@ -713,7 +724,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode complete childless-list proof failed ({}); no replay",
                         error.message
@@ -722,7 +733,7 @@ impl OpenCodePlugin {
             })?;
         if before.target_present != present {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode exact session readback disagreed with the complete session list; no replay",
             ));
         }
@@ -731,7 +742,7 @@ impl OpenCodePlugin {
         }
         if before.has_children {
             return Err(Error::new(
-                "native_archive_refused",
+                ErrorCode::NativeArchiveRefused,
                 "OpenCode session has native child sessions and was kept",
             ));
         }
@@ -746,7 +757,7 @@ impl OpenCodePlugin {
                     .await
                     .map_err(|error| {
                         Error::new(
-                            "unknown",
+                            ErrorCode::Unknown,
                             format!(
                                 "OpenCode delete readback is unconfirmed ({}); no replay",
                                 error.message
@@ -755,7 +766,7 @@ impl OpenCodePlugin {
                     })?;
                 if after.target_present {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "OpenCode DELETE completed without proving the target absent; no replay",
                     ));
                 }
@@ -765,19 +776,19 @@ impl OpenCodePlugin {
                 status: Some(400 | 401),
                 reason,
             }) => Err(Error::new(
-                "native_archive_refused",
+                ErrorCode::NativeArchiveRefused,
                 format!("OpenCode definitively refused session delete ({reason})"),
             )),
             Err(HttpOutcome::Rejected { reason, .. }) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("OpenCode delete refusal was not authoritative ({reason}); no replay"),
             )),
             Err(HttpOutcome::Unknown { reason }) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("OpenCode session delete is unconfirmed ({reason}); no replay"),
             )),
             Err(HttpOutcome::NotDispatched { reason }) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("OpenCode session delete was not dispatched ({reason}); no replay"),
             )),
         }
@@ -807,7 +818,7 @@ impl OpenCodePlugin {
             Path::new(&initialized.instance_dir).join(eliot_plugin::protocol::MODEL_READER_DIR);
         if !base.is_dir() {
             return Err(Error::new(
-                "native_spawn",
+                ErrorCode::NativeSpawn,
                 "OpenCode model reader has no host-owned directory",
             ));
         }
@@ -846,7 +857,7 @@ impl OpenCodePlugin {
             for dir in [&empty_config, &config_dir, &data_home] {
                 std::fs::create_dir_all(dir).map_err(|_| {
                     Error::new(
-                        "native_spawn",
+                        ErrorCode::NativeSpawn,
                         "OpenCode model reader could not prepare its private stores",
                     )
                 })?;
@@ -857,7 +868,7 @@ impl OpenCodePlugin {
             )
             .map_err(|_| {
                 Error::new(
-                    "native_spawn",
+                    ErrorCode::NativeSpawn,
                     "OpenCode model reader could not write its provider config",
                 )
             })?;
@@ -926,7 +937,7 @@ impl OpenCodePlugin {
         )?;
         let parsed = match self.parse_start_request(&params) {
             Ok(parsed) => parsed,
-            Err(error) if error.code == "bad_state" => return Err(error),
+            Err(error) if error.code == ErrorCode::BadState => return Err(error),
             Err(error) => {
                 self.failed_start = Some(FailedStart);
                 return start_failure(
@@ -950,7 +961,7 @@ impl OpenCodePlugin {
             Ok(session) => session,
             Err(failure) => {
                 self.failed_start = Some(FailedStart);
-                let reason = presession_reason(failure.phase, &failure.error.code);
+                let reason = presession_reason(failure.phase, failure.error.code.as_str());
                 return start_failure(
                     &params,
                     "opencode",
@@ -1001,7 +1012,7 @@ impl OpenCodePlugin {
         // plugin process: a bound or settled plugin never starts again.
         if self.session.is_some() || self.failed_start.is_some() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "OpenCode plugin already received agent.start",
             ));
         }
@@ -1012,7 +1023,7 @@ impl OpenCodePlugin {
             Some(Value::Bool(value)) => *value,
             Some(_) => {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "OpenCode goal_audit_read_only must be a boolean",
                 ));
             }
@@ -1028,7 +1039,7 @@ impl OpenCodePlugin {
                 || native_subagents.as_deref() != Some("deny"))
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode Goal audit requires mcp=minimal, an empty mcp_allow, and native_subagents=deny",
             ));
         }
@@ -1038,13 +1049,13 @@ impl OpenCodePlugin {
                 .is_some_and(|setup| !setup.as_array().is_some_and(Vec::is_empty))
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode Goal audit does not permit launch setup",
             ));
         }
         if goal_audit_read_only && params.resume_from.is_some() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode Goal audit must start a fresh native session",
             ));
         }
@@ -1104,13 +1115,13 @@ impl OpenCodePlugin {
         .filter(|path| path.is_absolute() && path.is_dir())
         .ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode Agent MCP requires an absolute owned Eliot data directory",
             )
         })?;
         let swarm_executable = std::env::current_exe().map_err(|_| {
             Error::new(
-                "platform_io",
+                ErrorCode::PlatformIo,
                 "active Swarm executable could not be resolved for the OpenCode Agent MCP",
             )
         })?;
@@ -1170,7 +1181,7 @@ impl OpenCodePlugin {
             .ok_or_else(|| not_initialized("OpenCode"))?;
         if params.initial.is_some() {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "OpenCode start does not accept input; send it as a separate command",
             ));
         }
@@ -1180,14 +1191,20 @@ impl OpenCodePlugin {
             params.source_plan.as_ref(),
         )?;
         let frozen_profile = params.profile.as_ref().ok_or_else(|| {
-            Error::new("profile_error", "OpenCode requires a frozen profile object")
+            Error::new(
+                ErrorCode::ProfileError,
+                "OpenCode requires a frozen profile object",
+            )
         })?;
         let profile = frozen_profile.as_object().ok_or_else(|| {
-            Error::new("profile_error", "OpenCode requires a frozen profile object")
+            Error::new(
+                ErrorCode::ProfileError,
+                "OpenCode requires a frozen profile object",
+            )
         })?;
         if profile.get("harness").and_then(Value::as_str) != Some("opencode") {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode plugin received a profile for another harness",
             ));
         }
@@ -1352,7 +1369,7 @@ impl OpenCodePlugin {
                 Ok(catalogue) => catalogue,
                 Err(error) => {
                     let failure = Error::new(
-                        "native_readback",
+                        ErrorCode::NativeReadback,
                         format!(
                             "OpenCode start catalogue readback failed ({})",
                             error.message
@@ -1443,18 +1460,18 @@ impl OpenCodePlugin {
                 let (point, error) = match failure {
                     HttpOutcome::Rejected { reason, .. } => (
                         StartPoint::NativeRefusalBeforeDispatch,
-                        Error::new("rejected", reason).with_origin(
+                        Error::new(ErrorCode::Rejected, reason).with_origin(
                             FailureOrigin::Harness,
                             "native session/create refused without upstream evidence",
                         ),
                     ),
                     HttpOutcome::NotDispatched { reason } => (
                         StartPoint::NativeRefusalBeforeDispatch,
-                        Error::new("native_not_dispatched", reason),
+                        Error::new(ErrorCode::NativeNotDispatched, reason),
                     ),
                     HttpOutcome::Unknown { reason } => (
                         StartPoint::TransportLost,
-                        Error::new("native_create", reason),
+                        Error::new(ErrorCode::NativeCreate, reason),
                     ),
                 };
                 if point == StartPoint::NativeRefusalBeforeDispatch {
@@ -1541,7 +1558,7 @@ impl OpenCodePlugin {
             return self.fail_created_start(
                 &parsed.params,
                 session,
-                Error::new("profile_error", *error.message),
+                Error::new(ErrorCode::ProfileError, *error.message),
             );
         }
         if parsed.goal_audit_read_only
@@ -1555,7 +1572,7 @@ impl OpenCodePlugin {
                 &parsed.params,
                 session,
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "OpenCode Goal audit requires an empty serving MCP inventory",
                 ),
             );
@@ -1595,7 +1612,7 @@ impl OpenCodePlugin {
                         })
                     {
                         return Err(Error::new(
-                            "profile_error",
+                            ErrorCode::ProfileError,
                             "OpenCode Goal audit found an effective MCP server definition",
                         ));
                     }
@@ -1610,7 +1627,7 @@ impl OpenCodePlugin {
                     }
                 }),
                 Err(error) => Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!(
                         "OpenCode managed MCP transport readback failed ({})",
                         error.message
@@ -1621,7 +1638,7 @@ impl OpenCodePlugin {
                 return self.fail_created_start(
                     &parsed.params,
                     session,
-                    Error::new("profile_error", *error.message),
+                    Error::new(ErrorCode::ProfileError, *error.message),
                 );
             }
         }
@@ -1657,14 +1674,14 @@ impl OpenCodePlugin {
                 return self.fail_created_start(
                     &parsed.params,
                     session,
-                    Error::new("profile_error", missing_ruleset),
+                    Error::new(ErrorCode::ProfileError, missing_ruleset),
                 );
             }
             Err(error) => {
                 return self.fail_created_start(
                     &parsed.params,
                     session,
-                    Error::new("native_readback", *error.message),
+                    Error::new(ErrorCode::NativeReadback, *error.message),
                 );
             }
         };
@@ -1706,7 +1723,7 @@ impl OpenCodePlugin {
                 &parsed.params,
                 session,
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "OpenCode effective model, effort or session directory did not match the frozen profile",
                 ),
             );
@@ -1739,7 +1756,7 @@ impl OpenCodePlugin {
                 session,
                 StartPhase::ResumeRefused,
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "OpenCode resume subject is outside the authenticated native scope",
                 ),
             );
@@ -1767,7 +1784,7 @@ impl OpenCodePlugin {
                 // there is nothing to resume and this generation created
                 // nothing. Any other read failure stays unknown: the retained
                 // session may still exist.
-                Err(error) if error.code == "not_found" => {
+                Err(error) if error.code == ErrorCode::NotFound => {
                     return self.fail_unstarted(
                         &parsed.params,
                         session,
@@ -1833,7 +1850,7 @@ impl OpenCodePlugin {
         .await
         {
             Ok(effective) => effective,
-            Err(error) if error.code == "unknown" => {
+            Err(error) if error.code == ErrorCode::Unknown => {
                 return self.report_start_failure(
                     &parsed.params,
                     &session,
@@ -1910,7 +1927,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode retained session read is unresolved ({})",
                         error.message
@@ -1919,7 +1936,7 @@ impl OpenCodePlugin {
             })?;
         if absent {
             return Err(Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 "OpenCode retained session no longer exists",
             ));
         }
@@ -1929,7 +1946,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode retained session read is unresolved ({})",
                         error.message
@@ -1938,7 +1955,7 @@ impl OpenCodePlugin {
             })?;
         if retained.id != native_ref {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "OpenCode retained session answered with another identity",
             ));
         }
@@ -1957,19 +1974,19 @@ impl OpenCodePlugin {
             Self::resume_leg_counts(session, session_id, deadline).await?;
         if inbox > 0 {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode retained session still has queued input",
             ));
         }
         if permissions > 0 {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode retained session still has pending permission requests",
             ));
         }
         if forms > 0 {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode retained session still has pending forms",
             ));
         }
@@ -1989,7 +2006,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode resume inbox read is unresolved ({})",
                         error.message
@@ -2002,7 +2019,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode resume permission read is unresolved ({})",
                         error.message
@@ -2015,7 +2032,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode resume form read is unresolved ({})",
                         error.message
@@ -2060,7 +2077,7 @@ impl OpenCodePlugin {
             && !local_provider_contains(provider, target)
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode local provider does not declare the retained model",
             ));
         }
@@ -2073,7 +2090,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     format!(
                         "OpenCode resume catalogue readback failed ({})",
                         error.message
@@ -2087,14 +2104,14 @@ impl OpenCodePlugin {
         let validation_ref = if target_model.is_some() {
             target_ref.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "OpenCode resume model is missing its native ref",
                 )
             })?
         } else {
             target_ref.or(retained.model.as_ref()).ok_or_else(|| {
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "OpenCode resume configure effort needs a session model",
                 )
             })?
@@ -2137,7 +2154,7 @@ impl OpenCodePlugin {
         // readback refuses here instead of staying unknown.
         let documents = session.http.get_config(deadline).await.map_err(|error| {
             Error::new(
-                "native_readback",
+                ErrorCode::NativeReadback,
                 format!(
                     "OpenCode managed MCP transport readback failed ({})",
                     error.message
@@ -2179,7 +2196,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode resume configure read is unresolved ({})",
                         error.message
@@ -2202,7 +2219,7 @@ impl OpenCodePlugin {
             .unwrap_or(false);
         if !location_ok {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode retained session directory is not the frozen workspace",
             ));
         }
@@ -2229,7 +2246,7 @@ impl OpenCodePlugin {
                 .await
                 .map_err(|error| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!(
                             "OpenCode resume subagent denial readback is unresolved ({})",
                             error.message
@@ -2238,7 +2255,7 @@ impl OpenCodePlugin {
                 })?;
             if !OpenCodeHttp::session_subagent_deny_verified(&repaired) {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode retained session contradicts the applied subagent denial",
                 ));
             }
@@ -2285,7 +2302,7 @@ impl OpenCodePlugin {
             let wanted = parsed.requested_agent.clone().expect("agent needed");
             let installed = session.http.list_agents(deadline).await.map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode resume agent read is unresolved ({})",
                         error.message
@@ -2295,7 +2312,7 @@ impl OpenCodePlugin {
             if !installed.iter().any(|agent| agent == &wanted) {
                 return Err(Self::resume_configure_error(
                     Error::new(
-                        "profile_error",
+                        ErrorCode::ProfileError,
                         format!("OpenCode profile agent {wanted} is not installed"),
                     ),
                     repair_needed,
@@ -2322,7 +2339,7 @@ impl OpenCodePlugin {
                 None => current.model.clone().ok_or_else(|| {
                     Self::resume_configure_error(
                         Error::new(
-                            "source_integrity",
+                            ErrorCode::SourceIntegrity,
                             "OpenCode resume needs a model ref for its retained target model",
                         ),
                         earlier_write,
@@ -2361,7 +2378,7 @@ impl OpenCodePlugin {
                 .await
                 .map_err(|error| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!(
                             "OpenCode resume configure readback is unresolved ({})",
                             error.message
@@ -2376,7 +2393,7 @@ impl OpenCodePlugin {
             .is_none_or(|agent| effective.agent.as_ref() == Some(agent));
         if !agent_verified {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode effective agent contradicts the applied configuration",
             ));
         }
@@ -2391,7 +2408,7 @@ impl OpenCodePlugin {
         });
         if target_variant.is_some() && !effort_verified {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode effective effort contradicts the applied configuration",
             ));
         }
@@ -2403,7 +2420,7 @@ impl OpenCodePlugin {
             let verified = OpenCodeHttp::session_subagent_deny_verified(&effective);
             if !verified {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode retained session contradicts the applied subagent denial",
                 ));
             }
@@ -2435,7 +2452,7 @@ impl OpenCodePlugin {
         {
             return Err(Self::resume_configure_error(
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     "OpenCode local provider does not declare the retained model",
                 ),
                 earlier_write || switch_model,
@@ -2449,14 +2466,14 @@ impl OpenCodePlugin {
     }
 
     fn resume_configure_error(error: Error, earlier_write: bool) -> Error {
-        if !earlier_write || error.code == "unknown" {
+        if !earlier_write || error.code == ErrorCode::Unknown {
             return error;
         }
         let message = format!(
             "OpenCode resume stopped after an accepted retained-session write ({})",
             error.message
         );
-        error.with_code("unknown").with_message(message)
+        error.with_code(ErrorCode::Unknown).with_message(message)
     }
 
     /// Re-read the session and prove it runs `target`: the single echo
@@ -2482,7 +2499,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode {context} readback is unresolved ({})",
                         error.message
@@ -2495,7 +2512,7 @@ impl OpenCodePlugin {
             .is_none_or(|model| !session_model_is(target, model))
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("OpenCode {context} model contradicts the applied configuration"),
             ));
         }
@@ -2505,7 +2522,7 @@ impl OpenCodePlugin {
             .and_then(|model| model.variant.as_deref());
         if target_variant.is_some_and(|target| echoed_variant != Some(target)) {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("OpenCode {context} effort contradicts the applied configuration"),
             ));
         }
@@ -2565,7 +2582,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     format!(
                         "OpenCode audit permission readback failed ({})",
                         error.message
@@ -2589,7 +2606,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     format!(
                         "OpenCode subagent denial readback failed ({})",
                         error.message
@@ -2620,12 +2637,12 @@ impl OpenCodePlugin {
         {
             Ok(()) => Ok(()),
             Err(HttpOutcome::Rejected { reason, .. }) => Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("OpenCode retained session cannot carry the subagent denial ({reason})"),
             )),
             Err(HttpOutcome::Unknown { reason }) | Err(HttpOutcome::NotDispatched { reason }) => {
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("OpenCode resume subagent denial repair is unresolved ({reason})"),
                 ))
             }
@@ -2638,7 +2655,7 @@ impl OpenCodePlugin {
         match outcome {
             Ok(()) => Ok(()),
             Err(HttpOutcome::Rejected { reason, .. }) if what == "model" => {
-                Err(Error::new("native_rejected", reason)
+                Err(Error::new(ErrorCode::NativeRejected, reason)
                     .with_where("plugin.opencode.start.resume_model")
                     .with_origin(
                         FailureOrigin::Harness,
@@ -2648,7 +2665,7 @@ impl OpenCodePlugin {
             Err(HttpOutcome::Rejected { reason, .. })
             | Err(HttpOutcome::Unknown { reason })
             | Err(HttpOutcome::NotDispatched { reason }) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("OpenCode resume {what} switch is unresolved ({reason})"),
             )),
         }
@@ -2778,7 +2795,7 @@ impl OpenCodePlugin {
                 self.reply_command(params).await
             }
             _ => Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "OpenCode plugin command verb is not implemented",
             )),
         }
@@ -2787,15 +2804,17 @@ impl OpenCodePlugin {
     async fn compact_command(&mut self, params: AgentCommandParams) -> Result<Value> {
         if params.turn_id.is_some() {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "OpenCode compaction requires an idle session",
             ));
         }
         let session = ready_session(&mut self.session, &params)?;
-        let session_id = session
-            .session_id
-            .as_deref()
-            .ok_or_else(|| Error::new("native_not_dispatched", "OpenCode session is not bound"))?;
+        let session_id = session.session_id.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "OpenCode session is not bound",
+            )
+        })?;
         let terminal = session.events.begin_compaction(&params.command_id).await?;
         let deadline = Instant::now() + RPC_TIMEOUT;
         let receipt = match session.http.compact(session_id, deadline).await {
@@ -2807,7 +2826,7 @@ impl OpenCodePlugin {
             Err(HttpOutcome::Unknown { .. }) => {
                 session.phase = SessionPhase::Unknown;
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode compaction admission is unconfirmed",
                 ));
             }
@@ -2819,7 +2838,7 @@ impl OpenCodePlugin {
         {
             session.phase = SessionPhase::Unknown;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode compaction receipt differs from the request",
             ));
         }
@@ -2845,7 +2864,7 @@ impl OpenCodePlugin {
                 else {
                     session.phase = SessionPhase::Unknown;
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "OpenCode compaction completion is unconfirmed",
                     ));
                 };
@@ -2867,7 +2886,7 @@ impl OpenCodePlugin {
         let params: AgentModelsParams = decode(raw, "OpenCode agent.models params are invalid")?;
         let session = self.session.as_ref().ok_or_else(|| {
             Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "OpenCode session catalogue needs a live Agent session",
             )
         })?;
@@ -2883,7 +2902,7 @@ impl OpenCodePlugin {
             || native_io_blocked(session)
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "OpenCode session catalogue is not ready",
             ));
         }
@@ -2895,7 +2914,12 @@ impl OpenCodePlugin {
             binding: params,
             models: session_catalogue_entries(&catalogue),
         })
-        .map_err(|_| Error::new("internal", "OpenCode session catalogue encoding failed"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "OpenCode session catalogue encoding failed",
+            )
+        })
     }
 
     /// Native `configure`: switch the retained session's model and/or
@@ -2924,10 +2948,12 @@ impl OpenCodePlugin {
             }
             Err(error) => return Err(error),
         };
-        let session_id = session
-            .session_id
-            .clone()
-            .ok_or_else(|| Error::new("unknown", "OpenCode session identity is unresolved"))?;
+        let session_id = session.session_id.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "OpenCode session identity is unresolved",
+            )
+        })?;
         let deadline = Instant::now() + RPC_TIMEOUT;
         // The exact catalogue row supplies effort variants when available.
         let catalogue = session
@@ -2936,7 +2962,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "native_readback",
+                    ErrorCode::NativeReadback,
                     format!(
                         "OpenCode configure catalogue readback failed ({})",
                         error.message
@@ -2961,7 +2987,7 @@ impl OpenCodePlugin {
             .await
             .map_err(|error| {
                 Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!(
                         "OpenCode configure session read is unresolved ({})",
                         error.message
@@ -3039,7 +3065,7 @@ impl OpenCodePlugin {
                 }
                 Err(HttpOutcome::Unknown { reason }) => {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!("OpenCode model switch outcome is unresolved ({reason})"),
                     ));
                 }
@@ -3079,10 +3105,12 @@ impl OpenCodePlugin {
         // proves inbox admission; the send applies at the exact
         // input-to-execution association on the event stream.
         let deadline = Instant::now() + RPC_TIMEOUT;
-        let session_id = session
-            .session_id
-            .clone()
-            .ok_or_else(|| Error::new("unknown", "OpenCode session identity is unresolved"))?;
+        let session_id = session.session_id.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "OpenCode session identity is unresolved",
+            )
+        })?;
         let inbox = match Self::prompt_session(session, &session_id, &text, deadline).await? {
             PromptAdmission::Rejected(value) => return Ok(value),
             PromptAdmission::Admitted(inbox) => inbox,
@@ -3108,24 +3136,27 @@ impl OpenCodePlugin {
     ) -> Result<String> {
         let text = params
             .input_text()
-            .ok_or_else(|| Error::new("invalid", "OpenCode send requires args.text"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "OpenCode send requires args.text"))?;
         if text.len() > MAX_TEXT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "OpenCode input exceeds 512 KiB",
             ));
         }
         let event_status = session.events.current_status().await.map_err(|_| {
             Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode event status is unavailable; the send cannot prove the turn idle",
             )
         })?;
         if let Some(reason) = event_status.failure {
-            return Err(Error::new("unknown", reason));
+            return Err(Error::new(ErrorCode::Unknown, reason));
         }
         if event_status.active_turn_id.is_some() {
-            return Err(Error::new("busy", "OpenCode already has an active turn"));
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "OpenCode already has an active turn",
+            ));
         }
         with_claimed_context(text, &params.context, "OpenCode")
     }
@@ -3149,7 +3180,7 @@ impl OpenCodePlugin {
             Err(HttpOutcome::Unknown { .. }) => {
                 session.phase = SessionPhase::Unknown;
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode prompt may have applied; the input will not be repeated",
                 ));
             }
@@ -3157,7 +3188,7 @@ impl OpenCodePlugin {
         if inbox.session_id != session_id || inbox.id.trim().is_empty() {
             session.phase = SessionPhase::Unknown;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode prompt answered for another session",
             ));
         }
@@ -3181,7 +3212,7 @@ impl OpenCodePlugin {
         {
             // The input was admitted, so a lost association is unknown even
             // when the registration itself was refused.
-            let message = if native_no_write(&error.code) {
+            let message = if native_no_write(error.code.as_str()) {
                 "OpenCode prompt was admitted but its association is unknown".to_owned()
             } else {
                 format!(
@@ -3191,7 +3222,7 @@ impl OpenCodePlugin {
             };
             session.events.abandon_association(command_id.clone()).await;
             session.phase = SessionPhase::Unknown;
-            return Err(Error::new("unknown", message));
+            return Err(Error::new(ErrorCode::Unknown, message));
         }
         match session
             .events
@@ -3203,7 +3234,7 @@ impl OpenCodePlugin {
                 session.events.abandon_association(command_id.clone()).await;
                 session.phase = SessionPhase::Unknown;
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode prompt was admitted but its execution association is unknown",
                 ))
             }
@@ -3225,7 +3256,7 @@ impl OpenCodePlugin {
             )?;
             if session.phase == SessionPhase::Stopped || native_io_blocked(session) {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "OpenCode native session is closed",
                 ));
             }
@@ -3239,7 +3270,7 @@ impl OpenCodePlugin {
                 .events
                 .current_status()
                 .await
-                .map_err(|error| error.with_code("native_not_dispatched"))?;
+                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
             return eliot_plugin::session::idle_interrupt_result(
                 &command_id,
                 params.owner_control
@@ -3257,19 +3288,24 @@ impl OpenCodePlugin {
         };
         if !params.owner_control {
             let live = session.events.check_turn(turn_id).await.map_err(|_| {
-                Error::new("unknown", "OpenCode interrupt turn check is unresolved")
+                Error::new(
+                    ErrorCode::Unknown,
+                    "OpenCode interrupt turn check is unresolved",
+                )
             })?;
             if !live {
                 return Err(Error::new(
-                    "native_not_dispatched",
+                    ErrorCode::NativeNotDispatched,
                     "OpenCode interrupt named a finished turn",
                 ));
             }
         }
-        let session_id = session
-            .session_id
-            .clone()
-            .ok_or_else(|| Error::new("unknown", "OpenCode session identity is unresolved"))?;
+        let session_id = session.session_id.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "OpenCode session identity is unresolved",
+            )
+        })?;
         let outcome = session
             .http
             .interrupt(&session_id, Instant::now() + RPC_TIMEOUT)
@@ -3304,14 +3340,14 @@ impl OpenCodePlugin {
                     // event task is gone): unknown, never stale.
                     Err(_) => {
                         return Err(Error::new(
-                            "unknown",
+                            ErrorCode::Unknown,
                             "OpenCode interrupt turn check is unresolved",
                         ));
                     }
                 };
                 if live {
                     Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "OpenCode server reports no running execution but the turn is still active",
                     ))
                 } else {
@@ -3333,7 +3369,7 @@ impl OpenCodePlugin {
                 Ok(result)
             }
             Err(HttpOutcome::Unknown { reason }) => Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 format!("OpenCode interrupt outcome is unresolved ({reason})"),
             )),
         }
@@ -3355,20 +3391,23 @@ impl OpenCodePlugin {
         let text = match params.input_text() {
             Some(text) => text.to_owned(),
             None => {
-                return Err(Error::new("invalid", "OpenCode steer requires args.text"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "OpenCode steer requires args.text",
+                ));
             }
         };
         let command_id = params.command_id;
         let turn_id = params.turn_id;
         if text.len() > MAX_TEXT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "OpenCode input exceeds 512 KiB",
             ));
         }
         let Some(turn_id) = turn_id else {
             return Err(Error::new(
-                "stale_turn",
+                ErrorCode::StaleTurn,
                 "OpenCode steer requires the exact turn id",
             ));
         };
@@ -3378,21 +3417,23 @@ impl OpenCodePlugin {
             // turn may still be live, so this is unknown, never stale.
             Err(_) => {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode steer turn check is unresolved",
                 ));
             }
         };
         if !live {
             return Err(Error::new(
-                "native_not_dispatched",
+                ErrorCode::NativeNotDispatched,
                 "OpenCode steer named a finished turn",
             ));
         }
-        let session_id = session
-            .session_id
-            .clone()
-            .ok_or_else(|| Error::new("unknown", "OpenCode session identity is unresolved"))?;
+        let session_id = session.session_id.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "OpenCode session identity is unresolved",
+            )
+        })?;
         let deadline = Instant::now() + RPC_TIMEOUT;
         let inbox = match session
             .http
@@ -3403,7 +3444,7 @@ impl OpenCodePlugin {
                 if inbox.session_id != session_id || inbox.id.trim().is_empty() {
                     session.phase = SessionPhase::Unknown;
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "OpenCode steer answered for another session",
                     ));
                 }
@@ -3425,7 +3466,7 @@ impl OpenCodePlugin {
                 // never re-send (the control binding stays).
                 session.phase = SessionPhase::Unknown;
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("OpenCode steer outcome is unresolved ({reason})"),
                 ));
             }
@@ -3539,7 +3580,7 @@ impl OpenCodePlugin {
             params.request_id.filter(|id| !id.is_empty()),
         ) else {
             return Err(Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 "OpenCode reply requires the exact turn and request ids",
             ));
         };
@@ -3560,7 +3601,7 @@ impl OpenCodePlugin {
                 if matches!(
                     error.code.as_str(),
                     "not_found" | "stale_turn" | "rejected" | "busy"
-                ) || native_no_write(&error.code)
+                ) || native_no_write(error.code.as_str())
                 {
                     return Ok(json!({
                         "state": "rejected",
@@ -3569,7 +3610,7 @@ impl OpenCodePlugin {
                     }));
                 }
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("OpenCode reply outcome is unresolved ({})", error.message),
                 ))
             }
@@ -3677,7 +3718,10 @@ impl OpenCodePlugin {
                 session.stop_command_id.as_deref(),
             ) {
                 Ok(facts) => serde_json::to_value(facts).map_err(|_| {
-                    Error::new("internal", "OpenCode turn snapshot could not be encoded")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "OpenCode turn snapshot could not be encoded",
+                    )
                 })?,
                 Err(reason) => return unknown_snapshot(&params, reason),
             },
@@ -3814,10 +3858,9 @@ impl OpenCodePlugin {
         )? {
             return Ok(json!({"state": "applied"}));
         }
-        let session = self
-            .session
-            .as_mut()
-            .ok_or_else(|| Error::new("unknown", "stop lost its retained native session"))?;
+        let session = self.session.as_mut().ok_or_else(|| {
+            Error::new(ErrorCode::Unknown, "stop lost its retained native session")
+        })?;
         // The router owns interrupt and the wait. The adapter closes the
         // native source while the daemon owns process custody.
         terminate_session(session, false).await?;
@@ -3871,7 +3914,7 @@ fn start_auth_selector(
     if is_fragment {
         if raw.is_some() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode local provider profiles cannot name a canonical auth_integration",
             ));
         }
@@ -3882,13 +3925,13 @@ fn start_auth_selector(
             return Err(migration);
         }
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode profile requires an explicit auth_integration selector",
         ));
     };
     IntegrationSelector::new(raw)
         .map(Some)
-        .map_err(|error| error.with_code("profile_error"))
+        .map_err(|error| error.with_code(ErrorCode::ProfileError))
 }
 
 /// Older local-provider snapshots need a new profile before they can run.
@@ -3909,7 +3952,7 @@ fn retained_eliot_local_migration(profile: &serde_json::Map<String, Value>) -> O
         .is_some_and(|model| model.split('/').next().unwrap_or("") == "eliot-local");
     if has_old_fields || is_eliot_local {
         Some(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode retained provider configuration must migrate to local_provider with model <provider>/<model>",
         ))
     } else {
@@ -3920,7 +3963,7 @@ fn retained_eliot_local_migration(profile: &serde_json::Map<String, Value>) -> O
 fn start_local_provider(profile: &serde_json::Map<String, Value>) -> Result<Option<LocalProvider>> {
     if profile.contains_key("provider") {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode retained provider configuration must migrate to local_provider",
         ));
     }
@@ -3932,7 +3975,7 @@ fn start_local_provider(profile: &serde_json::Map<String, Value>) -> Result<Opti
     };
     let provider = LocalProvider::decode(value).map_err(|_| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode retained local_provider has invalid fields",
         )
     })?;
@@ -3943,13 +3986,13 @@ fn start_local_provider(profile: &serde_json::Map<String, Value>) -> Result<Opti
         .is_some_and(|model| local_provider_contains(&provider, model))
     {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode local provider profile must select one of its declared models",
         ));
     }
     if profile.contains_key("auth_integration") {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode local provider profiles cannot name a canonical auth_integration",
         ));
     }
@@ -3965,13 +4008,21 @@ fn start_local_provider(profile: &serde_json::Map<String, Value>) -> Result<Opti
 /// scanned for owner-identity entries before the session exists, and the
 /// settled inventory is gated (see `gate_mcp_inventory`).
 fn policy_from_snapshot(profile: &serde_json::Map<String, Value>) -> Result<McpPolicy> {
-    let policy = McpPolicy::parse_snapshot(profile)
-        .map_err(|error| Error::new("profile_error", format!("OpenCode {}", error.message)))?;
-    let allow = eliot_core::parse_snapshot_allow_list(profile)
-        .map_err(|error| Error::new("profile_error", format!("OpenCode {}", error.message)))?;
+    let policy = McpPolicy::parse_snapshot(profile).map_err(|error| {
+        Error::new(
+            ErrorCode::ProfileError,
+            format!("OpenCode {}", error.message),
+        )
+    })?;
+    let allow = eliot_core::parse_snapshot_allow_list(profile).map_err(|error| {
+        Error::new(
+            ErrorCode::ProfileError,
+            format!("OpenCode {}", error.message),
+        )
+    })?;
     if !allow.is_empty() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "OpenCode mcp_allow has no selective-inclusion mapping",
         ));
     }
@@ -4038,7 +4089,7 @@ fn refuse_owner_project_mcp(
     );
     if let Some(hit) = hits.first() {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             crate::project_mcp::owner_refusal_reason(hit),
         ));
     }
@@ -4092,7 +4143,7 @@ fn refuse_effective_owner_mcp(
             if owned {
                 let origin = document.path.as_deref().unwrap_or("effective config");
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!(
                         "OpenCode effective MCP layer contributes the owner Swarm MCP server {name:?} from {origin}"
                     ),
@@ -4120,7 +4171,7 @@ fn refuse_effective_owner_mcp(
 fn gate_mcp_inventory(servers: Option<&[McpServerReadback]>, policy: McpPolicy) -> Result<()> {
     let Some(servers) = servers else {
         return Err(Error::new(
-            "native_readback",
+            ErrorCode::NativeReadback,
             "OpenCode MCP inventory read failed (no native inventory query succeeded)",
         ));
     };
@@ -4133,7 +4184,7 @@ fn gate_mcp_inventory(servers: Option<&[McpServerReadback]>, policy: McpPolicy) 
         }
         if policy == McpPolicy::Minimal {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!(
                     "OpenCode minimal MCP found an unexpected serving native server {:?}",
                     server.name
@@ -4142,7 +4193,7 @@ fn gate_mcp_inventory(servers: Option<&[McpServerReadback]>, policy: McpPolicy) 
         }
         if eliot_core::is_swarm_reserved_server_name(&server.name) {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!(
                     "OpenCode inherit MCP found a reserved Swarm native server {:?}",
                     server.name
@@ -4208,7 +4259,7 @@ fn winning_managed_mcp_server(documents: &[ConfigEntry]) -> Option<&ConfigMcpSer
 fn verify_managed_mcp_transport(documents: &[ConfigEntry], parsed: &ParsedStart) -> Result<()> {
     let server = winning_managed_mcp_server(documents).ok_or_else(|| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode managed MCP entry has no effective transport",
         )
     })?;
@@ -4220,7 +4271,7 @@ fn verify_managed_mcp_transport(documents: &[ConfigEntry], parsed: &ParsedStart)
         .and_then(std::ffi::OsStr::to_str)
         .ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode shared Agent MCP identity is incomplete",
             )
         })?;
@@ -4245,7 +4296,7 @@ fn verify_managed_mcp_transport(documents: &[ConfigEntry], parsed: &ParsedStart)
     };
     if !transport_ok {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!(
                 "OpenCode serving {:?} entry does not run the managed Agent transport",
                 SWARM_MCP_SERVER_NAME
@@ -4307,13 +4358,16 @@ fn mcp_names(servers: &[McpServerReadback]) -> Value {
 /// whole command; a missing or malformed member is `invalid`. A null
 /// effort is absent; a null or empty model is invalid when present.
 fn parse_configure_model(args: &Value) -> Result<eliot_core::ConfigureCommandArgs> {
-    let args = args
-        .as_object()
-        .ok_or_else(|| Error::new("invalid", "OpenCode configure args must be a JSON object"))?;
+    let args = args.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "OpenCode configure args must be a JSON object",
+        )
+    })?;
     for key in args.keys() {
         if !matches!(key.as_str(), "model" | "effort") {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("configure does not support {key}"),
             ));
         }
@@ -4325,11 +4379,14 @@ fn parse_configure_model(args: &Value) -> Result<eliot_core::ConfigureCommandArg
                 .as_str()
                 .filter(|model| !model.trim().is_empty())
                 .ok_or_else(|| {
-                    Error::new("invalid", "OpenCode configure requires a non-empty model")
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "OpenCode configure requires a non-empty model",
+                    )
                 })?;
             split_catalogue_model(model).ok_or_else(|| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "OpenCode configure model must be provider/model with non-empty slash segments and no variant suffix",
                 )
             })?;
@@ -4340,14 +4397,17 @@ fn parse_configure_model(args: &Value) -> Result<eliot_core::ConfigureCommandArg
         None | Some(Value::Null) => None,
         Some(value) => {
             let text = value.as_str().ok_or_else(|| {
-                Error::new("invalid", "OpenCode configure effort must be a string")
+                Error::new(
+                    ErrorCode::Invalid,
+                    "OpenCode configure effort must be a string",
+                )
             })?;
             if text.is_empty() {
                 None
             } else {
                 if !valid_catalogue_variant(text) {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "OpenCode configure effort must be an exact variant id",
                     ));
                 }
@@ -4357,7 +4417,7 @@ fn parse_configure_model(args: &Value) -> Result<eliot_core::ConfigureCommandArg
     };
     if model.is_none() && effort.is_none() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "OpenCode configure requires a model and/or an effort",
         ));
     }
@@ -4472,7 +4532,7 @@ fn configure_switch_ref(
     match requested {
         Some(wanted) => Ok(Some(split_model(wanted).ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "OpenCode configure model is not provider/model with non-empty slash segments",
             )
         })?)),
@@ -4517,7 +4577,7 @@ fn validate_catalogue_effort(
         })
     {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!(
                 "OpenCode effort {effort} is not a variant of model {}",
                 selection.id
@@ -4573,7 +4633,7 @@ fn start_config_override(
     };
     let mut model_ref = split_model(model).ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "OpenCode retained configure model is not provider/model with non-empty slash segments and no variant suffix",
         )
     })?;
@@ -4600,7 +4660,7 @@ fn start_model_ref(
     let Some(requested) = requested_model else {
         if effort.is_some() {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode effort without a model has no native mapping",
             ));
         }
@@ -4608,7 +4668,7 @@ fn start_model_ref(
     };
     let mut model_ref = split_model(&requested).ok_or_else(|| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode profile model must be provider/model with non-empty slash segments and no variant suffix",
         )
     })?;
@@ -4627,10 +4687,15 @@ fn start_paths(
         .as_deref()
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| Error::new("profile_error", "OpenCode requires an existing workspace"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProfileError,
+                "OpenCode requires an existing workspace",
+            )
+        })?;
     if !workspace.is_dir() {
         return Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "OpenCode workspace must be an existing directory",
         ));
     }
@@ -4645,7 +4710,7 @@ fn start_paths(
         .map(OsString::from)
         .ok_or_else(|| {
             Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode profile requires an explicit cmd naming one executable path",
             )
         })?;
@@ -4671,7 +4736,7 @@ async fn terminate_session(session: &mut AgentSession, force: bool) -> Result<()
                 Ok(())
             } else {
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode session retention was not confirmed",
                 ))
             }

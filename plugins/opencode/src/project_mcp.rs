@@ -15,6 +15,7 @@
 //! absence after the session exists (see `host.rs`). No project or user
 //! file is ever edited.
 
+use eliot_core::ErrorCode;
 use std::path::Path;
 
 use eliot_core::Result;
@@ -69,7 +70,7 @@ pub fn scan_project_mcp(workspace: &Path) -> Result<Vec<ProjectMcpEntry>> {
             // silently would bless layers the scan never saw, so the start
             // fails closed with the bound named.
             return Err(eliot_core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "OpenCode project MCP layer scan exceeds its ancestor bound",
             ));
         }
@@ -176,7 +177,7 @@ fn project_entries(document: &Value, file: String) -> Result<Vec<ProjectMcpEntry
     if let Some(mcp) = mcp.filter(|mcp| !mcp.is_null()) {
         let Some(table) = mcp.as_object() else {
             return Err(eliot_core::Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 format!("{label} `mcp` is not an object"),
             ));
         };
@@ -248,7 +249,7 @@ fn legacy_entry(
 ) -> Result<Option<ProjectMcpEntry>> {
     let Some(table) = value.as_object() else {
         return Err(eliot_core::Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             format!("{label} legacy MCP entry {name:?} is not an object"),
         ));
     };

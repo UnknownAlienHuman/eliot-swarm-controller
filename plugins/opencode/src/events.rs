@@ -12,6 +12,7 @@
 //! message readback. Its latest complete per-call context count is also
 //! committed as the generation's latest `session.usage` fact.
 
+use eliot_core::ErrorCode;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
@@ -715,7 +716,7 @@ impl EventHandle {
                 }
                 if status.failure.is_some() || status.stopped {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "OpenCode send association did not complete",
                     ));
                 }
@@ -730,7 +731,7 @@ impl EventHandle {
                 Ok(Ok(())) => {}
                 _ => {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "OpenCode send was admitted but its execution association is unknown",
                     ));
                 }
@@ -916,7 +917,7 @@ impl EventProcessor {
                     || self.writes_blocked
                 {
                     Err(Error::new(
-                        "native_not_dispatched",
+                        ErrorCode::NativeNotDispatched,
                         "OpenCode compaction requires a proven idle session",
                     ))
                 } else {
@@ -1164,7 +1165,7 @@ impl EventProcessor {
     ) -> Result<()> {
         if self.loss_reason.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode retained session event stream lost native frames during resume",
             ));
         }
@@ -1173,7 +1174,7 @@ impl EventProcessor {
             || self.preflight_activity()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode retained session showed native activity during resume",
             ));
         }
@@ -1215,13 +1216,13 @@ impl EventProcessor {
     ) -> Result<()> {
         if self.status.ready || session_id.trim().is_empty() || !effective.is_object() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode readiness requires one exact session and effective settings",
             ));
         }
         if self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode event source acknowledgement is unresolved",
             ));
         }
@@ -1248,14 +1249,14 @@ impl EventProcessor {
         }
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode event source is incomplete before readiness",
             ));
         }
         self.flush_buffer().await?;
         if self.status.failure.is_some() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode event stream has an unresolved gap",
             ));
         }
@@ -1274,19 +1275,19 @@ impl EventProcessor {
             || inbox_id.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode inbox association requires a ready exact session and inbox",
             ));
         }
         if self.status.active_turn_id.is_some() || self.pending.is_some() {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "OpenCode already has an associated active turn",
             ));
         }
         if self.writes_blocked {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode event source acknowledgement is unresolved",
             ));
         }
@@ -1317,13 +1318,13 @@ impl EventProcessor {
             || inbox_id.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "OpenCode steer watch requires a ready exact turn and inbox",
             ));
         }
         if self.steer_watches.len() >= MAX_STEER_WATCHES {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "OpenCode already watches the maximum steered inputs",
             ));
         }
@@ -2064,8 +2065,12 @@ impl EventProcessor {
             "opencode",
             "OpenCode",
         )?;
-        let data = serde_json::to_value(notice)
-            .map_err(|_| Error::new("internal", "OpenCode retry notice could not be encoded"))?;
+        let data = serde_json::to_value(notice).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "OpenCode retry notice could not be encoded",
+            )
+        })?;
         self.commit_event("turn.notice", native_id, data).await
     }
 
@@ -2114,7 +2119,7 @@ impl EventProcessor {
                 );
                 if self.gap_reported {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "OpenCode native source already has a gap",
                     ));
                 }
@@ -2157,7 +2162,7 @@ impl EventProcessor {
                         .await?;
                 }
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode native facts were lost in transport",
                 ))
             }
@@ -2167,13 +2172,13 @@ impl EventProcessor {
     async fn observe_session_created(&mut self, data: &Value) -> Result<()> {
         let created: SessionLifecycleData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode session.created omitted its exact session id",
             )
         })?;
         if created.session_id.trim().is_empty() {
             return Err(Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode session.created omitted its exact session id",
             ));
         }
@@ -2196,7 +2201,7 @@ impl EventProcessor {
     async fn observe_session_deleted(&mut self, data: &Value) -> Result<()> {
         let deleted: SessionLifecycleData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode session.deleted omitted its exact session id",
             )
         })?;
@@ -2209,7 +2214,7 @@ impl EventProcessor {
         self.record_gap("OpenCode native session ended outside Eliot stop")
             .await?;
         Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "OpenCode native session is gone; its outcome is unknown",
         ))
     }
@@ -2217,7 +2222,7 @@ impl EventProcessor {
     async fn observe_inbox(&mut self, data: &Value, delivered: bool) -> Result<()> {
         let inbox: InboxEventData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode inbox event omitted its exact session or inbox id",
             )
         })?;
@@ -2256,7 +2261,7 @@ impl EventProcessor {
     async fn observe_inbox_cancelled(&mut self, data: &Value) -> Result<()> {
         let inbox: InboxEventData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode inbox event omitted its exact session or inbox id",
             )
         })?;
@@ -2274,7 +2279,7 @@ impl EventProcessor {
             self.record_gap("OpenCode dropped an Eliot input before execution")
                 .await?;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode dropped the admitted input; its outcome is unknown",
             ));
         }
@@ -2286,7 +2291,7 @@ impl EventProcessor {
         let started: ExecutionEventData =
             serde_json::from_value(envelope.data.clone()).map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "OpenCode execution.started omitted its exact session id",
                 )
             })?;
@@ -2306,7 +2311,7 @@ impl EventProcessor {
             self.record_gap("OpenCode started a second execution with no Eliot send")
                 .await?;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode execution has no Eliot input; its outcome is unknown",
             ));
         }
@@ -2323,7 +2328,7 @@ impl EventProcessor {
     async fn observe_tool_input_started(&mut self, data: &Value) -> Result<()> {
         let started: ToolInputStartedData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode tool input start omitted its exact identity or name",
             )
         })?;
@@ -2353,7 +2358,7 @@ impl EventProcessor {
         let called: ToolEventData =
             serde_json::from_value(envelope.data.clone()).map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "OpenCode tool call omitted its exact identity",
                 )
             })?;
@@ -2453,7 +2458,7 @@ impl EventProcessor {
             let failure: ToolFailedData =
                 serde_json::from_value(envelope.data.clone()).map_err(|_| {
                     Error::new(
-                        "native_protocol",
+                        ErrorCode::NativeProtocol,
                         "OpenCode tool failure omitted its exact identity",
                     )
                 })?;
@@ -2470,7 +2475,7 @@ impl EventProcessor {
             let terminal: ToolEventData =
                 serde_json::from_value(envelope.data.clone()).map_err(|_| {
                     Error::new(
-                        "native_protocol",
+                        ErrorCode::NativeProtocol,
                         "OpenCode tool success omitted its exact identity",
                     )
                 })?;
@@ -2701,7 +2706,7 @@ impl EventProcessor {
                 self.record_gap("OpenCode terminal event matched no exact active turn")
                     .await?;
                 Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode turn completed outside any Eliot send",
                 ))
             }
@@ -2712,7 +2717,7 @@ impl EventProcessor {
         let terminal: ExecutionEventData =
             serde_json::from_value(envelope.data.clone()).map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "OpenCode execution terminal omitted its exact session id",
                 )
             })?;
@@ -2766,7 +2771,7 @@ impl EventProcessor {
             "session.execution.interrupted" => ("interrupted", "interrupted"),
             _ => {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "OpenCode terminal event type is not classified",
                 ));
             }
@@ -2774,10 +2779,12 @@ impl EventProcessor {
         // The exactly associated stream terminal proves status independently
         // of optional HTTP text/usage enrichment. A dead server cannot revoke
         // terminal evidence already received on this generation's stream.
-        let input =
-            self.status.turn_input.as_ref().ok_or_else(|| {
-                Error::new("unknown", "OpenCode turn has no exact input association")
-            })?;
+        let input = self.status.turn_input.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unknown,
+                "OpenCode turn has no exact input association",
+            )
+        })?;
         let readback = optional_terminal_readback(
             read_turn_messages(
                 &self.http,
@@ -2794,7 +2801,7 @@ impl EventProcessor {
             self.record_gap("OpenCode terminal event disagreed with its idle message")
                 .await?;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode turn outcome is contradictory",
             ));
         }
@@ -3071,7 +3078,7 @@ impl EventProcessor {
     async fn open_permission(&mut self, data: &Value) -> Result<()> {
         let asked: PermissionAskedData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode permission ask omitted its exact identity",
             )
         })?;
@@ -3094,7 +3101,7 @@ impl EventProcessor {
     async fn open_form(&mut self, data: &Value) -> Result<()> {
         let created: FormCreatedData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode form creation omitted its exact identity",
             )
         })?;
@@ -3119,7 +3126,7 @@ impl EventProcessor {
             self.record_gap("OpenCode native request was re-issued after resolution")
                 .await?;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode native request identity is ambiguous",
             ));
         }
@@ -3132,7 +3139,7 @@ impl EventProcessor {
                 self.record_gap("OpenCode native request offer changed after opening")
                     .await?;
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode native request identity is ambiguous",
                 ));
             }
@@ -3142,12 +3149,15 @@ impl EventProcessor {
             self.record_gap("OpenCode pending native requests overflowed their bound")
                 .await?;
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode native request overflowed its bound",
             ));
         }
         let Some(session_id) = self.status.session_id.clone() else {
-            return Err(Error::new("unknown", "OpenCode session is unresolved"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "OpenCode session is unresolved",
+            ));
         };
         let command_id = self
             .status
@@ -3156,7 +3166,7 @@ impl EventProcessor {
             .filter(|_| self.status.active_turn_id.as_deref() == Some(pending.turn_id.as_str()))
             .ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "OpenCode native request matched no exact active input",
                 )
             })?;
@@ -3170,7 +3180,7 @@ impl EventProcessor {
         )?;
         let Ok((public_kind, public_details)) = public_request_view(&pending) else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode public request view could not be normalized",
             ));
         };
@@ -3207,7 +3217,7 @@ impl EventProcessor {
             refusal.request_id != pending.id || refusal.turn_id != pending.turn_id
         }) {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode guard refusal did not bind to its exact permission request",
             ));
         }
@@ -3240,13 +3250,13 @@ impl EventProcessor {
     ) -> Result<()> {
         let Some(session_id) = self.status.session_id.clone() else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode guard refusal has no owned session",
             ));
         };
         if self.status.active_turn_id.as_deref() != Some(turn_id) {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode guard refusal lost its exact turn",
             ));
         }
@@ -3273,14 +3283,14 @@ impl EventProcessor {
         }
         let Some(pending) = self.pending_requests.get_mut(request_id) else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode guarded permission was not retained",
             ));
         };
         if pending.request.turn_id != turn_id || pending.reply_state != NativeReplyState::Available
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "OpenCode guarded permission binding changed",
             ));
         }
@@ -3325,7 +3335,7 @@ impl EventProcessor {
         let replied: PermissionRepliedData =
             serde_json::from_value(data.clone()).map_err(|_| {
                 Error::new(
-                    "native_protocol",
+                    ErrorCode::NativeProtocol,
                     "OpenCode permission reply omitted its exact identity",
                 )
             })?;
@@ -3339,7 +3349,7 @@ impl EventProcessor {
     async fn settle_form(&mut self, data: &Value) -> Result<()> {
         let replied: FormRepliedData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode form reply omitted its exact identity",
             )
         })?;
@@ -3356,7 +3366,7 @@ impl EventProcessor {
     async fn cancel_form(&mut self, data: &Value) -> Result<()> {
         let cancelled: FormCancelledData = serde_json::from_value(data.clone()).map_err(|_| {
             Error::new(
-                "native_protocol",
+                ErrorCode::NativeProtocol,
                 "OpenCode form cancellation omitted its exact identity",
             )
         })?;
@@ -3373,7 +3383,10 @@ impl EventProcessor {
         };
         let Some(session_id) = self.status.session_id.clone() else {
             self.pending_requests.insert(native_id.to_owned(), pending);
-            return Err(Error::new("unknown", "OpenCode session is unresolved"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "OpenCode session is unresolved",
+            ));
         };
         let turn_id = pending.request.turn_id.clone();
         if pending.reply_state == NativeReplyState::Written
@@ -3453,11 +3466,14 @@ impl EventProcessor {
         args: &Value,
     ) -> Result<Value> {
         let pending = self.pending_requests.get(request_id).ok_or_else(|| {
-            Error::new("not_found", "OpenCode native request is no longer pending")
+            Error::new(
+                ErrorCode::NotFound,
+                "OpenCode native request is no longer pending",
+            )
         })?;
         if pending.request.turn_id != turn_id {
             return Err(Error::new(
-                "stale_turn",
+                ErrorCode::StaleTurn,
                 "OpenCode reply named a finished turn",
             ));
         }
@@ -3465,13 +3481,13 @@ impl EventProcessor {
             NativeReplyState::Available => {}
             NativeReplyState::Written | NativeReplyState::Unknown => {
                 return Err(Error::new(
-                    "rejected",
+                    ErrorCode::Rejected,
                     "OpenCode native request already has a native decision",
                 ));
             }
             NativeReplyState::Writing => {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "OpenCode native request reply is already running",
                 ));
             }
@@ -3620,7 +3636,10 @@ impl EventProcessor {
         };
         let Some(session_id) = self.status.session_id.clone() else {
             self.pending_requests.insert(request_id.to_owned(), pending);
-            return Err(Error::new("unknown", "OpenCode session is unresolved"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "OpenCode session is unresolved",
+            ));
         };
         let native_event = event_id(
             &session_id,
@@ -3691,10 +3710,10 @@ fn optional_terminal_readback(result: Result<TurnReadback>) -> Result<Option<Ter
     match result {
         Ok(TurnReadback::Terminal(readback)) => Ok(Some(*readback)),
         Ok(TurnReadback::Running) => Err(Error::new(
-            "unknown",
+            ErrorCode::Unknown,
             "OpenCode terminal readback found no terminal idle message",
         )),
-        Err(error) if error.code == "native_readback" => Ok(None),
+        Err(error) if error.code == ErrorCode::NativeReadback => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -3877,7 +3896,7 @@ pub(crate) async fn read_turn_messages(
             "interrupted" => "interrupted".to_owned(),
             _ => {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "OpenCode idle message has an unknown outcome",
                 ));
             }
@@ -4132,11 +4151,15 @@ async fn claim_context_for_hook(
         turn_id: turn_id.to_owned(),
         consumer_id: consumer_id.to_owned(),
     };
-    let mut params = serde_json::to_value(&event)
-        .map_err(|_| Error::new("internal", "OpenCode hook claim could not be encoded"))?;
+    let mut params = serde_json::to_value(&event).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "OpenCode hook claim could not be encoded",
+        )
+    })?;
     let Some(params_object) = params.as_object_mut() else {
         return Err(Error::new(
-            "internal",
+            ErrorCode::Internal,
             "OpenCode hook claim could not be encoded",
         ));
     };
@@ -4147,8 +4170,12 @@ async fn claim_context_for_hook(
         serde_json::Value::String(credential.to_owned()),
     );
     let response = host.call("hook.event", params, deadline).await?;
-    let claimed: HookResponse = serde_json::from_value(response)
-        .map_err(|_| Error::new("invalid", "OpenCode hook claim response was malformed"))?;
+    let claimed: HookResponse = serde_json::from_value(response).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "OpenCode hook claim response was malformed",
+        )
+    })?;
     Ok(claimed.context)
 }
 
