@@ -1802,8 +1802,9 @@ fn is_retired_text_quota_hold_attribution(
     let history = retained_hold_sources(tx, scope, held_since)?;
     let history_harness = history.first().map(String::as_str);
     let Some(harness) = source_harness.as_deref().or(history_harness) else {
-        return Ok(history.is_empty()
-            && canonical_account_scope_matches_harness(scope, expected_harness));
+        return Ok(
+            history.is_empty() && canonical_account_scope_matches_harness(scope, expected_harness)
+        );
     };
     Ok(harness == expected_harness
         && !provider_scope_conflicts(scope, harness)
