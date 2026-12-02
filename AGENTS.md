@@ -11,6 +11,18 @@
 
 Остальное в `docs/` вне `docs/swarm/` (vision, architecture, roadmap, decisions, spec, harnesses, reference) описывает текущий код до миграции. Им можно пользоваться, чтобы понять нынешнее поведение; где оно расходится с `docs/swarm/`, права `docs/swarm/`. Отменённые решения помечены в [docs/decisions.md](docs/decisions.md). Контракт desktop — [Fluent](docs/design/fluent-design-system.md), он действует.
 
+## Команда реализации
+
+Состав на 02.12.2026. У каждой роли свой файл в `docs/swarm/agents/`; менеджер прикладывает его к заданию. Получил задание без него — прочитай сам до первого изменения.
+
+| Роль | Кто | Что делает | Файл |
+| --- | --- | --- | --- |
+| Менеджер | Claude Opus 5.5 | Открывает этап, режет срезы, пишет задания, принимает и вливает PR; код продукта не пишет | [manager.md](docs/swarm/agents/manager.md) |
+| Sol | Codex, GPT Sol 6.2 xhigh, суб-агенты Luna Max | Тяжёлая работа и аудиты | [worker.md](docs/swarm/agents/worker.md), [audit.md](docs/swarm/agents/audit.md) |
+| Muse | Muse Code, Spark 1.3 Contributor | Лёгкие, массовые и операционные задачи по точному заданию; решений не принимает | [worker.md](docs/swarm/agents/worker.md) |
+
+Этот файл держи меньше 28 КиБ, это проверяет ratchet: Codex читает инструкции проекта только в пределах 32 КиБ и хвост теряет молча. Подробности выноси в файлы ролей.
+
 ## Цикл работы
 
 1. Один пункт бэклога — одна ветка и один PR. В `main` напрямую не пушить; force-push и переписывание истории `main` запрещены.

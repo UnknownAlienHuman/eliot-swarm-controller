@@ -25,6 +25,12 @@ spec = "docs/swarm/implementation/automata.md"
 [codemap]
 min_entries = 530
 
+# Инструкции агентов. Codex читает AGENTS.md только в пределах 32 КиБ вместе с глобальным файлом
+# владельца и хвост теряет молча; файлы ролей должны существовать.
+[instructions]
+agents_md_max_bytes = 28672
+guides = ["docs/swarm/agents/manager.md", "docs/swarm/agents/worker.md", "docs/swarm/agents/audit.md"]
+
 [cycle_members]
 # Initial membership measured from main e251d0da; later PRs may only narrow it.
 "crates/eliot-core/src" = [["api", "context", "presentation", "routing"]]

@@ -241,6 +241,18 @@ elif int(m.group(1)) < need:
 elif int(m.group(1)) > need:
     better.append(f"записей в code-map.toml {m.group(1)} > {need}, поднимите codemap.min_entries")
 
+# 6. Инструкции агентов доходят целиком
+instructions = cfg.get("instructions", {})
+agents_limit = instructions.get("agents_md_max_bytes")
+if agents_limit:
+    agents_size = (root / "AGENTS.md").stat().st_size
+    print(f"AGENTS.md: {agents_size} байт, предел {agents_limit}")
+    if agents_size > agents_limit:
+        fail.append(f"AGENTS.md {agents_size} байт > {agents_limit}: Codex не дочитает инструкции, вынесите подробности в docs/swarm/agents")
+for guide in instructions.get("guides", []):
+    if not (root / guide).is_file():
+        fail.append(f"нет файла роли {guide}")
+
 print()
 for b in better:
     print("ЛУЧШЕ:", b)
