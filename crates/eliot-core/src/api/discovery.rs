@@ -836,6 +836,14 @@ macro_rules! define_methods {
             $($(#[$attr])* $variant,)*
         }
 
+        impl MethodHandler {
+            const fn name(self) -> &'static str {
+                match self {
+                    $($(#[$attr])* Self::$variant => $name,)*
+                }
+            }
+        }
+
         pub static METHODS: [Method; [$($(#[$attr])* stringify!($variant),)*].len()] = [
             $($(#[$attr])* Method {
                 name: $name,
@@ -876,7 +884,7 @@ macro_rules! checked_requests {
     ($($request:ty => $reply:ty, $method:ident;)*) => {$(
         impl Checked for $request {
             type Reply = $reply;
-            const METHOD: &'static str = METHODS[MethodHandler::$method as usize].name;
+            const METHOD: &'static str = MethodHandler::$method.name();
 
             fn check(&self) -> Result<()> {
                 self.validate()
@@ -950,7 +958,7 @@ checked_requests! {
 /// The event reads check their reply against the cursor they read after.
 impl Checked for super::EventsBoundsRequest {
     type Reply = super::EventsBoundsResponse;
-    const METHOD: &'static str = METHODS[MethodHandler::EventsBounds as usize].name;
+    const METHOD: &'static str = MethodHandler::EventsBounds.name();
     fn check(&self) -> Result<()> {
         self.validate()
     }
@@ -961,7 +969,7 @@ impl Checked for super::EventsBoundsRequest {
 
 impl Checked for super::EventsReadRequest {
     type Reply = super::EventsReadResponse;
-    const METHOD: &'static str = METHODS[MethodHandler::EventsRead as usize].name;
+    const METHOD: &'static str = MethodHandler::EventsRead.name();
     fn check(&self) -> Result<()> {
         self.validate()
     }
@@ -972,7 +980,7 @@ impl Checked for super::EventsReadRequest {
 
 impl Checked for super::EventsSubscribeRequest {
     type Reply = super::EventsSubscribeResponse;
-    const METHOD: &'static str = METHODS[MethodHandler::EventsSubscribe as usize].name;
+    const METHOD: &'static str = MethodHandler::EventsSubscribe.name();
     fn check(&self) -> Result<()> {
         self.validate()
     }
