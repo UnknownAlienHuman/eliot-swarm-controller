@@ -47,7 +47,7 @@ impl Router {
                 .store
                 .lock()
                 .await
-                .next_task_scheduler_deadline(now_ms())?;
+                .next_task_scheduler_deadline()?;
             tokio::select! {
                 wake = wait_for_task_scheduler(&mut events, &mut configuration, &mut shutdown, deadline) => wake?,
                 worker = workers.join_next(), if !workers.is_empty() => {
@@ -317,11 +317,17 @@ impl Router {
                 self.refuse_task_start(&scope, route_failure, &failure.error)
                     .await
             }
-            Err(_) => {
+            Err(failure) => {
                 let mut store = self.inner.store.lock().await;
                 let change =
                     store.mark_task_start_unknown(&scope, NativeWorkEvidence::Unknown, now_ms())?;
                 self.publish_locked(&change.events);
+                crate::logging::record(
+                    &self.secret_policy_snapshot(),
+                    "task.launch_unconfirmed",
+                    &[],
+                    Some(&failure.error),
+                );
                 Ok(())
             }
         }
@@ -407,7 +413,8 @@ impl Router {
                 "Task process profile could not be fingerprinted",
             )
         })?;
-        if eliot_core::api::inference::sha256_hex(&digest) != binding.process_profile_rev {
+        let profile_revision: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        if profile_revision != binding.process_profile_rev {
             return Err(Error::new(
                 ErrorCode::ProfileError,
                 "Task process profile changed after qualification",
@@ -670,6 +677,7 @@ fn task_scheduler_event(event: &Event) -> bool {
             | "task.route_qualified"
             | "task.launch_failed"
             | "task.stop_confirmed"
+            | "claim.changed"
             | "capacity.released"
             | "provider.hold_cleared"
             | "command.applied"
