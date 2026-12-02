@@ -1,0 +1,960 @@
+# Paths are relative to crates/eliot-store for writers and crates/eliot-daemon for callers.
+
+[[table]]
+name = "agent_config"
+owner = "src/config_overlay.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/dispatch.rs", "src/native_events.rs"]
+callers = [
+    "src/plugin_host/host.rs",
+    "src/plugin_host/host/discovery.rs",
+    "src/router.rs",
+    "src/router/command_verbs.rs",
+    "src/router/hierarchy.rs",
+]
+
+[[table]]
+name = "agent_edits"
+owner = "src/git.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/workspace.rs"]
+callers = [
+    "src/monitor.rs",
+    "src/router.rs",
+    "src/router/child_run.rs",
+    "src/router/patch_digest.rs",
+]
+
+[[table]]
+name = "agent_generation_reasons"
+owner = "src/result_page.rs"
+legacy_writers = []
+callers = ["src/router.rs"]
+
+[[table]]
+name = "agent_result_reads"
+owner = "src/agent_retirement.rs"
+legacy_writers = []
+callers = ["src/router/agent_retirement.rs"]
+
+[[table]]
+name = "agent_successors"
+owner = "src/switch.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = ["src/router/switch.rs"]
+
+[[table]]
+name = "agent_wakes"
+owner = "src/wakes.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = ["src/router/wake.rs"]
+
+[[table]]
+name = "agents"
+owner = "src/lib.rs"
+legacy_writers = [
+    "src/admission.rs",
+    "src/agent_lifecycle.rs",
+    "src/agent_retirement.rs",
+    "src/capacity.rs",
+    "src/dispatch.rs",
+    "src/lifecycle.rs",
+    "src/native_children.rs",
+    "src/native_events.rs",
+    "src/observer.rs",
+    "src/observer_live.rs",
+    "src/reparent.rs",
+    "src/workspace.rs",
+]
+callers = [
+    "src/daemon.rs",
+    "src/monitor.rs",
+    "src/plugin_host/host.rs",
+    "src/plugin_host/host/actor.rs",
+    "src/plugin_host/host/discovery.rs",
+    "src/plugin_host/host/native_children.rs",
+    "src/plugin_host/host/observation.rs",
+    "src/plugin_host/host/source_intake.rs",
+    "src/router.rs",
+    "src/router/attention/delivery.rs",
+    "src/router/attention/incidents.rs",
+    "src/router/attention/observe.rs",
+    "src/router/attention/recovery.rs",
+    "src/router/attention/sweep.rs",
+    "src/router/attribution.rs",
+    "src/router/auth.rs",
+    "src/router/auth_login.rs",
+    "src/router/background_wake.rs",
+    "src/router/catalog.rs",
+    "src/router/child_run.rs",
+    "src/router/cleanup.rs",
+    "src/router/cleanup/child_completion.rs",
+    "src/router/command.rs",
+    "src/router/command_verbs.rs",
+    "src/router/context_notes.rs",
+    "src/router/coordination.rs",
+    "src/router/diagnose.rs",
+    "src/router/discovery.rs",
+    "src/router/goal_audit.rs",
+    "src/router/goal_scope.rs",
+    "src/router/goals.rs",
+    "src/router/handoff.rs",
+    "src/router/harness_check.rs",
+    "src/router/hierarchy.rs",
+    "src/router/insertion_facts.rs",
+    "src/router/launch_queue.rs",
+    "src/router/launch_refusal.rs",
+    "src/router/launch_result.rs",
+    "src/router/patch_digest.rs",
+    "src/router/project_checks.rs",
+    "src/router/provider_resilience.rs",
+    "src/router/resolution.rs",
+    "src/router/routing.rs",
+    "src/router/session_growth.rs",
+    "src/router/sources.rs",
+    "src/router/status.rs",
+    "src/router/switch.rs",
+    "src/router/task_card.rs",
+    "src/router/tool_incident.rs",
+    "src/router/turn_preview.rs",
+    "src/router/update_health.rs",
+    "src/router/wake.rs",
+    "src/router/work_truth.rs",
+    "src/update_backup.rs",
+    "src/workspaces.rs",
+]
+
+[[table]]
+name = "arbitration_cursor"
+owner = "src/launch_queue.rs"
+legacy_writers = []
+callers = ["src/router/launch_queue.rs"]
+
+[[table]]
+name = "artifacts"
+owner = "src/cleanup.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/dispatch.rs", "src/workspace.rs"]
+callers = [
+    "src/operator.rs",
+    "src/plugin_host/host.rs",
+    "src/plugin_host/host/actor.rs",
+    "src/router/cleanup.rs",
+    "src/router/cleanup/child_completion.rs",
+    "src/router/cleanup/delete.rs",
+    "src/router/cleanup/discovery.rs",
+    "src/router/cleanup/jobs.rs",
+    "src/router/cleanup/ownership.rs",
+    "src/router/cleanup/reconciliation.rs",
+    "src/router/goals.rs",
+    "src/router/project_checks.rs",
+    "src/router/status.rs",
+    "src/stand_cleanup.rs",
+]
+
+[[table]]
+name = "assignment_admissions"
+owner = "src/assignment.rs"
+legacy_writers = []
+callers = ["src/automation/assignment.rs", "src/router/rules.rs"]
+
+[[table]]
+name = "assignment_legacy_floors"
+owner = "src/assignment.rs"
+legacy_writers = []
+callers = ["src/automation/assignment.rs", "src/router/rules.rs"]
+
+[[table]]
+name = "assignment_waits"
+owner = "src/launch_queue.rs"
+legacy_writers = ["src/rule_timers.rs"]
+callers = ["src/router/launch_queue.rs", "src/router/rules.rs"]
+
+[[table]]
+name = "attention_wakes"
+owner = "src/coordination.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/native_events.rs", "src/retention.rs"]
+callers = ["src/router/coordination.rs"]
+
+[[table]]
+name = "automatic_handoff_budgets"
+owner = "src/switch/automatic.rs"
+legacy_writers = []
+callers = ["src/router/work_truth.rs"]
+
+[[table]]
+name = "background_process_wakes"
+owner = "src/background_wakes.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/wakes.rs"]
+callers = ["src/router.rs", "src/router/background_wake.rs"]
+
+[[table]]
+name = "broken_native_sessions"
+owner = "src/native_session_failure.rs"
+legacy_writers = []
+callers = [
+    "src/router.rs",
+    "src/router/command.rs",
+    "src/router/command_verbs.rs",
+    "src/router/switch.rs",
+    "src/router/work_truth.rs",
+]
+
+[[table]]
+name = "chat_organization"
+owner = "src/organization.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/switch.rs"]
+callers = ["src/router.rs", "src/router/organization.rs"]
+
+[[table]]
+name = "checkpoint_restore_intents"
+owner = "src/work_truth.rs"
+legacy_writers = []
+callers = ["src/router/checkpoint_restore.rs", "src/router/owner_inbox.rs", "src/work_truth/restore.rs"]
+
+[[table]]
+name = "child_cleanup"
+owner = "src/child_cleanup.rs"
+legacy_writers = []
+callers = ["src/router/cleanup/child_completion.rs"]
+
+[[table]]
+name = "child_process_counts"
+owner = "src/agent_lifecycle.rs"
+legacy_writers = []
+callers = ["src/router/cleanup/delete.rs"]
+
+[[table]]
+name = "claims"
+owner = "src/attribution.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = ["src/router/attribution.rs", "src/router/child_run.rs", "src/router/patch_digest.rs"]
+
+[[table]]
+name = "cleanup_plans"
+owner = "src/cleanup.rs"
+legacy_writers = []
+callers = [
+    "src/operator.rs",
+    "src/router.rs",
+    "src/router/cleanup.rs",
+    "src/router/cleanup/child_completion.rs",
+    "src/router/cleanup/delete.rs",
+    "src/router/cleanup/jobs.rs",
+]
+
+[[table]]
+name = "commands"
+owner = "src/lib.rs"
+legacy_writers = [
+    "src/agent_lifecycle.rs",
+    "src/config_overlay.rs",
+    "src/context.rs",
+    "src/dispatch.rs",
+    "src/handoff.rs",
+    "src/hierarchy.rs",
+    "src/native_events.rs",
+    "src/restart_queue.rs",
+    "src/retention.rs",
+    "src/rule_history.rs",
+    "src/rules.rs",
+    "src/scripts.rs",
+    "src/switch.rs",
+]
+callers = [
+    "src/daemon.rs",
+    "src/monitor.rs",
+    "src/plugin_host/host.rs",
+    "src/plugin_host/host/actor.rs",
+    "src/plugin_host/host/observation.rs",
+    "src/router.rs",
+    "src/router/attention/delivery.rs",
+    "src/router/attention/steps.rs",
+    "src/router/attribution.rs",
+    "src/router/background_wake.rs",
+    "src/router/child_run.rs",
+    "src/router/cleanup.rs",
+    "src/router/command.rs",
+    "src/router/command_verbs.rs",
+    "src/router/context_notes.rs",
+    "src/router/coordination.rs",
+    "src/router/diagnose.rs",
+    "src/router/goal_audit.rs",
+    "src/router/harness_check.rs",
+    "src/router/hierarchy.rs",
+    "src/router/launch_refusal.rs",
+    "src/router/owner_inbox.rs",
+    "src/router/provider_resilience.rs",
+    "src/router/resolution.rs",
+    "src/router/rules.rs",
+    "src/router/session_growth.rs",
+    "src/router/status.rs",
+    "src/router/task_card.rs",
+    "src/router/tool_incident.rs",
+    "src/router/wake.rs",
+    "src/router/work_truth.rs",
+    "src/workspaces.rs",
+]
+
+[[table]]
+name = "completion_digests"
+owner = "src/digests.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/retention.rs"]
+callers = ["src/router/child_run.rs", "src/router/digests.rs"]
+
+[[table]]
+name = "context_noted_paths"
+owner = "src/context.rs"
+legacy_writers = []
+callers = ["src/router/context_notes.rs"]
+
+[[table]]
+name = "context_notes_cursor"
+owner = "src/context/facts.rs"
+legacy_writers = []
+callers = ["src/router/context_notes.rs"]
+
+[[table]]
+name = "custody_binding"
+owner = "src/capacity.rs"
+legacy_writers = []
+callers = ["src/plugin_host/host.rs", "src/router/cleanup/ownership.rs", "src/work_truth/restore.rs"]
+
+[[table]]
+name = "event_prune_coverage"
+owner = "src/event_coverage.rs"
+legacy_writers = []
+callers = ["src/router.rs"]
+
+[[table]]
+name = "events"
+owner = "src/lib.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/retention.rs", "src/source_batches.rs"]
+callers = [
+    "src/automation.rs",
+    "src/monitor.rs",
+    "src/operator.rs",
+    "src/router.rs",
+    "src/router/attention.rs",
+    "src/router/attention/delivery.rs",
+    "src/router/attention/incidents.rs",
+    "src/router/attention/observe.rs",
+    "src/router/attention/steps.rs",
+    "src/router/attention/sweep.rs",
+    "src/router/attribution.rs",
+    "src/router/background_wake.rs",
+    "src/router/cleanup.rs",
+    "src/router/command.rs",
+    "src/router/command_verbs.rs",
+    "src/router/context_notes.rs",
+    "src/router/coordination.rs",
+    "src/router/diagnose.rs",
+    "src/router/goals.rs",
+    "src/router/harness_check.rs",
+    "src/router/launch_refusal.rs",
+    "src/router/provider_resilience.rs",
+    "src/router/resolution.rs",
+    "src/router/rules.rs",
+    "src/router/session_growth.rs",
+    "src/router/tool_incident.rs",
+    "src/router/wake.rs",
+    "src/router/work_truth.rs",
+    "src/update_backup.rs",
+    "src/workspaces.rs",
+]
+
+[[table]]
+name = "failed_generation_exits"
+owner = "src/failed_custody.rs"
+legacy_writers = []
+callers = ["src/plugin_host/host.rs", "src/router/command_verbs.rs", "src/router/resolution.rs"]
+
+[[table]]
+name = "git_checkpoint_intents"
+owner = "src/work_truth.rs"
+legacy_writers = []
+callers = [
+    "src/router/checkpoint_reads.rs",
+    "src/router/work_truth.rs",
+    "src/work_truth_repo/retention.rs",
+]
+
+[[table]]
+name = "git_checkpoint_restore_points"
+owner = "src/work_truth.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = [
+    "src/router/checkpoint_restore.rs",
+    "src/router/work_truth.rs",
+    "src/work_truth_repo/retention.rs",
+]
+
+[[table]]
+name = "git_checkpoints"
+owner = "src/work_truth.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = [
+    "src/router.rs",
+    "src/router/checkpoint_restore.rs",
+    "src/router/context_notes.rs",
+    "src/router/task_card.rs",
+    "src/router/work_truth.rs",
+    "src/work_truth_repo/retention.rs",
+]
+
+[[table]]
+name = "git_committed_oids"
+owner = "src/git.rs"
+legacy_writers = []
+callers = ["src/monitor.rs", "src/router/child_run.rs"]
+
+[[table]]
+name = "git_integration_custody"
+owner = "src/git_integration_custody.rs"
+legacy_writers = []
+callers = ["src/git_integration.rs", "src/git_integration/custody.rs", "src/router/command_verbs.rs"]
+
+[[table]]
+name = "git_work_state"
+owner = "src/git.rs"
+legacy_writers = []
+callers = ["src/monitor.rs", "src/router.rs", "src/router/attention/observe.rs"]
+
+[[table]]
+name = "git_work_task_revisions"
+owner = "src/work_truth/task_records.rs"
+legacy_writers = []
+callers = ["src/router/task_records.rs"]
+
+[[table]]
+name = "git_work_tasks"
+owner = "src/work_truth.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = ["src/router/context_notes.rs", "src/router/task_card.rs", "src/router/work_truth.rs"]
+
+[[table]]
+name = "git_workspaces"
+owner = "src/git.rs"
+legacy_writers = []
+callers = ["src/monitor.rs"]
+
+[[table]]
+name = "goal_check_history"
+owner = "src/goals.rs"
+legacy_writers = []
+callers = ["src/router/goals.rs"]
+
+[[table]]
+name = "goal_markers"
+owner = "src/goals.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/switch/automatic.rs"]
+callers = [
+    "src/router/child_run.rs",
+    "src/router/command.rs",
+    "src/router/diagnose.rs",
+    "src/router/goals.rs",
+    "src/router/insertion_facts.rs",
+    "src/router/owner_inbox.rs",
+    "src/router/project_checks.rs",
+    "src/router/task_card.rs",
+    "src/router/work_truth.rs",
+]
+
+[[table]]
+name = "goals"
+owner = "src/goals.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/goals/audit.rs"]
+callers = [
+    "src/router/child_run.rs",
+    "src/router/command.rs",
+    "src/router/diagnose.rs",
+    "src/router/goals.rs",
+    "src/router/insertion_facts.rs",
+    "src/router/owner_inbox.rs",
+    "src/router/project_checks.rs",
+    "src/router/task_card.rs",
+    "src/router/work_truth.rs",
+]
+
+[[table]]
+name = "handoff_task_lineages"
+owner = "src/switch/automatic.rs"
+legacy_writers = []
+callers = ["src/router/work_truth.rs"]
+
+[[table]]
+name = "harness_auth"
+owner = "src/auth_login.rs"
+legacy_writers = []
+callers = [
+    "src/router/auth_login.rs",
+    "src/router/catalog.rs",
+    "src/router/harness_check.rs",
+    "src/router/launch_queue.rs",
+]
+
+[[table]]
+name = "harness_auth_holds"
+owner = "src/auth_login.rs"
+legacy_writers = []
+callers = ["src/router/auth_login.rs", "src/router/harness_check.rs", "src/router/launch_queue.rs"]
+
+[[table]]
+name = "harness_check_attempts"
+owner = "src/harness_checks.rs"
+legacy_writers = []
+callers = ["src/router/harness_check.rs"]
+
+[[table]]
+name = "harness_check_history"
+owner = "src/harness_checks.rs"
+legacy_writers = []
+callers = ["src/router/harness_check.rs"]
+
+[[table]]
+name = "harness_checks"
+owner = "src/harness_checks.rs"
+legacy_writers = []
+callers = [
+    "src/router.rs",
+    "src/router/harness_check.rs",
+    "src/router/routing.rs",
+    "src/router/status.rs",
+]
+
+[[table]]
+name = "inference_calls"
+owner = "src/inference.rs"
+legacy_writers = ["src/inference/continuity.rs"]
+callers = ["src/daemon.rs", "src/router/inference.rs"]
+
+[[table]]
+name = "inference_clients"
+owner = "src/inference.rs"
+legacy_writers = ["src/inference/continuity.rs"]
+callers = ["src/daemon.rs", "src/router/auth.rs", "src/router/inference.rs"]
+
+[[table]]
+name = "launch_intents"
+owner = "src/launch_queue.rs"
+legacy_writers = []
+callers = ["src/router.rs", "src/router/launch_queue.rs"]
+
+[[table]]
+name = "mail_notice_revision"
+owner = "src/coordination.rs"
+legacy_writers = []
+callers = ["src/router/coordination.rs"]
+
+[[table]]
+name = "mail_notices"
+owner = "src/coordination.rs"
+legacy_writers = [
+    "src/agent_lifecycle.rs",
+    "src/lib.rs",
+    "src/native_events.rs",
+    "src/retention.rs",
+]
+callers = ["src/router.rs", "src/router/coordination.rs"]
+
+[[table]]
+name = "manager_budgets"
+owner = "src/launch_queue.rs"
+legacy_writers = []
+callers = ["src/router/launch_queue.rs"]
+
+[[table]]
+name = "messages"
+owner = "src/coordination.rs"
+legacy_writers = [
+    "src/agent_lifecycle.rs",
+    "src/lib.rs",
+    "src/native_events.rs",
+    "src/retention.rs",
+]
+callers = ["src/router.rs", "src/router/coordination.rs"]
+
+[[table]]
+name = "native_child_registrations"
+owner = "src/native_children.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = [
+    "src/plugin_host/host/native_children.rs",
+    "src/router/attention/observe.rs",
+    "src/router/diagnose.rs",
+]
+
+[[table]]
+name = "native_session_unclassified"
+owner = "src/source_batches.rs"
+legacy_writers = []
+callers = [
+    "src/monitor.rs",
+    "src/plugin_host/host/observation.rs",
+    "src/plugin_host/host/source_intake.rs",
+    "src/router.rs",
+    "src/router/attention/observe.rs",
+    "src/router/command.rs",
+    "src/router/harness_check.rs",
+    "src/router/provider_resilience.rs",
+]
+
+[[table]]
+name = "organization_membership"
+owner = "src/organization.rs"
+legacy_writers = []
+callers = ["src/router.rs", "src/router/organization.rs"]
+
+[[table]]
+name = "owned_exits"
+owner = "src/capacity.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = [
+    "src/plugin_host/host.rs",
+    "src/restart_capacity.rs",
+    "src/router/command_verbs.rs",
+    "src/router/diagnose.rs",
+    "src/router/loss_recovery.rs",
+]
+
+[[table]]
+name = "owner_inbox_snoozes"
+owner = "src/owner_decisions.rs"
+legacy_writers = []
+callers = ["src/router/owner_inbox.rs", "src/router/status.rs"]
+
+[[table]]
+name = "paused_assignment_timers"
+owner = "src/rule_timers.rs"
+legacy_writers = []
+callers = ["src/router.rs", "src/router/config_ops.rs", "src/router/rules.rs"]
+
+[[table]]
+name = "pending_requests"
+owner = "src/native_events.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/lib.rs"]
+callers = ["src/plugin_host/host/source_intake.rs"]
+
+[[table]]
+name = "processes"
+owner = "src/processes.rs"
+legacy_writers = [
+    "src/agent_lifecycle.rs",
+    "src/capacity.rs",
+    "src/failed_custody.rs",
+    "src/lib.rs",
+    "src/resolution.rs",
+    "src/retention.rs",
+]
+callers = ["src/monitor.rs", "src/router.rs", "src/router/status.rs"]
+
+[[table]]
+name = "project_assignments"
+owner = "src/project_assignment.rs"
+legacy_writers = ["src/remote_managers.rs"]
+callers = ["src/router/command.rs", "src/router/project_assignment.rs"]
+
+[[table]]
+name = "project_check_obligations"
+owner = "src/launch_result.rs"
+legacy_writers = ["src/source_batches.rs"]
+callers = ["src/router/project_checks.rs"]
+
+[[table]]
+name = "project_registrations"
+owner = "src/projects.rs"
+legacy_writers = []
+callers = [
+    "src/bootstrap.rs",
+    "src/config/settings.rs",
+    "src/monitor.rs",
+    "src/plugin_host/host/source_intake.rs",
+    "src/router.rs",
+    "src/router/command.rs",
+    "src/router/config_ops.rs",
+    "src/router/goals.rs",
+    "src/router/project_assignment.rs",
+    "src/router/project_checks.rs",
+    "src/router/rules.rs",
+    "src/router/switch.rs",
+]
+
+[[table]]
+name = "project_transfers"
+owner = "src/project_transfer.rs"
+legacy_writers = []
+callers = ["src/router/project_assignment.rs"]
+
+[[table]]
+name = "provider_holds"
+owner = "src/provider_holds.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/auth_login.rs", "src/provider_holds/admin.rs"]
+callers = ["src/daemon.rs", "src/router.rs", "src/router/provider_resilience.rs"]
+
+[[table]]
+name = "repeat_failure_alerts"
+owner = "src/repeat_failure_alerts.rs"
+legacy_writers = []
+callers = ["src/router/repeat_failures.rs"]
+
+[[table]]
+name = "restart_deferred_sends"
+owner = "src/restart_queue.rs"
+legacy_writers = []
+callers = ["src/daemon.rs", "src/router.rs", "src/router/command.rs"]
+
+[[table]]
+name = "restart_resume_intents"
+owner = "src/result_page.rs"
+legacy_writers = []
+callers = ["src/router.rs"]
+
+[[table]]
+name = "rule_history_coverage"
+owner = "src/retention.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = ["src/maintenance.rs"]
+
+[[table]]
+name = "rule_key_usage"
+owner = "src/rules.rs"
+legacy_writers = []
+callers = ["src/automation.rs", "src/router/rules.rs"]
+
+[[table]]
+name = "rule_once_keys"
+owner = "src/rules.rs"
+legacy_writers = []
+callers = ["src/automation.rs", "src/router/rules.rs"]
+
+[[table]]
+name = "rule_state"
+owner = "src/rules.rs"
+legacy_writers = []
+callers = [
+    "src/automation.rs",
+    "src/router.rs",
+    "src/router/config_ops.rs",
+    "src/router/rules.rs",
+]
+
+[[table]]
+name = "schema_migrations"
+owner = "src/schema.rs"
+legacy_writers = []
+callers = ["src/config/recovery.rs", "src/daemon.rs", "src/update_backup.rs"]
+
+[[table]]
+name = "session_usage"
+owner = "src/native_events.rs"
+legacy_writers = ["src/agent_lifecycle.rs"]
+callers = ["src/plugin_host/host/source_intake.rs"]
+
+[[table]]
+name = "settings_history"
+owner = "src/settings.rs"
+legacy_writers = []
+callers = ["src/config/settings.rs"]
+
+[[table]]
+name = "source_owners"
+owner = "src/lib.rs"
+legacy_writers = [
+    "src/agent_lifecycle.rs",
+    "src/observer.rs",
+    "src/source_handoff.rs",
+    "src/source_install.rs",
+]
+callers = ["src/monitor.rs"]
+
+[[table]]
+name = "source_state"
+owner = "src/source_batches.rs"
+legacy_writers = [
+    "src/agent_lifecycle.rs",
+    "src/capacity.rs",
+    "src/dispatch.rs",
+    "src/failed_custody.rs",
+    "src/git.rs",
+    "src/lib.rs",
+    "src/lifecycle.rs",
+    "src/native_children.rs",
+    "src/observer.rs",
+    "src/observer_live.rs",
+    "src/processes.rs",
+    "src/source_handoff.rs",
+    "src/source_install.rs",
+]
+callers = [
+    "src/monitor.rs",
+    "src/plugin_host/host.rs",
+    "src/plugin_host/host/native_children.rs",
+    "src/plugin_host/host/observation.rs",
+    "src/plugin_host/host/source_intake.rs",
+    "src/router.rs",
+    "src/router/attention/observe.rs",
+    "src/router/command.rs",
+    "src/router/diagnose.rs",
+    "src/router/harness_check.rs",
+    "src/router/provider_resilience.rs",
+]
+
+[[table]]
+name = "store_identity"
+owner = "src/capacity.rs"
+legacy_writers = []
+callers = ["src/config/recovery.rs", "src/daemon.rs", "src/update_backup.rs"]
+
+[[table]]
+name = "switch_checkout_owners"
+owner = "src/switch.rs"
+legacy_writers = ["src/switch/recovery.rs"]
+callers = ["src/router/switch.rs"]
+
+[[table]]
+name = "switch_child_id_reservations"
+owner = "src/switch.rs"
+legacy_writers = ["src/switch/recovery.rs"]
+callers = ["src/router/switch.rs"]
+
+[[table]]
+name = "timers"
+owner = "src/rule_timers.rs"
+legacy_writers = ["src/rules.rs"]
+callers = [
+    "src/automation.rs",
+    "src/router.rs",
+    "src/router/config_ops.rs",
+    "src/router/launch_queue.rs",
+    "src/router/rules.rs",
+]
+
+[[table]]
+name = "turn_attention_steps"
+owner = "src/attention_steps.rs"
+legacy_writers = []
+callers = [
+    "src/router/attention/steps.rs",
+    "src/router/diagnose.rs",
+    "src/router/loss_recovery.rs",
+    "src/router/session_growth.rs",
+    "src/router/tool_incident.rs",
+]
+
+[[table]]
+name = "turn_insertion_sequence"
+owner = "src/lib.rs"
+legacy_writers = []
+callers = ["src/monitor.rs", "src/plugin_host/host/source_intake.rs", "src/router/command_verbs.rs"]
+
+[[table]]
+name = "turns"
+owner = "src/lib.rs"
+legacy_writers = [
+    "src/agent_lifecycle.rs",
+    "src/goals.rs",
+    "src/lifecycle.rs",
+    "src/native_children.rs",
+    "src/native_events.rs",
+    "src/observer_live.rs",
+    "src/provider_holds.rs",
+    "src/resolution.rs",
+    "src/turn_recovery/historical.rs",
+]
+callers = [
+    "src/monitor.rs",
+    "src/plugin_host/host.rs",
+    "src/plugin_host/host/source_intake.rs",
+    "src/router.rs",
+    "src/router/attention/observe.rs",
+    "src/router/child_run.rs",
+    "src/router/command.rs",
+    "src/router/command_verbs.rs",
+    "src/router/context_notes.rs",
+    "src/router/diagnose.rs",
+    "src/router/harness_check.rs",
+    "src/router/insertion_facts.rs",
+    "src/router/provider_resilience.rs",
+    "src/router/resolution.rs",
+    "src/router/session_growth.rs",
+    "src/router/work_truth.rs",
+    "src/workspaces.rs",
+]
+
+[[table]]
+name = "usage_context_observations"
+owner = "src/usage/context.rs"
+legacy_writers = []
+callers = ["src/router.rs"]
+
+[[table]]
+name = "var_scope_revisions"
+owner = "src/coordination.rs"
+legacy_writers = []
+callers = ["src/router.rs", "src/router/coordination.rs"]
+
+[[table]]
+name = "vars"
+owner = "src/coordination.rs"
+legacy_writers = []
+callers = ["src/router.rs", "src/router/coordination.rs"]
+
+[[table]]
+name = "work_truth_cursor"
+owner = "src/work_truth.rs"
+legacy_writers = []
+callers = ["src/router/work_truth.rs"]
+
+[[table]]
+name = "workspaces"
+owner = "src/workspace.rs"
+legacy_writers = ["src/agent_lifecycle.rs", "src/owner_decisions/work_not_in_git.rs"]
+callers = [
+    "src/monitor.rs",
+    "src/router.rs",
+    "src/router/cleanup.rs",
+    "src/router/cleanup/child_completion.rs",
+    "src/router/cleanup/delete.rs",
+    "src/router/command.rs",
+    "src/router/command_verbs.rs",
+    "src/router/context_notes.rs",
+    "src/router/diagnose.rs",
+    "src/router/patch_digest.rs",
+    "src/router/patch_digest/diff_text.rs",
+    "src/router/resolution.rs",
+    "src/router/wake.rs",
+    "src/stand_cleanup.rs",
+    "src/workspaces.rs",
+]
+
+[[table]]
+name = "writes"
+owner = "src/lib.rs"
+legacy_writers = [
+    "src/agent_lifecycle.rs",
+    "src/cleanup.rs",
+    "src/goals.rs",
+    "src/inference.rs",
+    "src/inference/continuity.rs",
+    "src/launch_queue.rs",
+    "src/retention.rs",
+    "src/work_truth.rs",
+]
+callers = [
+    "src/daemon.rs",
+    "src/router.rs",
+    "src/router/attention/delivery.rs",
+    "src/router/attention/incidents.rs",
+    "src/router/attention/steps.rs",
+    "src/router/attribution.rs",
+    "src/router/background_wake.rs",
+    "src/router/checkpoint_restore.rs",
+    "src/router/cleanup.rs",
+    "src/router/cleanup/jobs.rs",
+    "src/router/command.rs",
+    "src/router/command_verbs.rs",
+    "src/router/coordination.rs",
+    "src/router/launch_refusal.rs",
+    "src/router/owner_inbox_bulk.rs",
+    "src/router/session_growth.rs",
+    "src/router/wake.rs",
+    "src/scripts.rs",
+    "src/workspaces.rs",
+]

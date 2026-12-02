@@ -49,6 +49,8 @@
 
 На первом PR реестр фиксирует точные дополнительные writers как legacy_writers; после этого ratchet сравнивает множества `(table, writer)` с основной веткой и допускает только сокращение. Новая таблица получает одного owner и пустое legacy_writers. Новый/неразобранный динамический writer требует явного разбора источника и не считается автоматически допустимым. Проверка входит в ratchet на этапе 1; форматирование/поиск SQL не выдаётся за полный Rust call graph. Исчезнувший writer удаляется из baseline вместе с его вызовами. Изменение owner — перенос всех затронутых DML/callers в одном срезе; вторую записываемую копию таблицы не создают.
 
+On first registration, the checker derives the baseline from Git source. Existing migration-only tables and trigger-maintained projections record the module responsible for their schema or read API, even when that module issues no production DML. Caller paths are checked for existence and their API use is reviewed against the daemon source.
+
 ### target_docs.py — ссылки в целевых документах
 
 Проверяет `backlog.md` этапов 1–12, `implementation/**/*.md`, `ARCHITECTURE.md` и `GRAPH.md`. Ищет пути `.rs` с номерами строк, квалифицированные Rust-пути на строках, названных в `code-map.refs`, и старые Rust-символы, явно внесённые в поля `symbols` code-map. Для каждого этапа 1–12 проверяет наличие и непустое содержание полей `Цель`, `Что появляется`, `Что удаляется`, `Критерии приёмки`, `Зависимости` и `На реальной машине`. В каждом implementation-файле разрешён один отдельный абзац `Донор:`, в котором можно назвать исходные файлы и символы.

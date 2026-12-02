@@ -1,4 +1,4 @@
-"""Храповик архитектуры: deps.py, scc.py, check.py, codemap.py и target_docs.py.
+"""Храповик архитектуры: deps.py, scc.py, check.py, codemap.py, target_docs.py, store_owners.py.
 
 Запуск из корня репозитория: python3 -I docs/swarm/tools/ratchet.py
 Код 1 — стало хуже (новое запрещённое ребро, цикл больше порога, проблема в автоматах,
@@ -240,6 +240,11 @@ elif int(m.group(1)) < need:
     fail.append(f"записей в code-map.toml {m.group(1)} < {need}: явную запись удалили")
 elif int(m.group(1)) > need:
     better.append(f"записей в code-map.toml {m.group(1)} > {need}, поднимите codemap.min_entries")
+
+if base_cfg is not None:
+    p = run("store_owners.py", "--base", base_ref)
+    if p.returncode != 0:
+        fail.append("Store ownership check failed")
 
 print()
 for b in better:
