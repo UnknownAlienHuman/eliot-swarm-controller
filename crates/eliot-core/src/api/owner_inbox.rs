@@ -1,3 +1,4 @@
+use crate::ErrorCode;
 use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -191,7 +192,7 @@ impl OwnerInboxRequest {
         if !(1..=Self::MAX_ROWS).contains(&limit)
             || self.after.as_ref().is_some_and(|after| !valid_key(after))
         {
-            return Err(Error::new("invalid", "invalid owner inbox page"));
+            return Err(Error::new(ErrorCode::Invalid, "invalid owner inbox page"));
         }
         Ok(limit)
     }
@@ -234,7 +235,10 @@ impl OwnerDecideRequest {
             || self.choice.len() > 64
             || self.args.as_ref().is_some_and(|args| !args.is_object())
         {
-            return Err(Error::new("invalid", "invalid owner inbox decision"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid owner inbox decision",
+            ));
         }
         Ok(())
     }
@@ -264,7 +268,7 @@ impl OwnerBulkDecideRequest {
         super::launch_queue::validate_id(&self.id)?;
         if self.items.is_empty() || self.items.len() > MAX_BULK_OWNER_DECISIONS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "owner decision batch must contain 1 to 100 item refs",
             ));
         }
@@ -275,16 +279,20 @@ impl OwnerBulkDecideRequest {
                 || !seen.insert((item.kind, item.subject.as_str(), item.revision.as_str()))
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "owner decision batch contains an invalid or duplicate item ref",
                 ));
             }
         }
-        let refs_bytes = serde_json::to_vec(&self.items)
-            .map_err(|_| Error::new("invalid", "owner decision refs could not be encoded"))?;
+        let refs_bytes = serde_json::to_vec(&self.items).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "owner decision refs could not be encoded",
+            )
+        })?;
         if refs_bytes.len() > MAX_BULK_OWNER_DECISION_REFS_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "owner decision refs exceed the 16 KiB batch bound",
             ));
         }

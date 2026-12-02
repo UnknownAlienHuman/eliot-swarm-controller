@@ -8,6 +8,7 @@ use super::{
     ChildRunFacts,
     reads::{generation, validate_generation, validate_identifier},
 };
+use crate::ErrorCode;
 use crate::{Error, Result, TurnResolutionSource};
 use serde::{Deserialize, Serialize};
 
@@ -123,12 +124,12 @@ impl SwarmWaitRequest {
 
     pub fn validate(&self) -> Result<()> {
         if self.mode != "all" && self.mode != "any" {
-            return Err(Error::new("invalid", "mode must be all or any"));
+            return Err(Error::new(ErrorCode::Invalid, "mode must be all or any"));
         }
         let total = self.total();
         if total == 0 || total > MAX_SWARM_WAIT_TARGETS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait requires 1..=256 captured entries",
             ));
         }
@@ -279,7 +280,7 @@ impl WaitEntryResult {
     pub fn with_branch(mut self, branch: Result<Option<String>>) -> Self {
         match branch {
             Ok(branch) => self.branch = branch,
-            Err(error) => self.branch_error = Some(error.code),
+            Err(error) => self.branch_error = Some(error.code.to_string()),
         }
         self
     }
@@ -297,23 +298,26 @@ impl WaitEntryResult {
     pub fn validate(&self) -> Result<()> {
         if self.kind != "command" && self.kind != "turn" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait entry kind must be command or turn",
             ));
         }
         if self.id.trim().is_empty() {
-            return Err(Error::new("invalid", "wait entry id must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "wait entry id must be nonempty",
+            ));
         }
         if self.branch.is_some() && self.branch_error.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait branch conflicts with its read error",
             ));
         }
         match self.status.as_str() {
             "succeeded" | "failed" | "interrupted" | "unknown" | "still_running" | "not_found"
             | "not_visible" => Ok(()),
-            _ => Err(Error::new("invalid", "unknown wait entry status")),
+            _ => Err(Error::new(ErrorCode::Invalid, "unknown wait entry status")),
         }?;
         match (&self.agent, self.generation, &self.turn_id) {
             (None, None, None) => {}
@@ -324,7 +328,7 @@ impl WaitEntryResult {
             }
             _ => {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "wait entry turn binding needs agent, generation and turn_id together",
                 ));
             }
@@ -335,13 +339,13 @@ impl WaitEntryResult {
             .is_some_and(|text| text.len() > MAX_WAIT_FINAL_TEXT_BYTES)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait entry final_text exceeds its bound",
             ));
         }
         if (self.final_text.is_some() || self.truncated) && self.agent.is_none() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait entry final_text needs its turn binding",
             ));
         }
@@ -351,7 +355,7 @@ impl WaitEntryResult {
             && !self.facts.is_unobserved()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait facts require a visible settled Agent result",
             ));
         }
@@ -384,11 +388,11 @@ pub struct SwarmWaitResponse {
 impl SwarmWaitResponse {
     pub fn validate(&self) -> Result<()> {
         if self.mode != "all" && self.mode != "any" {
-            return Err(Error::new("invalid", "mode must be all or any"));
+            return Err(Error::new(ErrorCode::Invalid, "mode must be all or any"));
         }
         if self.results.len() > MAX_SWARM_WAIT_TARGETS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait response exceeds the entry bound",
             ));
         }
@@ -396,10 +400,13 @@ impl SwarmWaitResponse {
             entry.validate()?;
         }
         if self.completed && self.timed_out {
-            return Err(Error::new("invalid", "wait cannot complete and time out"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "wait cannot complete and time out",
+            ));
         }
         if self.mail_wake && self.timed_out {
-            return Err(Error::new("invalid", "mail wake is not a timeout"));
+            return Err(Error::new(ErrorCode::Invalid, "mail wake is not a timeout"));
         }
         let frame: usize = self
             .results
@@ -409,7 +416,7 @@ impl SwarmWaitResponse {
             .sum();
         if frame > MAX_WAIT_FRAME_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait response exceeds its final_text frame budget",
             ));
         }
@@ -420,11 +427,11 @@ impl SwarmWaitResponse {
                 .map(|entry| &entry.facts)
                 .collect::<Vec<_>>(),
         )
-        .map_err(|_| Error::new("invalid", "wait facts could not be encoded"))?
+        .map_err(|_| Error::new(ErrorCode::Invalid, "wait facts could not be encoded"))?
         .len();
         if facts_frame > MAX_WAIT_FACTS_FRAME_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "wait response exceeds its child facts frame budget",
             ));
         }
@@ -465,7 +472,7 @@ fn wait_ms<'de, D: serde::Deserializer<'de>>(
 
 fn binding_mismatch() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "read response does not match the requested binding",
     )
 }

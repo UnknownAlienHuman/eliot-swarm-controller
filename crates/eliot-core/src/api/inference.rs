@@ -1,4 +1,5 @@
 //! Closed Increment M1 wire contract. No provider or filesystem I/O.
+use crate::ErrorCode;
 use crate::{Error, Result, is_lowercase_hex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,7 +29,7 @@ pub fn inference_id(id: &str) -> Result<()> {
             .bytes()
             .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
     {
-        return Err(Error::new("invalid", "expected a literal ULID"));
+        return Err(Error::new(ErrorCode::Invalid, "expected a literal ULID"));
     }
     Ok(())
 }
@@ -40,7 +41,10 @@ pub fn inference_client(id: &str) -> Result<()> {
 
 pub fn inference_digest(digest: &str) -> Result<()> {
     if !is_lowercase_hex(digest, 64) {
-        return Err(Error::new("invalid", "expected a lowercase SHA-256 digest"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "expected a lowercase SHA-256 digest",
+        ));
     }
     Ok(())
 }
@@ -77,7 +81,10 @@ impl InferenceTextRequest {
         inference_id(&self.id)?;
         inference_digest(&self.input_sha256)?;
         if self.profile != INFERENCE_PROFILE {
-            return Err(Error::new("unsupported", "unknown inference profile"));
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "unknown inference profile",
+            ));
         }
         if self.origin.is_empty()
             || self.origin.len() > 128
@@ -95,7 +102,7 @@ impl InferenceTextRequest {
             || !(1000..=MAX_INFERENCE_DEADLINE_MS).contains(&self.deadline_ms)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid inference input, digest or finite limits",
             ));
         }
@@ -246,7 +253,7 @@ impl InferenceListRequest {
             || !(1..=MAX_INFERENCE_INVENTORY_PAGE).contains(&self.limit)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid inference inventory interval or page limit",
             ));
         }
@@ -264,7 +271,7 @@ impl InferenceListRequest {
                 || cursor.last_write_seq > self.write_through_seq
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "inference inventory cursor does not match its fixed interval",
                 ));
             }
@@ -322,7 +329,7 @@ impl InferenceRetentionRequest {
             || !(1..=MAX_INFERENCE_INVENTORY_PAGE).contains(&self.limit)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid inference retention cut or bound",
             ));
         }
@@ -355,7 +362,10 @@ impl InferenceResultRequest {
             || self.length > MAX_INFERENCE_RANGE
             || self.offset > MAX_INFERENCE_RESULT
         {
-            return Err(Error::new("invalid", "result range exceeds finite bounds"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "result range exceeds finite bounds",
+            ));
         }
         Ok(())
     }
@@ -432,7 +442,7 @@ impl InferenceReleaseRequest {
             (Some(true), None) => Ok(InferenceBackupDependency::NoBackupDependencies),
             (None, Some(dependency)) => Ok(dependency),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "supply exactly one exact-call backup dependency assertion",
             )),
         }
@@ -464,7 +474,10 @@ impl InferenceCredentialRequest {
         inference_id(&self.id)?;
         inference_client(&self.client_id)?;
         if self.expected_version < 0 || self.expected_version == i64::MAX {
-            return Err(Error::new("invalid", "credential version out of range"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "credential version out of range",
+            ));
         }
         Ok(())
     }

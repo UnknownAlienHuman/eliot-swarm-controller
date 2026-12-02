@@ -571,7 +571,7 @@ impl AgentControl {
             "tree" => Ok(Self::Tree),
             "project" => Ok(Self::Project),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Agent control must be self, tree, or project",
             )),
         }
@@ -887,7 +887,7 @@ impl EventCause {
         }
         if self.command_id.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "event cause command_id must be nonempty",
             ));
         }
@@ -896,7 +896,10 @@ impl EventCause {
             .as_deref()
             .is_some_and(|rule| rule.trim().is_empty())
         {
-            return Err(Error::new("invalid", "event cause rule must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "event cause rule must be nonempty",
+            ));
         }
         Ok(())
     }
@@ -1405,7 +1408,7 @@ impl SessionUsage {
         let counter = |name: &str, value: Option<i64>| {
             if value.is_some_and(|value| value < 0) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("session usage field {name} must be nonnegative"),
                 ));
             }
@@ -1430,7 +1433,7 @@ impl SessionUsage {
                 && !(amount.is_finite() && amount >= 0.0)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "session usage field cumulative_cost.amount must be a finite nonnegative number",
                 ));
             }
@@ -1438,7 +1441,7 @@ impl SessionUsage {
                 && unit.trim().is_empty()
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "session usage field cumulative_cost.unit must be a non-empty string",
                 ));
             }
@@ -1447,7 +1450,7 @@ impl SessionUsage {
             && source.trim().is_empty()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "session usage field source must be a non-empty string",
             ));
         }
@@ -1536,7 +1539,10 @@ impl SourceHealthUpdate {
             || self.source.trim().is_empty()
             || !matches!(self.health.as_str(), "ok" | "slow" | "stale" | "error")
         {
-            return Err(Error::new("invalid", "invalid source health update"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid source health update",
+            ));
         }
         Ok(())
     }
@@ -1839,16 +1845,16 @@ impl AdmissionRefusal {
     const ALL: [Self; 2] = [Self::Capacity, Self::ProfileCommand];
 
     /// `(code, where, origin, evidence)`; schema-owned vocabulary only.
-    pub fn parts(self) -> (&'static str, &'static str, FailureOrigin, &'static str) {
+    pub fn parts(self) -> (ErrorCode, &'static str, FailureOrigin, &'static str) {
         match self {
             Self::Capacity => (
-                "capacity_unavailable",
+                ErrorCode::CapacityUnavailable,
                 "store.admission.capacity",
                 FailureOrigin::Swarm,
                 "configured local capacity bound is reserved",
             ),
             Self::ProfileCommand => (
-                "profile_error",
+                ErrorCode::ProfileError,
                 "router.admission.profile_cmd",
                 FailureOrigin::Environment,
                 "configured profile executable is missing",
@@ -1868,7 +1874,11 @@ impl AdmissionRefusal {
     /// which calls this only after proving no command was admitted for the
     /// request. Any other error passes through unmarked.
     pub fn at_preflight(mut error: Error) -> Error {
-        error.admission = Self::of_parts(&error.code, error.failure_where.as_deref(), error.origin);
+        error.admission = Self::of_parts(
+            error.code.as_str(),
+            error.failure_where.as_deref(),
+            error.origin,
+        );
         error
     }
 
@@ -1880,7 +1890,7 @@ impl AdmissionRefusal {
     ) -> Option<Self> {
         Self::ALL.into_iter().find(|refusal| {
             let (expected_code, expected_where, expected_origin, _) = refusal.parts();
-            code == expected_code
+            code == expected_code.as_str()
                 && where_ == Some(expected_where)
                 && origin == Some(expected_origin)
         })
@@ -1993,6 +2003,406 @@ where
     Ok(evidence.map(Into::into))
 }
 
+/// A received wire code outside the known vocabulary.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BoundedCode(Box<str>);
+
+macro_rules! error_codes {
+    ($($variant:ident => $wire:literal,)*) => {
+        /// Stable error identity on the Swarm wire.
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        pub enum ErrorCode {
+            $($variant,)*
+            /// Forward-compatible decoding of an older or newer peer's code.
+            Unrecognized(BoundedCode),
+        }
+
+        impl ErrorCode {
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$variant => $wire,)*
+                    Self::Unrecognized(code) => &code.0,
+                }
+            }
+
+            /// Decode a received wire code. An overlong value is a protocol error.
+            pub fn decode_wire(code: &str) -> Option<Self> {
+                if code.chars().nth(MAX_FAILURE_CODE_CHARS).is_some() {
+                    return None;
+                }
+                Some(match code {
+                    $($wire => Self::$variant,)*
+                    _ => Self::Unrecognized(BoundedCode(code.into())),
+                })
+            }
+        }
+    };
+}
+
+error_codes! {
+    AccountOnHold => "account_on_hold",
+    AdmissionUnknown => "admission_unknown",
+    AgentMissing => "agent_missing",
+    AgentNotQuiescent => "agent_not_quiescent",
+    Ahead => "ahead",
+    AlreadyAbsent => "already_absent",
+    AlreadyBound => "already_bound",
+    AlreadyExists => "already_exists",
+    ApiError => "api_error",
+    ArbitrationRetry => "arbitration_retry",
+    ArchiveCollision => "archive_collision",
+    ArtifactRootForeign => "artifact_root_foreign",
+    ArtifactRootHasDescendants => "artifact_root_has_descendants",
+    AssignmentOccupied => "assignment_occupied",
+    AuditStopUnknown => "audit_stop_unknown",
+    AuthRejected => "auth_rejected",
+    AuthRequired => "auth_required",
+    AuthenticationFailed => "authentication_failed",
+    BackupIntegrity => "backup_integrity",
+    BackupTimeout => "backup_timeout",
+    BadState => "bad_state",
+    BranchAbsent => "branch_absent",
+    BranchCheckedOut => "branch_checked_out",
+    BranchDeleteRefused => "branch_delete_refused",
+    BranchReadFailed => "branch_read_failed",
+    BriefRequiresInclude => "brief_requires_include",
+    BriefSettling => "brief_settling",
+    Busy => "busy",
+    Cancelled => "cancelled",
+    Capacity => "capacity",
+    CapacityUnavailable => "capacity_unavailable",
+    CheckOutputLimit => "check_output_limit",
+    CheckSpawnRetryable => "check_spawn_retryable",
+    CheckTimeout => "check_timeout",
+    CheckUnrunnable => "check_unrunnable",
+    CheckpointOutcomeUnrecorded => "checkpoint_outcome_unrecorded",
+    ChildCleanupRebound => "child_cleanup_rebound",
+    ChildCompletionOnly => "child_completion_only",
+    ChildNotQuiescent => "child_not_quiescent",
+    ClaimLimit => "claim_limit",
+    CleanupDisabled => "cleanup_disabled",
+    CleanupNoticeFailed => "cleanup_notice_failed",
+    CleanupRefused => "cleanup_refused",
+    CleanupStartupSweepPending => "cleanup_startup_sweep_pending",
+    CloudCredentialError => "cloud_credential_error",
+    CloudMcpAlreadyRunning => "cloud_mcp_already_running",
+    CloudMcpCleanup => "cloud_mcp_cleanup",
+    CloudMcpConfig => "cloud_mcp_config",
+    CloudMcpEnvironment => "cloud_mcp_environment",
+    CloudMcpHttpExit => "cloud_mcp_http_exit",
+    CloudMcpReadyRead => "cloud_mcp_ready_read",
+    CloudMcpReadyTimeout => "cloud_mcp_ready_timeout",
+    CloudMcpSpawn => "cloud_mcp_spawn",
+    CloudMcpStopped => "cloud_mcp_stopped",
+    CloudMcpTaskFailed => "cloud_mcp_task_failed",
+    CloudMcpTunnelExit => "cloud_mcp_tunnel_exit",
+    CompactionLifecycleUnconfirmed => "compaction_lifecycle_unconfirmed",
+    CompactionReadbackUnconfirmed => "compaction_readback_unconfirmed",
+    ConfigError => "config_error",
+    Conflict => "conflict",
+    ConnectionTaskFailed => "connection_task_failed",
+    ContentNotAtTip => "content_not_at_tip",
+    ContentUnavailable => "content_unavailable",
+    Corrupt => "corrupt",
+    CursorMismatch => "cursor_mismatch",
+    CustodyUnproven => "custody_unproven",
+    DaemonPanicked => "daemon.panicked",
+    DaemonAlreadyRunning => "daemon_already_running",
+    DaemonLockHeld => "daemon_lock_held",
+    DaemonLogBusy => "daemon_log_busy",
+    DaemonLogIo => "daemon_log_io",
+    DaemonMetadata => "daemon_metadata",
+    DaemonUpdateInProgress => "daemon_update_in_progress",
+    DataDirUnavailable => "data_dir_unavailable",
+    DependencyProtected => "dependency_protected",
+    DesktopBusy => "desktop_busy",
+    Dirty => "dirty",
+    EventBusClosed => "event bus closed",
+    ExternalHardLink => "external_hard_link",
+    FanoutLimit => "fanout_limit",
+    FetchFailed => "fetch_failed",
+    FrameTooLarge => "frame_too_large",
+    GitCleanupUnconfirmed => "git_cleanup_unconfirmed",
+    GitLeafFenceUnavailable => "git_leaf_fence_unavailable",
+    GitListingLimit => "git_listing_limit",
+    HandedOff => "handed_off",
+    HandoffUnavailable => "handoff_unavailable",
+    HardLink => "hard_link",
+    HardLinkUnverified => "hard_link_unverified",
+    HarnessCheckFailed => "harness_check_failed",
+    HarnessContractMismatch => "harness_contract_mismatch",
+    HarnessError => "harness_error",
+    HistoryGap => "history_gap",
+    IdConflict => "id_conflict",
+    IdExpired => "id_expired",
+    IdentityChanged => "identity_changed",
+    InsufficientDiskSpace => "insufficient_disk_space",
+    InsufficientSpace => "insufficient_space",
+    Internal => "internal",
+    Interrupted => "interrupted",
+    Invalid => "invalid",
+    InvalidArgument => "invalid_argument",
+    InvalidBranch => "invalid_branch",
+    InvalidCursor => "invalid_cursor",
+    InvalidDaemonLock => "invalid_daemon_lock",
+    InvalidDaemonMetadata => "invalid_daemon_metadata",
+    InvalidDataDir => "invalid_data_dir",
+    InvalidDataDirSelection => "invalid_data_dir_selection",
+    InvalidEndpoint => "invalid_endpoint",
+    InvalidFrame => "invalid_frame",
+    InvalidLogPath => "invalid_log_path",
+    InvalidOwnerToken => "invalid_owner_token",
+    InvalidRemote => "invalid_remote",
+    InvalidReply => "invalid_reply",
+    InvalidRequest => "invalid_request",
+    InvalidResponse => "invalid_response",
+    InvalidStore => "invalid_store",
+    InventoryTimeout => "inventory_timeout",
+    Io => "io",
+    IoError => "io_error",
+    IpcAccept => "ipc_accept",
+    IpcAcceptExhausted => "ipc_accept_exhausted",
+    IpcBind => "ipc_bind",
+    IpcDecode => "ipc_decode",
+    IpcEof => "ipc_eof",
+    IpcFrameOversized => "ipc_frame_oversized",
+    IpcRead => "ipc_read",
+    IpcWrite => "ipc_write",
+    JsonEncode => "json_encode",
+    LaunchNotReady => "launch_not_ready",
+    LegacyProjectWriters => "legacy_project_writers",
+    MailboxFull => "mailbox_full",
+    ManagerStopRequired => "manager_stop_required",
+    ManualTags => "manual_tags",
+    MaxOutputTokens => "max_output_tokens",
+    MergeCheckFailed => "merge_check_failed",
+    MergeProofUnavailable => "merge_proof_unavailable",
+    MergeScanDeadline => "merge_scan_deadline",
+    ModelCatalogueChanged => "model_catalogue_changed",
+    ModelMismatch => "model_mismatch",
+    ModelNotFound => "model_not_found",
+    ModelOutsideLaunchBounds => "model_outside_launch_bounds",
+    ModelUnavailable => "model_unavailable",
+    MonitorShutdownIncomplete => "monitor_shutdown_incomplete",
+    MonitorSupervisorFailed => "monitor_supervisor_failed",
+    NativeArchiveFailed => "native_archive_failed",
+    NativeArchiveRefused => "native_archive_refused",
+    NativeCompactionError => "native_compaction_error",
+    NativeCompactionReply => "native_compaction_reply",
+    NativeControlError => "native_control_error",
+    NativeCreate => "native_create",
+    NativeEncode => "native_encode",
+    NativeEndpointExited => "native_endpoint_exited",
+    NativeFailure => "native_failure",
+    NativeModelUnavailable => "native_model_unavailable",
+    NativeNotDispatched => "native_not_dispatched",
+    NativeProcess => "native_process",
+    NativeProtocol => "native_protocol",
+    NativeReadback => "native_readback",
+    NativeRejected => "native_rejected",
+    NativeScopeUnverified => "native_scope_unverified",
+    NativeSessionBroken => "native_session_broken",
+    NativeSessionForeign => "native_session_foreign",
+    NativeSessionKept => "native_session_kept",
+    NativeSpawn => "native_spawn",
+    NativeSpawnRefused => "native_spawn_refused",
+    NativeStartFailed => "native_start_failed",
+    NestedDaemonLock => "nested_daemon_lock",
+    NoDefaultBranch => "no_default_branch",
+    NoMatch => "no_match",
+    NoNativeArchive => "no_native_archive",
+    NoUpstreamRemote => "no_upstream_remote",
+    NotAllowed => "not_allowed",
+    NotExpired => "not_expired",
+    NotFound => "not_found",
+    OauthOrgNotAllowed => "oauth_org_not_allowed",
+    OncePerDuplicate => "once_per_duplicate",
+    OperatorBusy => "operator_busy",
+    OutputTooLarge => "output_too_large",
+    Overloaded => "overloaded",
+    OwnedRootScanStale => "owned_root_scan_stale",
+    OwnerHold => "owner_hold",
+    OwnerInput => "owner_input",
+    OwnerReviewRequired => "owner_review_required",
+    OwnerRulesUnavailable => "owner_rules_unavailable",
+    OwnershipRoot => "ownership_root",
+    OwnershipRootUnverified => "ownership_root_unverified",
+    PendingWriteGuard => "pending_write_guard",
+    PlatformAcl => "platform_acl",
+    PlatformIo => "platform_io",
+    PlatformUnsupported => "platform_unsupported",
+    PluginRuntime => "plugin_runtime",
+    PriorCleanupAttempt => "prior_cleanup_attempt",
+    ProcessCustodyChanged => "process_custody_changed",
+    ProcessCustodyConflict => "process_custody_conflict",
+    ProcessCustodyForeign => "process_custody_foreign",
+    ProcessCustodyLive => "process_custody_live",
+    ProcessCustodyUnknown => "process_custody_unknown",
+    ProcessCustodyUnproven => "process_custody_unproven",
+    ProcessCustodyUnrecorded => "process_custody_unrecorded",
+    ProcessGone => "process_gone",
+    ProcessHandleUnavailable => "process_handle_unavailable",
+    ProcessIdentity => "process_identity",
+    ProcessIdentityUnsupported => "process_identity_unsupported",
+    ProcessObservation => "process_observation",
+    ProcessPipes => "process_pipes",
+    ProcessRegistration => "process_registration",
+    ProcessResumeFailed => "process_resume_failed",
+    ProfileError => "profile_error",
+    ProjectInUse => "project_in_use",
+    ProjectPathPresent => "project_path_present",
+    ProjectPathUnverified => "project_path_unverified",
+    ProjectTransferChildCleanupBlocked => "project_transfer_child_cleanup_blocked",
+    ProtectedContent => "protected_content",
+    ProviderHeld => "provider_held",
+    ProviderProbeArtifactUnknown => "provider_probe_artifact_unknown",
+    ProviderRouteWithheld => "provider_route_withheld",
+    ProviderUnauthorized => "provider_unauthorized",
+    QuotaExhausted => "quota_exhausted",
+    QuotaReserve => "quota_reserve",
+    QuotaUnavailable => "quota_unavailable",
+    QuotaUnknown => "quota_unknown",
+    RateLimit => "rate_limit",
+    RateLimited => "rate_limited",
+    ReadOnlyStand => "read_only_stand",
+    ReadbackUnavailable => "readback_unavailable",
+    Registered => "registered",
+    Rejected => "rejected",
+    Released => "released",
+    RemoteCheckFailed => "remote_check_failed",
+    RemoteDeleteFailed => "remote_delete_failed",
+    RemoteTransportUnsupported => "remote_transport_unsupported",
+    Removed => "removed",
+    RepositoryBusy => "repository_busy",
+    RestartBusy => "restart_busy",
+    RestartWatchdog => "restart_watchdog",
+    ResumeEffortUnverified => "resume_effort_unverified",
+    ResumeModelUnbound => "resume_model_unbound",
+    ResumeRejected => "resume_rejected",
+    RetentionAge => "retention_age",
+    RollbackHeld => "rollback_held",
+    RoutingUnavailable => "routing_unavailable",
+    RpcError => "rpc_error",
+    RpcResponseWriteFailed => "rpc_response_write_failed",
+    RuleActionBindingInvalid => "rule_action_binding_invalid",
+    RuleKeyUnavailable => "rule_key_unavailable",
+    ScopeMismatch => "scope_mismatch",
+    ScopeUnverified => "scope_unverified",
+    SecretInConfig => "secret_in_config",
+    SecretInPayload => "secret_in_payload",
+    ServerError => "server_error",
+    SetupInputChanged => "setup_input_changed",
+    SidecarExists => "sidecar_exists",
+    SkillUnavailable => "skill_unavailable",
+    SourceIntegrity => "source_integrity",
+    StaleAssignment => "stale_assignment",
+    StaleCursor => "stale_cursor",
+    StaleGeneration => "stale_generation",
+    StaleGoal => "stale_goal",
+    StaleItem => "stale_item",
+    StaleRevision => "stale_revision",
+    StaleRound => "stale_round",
+    StaleTurn => "stale_turn",
+    StaleWorkspace => "stale_workspace",
+    StandCodexLoginUnsupported => "stand_codex_login_unsupported",
+    StandCustodyUnsettled => "stand_custody_unsettled",
+    StandExists => "stand_exists",
+    StandExternalRetained => "stand_external_retained",
+    StandNotExpired => "stand_not_expired",
+    StandNotOwned => "stand_not_owned",
+    StandOwnerUnknown => "stand_owner_unknown",
+    StandScratchRetained => "stand_scratch_retained",
+    StandUnprovenExit => "stand_unproven_exit",
+    StandWorkspaceRetained => "stand_workspace_retained",
+    StartRefused => "start_refused",
+    StdinParse => "stdin_parse",
+    StdinRead => "stdin_read",
+    StdoutWrite => "stdout_write",
+    Stopped => "stopped",
+    Suppressed => "suppressed",
+    SwitchBudgetUnavailable => "switch_budget_unavailable",
+    TaskCancelled => "task_cancelled",
+    TaskPanicked => "task_panicked",
+    Timeout => "timeout",
+    TrackedContent => "tracked_content",
+    TransferInProgress => "transfer_in_progress",
+    TransportClosed => "transport_closed",
+    TransportWrite => "transport_write",
+    Unavailable => "unavailable",
+    Unknown => "unknown",
+    UnknownModel => "unknown_model",
+    Unproven => "unproven",
+    UnregisteredWorktree => "unregistered_worktree",
+    UnsafeCleanupRoot => "unsafe_cleanup_root",
+    UnsafeDataDir => "unsafe_data_dir",
+    UnsafeIpcEndpoint => "unsafe_ipc_endpoint",
+    UnsafePrivateFile => "unsafe_private_file",
+    Unsupported => "unsupported",
+    UnsupportedEffort => "unsupported_effort",
+    UnsupportedPlatform => "unsupported_platform",
+    UnsupportedProtocolVersion => "unsupported_protocol_version",
+    UnverifiedStore => "unverified_store",
+    VersionConflict => "version_conflict",
+    WakeCancelPending => "wake_cancel_pending",
+    WorkerCancelled => "worker_cancelled",
+    WorkerExited => "worker_exited",
+    WorkerPanicked => "worker_panicked",
+    WorkerSupervisorFailed => "worker_supervisor_failed",
+    WorkerTaskFailed => "worker_task_failed",
+    WorkerTaskMissing => "worker_task_missing",
+    WorkspaceBorrowed => "workspace_borrowed",
+    WorkspaceBranchUnattributed => "workspace_branch_unattributed",
+    WorkspaceHasBorrowers => "workspace_has_borrowers",
+    WorkspacePathBound => "workspace_path_bound",
+    WorkspaceRecoveryTaskFailed => "workspace_recovery_task_failed",
+    WorkspaceUnavailable => "workspace_unavailable",
+    WorktreeAttached => "worktree_attached",
+    WorktreeRemoveRefused => "worktree_remove_refused",
+    WriteFailed => "write_failed",
+}
+
+impl Display for ErrorCode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ErrorCode {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ErrorCode {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Self::decode_wire(&code).ok_or_else(|| {
+            serde::de::Error::custom(format_args!(
+                "error code exceeds {MAX_FAILURE_CODE_CHARS} Unicode scalar values"
+            ))
+        })
+    }
+}
+
+impl schemars::JsonSchema for ErrorCode {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ErrorCode".into()
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <String as schemars::JsonSchema>::json_schema(generator)
+    }
+}
+
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize)]
 // Boxed cold payloads keep `Error` at or under 128 bytes so every
 // `Result<_, Error>` passes `clippy::result_large_err`; the extra
@@ -2003,7 +2413,7 @@ where
     reason = "The boxed error representation keeps the owning error structure small."
 )]
 pub struct Error {
-    pub code: String,
+    pub code: ErrorCode,
     #[serde(deserialize_with = "deserialize_failure_message")]
     pub message: Box<String>,
     #[serde(default, deserialize_with = "diagnostics::deserialize_diagnostics")]
@@ -2102,12 +2512,12 @@ fn bound_invalid_param_schema(schema: serde_json::Value) -> serde_json::Value {
 impl Error {
     /// A bounded, schema-owned field path and expectation; never a rejected value.
     pub fn invalid_field(field: impl Into<String>, expected: impl Into<String>) -> Self {
-        Self::new("invalid", "invalid parameters").with_field(field, expected)
+        Self::new(ErrorCode::Invalid, "invalid parameters").with_field(field, expected)
     }
 
     /// Attach a compact JSON Schema fragment to a field error.
     pub fn invalid_field_schema(field: impl Into<String>, expected: serde_json::Value) -> Self {
-        Self::new("invalid", "invalid parameters").with_field_schema(field, expected)
+        Self::new(ErrorCode::Invalid, "invalid parameters").with_field_schema(field, expected)
     }
 
     /// Mutation-id format rejection shared by Store admission and the Router
@@ -2115,7 +2525,7 @@ impl Error {
     /// the MCP omission rule, so a fresh agent learns the retry contract
     /// instead of hand-minting ids.
     pub fn invalid_mutation_id() -> Self {
-        Self::new("invalid", "mutation id must be a ULID").with_field(
+        Self::new(ErrorCode::Invalid, "mutation id must be a ULID").with_field(
             "params.id",
             "ULID (26 uppercase Crockford base32 characters); omit id on MCP and the server mints one, or mint a fresh ULID for a new write",
         )
@@ -2133,7 +2543,7 @@ impl Error {
     ) -> Self {
         let field: String = field.into().chars().take(256).collect();
         let expected = bound_invalid_param_schema(expected);
-        self.message = if self.code == "invalid" {
+        self.message = if self.code == ErrorCode::Invalid {
             format!("invalid parameter: {field}").into()
         } else {
             format!("{}: {field}", self.code).into()
@@ -2142,8 +2552,7 @@ impl Error {
         self
     }
 
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        let code: String = code.into().chars().take(MAX_FAILURE_CODE_CHARS).collect();
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into().into(),
@@ -2183,7 +2592,7 @@ impl Error {
     /// error class), never frame content.
     pub fn harness(harness: &str, where_: &str, observed: impl Into<String>) -> Self {
         Self::new(
-            "harness_error",
+            ErrorCode::HarnessError,
             format!("{harness} failed before reporting a usable result"),
         )
         .with_where(where_)
@@ -2204,7 +2613,7 @@ impl Error {
         let doc = doc.chars().take(128).collect::<String>();
         let observed = observed.into();
         Self::new(
-            "harness_contract_mismatch",
+            ErrorCode::HarnessContractMismatch,
             format!("{harness} contradicted its documented contract"),
         )
         .with_where(where_)
@@ -2225,11 +2634,11 @@ impl Error {
         detail: impl Into<String>,
     ) -> Self {
         let code = match class {
-            crate::ProviderRestrictionKind::RateLimit => "rate_limited",
-            crate::ProviderRestrictionKind::Quota => "quota_exhausted",
-            crate::ProviderRestrictionKind::Auth => "provider_unauthorized",
-            crate::ProviderRestrictionKind::ModelRemoved => "model_unavailable",
-            crate::ProviderRestrictionKind::ModelMismatch => "model_mismatch",
+            crate::ProviderRestrictionKind::RateLimit => ErrorCode::RateLimited,
+            crate::ProviderRestrictionKind::Quota => ErrorCode::QuotaExhausted,
+            crate::ProviderRestrictionKind::Auth => ErrorCode::ProviderUnauthorized,
+            crate::ProviderRestrictionKind::ModelRemoved => ErrorCode::ModelUnavailable,
+            crate::ProviderRestrictionKind::ModelMismatch => ErrorCode::ModelMismatch,
         };
         Self::new(
             code,
@@ -2309,8 +2718,8 @@ impl Error {
         self
     }
 
-    pub fn with_code(mut self, code: impl Into<String>) -> Self {
-        self.code = code.into();
+    pub fn with_code(mut self, code: ErrorCode) -> Self {
+        self.code = code;
         self.bound_diagnostics();
         self
     }
@@ -2325,7 +2734,7 @@ impl Error {
     }
 
     fn bound_diagnostics(&mut self) {
-        let budget = error_diagnostic_budget(&self.code, &self.message);
+        let budget = error_diagnostic_budget(self.code.as_str(), &self.message);
         bound_stderr_diagnostics(&mut self.diagnostics, budget);
     }
 }
@@ -2366,7 +2775,7 @@ impl Serialize for Error {
         }
         // Re-apply every bound at the wire so a hand-built struct literal
         // can never exceed the 64 KiB encoded error.
-        let code: String = self.code.chars().take(MAX_FAILURE_CODE_CHARS).collect();
+        let code = self.code.as_str();
         let message = bound_chars(&self.message, MAX_FAILURE_MESSAGE_CHARS);
         let ntstatus = self
             .ntstatus
@@ -2378,9 +2787,9 @@ impl Serialize for Error {
             .as_deref()
             .map(|evidence| bound_chars(evidence, MAX_FAILURE_ORIGIN_EVIDENCE_CHARS));
         let mut diagnostics = (*self.diagnostics).clone();
-        bound_stderr_diagnostics(&mut diagnostics, error_diagnostic_budget(&code, &message));
+        bound_stderr_diagnostics(&mut diagnostics, error_diagnostic_budget(code, &message));
         WireError {
-            code: &code,
+            code,
             message: &message,
             diagnostics,
             failure_where,
@@ -2413,19 +2822,19 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec<Effect>)> {
     if agent.observe_only {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "observer metadata/history cannot reduce controlled native state",
         ));
     }
     if agent.state == AgentState::Unknown {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "unknown Agent state requires observe_only",
         ));
     }
     if agent.is_terminal() {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!("Agent {} is already terminal", agent.id),
         ));
     }
@@ -2467,7 +2876,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             if let Some(trigger) = optional_native_trigger(event)? {
                 if event.data.get("command_id").is_some() {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "a self-started native turn has no starting command",
                     ));
                 }
@@ -2522,7 +2931,10 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 if let Some(mismatch) = event.data.get("model_mismatch") {
                     let mismatch: routing::ProviderModelMismatch =
                         serde_json::from_value(mismatch.clone()).map_err(|_| {
-                            Error::new("invalid", "invalid provider model mismatch evidence")
+                            Error::new(
+                                ErrorCode::Invalid,
+                                "invalid provider model mismatch evidence",
+                            )
                         })?;
                     mismatch.validate()?;
                     if let Some(Value::Object(effective)) = next.effective.as_mut() {
@@ -2551,11 +2963,11 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
         "turn.notice" => {
             require_live_turn(agent, event)?;
             let notice: api::NativeNotice = serde_json::from_value(event.data.clone())
-                .map_err(|_| Error::new("invalid", "native notice schema is invalid"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "native notice schema is invalid"))?;
             notice.validate()?;
             if notice.turn_id != required_text(event, "turn_id")? {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "native notice turn binding is inconsistent",
                 ));
             }
@@ -2587,7 +2999,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 // Conflicting bindings still fail; identical replays stay idempotent.
                 if existing.turn_id != turn_id || existing.kind != kind {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         format!(
                             "request.opened {request_id} conflicts with pending request for Agent {}",
                             agent.id
@@ -2634,7 +3046,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             require_live_turn(agent, event)?;
             if event.kind == "request.closed" && event.data.get("command_id").is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "request.closed must not acknowledge a command",
                 ));
             }
@@ -2652,7 +3064,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 .position(|p| p.id == request_id && p.turn_id == turn_id)
             else {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     format!(
                         "{} {request_id} is not pending for Agent {} turn {turn_id}",
                         event.kind, agent.id
@@ -2688,7 +3100,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
                 .is_some_and(|pending| !pending.is_boolean())
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "turn.completed native_followup_pending must be a boolean",
                 ));
             }
@@ -2788,14 +3200,13 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             require_live_turn(agent, event)?;
         }
         "quota.observed" => {
-            let observation: api::harness::QuotaObservation = serde_json::from_value(
-                event
-                    .data
-                    .get("observation")
-                    .cloned()
-                    .ok_or_else(|| Error::new("invalid", "quota observation absent"))?,
-            )
-            .map_err(|_| Error::new("invalid", "quota observation schema invalid"))?;
+            let observation: api::harness::QuotaObservation =
+                serde_json::from_value(
+                    event.data.get("observation").cloned().ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "quota observation absent")
+                    })?,
+                )
+                .map_err(|_| Error::new(ErrorCode::Invalid, "quota observation schema invalid"))?;
             observation.validate()?;
         }
         "session.usage" => {
@@ -2803,8 +3214,9 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
             // turn binding (occupancy and cumulative cost are not turn
             // expenditure) and no projection change beyond the snapshot
             // itself. Turn-scoped validation stays unchanged.
-            let mut usage = optional_session_usage(event)?
-                .ok_or_else(|| Error::new("invalid", "session.usage requires a usage object"))?;
+            let mut usage = optional_session_usage(event)?.ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "session.usage requires a usage object")
+            })?;
             usage.validate()?;
             usage.retain_valid_context();
             if usage.observed_at.is_none() {
@@ -2839,7 +3251,7 @@ pub fn apply(agent: &Agent, event: &NativeEvent, now: i64) -> Result<(Agent, Vec
         }
         kind => {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 format!("unsupported native event kind: {kind}"),
             ));
         }
@@ -2890,7 +3302,7 @@ fn record_unverified_provider_model(agent: &mut Agent, reason: Option<&str>) {
 pub fn resolve_recovered_turn(agent: &Agent, event: &NativeEvent, now: i64) -> Result<Effect> {
     if agent.observe_only {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "observer metadata/history cannot reduce controlled native state",
         ));
     }
@@ -2930,7 +3342,7 @@ fn require_live_turn(agent: &Agent, event: &NativeEvent) -> Result<()> {
     let turn_id = required_text(event, "turn_id")?;
     if agent.active_turn.as_deref() != Some(turn_id.as_str()) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!(
                 "{} turn_id does not match Agent {} active turn",
                 event.kind, agent.id
@@ -2952,7 +3364,7 @@ fn required_text(event: &NativeEvent, field: &str) -> Result<String> {
         .map(ToOwned::to_owned)
         .ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!("{} requires non-empty string field {field}", event.kind),
             )
         })
@@ -2976,7 +3388,7 @@ fn optional_native_trigger(event: &NativeEvent) -> Result<Option<String>> {
     let trigger = required_text(event, "native_trigger")?;
     if trigger.len() > MAX_NATIVE_TRIGGER_BYTES || trigger.chars().any(char::is_control) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "turn.started native_trigger must be a short plain label",
         ));
     }
@@ -2998,7 +3410,7 @@ fn optional_observed_mcp_servers(event: &NativeEvent) -> Result<Option<(Value, b
         (Some(Value::Array(entries)), Some(Value::Bool(verified))) => {
             if entries.len() > MAX_MERGED_MCP_SERVERS {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("{} field mcp_servers exceeds its bound", event.kind),
                 ));
             }
@@ -3019,7 +3431,7 @@ fn optional_observed_mcp_servers(event: &NativeEvent) -> Result<Option<(Value, b
                 });
                 if !valid {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         format!(
                             "{} field mcp_servers must be name/status objects",
                             event.kind
@@ -3030,7 +3442,7 @@ fn optional_observed_mcp_servers(event: &NativeEvent) -> Result<Option<(Value, b
             Ok(Some((Value::Array(entries.clone()), *verified)))
         }
         _ => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!(
                 "{} fields mcp_servers and mcp_servers_verified must be a server array and a boolean together",
                 event.kind
@@ -3045,7 +3457,7 @@ fn optional_observed_model(event: &NativeEvent) -> Result<Option<String>> {
         Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field model must be a string", event.kind),
         )),
     }
@@ -3057,7 +3469,7 @@ fn optional_observed_effort(event: &NativeEvent) -> Result<Option<String>> {
         Some(Value::String(value)) if value.trim().is_empty() => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field effort must be a string", event.kind),
         )),
     }
@@ -3068,7 +3480,7 @@ fn optional_outcome(event: &NativeEvent) -> Result<Option<TurnOutcome>> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => TurnOutcome::parse(value).map(Some).ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 format!(
                     "{} field outcome must be a canonical turn outcome",
                     event.kind
@@ -3076,7 +3488,7 @@ fn optional_outcome(event: &NativeEvent) -> Result<Option<TurnOutcome>> {
             )
         }),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field outcome must be a string", event.kind),
         )),
     }
@@ -3087,7 +3499,7 @@ fn optional_native_status(event: &NativeEvent) -> Result<Option<String>> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!(
                 "{} field native_status must be a non-empty string",
                 event.kind
@@ -3101,7 +3513,7 @@ fn optional_text(event: &NativeEvent, field: &str) -> Result<Option<String>> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field {field} must be a string", event.kind),
         )),
     }
@@ -3113,13 +3525,13 @@ fn optional_usage(event: &NativeEvent) -> Result<Option<TurnUsage>> {
         Some(Value::Object(_)) => {
             serde_json::from_value(event.data["usage"].clone()).map_err(|_| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("{} field usage must be a usage object", event.kind),
                 )
             })
         }
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field usage must be a usage object", event.kind),
         )),
     }
@@ -3131,13 +3543,13 @@ fn optional_session_usage(event: &NativeEvent) -> Result<Option<SessionUsage>> {
         Some(Value::Object(_)) => {
             serde_json::from_value(event.data["usage"].clone()).map_err(|_| {
                 Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("{} field usage must be a session usage object", event.kind),
                 )
             })
         }
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field usage must be a session usage object", event.kind),
         )),
     }
@@ -3148,7 +3560,7 @@ fn optional_native_scope(event: &NativeEvent) -> Result<Option<String>> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!(
                 "{} field native_scope must be a non-empty string",
                 event.kind
@@ -3162,7 +3574,7 @@ fn optional_native_ref(event: &NativeEvent) -> Result<Option<String>> {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.clone())),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field native_ref must be a non-empty string", event.kind),
         )),
     }
@@ -3176,7 +3588,7 @@ fn optional_effective(event: &NativeEvent) -> Result<Option<Value>> {
             Ok(Some(effective.clone()))
         }
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field effective must be an object", event.kind),
         )),
     }
@@ -3187,12 +3599,12 @@ fn optional_details(event: &NativeEvent) -> Result<Value> {
         None | Some(Value::Null) => Ok(empty_object()),
         Some(Value::Object(_)) => Ok(event.data["details"].clone()),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("{} field details must be an object", event.kind),
         )),
     }
 }
 
 fn bad_state(event: &NativeEvent, message: &str) -> Error {
-    Error::new("bad_state", format!("{}: {message}", event.kind))
+    Error::new(ErrorCode::BadState, format!("{}: {message}", event.kind))
 }

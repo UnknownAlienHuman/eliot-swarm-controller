@@ -10,6 +10,7 @@
 //! `rule.list` pages the
 //! stored rule states with their canonical definitions and timer states.
 
+use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value};
 use std::path::Path;
@@ -55,7 +56,13 @@ pub fn default_attention_suspicion_secs() -> i64 {
     15 * 60
 }
 
-pub fn config_error_at(source: &str, offset: usize, key: &str, class: &str, code: &str) -> Error {
+pub fn config_error_at(
+    source: &str,
+    offset: usize,
+    key: &str,
+    class: &str,
+    code: ErrorCode,
+) -> Error {
     Error::new(
         code,
         format!("{}: {key}: {class}", source_location(source, Some(offset))),
@@ -195,7 +202,7 @@ pub fn normalize_project_policy(
                 offset,
                 &format!("projects.{id}.{field}"),
                 "must contain 1 to 32 nonempty arguments",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
         configured.argv =
@@ -209,7 +216,7 @@ pub fn normalize_project_policy(
                 offset,
                 &format!("projects.{id}.policy.check.deadline_ms"),
                 "must be between 1000 and 600000 milliseconds",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -236,7 +243,7 @@ pub fn normalize_project_policy(
                 offset,
                 &format!("projects.{id}.{field}"),
                 "requires a project check command",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -254,7 +261,7 @@ pub fn normalize_project_policy(
             offset,
             &format!("projects.{id}.{field}"),
             "must be between 1 and 16",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
 
@@ -265,7 +272,7 @@ pub fn normalize_project_policy(
             offset,
             &format!("projects.{id}.policy.budget.max_audits"),
             "must be between 0 and 8",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
 
@@ -276,7 +283,7 @@ pub fn normalize_project_policy(
                 offset,
                 &format!("projects.{id}.policy.budget.max_cost"),
                 &error.message,
-                "profile_error",
+                ErrorCode::ProfileError,
             )
         })?;
     }
@@ -295,7 +302,7 @@ pub fn normalize_project_policy(
                 offset,
                 &format!("projects.{id}.policy.{name}"),
                 "must contain at most 32 valid project-relative globs",
-                "profile_error",
+                ErrorCode::ProfileError,
             ));
         }
     }
@@ -317,7 +324,10 @@ pub fn normalize_project_policy(
 /// form or silently lose fields.
 fn canonicalize_project_settings(value: &mut serde_json::Value, strict: bool) -> Result<()> {
     let Some(projects) = value.as_object_mut() else {
-        return Err(Error::new("invalid", "projects settings must be an object"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "projects settings must be an object",
+        ));
     };
 
     for (id, project_value) in projects {
@@ -325,7 +335,7 @@ fn canonicalize_project_settings(value: &mut serde_json::Value, strict: bool) ->
         let Some(project) = project_value.as_object_mut() else {
             if strict {
                 return Err(Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!("projects.{id} must be a table"),
                 ));
             }
@@ -334,7 +344,7 @@ fn canonicalize_project_settings(value: &mut serde_json::Value, strict: bool) ->
         let normalized = input
             .map_err(|_| {
                 Error::new(
-                    "profile_error",
+                    ErrorCode::ProfileError,
                     format!("projects.{id} policy fields are invalid"),
                 )
             })
@@ -360,8 +370,9 @@ fn canonicalize_project_settings(value: &mut serde_json::Value, strict: bool) ->
         project.remove("max_rounds");
         match normalized {
             Some(policy) => {
-                let policy = serde_json::to_value(policy)
-                    .map_err(|_| Error::new("internal", "project policy could not be encoded"))?;
+                let policy = serde_json::to_value(policy).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "project policy could not be encoded")
+                })?;
                 project.insert("policy".to_owned(), policy);
             }
             None => {
@@ -394,7 +405,7 @@ pub fn normalize_project_command_argv(
             offset,
             &format!("projects.{project_id}.{field}"),
             "must be explicit argv with 1 to 32 nonempty arguments of at most 4 KiB and no control characters",
-            "profile_error",
+            ErrorCode::ProfileError,
         ));
     }
     Ok(argv.to_vec())
@@ -434,14 +445,19 @@ pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
         return Ok(value);
     };
     let mut value = serde_json::to_value(value)
-        .map_err(|_| Error::new("internal", "settings section could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "settings section could not be encoded"))?;
     if name == "projects" {
         canonicalize_project_settings(&mut value, false)?;
     }
     if name == "routing" {
         value
             .as_object_mut()
-            .ok_or_else(|| Error::new("source_integrity", "routing settings are not an object"))?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "routing settings are not an object",
+                )
+            })?
             .entry("auto_handoff")
             .or_insert(Value::Bool(true));
     }
@@ -449,9 +465,12 @@ pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
         add_attention_settings_defaults(&mut value, default_attention_suspicion_secs());
     }
     if name == "desktop" {
-        let object = value
-            .as_object_mut()
-            .ok_or_else(|| Error::new("source_integrity", "desktop settings are not an object"))?;
+        let object = value.as_object_mut().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "desktop settings are not an object",
+            )
+        })?;
         // Every field reads with its default, except `theme`, which an
         // older file may omit and the reader keeps verbatim.
         if let Value::Object(defaults) = desktop_default() {
@@ -464,7 +483,10 @@ pub fn section_value(parsed: &toml::Table, name: &str) -> Result<Value> {
     }
     if name == "automation" {
         let automation = value.as_object_mut().ok_or_else(|| {
-            Error::new("source_integrity", "automation settings are not an object")
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "automation settings are not an object",
+            )
         })?;
         automation
             .entry("auto_cleanup_after")
@@ -577,7 +599,10 @@ pub fn section_source(
     equivalent_chat_roots: fn(&str, &str) -> bool,
 ) -> Result<String> {
     if value.as_object().is_none() {
-        return Err(Error::new("invalid", "settings sections must be objects"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "settings sections must be objects",
+        ));
     }
     if (is_default_section(section, value)
         && (section != SettingsSection::Desktop || !desktop_present))
@@ -593,7 +618,7 @@ pub fn section_source(
             .is_some_and(|value| !value.is_string())
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "daemon.default_chats_root must be a string",
             ));
         }
@@ -617,7 +642,7 @@ pub fn section_source(
     }
     let section_value = toml::Value::try_from(normalized).map_err(|_| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "settings section contains a non-TOML value",
         )
     })?;
@@ -626,7 +651,7 @@ pub fn section_source(
     root.insert(name, section_value);
     toml::to_string(&toml::Value::Table(root)).map_err(|_| {
         Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "settings section could not be encoded as TOML",
         )
     })
@@ -671,7 +696,7 @@ fn validate_revision(revision: &Option<String>) -> Result<()> {
         && !is_lowercase_hex(revision, CONFIG_REVISION_HEX_LEN)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "config revision must be 64 lowercase hexadecimal characters",
         ));
     }
@@ -691,11 +716,14 @@ impl ProfileListRequest {
     pub fn validate_response(&self, reply: &ProfileListResponse) -> Result<()> {
         validate_revision(&reply.revision)?;
         if reply.profiles.len() > MAX_LISTED_PROFILES {
-            return Err(Error::new("invalid", "profile list exceeds 256 entries"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "profile list exceeds 256 entries",
+            ));
         }
         if !reply.valid && !reply.profiles.is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "an invalid configuration file cannot list profiles",
             ));
         }
@@ -703,13 +731,13 @@ impl ProfileListRequest {
         for profile in &reply.profiles {
             if profile.name.trim().is_empty() || !seen.insert(profile.name.as_str()) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "profile list names are blank or repeated",
                 ));
             }
             if profile.launchable == profile.error.is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "a profile is launchable exactly when it carries no error",
                 ));
             }
@@ -868,7 +896,7 @@ impl SettingsReadRequest {
             }
         }) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings sections are empty, duplicated, or oversized",
             ));
         }
@@ -889,7 +917,7 @@ impl SettingsReadRequest {
                 != reply.restart_required.len()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings read response does not match its request",
             ));
         }
@@ -923,7 +951,7 @@ impl SettingsReadRequest {
             })
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings read response does not match its request",
             ));
         }
@@ -946,7 +974,7 @@ impl SettingsReadRequest {
                 > 1
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings read response contains duplicate issues",
             ));
         }
@@ -963,7 +991,7 @@ impl SettingsReadRequest {
                 .any(|section| !represented.contains(section))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings read response omits a requested section without an issue",
             ));
         }
@@ -1025,19 +1053,23 @@ impl SettingsSaveRequest {
         validate_revision(&self.expected_revision)?;
         if self.sections.is_empty() || self.sections.len() > 16 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings save must replace one or more bounded sections",
             ));
         }
-        let encoded = serde_json::to_vec(&self.sections)
-            .map_err(|_| Error::new("invalid", "settings sections are not serializable"))?;
+        let encoded = serde_json::to_vec(&self.sections).map_err(|_| {
+            Error::new(ErrorCode::Invalid, "settings sections are not serializable")
+        })?;
         if encoded.len() > MAX_PROFILES_SOURCE_BYTES {
-            return Err(Error::new("invalid", "settings sections exceed 128 KiB"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "settings sections exceed 128 KiB",
+            ));
         }
         for value in self.sections.values() {
             if !value.is_object() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "each settings section must be an object",
                 ));
             }
@@ -1057,7 +1089,7 @@ impl SettingsSaveRequest {
                 .any(|section| !self.sections.contains_key(section))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "settings save response is inconsistent",
             ));
         }
@@ -1096,7 +1128,7 @@ impl RoutingPreviewRequest {
                 }))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "routing role must be 1..128 letters, digits, hyphens or underscores",
             ));
         }
@@ -1108,7 +1140,7 @@ impl RoutingPreviewRequest {
         let role = self.role.as_deref().unwrap_or("default");
         if reply.decision.role != role || reply.decision.skipped.len() > 64 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "routing preview does not match its request",
             ));
         }
@@ -1151,11 +1183,17 @@ impl Default for RuleListRequest {
 impl RuleListRequest {
     pub fn validate(&self) -> Result<()> {
         if self.limit == 0 || self.limit > super::MAX_LIMIT {
-            return Err(Error::new("invalid", "limit must be 1 through 1000"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "limit must be 1 through 1000",
+            ));
         }
         for value in [&self.project, &self.after].into_iter().flatten() {
             if value.trim().is_empty() {
-                return Err(Error::new("invalid", "project and after must not be blank"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "project and after must not be blank",
+                ));
             }
         }
         Ok(())
@@ -1163,21 +1201,30 @@ impl RuleListRequest {
 
     pub fn validate_response(&self, reply: &RuleListResponse) -> Result<()> {
         if reply.rules.len() > self.limit {
-            return Err(Error::new("invalid", "rule page exceeds its limit"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule page exceeds its limit",
+            ));
         }
         let mut previous: Option<&str> = self.after.as_deref();
         for entry in &reply.rules {
             entry.state.validate()?;
             if entry.state.project != self.project {
-                return Err(Error::new("invalid", "rule page mixes namespaces"));
+                return Err(Error::new(ErrorCode::Invalid, "rule page mixes namespaces"));
             }
             if previous.is_some_and(|previous| entry.state.id.as_str() <= previous) {
-                return Err(Error::new("invalid", "rule page is not ordered by id"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "rule page is not ordered by id",
+                ));
             }
             if let Some(timer) = &entry.timer
                 && (timer.id != entry.state.id || timer.project != entry.state.project)
             {
-                return Err(Error::new("invalid", "timer state names another rule"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "timer state names another rule",
+                ));
             }
             if let Some(source_file) = &entry.source_file {
                 super::RuleReadRequest {
@@ -1187,7 +1234,10 @@ impl RuleListRequest {
                 .validate()?;
             }
             if !entry.definition.is_object() {
-                return Err(Error::new("invalid", "rule definition must be an object"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "rule definition must be an object",
+                ));
             }
             previous = Some(entry.state.id.as_str());
         }
@@ -1195,7 +1245,7 @@ impl RuleListRequest {
             (Some(next), Some(last)) if *next == last.state.id => Ok(()),
             (None, _) => Ok(()),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule page cursor must be its last id",
             )),
         }

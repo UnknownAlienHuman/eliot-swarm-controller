@@ -1,5 +1,6 @@
 //! Owner readback of the worktrees Swarm manages (`workspace.list`): one
 //! bounded page of retained managed-workspace rows, ordered by Agent ID.
+use crate::ErrorCode;
 use crate::{Error, Result, WorkspacePhase, parse_agent_id};
 use serde::{Deserialize, Serialize};
 
@@ -106,5 +107,5 @@ impl WorkspaceListResponse {
 }
 
 fn invalid_response() -> Error {
-    Error::new("unknown", "workspace.list response is invalid")
+    Error::new(ErrorCode::Unknown, "workspace.list response is invalid")
 }

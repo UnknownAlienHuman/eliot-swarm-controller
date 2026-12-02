@@ -1,6 +1,7 @@
 //! Private `child` registration. The authenticated producer is supplied by the
 //! host, never by this payload; a native child receives no control credential.
 
+use crate::ErrorCode;
 use crate::{Agent, AgentControl, AgentOrigin, AgentState, Error, Result, parse_agent_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -106,7 +107,10 @@ impl ChildRegistration {
                 turn.trim().is_empty() || turn.len() > 256 || turn.chars().any(char::is_control)
             })
         {
-            return Err(Error::new("invalid", "invalid native child registration"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid native child registration",
+            ));
         }
         Ok(())
     }
@@ -122,13 +126,13 @@ impl ChildRegistration {
         self.validate()?;
         let allowed = native_child_families_for_harness(expected_harness).ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "child acknowledgement named an unsupported harness",
             )
         })?;
         if expected_families != allowed {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "expected coverage does not match the implemented harness coverage",
             ));
         }
@@ -154,7 +158,7 @@ impl ChildRegistration {
                 .any(|family| ack.source_plan.get(*family).map(String::as_str) != Some("stream"))
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "child acknowledgement does not match its observation-only registration",
             ));
         }

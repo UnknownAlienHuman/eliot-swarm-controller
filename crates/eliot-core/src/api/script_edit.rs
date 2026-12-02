@@ -8,6 +8,7 @@
 //! anything. Running a script stays with the existing Run path (`timer.run`
 //! of a timer whose `run` action names the entry).
 
+use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use super::{CONFIG_REVISION_HEX_LEN, REDACTION_MARKER};
@@ -27,7 +28,7 @@ fn validate_entry(project: &Option<String>, path: &str) -> Result<()> {
         .as_deref()
         .is_some_and(|project| project.trim().is_empty())
     {
-        return Err(Error::new("invalid", "project must not be blank"));
+        return Err(Error::new(ErrorCode::Invalid, "project must not be blank"));
     }
     let bad = path.trim().is_empty()
         || path.len() > MAX_SCRIPT_PATH_BYTES
@@ -39,7 +40,7 @@ fn validate_entry(project: &Option<String>, path: &str) -> Result<()> {
             .any(|part| matches!(part, "." | "..") || part.is_empty());
     if bad {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "script path must be a relative path below its root without '..', drive or empty parts",
         ));
     }
@@ -49,7 +50,7 @@ fn validate_entry(project: &Option<String>, path: &str) -> Result<()> {
 fn validate_revision(revision: &str) -> Result<()> {
     if !is_lowercase_hex(revision, CONFIG_REVISION_HEX_LEN) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "script revision must be 64 lowercase hexadecimal characters",
         ));
     }
@@ -70,19 +71,19 @@ impl ScriptListRequest {
             return Ok((0, 0));
         };
         if cursor.len() > 32 {
-            return Err(Error::new("invalid", "script cursor is too long"));
+            return Err(Error::new(ErrorCode::Invalid, "script cursor is too long"));
         }
         let (root, entry) = cursor
             .split_once(':')
-            .ok_or_else(|| Error::new("invalid", "invalid script cursor"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "invalid script cursor"))?;
         let root = root
             .parse::<usize>()
-            .map_err(|_| Error::new("invalid", "invalid script root cursor"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid script root cursor"))?;
         let entry = entry
             .parse::<usize>()
-            .map_err(|_| Error::new("invalid", "invalid script entry cursor"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid script entry cursor"))?;
         if entry > MAX_SCRIPT_ENTRIES || cursor != &format!("{root}:{entry}") {
-            return Err(Error::new("invalid", "invalid script cursor"));
+            return Err(Error::new(ErrorCode::Invalid, "invalid script cursor"));
         }
         Ok((root, entry))
     }
@@ -93,11 +94,14 @@ impl ScriptListRequest {
 
     pub fn validate_response(&self, reply: &ScriptListResponse) -> Result<()> {
         if serde_json::to_vec(reply)
-            .map_err(|_| Error::new("invalid", "script page cannot be encoded"))?
+            .map_err(|_| Error::new(ErrorCode::Invalid, "script page cannot be encoded"))?
             .len()
             > MAX_SCRIPT_PAGE_BYTES
         {
-            return Err(Error::new("invalid", "script page exceeds byte budget"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "script page exceeds byte budget",
+            ));
         }
         if let Some(next) = &reply.next_cursor {
             let position = ScriptListRequest {
@@ -105,24 +109,33 @@ impl ScriptListRequest {
             }
             .position()?;
             if position <= self.position()? {
-                return Err(Error::new("invalid", "script cursor did not advance"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "script cursor did not advance",
+                ));
             }
         }
         for root in &reply.roots {
             if root.available == root.reason.is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "a script root carries a reason exactly when it is unavailable",
                 ));
             }
             if root.entries.len() > MAX_SCRIPT_ENTRIES {
-                return Err(Error::new("invalid", "script root lists too many entries"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "script root lists too many entries",
+                ));
             }
             let mut seen = std::collections::HashSet::new();
             for entry in &root.entries {
                 validate_entry(&root.project, &entry.path)?;
                 if !seen.insert(entry.path.as_str()) {
-                    return Err(Error::new("invalid", "script root repeats an entry"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "script root repeats an entry",
+                    ));
                 }
             }
         }
@@ -176,13 +189,16 @@ impl ScriptReadRequest {
     pub fn validate_response(&self, reply: &ScriptReadResponse) -> Result<()> {
         validate_revision(&reply.revision)?;
         if reply.project != self.project || reply.path != self.path {
-            return Err(Error::new("invalid", "script read names another entry"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "script read names another entry",
+            ));
         }
         match (&reply.content, reply.editable, &reply.reason) {
             (Some(content), true, None) => {
                 if content.len() > MAX_SCRIPT_EDIT_BYTES || content.contains(REDACTION_MARKER) {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "script content is oversized or carries a redaction marker",
                     ));
                 }
@@ -190,7 +206,7 @@ impl ScriptReadRequest {
             }
             (None, false, Some(_)) => Ok(()),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "script content is returned exactly when it is editable; otherwise a reason is given",
             )),
         }
@@ -236,17 +252,20 @@ impl ScriptSaveRequest {
         validate_entry(&self.project, &self.path)?;
         validate_revision(&self.expected_revision)?;
         if self.content.len() > MAX_SCRIPT_EDIT_BYTES {
-            return Err(Error::new("invalid", "script content exceeds 256 KiB"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "script content exceeds 256 KiB",
+            ));
         }
         if self.content.contains('\0') {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "script content must be text without NUL",
             ));
         }
         if self.content.contains(REDACTION_MARKER) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "script content carries a redaction marker; secrets are never saved through this path",
             ));
         }
@@ -256,7 +275,7 @@ impl ScriptSaveRequest {
     pub fn validate_response(&self, reply: &ScriptSaveResponse) -> Result<()> {
         validate_revision(&reply.revision)?;
         if self.dry_run && reply.saved {
-            return Err(Error::new("invalid", "a dry run must not save"));
+            return Err(Error::new(ErrorCode::Invalid, "a dry run must not save"));
         }
         Ok(())
     }

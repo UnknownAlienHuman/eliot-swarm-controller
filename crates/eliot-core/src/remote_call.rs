@@ -1,4 +1,5 @@
 //! Nonsecret transport provenance, supplied only by the authenticated HTTP bridge.
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -51,7 +52,10 @@ impl RemoteCallContext {
                 _ => true,
             })
         {
-            return Err(Error::new("not_allowed", "invalid remote call context"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "invalid remote call context",
+            ));
         }
         Ok(())
     }

@@ -1,4 +1,5 @@
 //! Owner-only editing of top-level automation rule files.
+use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 use super::REDACTION_MARKER;
@@ -15,7 +16,7 @@ fn validate_project(project: &Option<String>) -> Result<()> {
         .as_deref()
         .is_some_and(|project| project.trim().is_empty())
     {
-        return Err(Error::new("invalid", "project must not be blank"));
+        return Err(Error::new(ErrorCode::Invalid, "project must not be blank"));
     }
     Ok(())
 }
@@ -23,7 +24,7 @@ fn validate_project(project: &Option<String>) -> Result<()> {
 fn validate_path(path: &str) -> Result<()> {
     let Some(stem) = path.strip_suffix(".toml") else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule path must be a top-level .toml filename",
         ));
     };
@@ -35,7 +36,7 @@ fn validate_path(path: &str) -> Result<()> {
         || path.chars().any(char::is_control)
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule path must be a bounded top-level .toml filename",
         ));
     }
@@ -45,7 +46,7 @@ fn validate_path(path: &str) -> Result<()> {
 fn validate_revision(revision: &str) -> Result<()> {
     if !is_lowercase_hex(revision, RULE_REVISION_HEX_LEN) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "rule revision must be 64 lowercase hexadecimal characters",
         ));
     }
@@ -74,7 +75,10 @@ impl RuleReadRequest {
         self.validate()?;
         validate_revision(&reply.revision)?;
         if reply.project != self.project || reply.path != self.path {
-            return Err(Error::new("invalid", "rule read names another file"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule read names another file",
+            ));
         }
         if reply.size != reply.content.len() as u64
             || reply.content.len() > MAX_RULE_FILE_BYTES
@@ -83,7 +87,7 @@ impl RuleReadRequest {
             || reply.revision != super::inference::sha256_hex(reply.content.as_bytes())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule read content is oversized or unsafe",
             ));
         }
@@ -122,14 +126,20 @@ impl RuleSaveRequest {
             validate_revision(revision)?;
         }
         if self.content.len() > MAX_RULE_FILE_BYTES {
-            return Err(Error::new("invalid", "rule file exceeds the 128 KiB bound"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule file exceeds the 128 KiB bound",
+            ));
         }
         if self.content.contains('\0') {
-            return Err(Error::new("invalid", "rule content must not contain NUL"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule content must not contain NUL",
+            ));
         }
         if self.content.contains(REDACTION_MARKER) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule content carries a redaction marker",
             ));
         }
@@ -144,7 +154,7 @@ impl RuleSaveRequest {
             || reply.revision != super::inference::sha256_hex(self.content.as_bytes())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule save response does not match its request",
             ));
         }
@@ -181,7 +191,7 @@ impl RuleDeleteRequest {
     pub fn validate_response(&self, reply: &RuleDeleteResponse) -> Result<()> {
         if reply.project != self.project || reply.path != self.path || !reply.deleted {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule delete response does not match its request",
             ));
         }

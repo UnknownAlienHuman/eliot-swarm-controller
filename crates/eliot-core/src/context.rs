@@ -1,5 +1,6 @@
 //! Pure context-injection values shared by Store and command dispatch.
 
+use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -28,7 +29,7 @@ pub(crate) fn validate_steer_delivery(effective: &Value) -> crate::Result<()> {
             Ok(())
         }
         Some(_) => Err(crate::Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "session.ready steer_delivery must be turn_safe_point",
         )),
     }

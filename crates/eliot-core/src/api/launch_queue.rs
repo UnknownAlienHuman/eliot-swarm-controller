@@ -1,3 +1,4 @@
+use crate::ErrorCode;
 use crate::{Error, Result, SubmitCommand};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ impl LaunchQueueRequest {
             || self.args.get("owner_override").is_some()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "queue requires interactive launch arguments",
             ));
         }
@@ -89,7 +90,10 @@ impl LaunchQueueListRequest {
             .as_ref()
             .is_some_and(|after| after.is_empty() || after.len() > 256)
         {
-            return Err(Error::new("invalid", "invalid launch queue cursor"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid launch queue cursor",
+            ));
         }
         Ok(())
     }
@@ -124,7 +128,7 @@ impl ManagerBudgetRequest {
             || (self.max_live.is_none() && self.priority.is_none() && self.paused.is_none())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "budget change requires project, assignment revision and a value",
             ));
         }

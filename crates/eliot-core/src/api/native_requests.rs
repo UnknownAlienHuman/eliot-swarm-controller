@@ -5,6 +5,7 @@ use super::{
     DiscoverPage, MAX_DISCOVER_PAGE_BYTES, MAX_OBSERVATION_CURSOR_BYTES, ObservationPage,
     ObservationQuery, agent_views::text,
 };
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -75,7 +76,10 @@ impl AgentDiscoverRequest {
                 .as_ref()
                 .is_some_and(|value| !bounded_text(value, MAX_OBSERVATION_CURSOR_BYTES))
         {
-            return Err(Error::new("invalid", "invalid discovery scope or cursor"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid discovery scope or cursor",
+            ));
         }
         validate_limit(self.limit)
     }
@@ -179,14 +183,14 @@ impl AgentHistoryRequest {
             || (self.view == "items") != self.turn_id.is_some()
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid history source, generation or turn binding",
             ));
         }
         if let Some(turn) = &self.turn_id {
             text(turn)?;
             if !bounded_text(turn, MAX_OBSERVATION_CURSOR_BYTES) {
-                return Err(Error::new("invalid", "invalid history turn_id"));
+                return Err(Error::new(ErrorCode::Invalid, "invalid history turn_id"));
             }
         }
         if let Some(cursor) = &self.cursor {
@@ -237,7 +241,10 @@ fn bounded_text(value: &str, max: usize) -> bool {
 
 fn validate_limit(value: usize) -> Result<()> {
     if !(1..=super::MAX_LIMIT).contains(&value) {
-        return Err(Error::new("invalid", "limit must be between 1 and 1000"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "limit must be between 1 and 1000",
+        ));
     }
     Ok(())
 }
@@ -271,5 +278,5 @@ fn optional_generation<'de, D: serde::Deserializer<'de>>(
 }
 
 fn invalid_response() -> Error {
-    Error::new("unknown", "native metadata response is invalid")
+    Error::new(ErrorCode::Unknown, "native metadata response is invalid")
 }

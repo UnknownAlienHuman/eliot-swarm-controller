@@ -1,4 +1,5 @@
 /// Semantic events and per-turn usage for calls through Eliot's Swarm MCP tool.
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -57,12 +58,15 @@ impl SwarmMcpToolEventData {
                     || turn_id.chars().any(char::is_control)
             })
         {
-            return Err(Error::new("invalid", "Swarm MCP tool event is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Swarm MCP tool event is invalid",
+            ));
         }
         match (kind, self.status) {
             ("tool.started", None) | ("tool.completed", Some(_)) => Ok(()),
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Swarm MCP tool event status does not match its kind",
             )),
         }

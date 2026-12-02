@@ -7,6 +7,7 @@ use super::{
     AgentResultRequest, AgentResultResponse, CommandChildrenRequest, CommandChildrenResponse,
     CommandGetRequest, RuleGetRequest, RuleStateView, TurnGetRequest,
 };
+use crate::ErrorCode;
 use crate::{Command, CommandState, Error, Result, Turn};
 
 impl RuleGetRequest {
@@ -169,7 +170,7 @@ impl AgentResultRequest {
 
 fn binding_mismatch() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "read response does not match the requested binding",
     )
 }

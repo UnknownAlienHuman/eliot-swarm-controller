@@ -11,6 +11,7 @@
 //! (`QueryFullProcessImageNameW`, `NtQueryInformationProcess`); harness
 //! versions follow `docs/harnesses/*`.
 
+use crate::ErrorCode;
 use crate::{Error, Result, SessionUsage};
 use serde_json::{Value, json};
 
@@ -91,7 +92,10 @@ impl Default for HeavyThresholds {
 impl HeavyThresholds {
     pub fn validate(&self) -> Result<()> {
         if self.wall_secs == 0 || self.cpu_secs == 0 || self.rss_bytes == 0 {
-            return Err(Error::new("invalid", "heavy thresholds must be positive"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "heavy thresholds must be positive",
+            ));
         }
         Ok(())
     }
@@ -119,13 +123,13 @@ impl SessionGrowthThresholds {
     pub fn validate(&self) -> Result<()> {
         if !(self.context_ratio > 0.0 && self.context_ratio <= 1.0) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "session growth context ratio must be within (0, 1]",
             ));
         }
         if self.file_bytes == 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "session growth file size must be positive",
             ));
         }
@@ -495,19 +499,28 @@ impl HeavyEpisode {
         if self.category.trim().is_empty()
             || self.category.len() > MAX_HEAVY_PROGRAM_BYTES + MAX_HEAVY_TOKEN_BYTES + 1
         {
-            return Err(Error::new("invalid", "heavy episode category is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "heavy episode category is invalid",
+            ));
         }
         if !matches!(self.category_source.as_str(), "cmdline" | "image") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "heavy episode category source is invalid",
             ));
         }
         if !matches!(self.end_source.as_str(), "observed_exit" | "last_seen") {
-            return Err(Error::new("invalid", "heavy episode end source is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "heavy episode end source is invalid",
+            ));
         }
         if self.ended_at < self.started_at || self.duration_ms < 0 || self.cpu_ms < 0 {
-            return Err(Error::new("invalid", "heavy episode times are invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "heavy episode times are invalid",
+            ));
         }
         Ok(())
     }

@@ -10,6 +10,7 @@ use super::{
     AgentPatchDigestResponse, AgentProcessesResponse, AgentStatsResponse, DaemonPanicTestResponse,
     DaemonStatusResponse, DiagnoseResponse, ProcessPageCursor, ProjectDiscoverResponse,
 };
+use crate::ErrorCode;
 use crate::{Agent, AgentState, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -210,7 +211,7 @@ impl AgentListRequest {
                     .any(|(i, state)| states[..i].contains(state)))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "states must contain 1 through 9 distinct states and cannot accompany state",
             ));
         }
@@ -971,7 +972,7 @@ impl ProjectDiscoverRequest {
         text(&self.workspace)?;
         if self.workspace.len() > 4_096 || !std::path::Path::new(&self.workspace).is_absolute() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project discovery workspace must be an absolute path of at most 4096 bytes",
             ));
         }
@@ -998,7 +999,10 @@ pub struct DiagnoseRequest {
 impl DiagnoseRequest {
     pub fn validate(&self) -> Result<()> {
         if self.target.chars().count() > 256 {
-            return Err(Error::new("invalid", "diagnose target exceeds its bound"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "diagnose target exceeds its bound",
+            ));
         }
         text(&self.target)
     }
@@ -1023,14 +1027,14 @@ pub fn encode_recent_cursor(id: &str, activity: i64) -> String {
 pub fn decode_recent_cursor(cursor: &str) -> Result<(String, i64)> {
     let (id, activity) = cursor
         .rsplit_once('@')
-        .ok_or_else(|| Error::new("invalid", "invalid recent cursor"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "invalid recent cursor"))?;
     text(id)?;
     crate::parse_agent_id(id)?;
     let activity: i64 = activity
         .parse()
-        .map_err(|_| Error::new("invalid", "invalid recent cursor"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid recent cursor"))?;
     if activity < 0 {
-        return Err(Error::new("invalid", "invalid recent cursor"));
+        return Err(Error::new(ErrorCode::Invalid, "invalid recent cursor"));
     }
     Ok((id.to_owned(), activity))
 }
@@ -1045,14 +1049,17 @@ fn binding(id: &str, expected: Option<i64>, agent: &str, actual: i64) -> bool {
 
 fn limit(value: usize) -> Result<()> {
     if !(1..=super::MAX_LIMIT).contains(&value) {
-        return Err(Error::new("invalid", "limit must be between 1 and 1000"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "limit must be between 1 and 1000",
+        ));
     }
     Ok(())
 }
 
 fn edit_cursor(value: &str) -> Result<()> {
     if value.is_empty() || value.len() > EDIT_CURSOR_MAX_BYTES || value.contains('\0') {
-        return Err(Error::new("invalid", "invalid edit cursor"));
+        return Err(Error::new(ErrorCode::Invalid, "invalid edit cursor"));
     }
     Ok(())
 }

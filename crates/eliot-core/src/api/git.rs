@@ -5,6 +5,7 @@
 //! and effect settlement.
 
 use super::agent_views::{ProjectGitHubCliView, ProjectRegistrationView};
+use crate::ErrorCode;
 use crate::{Agent, Error, FrozenSetupFile, Result, WorkspacePhase, WorkspacePreparation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,7 +48,7 @@ impl AgentDiffRequest {
                 .is_some_and(|path| !valid_diff_path(path))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "diff requires a generation and a literal workspace-relative path when supplied",
             ));
         }
@@ -89,7 +90,7 @@ impl AgentDiffRequest {
             || response.files.iter().map(|file| file.hunks).sum::<usize>() > MAX_DIFF_TEXT_HUNKS
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "diff reply does not match the requested bounded workspace view",
             ));
         }
@@ -721,5 +722,5 @@ where
 }
 
 fn invalid(message: impl Into<String>) -> Error {
-    Error::new("invalid", message)
+    Error::new(ErrorCode::Invalid, message)
 }

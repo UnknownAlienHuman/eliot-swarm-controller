@@ -1,6 +1,7 @@
 use super::{
     HandoffResponse, MAX_HANDOFF_SENDS, ProjectAssignment, ProjectManagerIdentity, ReparentedAgent,
 };
+use crate::ErrorCode;
 use crate::{Error, Result, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -95,7 +96,7 @@ impl ProjectTransferRequest {
                     )?;
                     if *grant_revision < 1 || task_command.is_some() || !commands.is_empty() {
                         return Err(Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "remote transfer requires an exact grant revision and no native delivery input",
                         ));
                     }

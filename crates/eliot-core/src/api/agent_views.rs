@@ -6,6 +6,7 @@ use super::{
     GitView, HeavySummaryView, ObservationView, ScriptInterpreter, SessionGrowthView,
     StatsCoverage, WorkSummaryView,
 };
+use crate::ErrorCode;
 use crate::{
     Agent, AgentEdit, AgentState, Command, CommandState, Error, NativeChildActivity,
     NativeChildActivityState, ProcessIdentity, ProcessRecord, ProcessState, ProviderHoldState,
@@ -54,7 +55,7 @@ impl NativeNotice {
                 message.trim().is_empty() || message.chars().count() > 4 * 1024
             })
         {
-            return Err(Error::new("invalid", "native notice is invalid"));
+            return Err(Error::new(ErrorCode::Invalid, "native notice is invalid"));
         }
         Ok(())
     }
@@ -100,7 +101,10 @@ impl AgentProviderHold {
             || self.updated_at < 0
             || (self.waiting_for_active_turn && self.state != ProviderHoldState::Probing)
         {
-            return Err(Error::new("invalid", "Agent provider hold is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Agent provider hold is invalid",
+            ));
         }
         Ok(())
     }
@@ -136,7 +140,10 @@ impl AgentNativeNotice {
             })
             || self.observed_at < 0
         {
-            return Err(Error::new("invalid", "Agent native notice is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Agent native notice is invalid",
+            ));
         }
         Ok(())
     }
@@ -584,7 +591,7 @@ impl AgentSummary {
                 || expected_turn != Some(notice.turn_id.as_str())
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "Agent summary native notice binding is invalid",
                 ));
             }
@@ -762,7 +769,7 @@ impl OwnerRulesDeliveryView {
             || self.delivered != (self.status == OwnerRulesDeliveryStatus::Delivered)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "owner rules delivery view is malformed",
             ));
         }
@@ -887,13 +894,13 @@ impl AgentControlFailure {
             )
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "retained control failure does not match its command scope",
             ));
         }
         let generation = command.generation.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "retained control failure has no generation binding",
             )
         })?;
@@ -934,7 +941,10 @@ impl AgentControlFailure {
             || self.reason.len() > Self::REASON_MAX_BYTES
             || self.generation < 0
         {
-            return Err(Error::new("invalid", "Agent control failure is malformed"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Agent control failure is malformed",
+            ));
         }
         Ok(())
     }
@@ -962,13 +972,13 @@ impl AgentResumeFailure {
             || !matches!(command.state, CommandState::Rejected | CommandState::Failed)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "retained Resume failure does not match its command scope",
             ));
         }
         let generation = command.generation.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "retained Resume failure has no generation",
             )
         })?;
@@ -1006,7 +1016,10 @@ impl AgentResumeFailure {
                 detail.trim().is_empty() || detail.len() > Self::TEXT_MAX_BYTES
             })
         {
-            return Err(Error::new("invalid", "Agent Resume failure is malformed"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Agent Resume failure is malformed",
+            ));
         }
         Ok(())
     }
@@ -1479,7 +1492,7 @@ impl ProjectGitHubCliView {
                 || !std::path::Path::new(value).is_absolute()
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("GitHub CLI {field} must be an absolute path literal"),
                 ));
             }
@@ -1493,7 +1506,7 @@ impl ProjectGitHubCliView {
             || self.host.starts_with('.')
             || self.host.ends_with('.')
         {
-            return Err(Error::new("invalid", "GitHub CLI host is invalid"));
+            return Err(Error::new(ErrorCode::Invalid, "GitHub CLI host is invalid"));
         }
         let mut repository = self.repository.split('/');
         let owner = repository.next().unwrap_or_default();
@@ -1510,7 +1523,7 @@ impl ProjectGitHubCliView {
             })
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "GitHub CLI repository must be an owner/name literal",
             ));
         }
@@ -1533,7 +1546,10 @@ impl ProjectGitHubCliView {
                 .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
             || self.base_ref.chars().any(char::is_control)
         {
-            return Err(Error::new("invalid", "GitHub CLI base_ref is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "GitHub CLI base_ref is invalid",
+            ));
         }
         Ok(())
     }
@@ -1569,7 +1585,7 @@ impl ProjectGitView {
             .any(|(remote, endpoint)| !valid_remote(remote, endpoint))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project Git fetch remotes must be bounded nonempty literals",
             ));
         }
@@ -1584,7 +1600,7 @@ impl ProjectGitView {
                     })
             }) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "project Git publication remotes must be bounded nonempty literals",
                 ));
             }
@@ -1867,7 +1883,7 @@ impl ProjectRegistrationView {
             && (self.git_watch_unsupported || self.origin.is_some() || !self.checkouts.is_empty())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "refreshing project readback carries Git data",
             ));
         }
@@ -1876,7 +1892,7 @@ impl ProjectRegistrationView {
         text(&self.repo_common_dir)?;
         if self.revision < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project registration revision must be nonnegative",
             ));
         }
@@ -1891,7 +1907,7 @@ impl ProjectRegistrationView {
             && !is_repository_name(origin)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "project origin must be a bare repository name",
             ));
         }
@@ -1920,7 +1936,7 @@ impl ProjectRegistrationView {
                     .all(|character| character.is_ascii_alphanumeric() || "-_".contains(character))
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "project interpreter reference is invalid",
                 ));
             }
@@ -1960,7 +1976,10 @@ impl RunningTurnSummary {
     pub fn validate(&self) -> Result<()> {
         text(&self.agent)?;
         if self.generation < 0 {
-            return Err(Error::new("invalid", "running turn generation is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "running turn generation is invalid",
+            ));
         }
         text(&self.turn_id)?;
         Ok(())
@@ -1995,7 +2014,10 @@ impl OwnedProcessSummary {
     pub fn validate(&self) -> Result<()> {
         text(&self.agent)?;
         if self.generation < 0 {
-            return Err(Error::new("invalid", "owned process generation is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "owned process generation is invalid",
+            ));
         }
         Ok(())
     }
@@ -2866,12 +2888,15 @@ pub struct ProcessPageCursor {
 impl ProcessPageCursor {
     pub fn decode(encoded: &str) -> Result<Self> {
         if encoded.len() > PROCESS_CURSOR_MAX_BYTES {
-            return Err(Error::new("invalid", "process cursor exceeds its bound"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "process cursor exceeds its bound",
+            ));
         }
         let object: Map<String, Value> = serde_json::from_str(encoded)
-            .map_err(|_| Error::new("invalid", "invalid process cursor"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid process cursor"))?;
         let cursor: Self = serde_json::from_value(Value::Object(object))
-            .map_err(|_| Error::new("invalid", "invalid process cursor"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "invalid process cursor"))?;
         cursor.validate()?;
         Ok(cursor)
     }
@@ -2879,10 +2904,10 @@ impl ProcessPageCursor {
     pub fn encode(&self) -> Result<String> {
         self.validate()?;
         let encoded = serde_json::to_string(self)
-            .map_err(|_| Error::new("internal", "cannot encode process cursor"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode process cursor"))?;
         if encoded.len() > PROCESS_CURSOR_MAX_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "encoded process cursor exceeds its bound",
             ));
         }
@@ -2893,7 +2918,7 @@ impl ProcessPageCursor {
         self.validate()?;
         if self.agent != agent || self.generation != generation || self.scope != scope {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "process cursor does not match the Agent, generation, and scope",
             ));
         }
@@ -2905,7 +2930,10 @@ impl ProcessPageCursor {
         generation(Some(self.generation))?;
         scope(&self.scope)?;
         if !valid_identity(&self.identity) {
-            return Err(Error::new("invalid", "invalid process cursor identity"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid process cursor identity",
+            ));
         }
         Ok(())
     }
@@ -2921,7 +2949,7 @@ pub(super) fn valid_identity(identity: &ProcessIdentity) -> bool {
 
 pub(super) fn text(value: &str) -> Result<()> {
     if value.trim().is_empty() {
-        return Err(Error::new("invalid", "text must be non-empty"));
+        return Err(Error::new(ErrorCode::Invalid, "text must be non-empty"));
     }
     Ok(())
 }
@@ -2933,7 +2961,7 @@ fn validate_project_allowset(values: &[String], field: &str) -> Result<()> {
         .any(|value| text(value).is_err() || !unique.insert(value.as_str()))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("project {field} must contain unique nonempty values"),
         ));
     }
@@ -2956,7 +2984,7 @@ fn validate_project_run_env(values: &[String]) -> Result<()> {
         !valid || !unique.insert(key)
     }) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "project run_env must contain unique environment names",
         ));
     }
@@ -2965,7 +2993,10 @@ fn validate_project_run_env(values: &[String]) -> Result<()> {
 
 pub(super) fn generation(value: Option<i64>) -> Result<()> {
     if value.is_some_and(|value| value < 0) {
-        return Err(Error::new("invalid", "generation must be nonnegative"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "generation must be nonnegative",
+        ));
     }
     Ok(())
 }
@@ -2973,7 +3004,7 @@ pub(super) fn generation(value: Option<i64>) -> Result<()> {
 pub(super) fn scope(value: &str) -> Result<()> {
     if !matches!(value, "agent" | "workspace") {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "process scope must be agent or workspace",
         ));
     }
@@ -2985,13 +3016,13 @@ pub(super) fn invalid_response_detail(field: &str, agent_id: Option<&str>, rule:
         .map(|id| format!(" for Agent {id}"))
         .unwrap_or_default();
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         format!("Agent view response is invalid: {field}{agent}: {rule}"),
     )
 }
 
 pub(super) fn invalid_response() -> Error {
-    Error::new("unknown", "Agent view response is invalid")
+    Error::new(ErrorCode::Unknown, "Agent view response is invalid")
 }
 
 pub(super) fn required_text<'de, D: serde::Deserializer<'de>>(

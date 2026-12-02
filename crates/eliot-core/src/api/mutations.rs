@@ -2,6 +2,7 @@
 //! bindings, hydration and effect settlement remain in the Router and Store.
 
 use super::{DrainReport, StatusBlocker};
+use crate::ErrorCode;
 use crate::{CommandState, Error, Result, is_coordination_verb, is_user_event_verb};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -39,7 +40,7 @@ impl CommandSubmitRequest {
     /// generation/turn state remain transaction-time Store checks.
     pub fn validate_no_agent_bindings(&self, message: &str) -> Result<()> {
         if self.has_agent_bindings() {
-            Err(Error::new("invalid", message))
+            Err(Error::new(ErrorCode::Invalid, message))
         } else {
             Ok(())
         }
@@ -49,7 +50,10 @@ impl CommandSubmitRequest {
     /// values retain their existing verb/principal-specific admission errors.
     pub fn validate(&self) -> Result<()> {
         if !self.args.is_object() {
-            return Err(Error::new("invalid", "command args must be a JSON object"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "command args must be a JSON object",
+            ));
         }
         if self.verb == "configure"
             && (self.selector.is_some()
@@ -58,13 +62,13 @@ impl CommandSubmitRequest {
                 || self.probe)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "configure takes only a target and an optional generation binding",
             ));
         }
         if self.probe && self.verb != "send" {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "provider probes are supported only for send",
             ));
         }
@@ -74,7 +78,10 @@ impl CommandSubmitRequest {
             )?;
         }
         if self.verb == "git.integrate" && self.selector.is_some() {
-            return Err(Error::new("invalid", "git.integrate cannot use a selector"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "git.integrate cannot use a selector",
+            ));
         }
         if is_user_event_verb(self.verb.as_str()) {
             self.validate_no_agent_bindings(
@@ -132,7 +139,10 @@ impl ShutdownMode {
             "prepare_restart" => Ok(Self::PrepareRestart),
             "cancel_restart" => Ok(Self::CancelRestart),
             "restart" => Ok(Self::Restart),
-            _ => Err(Error::new("invalid", "invalid daemon.shutdown mode")),
+            _ => Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid daemon.shutdown mode",
+            )),
         }
     }
 }
@@ -173,13 +183,13 @@ impl DaemonShutdownRequest {
                 || !(1..=MAX_UPDATE_DRAIN_SECS).contains(&seconds)
         }) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "drain_seconds must be 1–1800 and requires prepare_restart",
             ));
         }
         if self.backup && self.mode != ShutdownMode::Restart {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Store backup requires a committed restart",
             ));
         }
@@ -189,7 +199,7 @@ impl DaemonShutdownRequest {
             }
             (ShutdownMode::Restart | ShutdownMode::CancelRestart, None) | (_, Some(_)) => {
                 Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "restart_id binds restart and cancel to their prepare receipt",
                 ))
             }
@@ -240,7 +250,10 @@ pub(super) fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 
 fn validate_shutdown_id(id: &str) -> Result<()> {
     if id.trim().is_empty() {
-        return Err(Error::new("invalid", "id must be a non-empty string"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "id must be a non-empty string",
+        ));
     }
     Ok(())
 }

@@ -864,6 +864,123 @@ macro_rules! define_methods {
 
 swarm_methods!(define_methods);
 
+/// A shared RPC request with pure request and request-relative reply checks.
+pub trait Checked: Serialize {
+    type Reply: DeserializeOwned;
+    const METHOD: &'static str;
+    fn check(&self) -> Result<()>;
+    fn check_reply(&self, reply: &Self::Reply) -> Result<()>;
+}
+
+macro_rules! checked_requests {
+    ($($request:ty => $reply:ty, $method:ident;)*) => {$(
+        impl Checked for $request {
+            type Reply = $reply;
+            const METHOD: &'static str = METHODS[MethodHandler::$method as usize].name;
+
+            fn check(&self) -> Result<()> {
+                self.validate()
+            }
+
+            fn check_reply(&self, reply: &Self::Reply) -> Result<()> {
+                self.validate_response(reply)
+            }
+        }
+    )*};
+}
+
+checked_requests! {
+    super::AgentListRequest => super::AgentListResponse, AgentList;
+    super::AgentGetRequest => super::AgentGetResponse, AgentGet;
+    super::TurnPreviewWatchRequest => super::TurnPreviewWatchResponse, TurnPreviewWatch;
+    super::AgentResultRequest => super::AgentResultResponse, AgentResult;
+    super::DiagnoseRequest => super::DiagnoseResponse, Diagnose;
+    super::DaemonStatusRequest => super::DaemonStatusResponse, DaemonStatus;
+    super::ProjectDiscoverRequest => super::ProjectDiscoverResponse, ProjectDiscover;
+    super::MailReadRequest => super::MailDelivery, MailRead;
+    super::CommandSubmitRequest => super::CommandSubmitResponse, CommandSubmit;
+    super::CommandGetRequest => crate::Command, CommandGet;
+    super::CommandChildrenRequest => super::CommandChildrenResponse, CommandChildren;
+    super::CommandResolveRequest => super::CommandResolveResponse, CommandResolve;
+    super::ChatOrganizationRequest => super::ChatOrganizationResponse, ChatOrganization;
+    super::ChatAttachRequest => super::ChatOrganizationMutationResponse, ChatAttach;
+    super::ChatDetachRequest => super::ChatOrganizationMutationResponse, ChatDetach;
+    super::ChatTagRequest => super::ChatOrganizationMutationResponse, ChatTag;
+    super::HandoffRequest => super::HandoffResponse, SwarmHandoff;
+    super::SwitchRequest => super::SwitchResponse, SwarmSwitch;
+    super::HarnessModelsRequest => super::HarnessModelsResponse, HarnessModels;
+    super::UsageSummaryRequest => super::UsageSummaryResponse, UsageSummary;
+    super::GoalGetRequest => Option<super::GoalView>, GoalGet;
+    super::WorkspaceListRequest => super::WorkspaceListResponse, WorkspaceList;
+    super::RoutingPreviewRequest => super::RoutingPreviewResponse, RoutingPreview;
+    super::harness::ModelsCatalogWatchRequest => super::harness::ModelsCatalogWatchResponse, ModelsCatalogWatch;
+    super::ModelsCatalogRequest => super::ModelsCatalogResponse, ModelsCatalog;
+    super::HarnessQuotaRequest => super::HarnessQuotaResponse, HarnessQuota;
+    super::ProviderHoldsRequest => super::ProviderHoldsResponse, ProviderHolds;
+    super::ProviderClearHoldRequest => super::ProviderClearHoldResponse, ProviderClearHold;
+    super::ProfileListRequest => super::ProfileListResponse, ProfileList;
+    super::RuleListRequest => super::RuleListResponse, RuleList;
+    super::RuleReadRequest => super::RuleReadResponse, RuleRead;
+    super::RuleSaveRequest => super::RuleSaveResponse, RuleSave;
+    super::RuleDeleteRequest => super::RuleDeleteResponse, RuleDelete;
+    super::ScriptListRequest => super::ScriptListResponse, ScriptList;
+    super::ScriptReadRequest => super::ScriptReadResponse, ScriptRead;
+    super::ScriptSaveRequest => super::ScriptSaveResponse, ScriptSave;
+    super::TimerRunRequest => crate::Command, TimerRun;
+    super::WhoRequest => super::WhoResponse, Who;
+    super::SettingsReadRequest => super::SettingsReadResponse, SettingsRead;
+    super::SettingsSaveRequest => super::SettingsSaveResponse, SettingsSave;
+    super::AgentGitRequest => super::AgentGitResponse, AgentGit;
+    super::AgentPatchDigestRequest => super::AgentPatchDigestResponse, AgentPatchDigest;
+    super::AgentDiffRequest => super::AgentDiffResponse, AgentDiff;
+    super::AgentProcessesRequest => super::AgentProcessesResponse, AgentProcesses;
+    super::AgentStatsRequest => super::AgentStatsResponse, AgentStats;
+    super::TaskListRequest => super::TaskListResponse, TaskList;
+    super::TaskGetRequest => super::TaskGetResponse, TaskGet;
+    super::CheckpointListRequest => super::CheckpointListResponse, CheckpointList;
+    super::CheckpointGetRequest => super::CheckpointGetResponse, CheckpointGet;
+    super::ClaimListRequest => super::ClaimListResponse, ClaimList;
+    super::MailInboxRequest => super::MailInboxResponse, MailInbox;
+    super::GoalSetRequest => super::GoalView, GoalSet;
+    super::GoalPauseRequest => super::GoalView, GoalPause;
+    super::GoalResumeRequest => super::GoalView, GoalResume;
+    super::GoalClearRequest => super::GoalView, GoalClear;
+}
+
+/// The event reads check their reply against the cursor they read after.
+impl Checked for super::EventsBoundsRequest {
+    type Reply = super::EventsBoundsResponse;
+    const METHOD: &'static str = METHODS[MethodHandler::EventsBounds as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &super::EventsBoundsResponse) -> Result<()> {
+        reply.validate()
+    }
+}
+
+impl Checked for super::EventsReadRequest {
+    type Reply = super::EventsReadResponse;
+    const METHOD: &'static str = METHODS[MethodHandler::EventsRead as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &super::EventsReadResponse) -> Result<()> {
+        reply.validate(self.after)
+    }
+}
+
+impl Checked for super::EventsSubscribeRequest {
+    type Reply = super::EventsSubscribeResponse;
+    const METHOD: &'static str = METHODS[MethodHandler::EventsSubscribe as usize].name;
+    fn check(&self) -> Result<()> {
+        self.validate()
+    }
+    fn check_reply(&self, reply: &super::EventsSubscribeResponse) -> Result<()> {
+        reply.validate(self.after)
+    }
+}
+
 /// Unknown methods are classified conservatively by the transport.
 pub fn is_read_only(name: &str) -> bool {
     method(name).is_some_and(|method| !method.mutates)

@@ -1,5 +1,6 @@
 //! Typed Core inputs for rule limits and explicit retained-history catch-up.
 
+use crate::ErrorCode;
 use crate::{Command, CommandState, Error, Result, StderrSnapshot};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -35,7 +36,10 @@ impl RuleShowView {
                 .as_ref()
                 .is_some_and(|refusal| refusal.validate().is_err())
         {
-            return Err(Error::new("invalid", "rule status view is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule status view is invalid",
+            ));
         }
         Ok(())
     }
@@ -59,7 +63,10 @@ impl RuleLastOutcome {
                 .as_ref()
                 .is_some_and(|stderr| stderr.text.len() > MAX_RULE_SHOW_STDERR_BYTES)
         {
-            return Err(Error::new("invalid", "rule last outcome is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule last outcome is invalid",
+            ));
         }
         Ok(())
     }
@@ -88,7 +95,10 @@ impl RuleLastRefusal {
             || self.reason.trim().is_empty()
             || self.reason.len() > MAX_RULE_REJECTION_MESSAGE_BYTES
         {
-            return Err(Error::new("invalid", "rule last refusal is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule last refusal is invalid",
+            ));
         }
         Ok(())
     }
@@ -102,7 +112,7 @@ impl super::reads::RuleGetRequest {
             || response.validate().is_err()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "rule.show response does not match the requested rule",
             ));
         }
@@ -133,11 +143,14 @@ pub struct RuleLimit {
 impl RuleLimit {
     pub fn validate(&self) -> Result<()> {
         if self.max == 0 {
-            return Err(Error::new("invalid", "rule limit max must be positive"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "rule limit max must be positive",
+            ));
         }
         if self.window_ms <= 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule limit window_ms must be positive",
             ));
         }
@@ -146,7 +159,7 @@ impl RuleLimit {
             .is_some_and(|interval| interval <= 0 || interval > self.window_ms)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule limit min_interval_ms must be positive and no greater than window_ms",
             ));
         }
@@ -156,7 +169,7 @@ impl RuleLimit {
                 .as_deref()
                 .is_some_and(|key| key.trim().is_empty() || key.len() > 4096)
         {
-            return Err(Error::new("invalid", "rule limit key is invalid"));
+            return Err(Error::new(ErrorCode::Invalid, "rule limit key is invalid"));
         }
         Ok(())
     }
@@ -219,7 +232,7 @@ impl RuleCatchUpRequest {
         }
         if self.after_seq < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule catch-up after_seq must be nonnegative",
             ));
         }
@@ -228,7 +241,7 @@ impl RuleCatchUpRequest {
             .is_some_and(|through| through < self.after_seq)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule catch-up through_seq must not precede after_seq",
             ));
         }
@@ -256,7 +269,7 @@ impl RuleCatchUpRequest {
                 .is_none_or(|revision| revision < 0)
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "rule.catch_up response does not match the requested rule and range",
             ));
         }
@@ -267,7 +280,7 @@ impl RuleCatchUpRequest {
 fn validate_text(value: &str, field: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!("rule catch-up {field} must be nonempty"),
         ));
     }

@@ -15,6 +15,7 @@ use super::{
     project_assignment::ProjectAssignment,
     waits::WaitTurnRef,
 };
+use crate::ErrorCode;
 use crate::{AgentState, Error, Result, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ pub const MAX_ORG_MEMBERS_TOTAL: usize = 1_000;
 fn validate_mutation_id(id: &str) -> Result<()> {
     if id.trim().is_empty() || id.len() > 256 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "mutation id must be a nonblank string of at most 256 bytes",
         ));
     }
@@ -46,7 +47,7 @@ fn validate_mutation_id(id: &str) -> Result<()> {
 fn validate_agents(agents: &[String]) -> Result<()> {
     if agents.is_empty() || agents.len() > MAX_ORG_AGENTS {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "organization selection carries 1 to 16 Agents",
         ));
     }
@@ -55,7 +56,7 @@ fn validate_agents(agents: &[String]) -> Result<()> {
         parse_agent_id(agent)?;
         if !seen.insert(agent) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "organization selection must not repeat an Agent",
             ));
         }
@@ -76,7 +77,7 @@ pub(super) fn validate_project_name(value: &str, field: &str) -> Result<()> {
 pub(super) fn validate_tags(tags: &[String]) -> Result<()> {
     if tags.len() > MAX_ORG_TAGS {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "organization tags carry at most 16 entries",
         ));
     }
@@ -88,12 +89,15 @@ pub(super) fn validate_tags(tags: &[String]) -> Result<()> {
             || tag.contains(char::is_control)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "organization tags are trimmed nonempty strings of at most 64 bytes",
             ));
         }
         if !seen.insert(tag) {
-            return Err(Error::new("invalid", "organization tags must not repeat"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "organization tags must not repeat",
+            ));
         }
     }
     Ok(())
@@ -140,7 +144,7 @@ impl OrgLinkView {
         validate_tags(&self.tags)?;
         if self.revision < 1 {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization link revision is invalid",
             ));
         }
@@ -193,10 +197,13 @@ impl OrgMemberView {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)?;
         if self.generation < 0 {
-            return Err(Error::new("invalid", "member generation is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "member generation is invalid",
+            ));
         }
         if self.harness.trim().is_empty() {
-            return Err(Error::new("invalid", "member harness is invalid"));
+            return Err(Error::new(ErrorCode::Invalid, "member harness is invalid"));
         }
         if let Some(parent) = &self.parent {
             parse_agent_id(parent)?;
@@ -204,7 +211,7 @@ impl OrgMemberView {
         parse_agent_id(&self.root)?;
         if !self.chat && self.project.trim().is_empty() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization response carries a projectless Agent",
             ));
         }
@@ -218,7 +225,7 @@ impl OrgMemberView {
                     || workspace.contains(char::is_control))
             {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "organization response workspace is invalid",
                 ));
             }
@@ -240,7 +247,7 @@ fn validate_content_source(agent: &str, source: Option<&WaitTurnRef>) -> Result<
             || source.turn_id.contains(char::is_control)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "content source must bind this Agent to a turn id of at most 256 bytes",
             ));
         }
@@ -301,11 +308,14 @@ impl OrgGroupView {
         }
         if let Some(registration) = &self.registration {
             registration.validate().map_err(|_| {
-                Error::new("unknown", "organization response registration is invalid")
+                Error::new(
+                    ErrorCode::Unknown,
+                    "organization response registration is invalid",
+                )
             })?;
             if self.project.as_deref() != Some(registration.id.as_str()) {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "organization group registration differs",
                 ));
             }
@@ -316,7 +326,7 @@ impl OrgGroupView {
             || self.capacity.is_some()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization group carries team detail without a registration",
             ));
         }
@@ -324,14 +334,17 @@ impl OrgGroupView {
             && self.project.as_deref() != Some(assignment.project.as_str())
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization group assignment differs",
             ));
         }
         if let Some(manager) = &self.manager {
-            manager
-                .validate()
-                .map_err(|_| Error::new("unknown", "organization response manager is invalid"))?;
+            manager.validate().map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "organization response manager is invalid",
+                )
+            })?;
         }
         if let Some(capacity) = &self.capacity
             && (capacity.validate().is_err()
@@ -341,7 +354,7 @@ impl OrgGroupView {
                     .is_none_or(|project| capacity.scope != format!("project:{project}")))
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization response capacity is invalid",
             ));
         }
@@ -351,7 +364,7 @@ impl OrgGroupView {
             .is_some_and(|intent| intent.trim().is_empty() || intent.len() > 256)
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization response transfer is invalid",
             ));
         }
@@ -359,11 +372,14 @@ impl OrgGroupView {
             let mut seen = std::collections::HashSet::new();
             for root in &self.conflicting_roots {
                 parse_agent_id(root).map_err(|_| {
-                    Error::new("unknown", "organization conflicting root is invalid")
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "organization conflicting root is invalid",
+                    )
                 })?;
                 if !seen.insert(root) {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "organization conflicting roots repeat",
                     ));
                 }
@@ -375,7 +391,7 @@ impl OrgGroupView {
         if self.member_total < self.members.len() || self.members.len() > MAX_ORG_MEMBERS_PER_GROUP
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization group member bound differs",
             ));
         }
@@ -419,7 +435,10 @@ impl ChatOrganizationRequest {
         if let Some(query) = &self.query
             && query.trim().is_empty()
         {
-            return Err(Error::new("invalid", "organization query must be nonblank"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "organization query must be nonblank",
+            ));
         }
         Ok(())
     }
@@ -435,7 +454,7 @@ impl ChatOrganizationRequest {
                 || (reply.groups.is_empty() && self.after.is_none()))
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization response differs from its project filter",
             ));
         }
@@ -472,7 +491,7 @@ impl ChatOrganizationResponse {
     pub fn validate(&self) -> Result<()> {
         if self.event_watermark < 0 {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization response watermark is invalid",
             ));
         }
@@ -483,13 +502,16 @@ impl ChatOrganizationResponse {
             // Registered projects sort first; the unplaced bucket sorts last.
             let key = group.project.as_deref().unwrap_or("\u{10ffff}");
             if previous.is_some_and(|prev| key <= prev) {
-                return Err(Error::new("unknown", "organization groups are not ordered"));
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "organization groups are not ordered",
+                ));
             }
             previous = Some(key);
             members += group.members.len();
             if group.members_truncated && group.member_total <= group.members.len() {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "organization group truncation differs",
                 ));
             }
@@ -499,7 +521,7 @@ impl ChatOrganizationResponse {
             || (self.truncated && self.member_total <= members)
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization response member bound differs",
             ));
         }
@@ -508,7 +530,7 @@ impl ChatOrganizationResponse {
                 validate_project_name(after, "organization response")?;
                 let Some(last) = self.groups.last() else {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "organization group truncation differs",
                     ));
                 };
@@ -517,14 +539,14 @@ impl ChatOrganizationResponse {
                 // the cursor for the next page.
                 if last.project.as_deref() != Some(after.as_str()) {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "organization group truncation differs",
                     ));
                 }
             }
             (true, None) | (false, Some(_)) => {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "organization group truncation differs",
                 ));
             }
@@ -544,7 +566,7 @@ fn validate_expected_revision(expected: &Option<Vec<i64>>, agents: &[String]) ->
     };
     if expected.len() != agents.len() || expected.iter().any(|revision| *revision < 0) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "organization expected revisions carry one nonnegative entry per Agent",
         ));
     }
@@ -583,7 +605,10 @@ impl ChatAttachRequest {
                 &link.agent != agent || link.project_link.as_deref() != Some(&self.project)
             })
         {
-            return Err(Error::new("unknown", "attach response binding differs"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "attach response binding differs",
+            ));
         }
         Ok(())
     }
@@ -620,7 +645,10 @@ impl ChatDetachRequest {
                 .zip(&self.agents)
                 .any(|(link, agent)| &link.agent != agent || link.project_link.is_some())
         {
-            return Err(Error::new("unknown", "detach response binding differs"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "detach response binding differs",
+            ));
         }
         Ok(())
     }
@@ -658,7 +686,10 @@ impl ChatTagRequest {
                 &link.agent != agent || link.tags != self.tags || link.content_source.is_some()
             })
         {
-            return Err(Error::new("unknown", "tag response binding differs"));
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "tag response binding differs",
+            ));
         }
         Ok(())
     }
@@ -698,7 +729,7 @@ impl ChatGroupRequest {
         }
         if self.rules.is_empty() || self.rules.len() > MAX_ORG_TAGS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "content grouping requires 1 to 16 rules",
             ));
         }
@@ -724,7 +755,7 @@ impl ChatGroupRequest {
         reply.validate()?;
         let [link] = reply.links.as_slice() else {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "content grouping response binding differs",
             ));
         };
@@ -738,7 +769,7 @@ impl ChatGroupRequest {
                 .all(|tag| self.rules.iter().any(|rule| rule.tag == *tag))
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "content grouping response binding differs",
             ));
         }
@@ -772,7 +803,7 @@ impl OrgRowChange {
         validate_tags(&self.tags)?;
         if self.revision < 1 {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization change revision is invalid",
             ));
         }
@@ -798,7 +829,7 @@ impl OrganizationChangedEvent {
         validate_mutation_id(&self.id)?;
         if self.rows.len() > MAX_ORG_AGENTS {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization change row bound differs",
             ));
         }
@@ -823,7 +854,7 @@ impl ChatOrganizationMutationResponse {
         validate_mutation_id(&self.id)?;
         if self.links.is_empty() || self.links.len() > MAX_ORG_AGENTS {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "organization mutation link bound differs",
             ));
         }

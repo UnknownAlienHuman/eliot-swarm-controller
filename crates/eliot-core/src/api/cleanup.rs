@@ -1,4 +1,5 @@
 //! Bounded, generation-owned artifact cleanup. Effects and path policy live in the daemon.
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +76,7 @@ impl ArtifactRegisterRequest {
             )
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid artifact path, kind, purpose or expiry",
             ));
         }
@@ -100,7 +101,7 @@ impl ArtifactReconcileRequest {
             reason.trim().is_empty() || reason.len() > 512 || reason.chars().any(char::is_control)
         }) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid Owner custody release reason",
             ));
         }
@@ -219,7 +220,7 @@ impl CleanupPlanRequest {
                 .is_some_and(|token| PlanContinuation::decode(token).is_err())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "cleanup scope, cutoff or continuation is invalid",
             ));
         }
@@ -299,8 +300,9 @@ pub enum CleanupContinuationInputSchema {
 impl PlanContinuation {
     pub fn encode(&self) -> Result<String> {
         self.validate_fields()?;
-        let payload = serde_json::to_vec(self)
-            .map_err(|_| Error::new("internal", "cleanup continuation could not encode"))?;
+        let payload = serde_json::to_vec(self).map_err(|_| {
+            Error::new(ErrorCode::Internal, "cleanup continuation could not encode")
+        })?;
         let mut token = String::with_capacity(3 + payload.len() * 2);
         token.push_str("c1_");
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -314,20 +316,28 @@ impl PlanContinuation {
         let parsed = if let Some(encoded) = text.strip_prefix("c1_") {
             let (pairs, trailing) = encoded.as_bytes().as_chunks::<2>();
             if pairs.is_empty() || !trailing.is_empty() {
-                return Err(Error::new("invalid", "cleanup continuation is invalid"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "cleanup continuation is invalid",
+                ));
             }
             let mut payload = Vec::with_capacity(pairs.len());
             for &[high, low] in pairs {
-                let high = cleanup_hex_value(high)
-                    .ok_or_else(|| Error::new("invalid", "cleanup continuation is invalid"))?;
-                let low = cleanup_hex_value(low)
-                    .ok_or_else(|| Error::new("invalid", "cleanup continuation is invalid"))?;
+                let high = cleanup_hex_value(high).ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "cleanup continuation is invalid")
+                })?;
+                let low = cleanup_hex_value(low).ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "cleanup continuation is invalid")
+                })?;
                 payload.push((high << 4) | low);
             }
             let parsed: PlanContinuation = serde_json::from_slice(&payload)
-                .map_err(|_| Error::new("invalid", "cleanup continuation is invalid"))?;
+                .map_err(|_| Error::new(ErrorCode::Invalid, "cleanup continuation is invalid"))?;
             if parsed.encode()?.as_str() != text {
-                return Err(Error::new("invalid", "cleanup continuation is invalid"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "cleanup continuation is invalid",
+                ));
             }
             parsed
         } else {
@@ -339,7 +349,7 @@ impl PlanContinuation {
                     serde_json::from_str::<String>(text)
                         .and_then(|unquoted| serde_json::from_str::<PlanContinuation>(&unquoted))
                 })
-                .map_err(|_| Error::new("invalid", "cleanup continuation is invalid"))?
+                .map_err(|_| Error::new(ErrorCode::Invalid, "cleanup continuation is invalid"))?
         };
         parsed.validate_fields()?;
         Ok(parsed)
@@ -375,7 +385,10 @@ impl PlanContinuation {
                         .any(|byte| cleanup_hex_value(byte).is_none())
             })
         {
-            return Err(Error::new("invalid", "cleanup continuation is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "cleanup continuation is invalid",
+            ));
         }
         Ok(())
     }
@@ -469,7 +482,7 @@ impl CleanupApplyRequest {
                 || artifacts.iter().any(|id| !seen.insert(id.as_str()))
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "cleanup artifact selection must be unique and at most 64 ids",
                 ));
             }
@@ -535,7 +548,7 @@ impl CleanupApplyAllRequest {
         cleanup_id(&self.id)?;
         if self.scope == CleanupScope::SelfTree {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "bulk cleanup requires project or all scope",
             ));
         }
@@ -619,7 +632,7 @@ fn cleanup_id(id: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
     {
-        return Err(Error::new("invalid", "cleanup id must be a ULID"));
+        return Err(Error::new(ErrorCode::Invalid, "cleanup id must be a ULID"));
     }
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Native-family handoff wire data and pure acknowledgement/readback checks.
 //! Store remains authoritative for the transaction and successor publication.
 
+use crate::ErrorCode;
 use crate::{Error, Result, SecretPolicy, parse_agent_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -133,7 +134,7 @@ impl SourceHandoff {
         // Check every immutable field before redacting even the mutable reason.
         if immutable_secret {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "source.handoff contains a credential in immutable metadata",
             ));
         }
@@ -160,7 +161,10 @@ impl SourceHandoff {
                 .as_ref()
                 .is_some_and(|gap| gap.gap_id.trim().is_empty() || gap.reason.trim().is_empty())
         {
-            return Err(Error::new("invalid", "invalid native source handoff"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid native source handoff",
+            ));
         }
         validate_families(&self.families)
     }
@@ -191,7 +195,7 @@ fn validate_families(families: &[String]) -> Result<()> {
             .any(|pair| pair[0] == pair[1])
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "handoff families must be nonempty and unique",
         ));
     }
@@ -202,7 +206,7 @@ fn validate_families(families: &[String]) -> Result<()> {
         )
     }) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "handoff cannot transfer daemon-owned families",
         ));
     }
@@ -211,7 +215,7 @@ fn validate_families(families: &[String]) -> Result<()> {
         .any(|family| matches!(family.as_str(), "child" | "goal" | "usage"))
     {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "handoff family is not implemented",
         ));
     }
@@ -226,7 +230,7 @@ fn sorted_families(families: &[String]) -> Vec<&str> {
 
 fn unproven() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "source handoff acknowledgement or current ownership is unproven",
     )
 }

@@ -25,13 +25,13 @@ use eliot_core::api::{
     AgentArchiveRequest, AgentDeleteRequest, AgentGetRequest, AgentGetResponse, AgentListRequest,
     AgentListResponse, AgentResultRequest, AgentResultResponse, AgentTreeResponse, ArchivedFilter,
     ChatAttachRequest, ChatDetachRequest, ChatOrganizationMutationResponse,
-    ChatOrganizationRequest, ChatOrganizationResponse, ChatTagRequest, CleanupApplyRequest,
-    CleanupApplyResponse, CleanupJobState, CleanupJobStatus, CleanupPlan, CleanupPlanRequest,
-    CleanupStatusRequest, CommandCancelRequest, CommandCancelResponse, CommandChildrenRequest,
-    CommandChildrenResponse, CommandGetRequest, CommandResolution, CommandResolveRequest,
-    CommandResolveResponse, CommandSubmitRequest, CommandSubmitResponse, DaemonStatusRequest,
-    DaemonStatusResponse, DiagnoseRequest, DiagnoseResponse, EventsBoundsRequest,
-    EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
+    ChatOrganizationRequest, ChatOrganizationResponse, ChatTagRequest, Checked,
+    CleanupApplyRequest, CleanupApplyResponse, CleanupJobState, CleanupJobStatus, CleanupPlan,
+    CleanupPlanRequest, CleanupStatusRequest, CommandCancelRequest, CommandCancelResponse,
+    CommandChildrenRequest, CommandChildrenResponse, CommandGetRequest, CommandResolution,
+    CommandResolveRequest, CommandResolveResponse, CommandSubmitRequest, CommandSubmitResponse,
+    DaemonStatusRequest, DaemonStatusResponse, DiagnoseRequest, DiagnoseResponse,
+    EventsBoundsRequest, EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
     EventsSubscribeRequest, EventsSubscribeResponse, GenerationBoundary, HandoffRequest,
     HandoffResponse, HarnessModelsRequest, HarnessModelsResponse, LaunchIntentGetRequest,
     LaunchIntentView, LaunchQueueListRequest, LaunchQueueRequest, LaunchQueueView,
@@ -86,126 +86,6 @@ where
         .build()
         .expect("desktop tokio runtime")
         .block_on(future)
-}
-
-/// A request that carries its own checks both ways (`validate`, and
-/// `validate_response` for its reply), with its method and reply type:
-/// [`call`] runs both, so the mapping of a reply that fails them lives in
-/// one place ([`invalid_reply`]).
-pub trait Checked: serde::Serialize {
-    type Reply: serde::de::DeserializeOwned;
-    const METHOD: &'static str;
-    fn check(&self) -> Result<()>;
-    fn check_reply(&self, reply: &Self::Reply) -> Result<()>;
-}
-
-/// The requests the desktop sends through [`call`]: request type, reply
-/// type and method.
-macro_rules! checked {
-    ($($request:ty => $reply:ty, $method:literal;)*) => {$(
-        impl Checked for $request {
-            type Reply = $reply;
-            const METHOD: &'static str = $method;
-            fn check(&self) -> Result<()> {
-                self.validate()
-            }
-            fn check_reply(&self, reply: &$reply) -> Result<()> {
-                self.validate_response(reply)
-            }
-        }
-    )*};
-}
-
-checked! {
-    AgentListRequest => AgentListResponse, "agent.list";
-    AgentGetRequest => AgentGetResponse, "agent.get";
-    TurnPreviewWatchRequest => TurnPreviewWatchResponse, "turn.preview.watch";
-    AgentResultRequest => AgentResultResponse, "agent.result";
-    DiagnoseRequest => DiagnoseResponse, "diagnose";
-    DaemonStatusRequest => DaemonStatusResponse, "daemon.status";
-    eliot_core::api::ProjectDiscoverRequest => eliot_core::api::ProjectDiscoverResponse, "project.discover";
-    eliot_core::api::MailReadRequest => eliot_core::api::MailDelivery, "mail.read";
-    CommandSubmitRequest => CommandSubmitResponse, "command.submit";
-    CommandGetRequest => Command, "command.get";
-    CommandChildrenRequest => CommandChildrenResponse, "command.children";
-    CommandResolveRequest => CommandResolveResponse, "command.resolve";
-    ChatOrganizationRequest => ChatOrganizationResponse, "chat.organization";
-    ChatAttachRequest => ChatOrganizationMutationResponse, "chat.attach";
-    ChatDetachRequest => ChatOrganizationMutationResponse, "chat.detach";
-    ChatTagRequest => ChatOrganizationMutationResponse, "chat.tag";
-    HandoffRequest => HandoffResponse, "swarm.handoff";
-    SwitchRequest => SwitchResponse, "swarm.switch";
-    HarnessModelsRequest => HarnessModelsResponse, "harness.models";
-    UsageSummaryRequest => UsageSummaryResponse, "usage.summary";
-    eliot_core::api::GoalGetRequest => Option<eliot_core::api::GoalView>, "goal.get";
-    eliot_core::api::WorkspaceListRequest => eliot_core::api::WorkspaceListResponse, "workspace.list";
-    eliot_core::api::RoutingPreviewRequest => eliot_core::api::RoutingPreviewResponse, "routing.preview";
-    eliot_core::api::harness::ModelsCatalogWatchRequest => eliot_core::api::harness::ModelsCatalogWatchResponse, "models.catalog.watch";
-    eliot_core::api::ModelsCatalogRequest => eliot_core::api::ModelsCatalogResponse, "models.catalog";
-    eliot_core::api::HarnessQuotaRequest => eliot_core::api::HarnessQuotaResponse, "harness.quota";
-    eliot_core::api::ProviderHoldsRequest => eliot_core::api::ProviderHoldsResponse, "provider.holds";
-    eliot_core::api::ProviderClearHoldRequest => eliot_core::api::ProviderClearHoldResponse, "provider.clear_hold";
-    eliot_core::api::ProfileListRequest => eliot_core::api::ProfileListResponse, "profile.list";
-    eliot_core::api::RuleListRequest => eliot_core::api::RuleListResponse, "rule.list";
-    eliot_core::api::RuleReadRequest => eliot_core::api::RuleReadResponse, "rule.read";
-    eliot_core::api::RuleSaveRequest => eliot_core::api::RuleSaveResponse, "rule.save";
-    eliot_core::api::RuleDeleteRequest => eliot_core::api::RuleDeleteResponse, "rule.delete";
-    eliot_core::api::ScriptListRequest => eliot_core::api::ScriptListResponse, "script.list";
-    eliot_core::api::ScriptReadRequest => eliot_core::api::ScriptReadResponse, "script.read";
-    eliot_core::api::ScriptSaveRequest => eliot_core::api::ScriptSaveResponse, "script.save";
-    eliot_core::api::TimerRunRequest => Command, "timer.run";
-    eliot_core::api::WhoRequest => eliot_core::api::WhoResponse, "who";
-    eliot_core::api::SettingsReadRequest => eliot_core::api::SettingsReadResponse, "settings.read";
-    eliot_core::api::SettingsSaveRequest => eliot_core::api::SettingsSaveResponse, "settings.save";
-    eliot_core::api::AgentGitRequest => eliot_core::api::AgentGitResponse, "agent.git";
-    eliot_core::api::AgentPatchDigestRequest => eliot_core::api::AgentPatchDigestResponse, "agent.patch_digest";
-    eliot_core::api::AgentDiffRequest => eliot_core::api::AgentDiffResponse, "agent.diff";
-    eliot_core::api::AgentProcessesRequest => eliot_core::api::AgentProcessesResponse, "agent.processes";
-    eliot_core::api::AgentStatsRequest => eliot_core::api::AgentStatsResponse, "agent.stats";
-    eliot_core::api::TaskListRequest => eliot_core::api::TaskListResponse, "task.list";
-    eliot_core::api::TaskGetRequest => eliot_core::api::TaskGetResponse, "task.get";
-    eliot_core::api::CheckpointListRequest => eliot_core::api::CheckpointListResponse, "checkpoint.list";
-    eliot_core::api::CheckpointGetRequest => eliot_core::api::CheckpointGetResponse, "checkpoint.get";
-    eliot_core::api::ClaimListRequest => eliot_core::api::ClaimListResponse, "claim.list";
-    eliot_core::api::MailInboxRequest => eliot_core::api::MailInboxResponse, "mail.inbox";
-    eliot_core::api::GoalSetRequest => eliot_core::api::GoalView, "goal.set";
-    eliot_core::api::GoalPauseRequest => eliot_core::api::GoalView, "goal.pause";
-    eliot_core::api::GoalResumeRequest => eliot_core::api::GoalView, "goal.resume";
-    eliot_core::api::GoalClearRequest => eliot_core::api::GoalView, "goal.clear";
-}
-
-/// The event reads check their reply against the cursor they read after.
-impl Checked for EventsBoundsRequest {
-    type Reply = EventsBoundsResponse;
-    const METHOD: &'static str = "events.bounds";
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &EventsBoundsResponse) -> Result<()> {
-        reply.validate()
-    }
-}
-
-impl Checked for EventsReadRequest {
-    type Reply = EventsReadResponse;
-    const METHOD: &'static str = "events.read";
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &EventsReadResponse) -> Result<()> {
-        reply.validate(self.after)
-    }
-}
-
-impl Checked for EventsSubscribeRequest {
-    type Reply = EventsSubscribeResponse;
-    const METHOD: &'static str = "events.subscribe";
-    fn check(&self) -> Result<()> {
-        self.validate()
-    }
-    fn check_reply(&self, reply: &EventsSubscribeResponse) -> Result<()> {
-        reply.validate(self.after)
-    }
 }
 
 /// One daemon call: the request's own check, the authenticated call, and

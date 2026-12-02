@@ -1,4 +1,5 @@
 //! Committed fleet totals and paged project overview details.
+use crate::ErrorCode;
 use crate::{AgentState, CapacityScope, Error, Result, parse_agent_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -45,7 +46,7 @@ impl ProjectOverviewRequest {
                     .any(|row| row.project.as_ref() != Some(project)))
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project.overview response is invalid",
             ));
         }
@@ -91,7 +92,7 @@ impl ScopeUsage {
             max_live: self.limit,
         }
         .validate()
-        .map_err(|_| Error::new("unknown", "project.overview response is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Unknown, "project.overview response is invalid"))?;
         Ok(())
     }
 }
@@ -118,14 +119,14 @@ pub struct OverviewManagerView {
 impl OverviewManagerView {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)
-            .map_err(|_| Error::new("unknown", "project.overview response is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "project.overview response is invalid"))?;
         if self.generation < 1
             || self.branch.as_ref().is_some_and(|branch| {
                 branch.trim().is_empty() || branch.len() > 1024 || branch.contains(char::is_control)
             })
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project.overview response is invalid",
             ));
         }
@@ -151,19 +152,20 @@ pub struct OverviewWorkerView {
 impl OverviewWorkerView {
     pub fn validate(&self) -> Result<()> {
         parse_agent_id(&self.agent)
-            .map_err(|_| Error::new("unknown", "project.overview response is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "project.overview response is invalid"))?;
         if self.generation < 0 || self.harness.trim().is_empty() || self.root.trim().is_empty() {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project.overview response is invalid",
             ));
         }
         if let Some(parent) = &self.parent {
-            parse_agent_id(parent)
-                .map_err(|_| Error::new("unknown", "project.overview response is invalid"))?;
+            parse_agent_id(parent).map_err(|_| {
+                Error::new(ErrorCode::Unknown, "project.overview response is invalid")
+            })?;
         }
         parse_agent_id(&self.root)
-            .map_err(|_| Error::new("unknown", "project.overview response is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Unknown, "project.overview response is invalid"))?;
         Ok(())
     }
 }
@@ -186,8 +188,9 @@ pub struct NativeChildView {
 impl NativeChildView {
     pub fn validate(&self) -> Result<()> {
         for id in [&self.child, &self.producer] {
-            parse_agent_id(id)
-                .map_err(|_| Error::new("unknown", "project.overview response is invalid"))?;
+            parse_agent_id(id).map_err(|_| {
+                Error::new(ErrorCode::Unknown, "project.overview response is invalid")
+            })?;
         }
         if self.producer_generation < 0
             || self
@@ -196,7 +199,7 @@ impl NativeChildView {
                 .is_some_and(|project| project.trim().is_empty())
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project.overview response is invalid",
             ));
         }
@@ -335,7 +338,7 @@ impl ProjectOverviewEntry {
         for workspace in &self.workspaces {
             if workspace.agent.trim().is_empty() {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "project.overview response is invalid",
                 ));
             }
@@ -360,7 +363,7 @@ impl ProjectOverviewEntry {
             || self.capacity[1].scope != CapacityScope::manager_assignment_scope(&self.project)
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project.overview response is invalid",
             ));
         }
@@ -369,7 +372,7 @@ impl ProjectOverviewEntry {
                 || dirty.oldest_observed_at.is_some() != (dirty.clean > 0 || dirty.dirty > 0))
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project overview dirty coverage is invalid",
             ));
         }
@@ -379,7 +382,7 @@ impl ProjectOverviewEntry {
                 || usage.generations_included < usage.agents_included
             {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "project overview usage coverage is invalid",
                 ));
             }
@@ -438,7 +441,7 @@ impl FleetTotals {
         for entry in &self.live_by_harness {
             if entry.harness.trim().is_empty() {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "project.overview response is invalid",
                 ));
             }
@@ -447,7 +450,7 @@ impl FleetTotals {
         if by_harness != self.live_harnesses || self.native_child_total < self.native_children.len()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project.overview response is invalid",
             ));
         }
@@ -457,7 +460,7 @@ impl FleetTotals {
         self.capacity.validate()?;
         if self.capacity.scope != "global:swarm" {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project.overview response is invalid",
             ));
         }
@@ -500,7 +503,7 @@ impl ProjectOverviewResponse {
             entry.validate()?;
             if entry.project <= previous {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     "project.overview response is invalid",
                 ));
             }
@@ -512,7 +515,7 @@ impl ProjectOverviewResponse {
             || self.page_complete == self.next_cursor.is_some()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "project.overview response is invalid",
             ));
         }

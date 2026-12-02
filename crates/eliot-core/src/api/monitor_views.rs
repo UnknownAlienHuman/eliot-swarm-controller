@@ -1,5 +1,6 @@
 //! Cached monitoring projections. Null counters and coverage remain unknown facts.
 use super::{ChildRunLineCounts, SourceState};
+use crate::ErrorCode;
 use crate::{
     AgentEdit, AgentState, GitBaseline, GitCommit, GitPathStatus, ProcessRecord, ProcessSample,
     WorkspacePhase,
@@ -60,7 +61,7 @@ impl AttentionThresholdsResponse {
             })
         {
             return Err(crate::Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "attention threshold view is invalid",
             ));
         }

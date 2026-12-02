@@ -10,6 +10,7 @@
 //! every policy: a worker that talks to the owner's daemon with the owner's
 //! identity is an authority leak, so Swarm names can never be allow-listed.
 
+use crate::ErrorCode;
 use crate::{Error, Result};
 
 /// Keep the owner's native MCP surface plus Eliot's Agent-scoped server.
@@ -45,7 +46,7 @@ impl McpPolicy {
             Some(MCP_POLICY_INHERIT) => Ok(Self::Inherit),
             Some(MCP_POLICY_MINIMAL) => Ok(Self::Minimal),
             Some(_) => Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "mcp must be inherit or minimal",
             )),
         }
@@ -60,7 +61,7 @@ impl McpPolicy {
             None | Some(serde_json::Value::Null) => Ok(Self::Inherit),
             Some(serde_json::Value::String(raw)) => Self::parse(Some(raw)),
             Some(_) => Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "frozen profile mcp policy must be inherit or minimal",
             )),
         }
@@ -72,7 +73,10 @@ impl McpPolicy {
 /// The returned names keep file order for deterministic snapshots.
 pub fn validate_allow_list(raw: &[String]) -> Result<Vec<String>> {
     if raw.len() > MAX_MCP_ALLOW_ENTRIES {
-        return Err(Error::new("profile_error", "mcp_allow exceeds 64 entries"));
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "mcp_allow exceeds 64 entries",
+        ));
     }
     let mut names = Vec::with_capacity(raw.len());
     for entry in raw {
@@ -82,19 +86,19 @@ pub fn validate_allow_list(raw: &[String]) -> Result<Vec<String>> {
             || name.chars().any(char::is_control)
         {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "mcp_allow names must be non-empty, at most 128 bytes and contain no controls",
             ));
         }
         if is_swarm_reserved_server_name(name) {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "mcp_allow cannot include a Swarm MCP server",
             ));
         }
         if names.iter().any(|kept| *kept == name) {
             return Err(Error::new(
-                "profile_error",
+                ErrorCode::ProfileError,
                 "mcp_allow contains a duplicate server name",
             ));
         }
@@ -133,7 +137,7 @@ pub fn parse_snapshot_allow_list(
                     Some(name) => raw.push(name.to_owned()),
                     None => {
                         return Err(Error::new(
-                            "profile_error",
+                            ErrorCode::ProfileError,
                             "frozen profile mcp_allow must be an array of strings",
                         ));
                     }
@@ -142,7 +146,7 @@ pub fn parse_snapshot_allow_list(
             validate_allow_list(&raw)
         }
         Some(_) => Err(Error::new(
-            "profile_error",
+            ErrorCode::ProfileError,
             "frozen profile mcp_allow must be an array of strings",
         )),
     }

@@ -1,3 +1,4 @@
+use crate::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -34,10 +35,14 @@ impl NativeWarning {
         message: &str,
         truncated: bool,
     ) -> Result<String> {
-        let digest = crate::canonical_json_sha256(&serde_json::json!([
-            thread, code, message, truncated,
-        ]))
-        .map_err(|_| Error::new("internal", "native warning identity could not be encoded"))?;
+        let digest =
+            crate::canonical_json_sha256(&serde_json::json!([thread, code, message, truncated,]))
+                .map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "native warning identity could not be encoded",
+                )
+            })?;
         let digest = digest
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -60,14 +65,14 @@ impl NativeWarning {
 
     pub fn validate_data(data: &Value, thread: Option<&str>) -> Result<()> {
         let warning: Self = serde_json::from_value(data.clone())
-            .map_err(|_| Error::new("invalid", "native warning schema is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "native warning schema is invalid"))?;
         warning.validate_for_thread(thread)
     }
 
     pub fn validate_for_thread(&self, thread: Option<&str>) -> Result<()> {
         if self.thread_id.is_empty() || Some(self.thread_id.as_str()) != thread {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native warning names another thread",
             ));
         }
@@ -76,7 +81,7 @@ impl NativeWarning {
             || self.message.len() > MAX_NATIVE_WARNING_BYTES
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "native warning exceeds its diagnostic bounds",
             ));
         }
@@ -146,7 +151,7 @@ pub fn validate_unclassified_native_data(data: &Value) -> Result<()> {
         return Ok(());
     }
     Err(Error::new(
-        "invalid",
+        ErrorCode::Invalid,
         "unclassified native fact must contain only bounded diagnostic metadata",
     ))
 }

@@ -2,6 +2,7 @@
 //! select existing records; they never admit or retry an external effect.
 
 use super::{agent_views::objects, mutations::nullable};
+use crate::ErrorCode;
 use crate::{Agent, Command, Error, Result, Turn};
 use serde::{Deserialize, Serialize};
 
@@ -70,7 +71,7 @@ impl RuleStateView {
         }
         if self.revision < 0 || self.current_cursor < 0 || self.suppressed_count < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule revision, cursor and suppression count must be nonnegative",
             ));
         }
@@ -79,7 +80,10 @@ impl RuleStateView {
             .as_deref()
             .is_some_and(|reason| reason.trim().is_empty())
         {
-            return Err(Error::new("invalid", "paused_reason must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "paused_reason must be nonempty",
+            ));
         }
         match (
             self.retiring_revision,
@@ -96,7 +100,7 @@ impl RuleStateView {
                 Ok(())
             }
             _ => Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule retirement progress must be a complete, ordered tuple",
             )),
         }
@@ -172,7 +176,7 @@ impl ResultCursor {
         validate_generation(self.generation)?;
         if self.insertion_seq <= 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "result cursor insertion sequence must be positive",
             ));
         }
@@ -265,13 +269,16 @@ impl AgentResultRequest {
             validate_id(turn_id)?;
         }
         if !(1..=super::MAX_LIMIT).contains(&self.limit) {
-            return Err(Error::new("invalid", "limit must be between 1 and 1000"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "limit must be between 1 and 1000",
+            ));
         }
         if let Some(before) = &self.before {
             before.validate()?;
             if self.turn_id.is_some() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "before cannot be combined with an exact turn_id",
                 ));
             }
@@ -280,7 +287,7 @@ impl AgentResultRequest {
                 .is_some_and(|generation| generation != before.generation)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "result cursor generation must match the requested generation",
                 ));
             }
@@ -330,7 +337,10 @@ impl CommandChildrenRequest {
             crate::command::validate_command_id(after)?;
         }
         if !(1..=super::MAX_LIMIT).contains(&self.limit) {
-            return Err(Error::new("invalid", "limit must be between 1 and 1000"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "limit must be between 1 and 1000",
+            ));
         }
         Ok(())
     }
@@ -386,7 +396,7 @@ fn validate_id(value: &str) -> Result<()> {
 
 pub(super) fn validate_identifier(value: &str, message: &'static str) -> Result<()> {
     if value.trim().is_empty() {
-        return Err(Error::new("invalid", message));
+        return Err(Error::new(ErrorCode::Invalid, message));
     }
     Ok(())
 }
@@ -394,7 +404,7 @@ pub(super) fn validate_identifier(value: &str, message: &'static str) -> Result<
 pub(super) fn validate_generation(value: i64) -> Result<()> {
     if value < 0 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "generation must be a nonnegative integer",
         ));
     }

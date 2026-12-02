@@ -7,6 +7,7 @@
 //! scope; cumulative counters sum only where every included snapshot supplies
 //! them, and cost sums only within one verbatim unit, never converted.
 
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +33,7 @@ impl ProjectAssignmentUsageRequest {
         super::project_assignment::validate_name(&self.project, "params.project")?;
         if self.epoch.is_some_and(|epoch| epoch < 1) || self.after.is_some_and(|after| after < 1) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "assignment usage epoch and cursor must be positive",
             ));
         }
@@ -163,7 +164,7 @@ impl ProfileNativeChildUsage {
                 .is_some_and(|tokens| tokens < 0)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "doctor native-child usage sample is invalid",
             ));
         }
@@ -217,7 +218,7 @@ impl UsageSummaryRequest {
             .count();
         if scopes != 1 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "usage summary needs exactly one of agent, project or root",
             ));
         }
@@ -234,11 +235,14 @@ impl UsageSummaryRequest {
         }
         if let Some(generation) = self.generation {
             if generation < 0 {
-                return Err(Error::new("invalid", "generation must be nonnegative"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "generation must be nonnegative",
+                ));
             }
             if self.agent.is_none() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "usage summary generation needs the agent scope",
                 ));
             }
@@ -638,7 +642,7 @@ impl UsageSummaryResponse {
 fn validate_text(value: &str) -> Result<()> {
     if value.trim().is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "usage summary identifiers must be non-empty strings",
         ));
     }
@@ -646,7 +650,7 @@ fn validate_text(value: &str) -> Result<()> {
 }
 
 fn invalid_response() -> Error {
-    Error::new("unknown", "usage summary response is invalid")
+    Error::new(ErrorCode::Unknown, "usage summary response is invalid")
 }
 
 fn present_text<'de, D: serde::Deserializer<'de>>(

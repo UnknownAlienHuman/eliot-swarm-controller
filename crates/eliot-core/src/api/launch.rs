@@ -1,3 +1,4 @@
+use crate::ErrorCode;
 use crate::{Error, Result, RoutingDecision};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -99,7 +100,7 @@ impl LaunchCommandArgs {
                 .is_some_and(|models| models.iter().any(|allowed| allowed.as_str() == Some(model)))
         {
             return Err(Error::new(
-                "model_outside_launch_bounds",
+                ErrorCode::ModelOutsideLaunchBounds,
                 "requested model is outside the saved profile's launch_models",
             ));
         }
@@ -112,7 +113,7 @@ impl LaunchCommandArgs {
             && saved["effort"].as_str() != Some(effort)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "delegated launch effort must match the saved profile",
             ));
         }
@@ -154,9 +155,12 @@ impl LaunchCommandArgs {
     }
 
     pub fn required_text<'a>(value: Option<&'a str>, field: &str) -> Result<&'a str> {
-        value
-            .filter(|text| !text.trim().is_empty())
-            .ok_or_else(|| Error::new("invalid", format!("{field} must be a non-empty string")))
+        value.filter(|text| !text.trim().is_empty()).ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                format!("{field} must be a non-empty string"),
+            )
+        })
     }
 
     pub fn optional_text<'a>(
@@ -165,7 +169,10 @@ impl LaunchCommandArgs {
         field: &str,
     ) -> Result<Option<&'a str>> {
         if value.is_none() && original.get(field).is_some_and(|value| !value.is_null()) {
-            return Err(Error::new("invalid", format!("{field} must be a string")));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                format!("{field} must be a string"),
+            ));
         }
         Ok(value)
     }

@@ -102,7 +102,7 @@ pub fn reason_message(code: &str, message: &str) -> String {
 
 impl Error {
     pub fn user_message(&self) -> String {
-        reason_message(&self.code, &self.message)
+        reason_message(self.code.as_str(), &self.message)
     }
 }
 

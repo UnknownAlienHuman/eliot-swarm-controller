@@ -1,6 +1,7 @@
 //! Owner provider-hold reads and corrective writes.
 
 use super::{DEFAULT_LIMIT, MAX_LIMIT, mutations::nullable, reads::validate_identifier};
+use crate::ErrorCode;
 use crate::limits::MAX_COMMAND_ID_BYTES;
 use crate::routing::validate_provider_scope;
 use crate::{Error, ProviderHold, Result};
@@ -27,7 +28,7 @@ impl ProviderHoldsRequest {
             .is_some_and(|scope| validate_provider_scope(scope).is_err())
             || !(1..=MAX_LIMIT).contains(&self.effective_limit())
         {
-            return Err(Error::new("invalid", "invalid provider hold page"));
+            return Err(Error::new(ErrorCode::Invalid, "invalid provider hold page"));
         }
         Ok(())
     }
@@ -102,7 +103,7 @@ impl ProviderClearHoldRequest {
             .is_some_and(|command| validate_probe_command(command).is_err())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "invalid expected provider probe command",
             ));
         }
@@ -129,7 +130,7 @@ fn validate_probe_command(command: &str) -> Result<()> {
     validate_identifier(command, "invalid provider hold write id")?;
     if command.len() > MAX_COMMAND_ID_BYTES {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "expected provider probe command exceeds its byte limit",
         ));
     }
@@ -138,7 +139,7 @@ fn validate_probe_command(command: &str) -> Result<()> {
 
 fn unproven() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "provider response does not match its requested binding",
     )
 }

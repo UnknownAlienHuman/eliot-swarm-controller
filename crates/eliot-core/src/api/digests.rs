@@ -9,6 +9,7 @@
 //! through the standard mail notice gate and never emits an attention
 //! incident.
 
+use crate::ErrorCode;
 use crate::{
     Error, Result, fence_untrusted_prefix, parse_agent_id, presentation::fenced_untrusted_len,
 };
@@ -70,24 +71,31 @@ impl SwarmDigestRequest {
 
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() {
-            return Err(Error::new("invalid", "digest id must be non-empty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "digest id must be non-empty",
+            ));
         }
-        parse_agent_id(&self.to)
-            .map_err(|_| Error::new("invalid", "digest recipient must be a concrete Agent id"))?;
+        parse_agent_id(&self.to).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "digest recipient must be a concrete Agent id",
+            )
+        })?;
         if self.mode != "all" && self.mode != "any" {
-            return Err(Error::new("invalid", "mode must be all or any"));
+            return Err(Error::new(ErrorCode::Invalid, "mode must be all or any"));
         }
         let total = self.total();
         if total == 0 || total > MAX_SWARM_WAIT_TARGETS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "digest requires 1..=256 captured entries",
             ));
         }
         for id in &self.commands {
             if id.trim().is_empty() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "digest identifiers must be non-empty strings",
                 ));
             }
@@ -154,16 +162,23 @@ pub struct SwarmDigestResponse {
 impl SwarmDigestResponse {
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() {
-            return Err(Error::new("invalid", "digest id must be non-empty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "digest id must be non-empty",
+            ));
         }
-        parse_agent_id(&self.to)
-            .map_err(|_| Error::new("invalid", "digest recipient must be a concrete Agent id"))?;
+        parse_agent_id(&self.to).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "digest recipient must be a concrete Agent id",
+            )
+        })?;
         if self.mode != "all" && self.mode != "any" {
-            return Err(Error::new("invalid", "mode must be all or any"));
+            return Err(Error::new(ErrorCode::Invalid, "mode must be all or any"));
         }
         if self.state != "pending" && self.state != "delivered" {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "digest state must be pending or delivered",
             ));
         }
@@ -172,23 +187,26 @@ impl SwarmDigestResponse {
             if parse_agent_id(destination).is_err()
                 || self.delivery_id.as_deref() != Some(&format!("{}/{}", self.id, destination))
             {
-                return Err(Error::new("invalid", "digest delivery id is invalid"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "digest delivery id is invalid",
+                ));
             }
             if !self.completed {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "a delivered digest must be completed",
                 ));
             }
         } else if self.delivery_id.is_some() || self.delivery_to.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "a pending digest carries no delivery id",
             ));
         }
         if self.results.len() > MAX_SWARM_WAIT_TARGETS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "digest response exceeds the entry bound",
             ));
         }
@@ -202,11 +220,11 @@ impl SwarmDigestResponse {
                 .map(|entry| &entry.facts)
                 .collect::<Vec<_>>(),
         )
-        .map_err(|_| Error::new("invalid", "digest facts could not be encoded"))?
+        .map_err(|_| Error::new(ErrorCode::Invalid, "digest facts could not be encoded"))?
         .len();
         if facts_frame > super::MAX_WAIT_FACTS_FRAME_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "digest response exceeds its child facts frame budget",
             ));
         }
@@ -454,7 +472,7 @@ pub fn digest_text(id: &str, to: &str, mode: &str, results: &[WaitEntryResult]) 
 
 fn binding_mismatch() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "digest response does not match the requested binding",
     )
 }

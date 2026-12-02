@@ -4,6 +4,7 @@
 //! harness plugins expose no Goal protocol. A money budget (`max_cost`) is
 //! kept only from the Agent's native session cost in its own unit.
 
+use crate::ErrorCode;
 use crate::{Error, Result, api::coordination::normalize_claim_glob, limits::MAX_TEXT_BYTES};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -108,7 +109,7 @@ pub fn derive_goal_check_deadline_ms(
 /// The normal Agent worktree is implicit, so linked worktrees share history.
 pub fn goal_check_digest(check: &[String], cwd: Option<&str>) -> Result<String> {
     let encoded = serde_json::to_vec(&(check, cwd))
-        .map_err(|_| Error::new("internal", "goal check argv could not be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "goal check argv could not be encoded"))?;
     Ok(crate::api::inference::sha256_hex(&encoded))
 }
 
@@ -135,7 +136,10 @@ impl GoalMode {
         match value {
             "eliot" => Ok(Self::Eliot),
             "native" => Ok(Self::Native),
-            _ => Err(Error::new("invalid", "goal mode must be eliot or native")),
+            _ => Err(Error::new(
+                ErrorCode::Invalid,
+                "goal mode must be eliot or native",
+            )),
         }
     }
 }
@@ -168,7 +172,10 @@ impl GoalStatus {
             "cleared" => Ok(Self::Cleared),
             "completed" => Ok(Self::Completed),
             "blocked" => Ok(Self::Blocked),
-            _ => Err(Error::new("internal", "invalid stored goal status")),
+            _ => Err(Error::new(
+                ErrorCode::Internal,
+                "invalid stored goal status",
+            )),
         }
     }
 }
@@ -286,14 +293,14 @@ impl GoalEscalation {
     fn validate(&self) -> Result<()> {
         if self.model.is_none() && self.effort.is_none() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal escalation needs a model or an effort",
             ));
         }
         for value in [&self.model, &self.effort].into_iter().flatten() {
             if value.trim().is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "goal escalation model and effort must be short names",
                 ));
             }
@@ -303,7 +310,7 @@ impl GoalEscalation {
             || self.reason.chars().any(char::is_control)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal escalation needs a one-line reason of at most 256 bytes",
             ));
         }
@@ -353,13 +360,13 @@ impl GoalCostLimit {
                 .any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal cost unit must be a nonempty native unit name of at most 64 bytes",
             ));
         }
         if !(1..=MAX_GOAL_COST_MICROS).contains(&self.amount_micros) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal cost limit must be positive and at most 1e9 units",
             ));
         }
@@ -371,20 +378,20 @@ impl GoalDefinition {
     pub fn validate(&self) -> Result<()> {
         if self.text.trim().is_empty() || self.text.len() > MAX_GOAL_TEXT_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal text must be nonempty and at most 64 KiB",
             ));
         }
         if self.check.is_empty() || self.check.len() > MAX_GOAL_CHECK_ARGS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal check requires 1 to 32 explicit argv elements",
             ));
         }
         for arg in &self.check {
             if arg.is_empty() || arg.len() > MAX_GOAL_CHECK_ARG_BYTES {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "goal check argv elements must be nonempty and at most 4 KiB",
                 ));
             }
@@ -393,7 +400,7 @@ impl GoalDefinition {
             && (cwd.trim().is_empty() || cwd.len() > MAX_GOAL_CHECK_ARG_BYTES)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal check cwd must be nonempty and at most 4 KiB",
             ));
         }
@@ -401,7 +408,7 @@ impl GoalDefinition {
             !(MIN_GOAL_CHECK_TIMEOUT_MS..=MAX_GOAL_CHECK_TIMEOUT_MS).contains(&timeout_ms)
         }) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal check timeout must be between 1s and 10m",
             ));
         }
@@ -414,7 +421,7 @@ impl GoalDefinition {
                 && !(1..=MAX_GOAL_LIMIT).contains(&limit)
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("goal {name} must be between 1 and 1000000"),
                 ));
             }
@@ -423,7 +430,7 @@ impl GoalDefinition {
             && !(MIN_GOAL_CADENCE_MS..=MAX_GOAL_CADENCE_MS).contains(&cadence_ms)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal cadence must be between 1 minute and 7 days in milliseconds",
             ));
         }
@@ -440,14 +447,14 @@ impl GoalDefinition {
         ] {
             if globs.len() > MAX_GOAL_SCOPE_GLOBS {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("goal {name} takes at most {MAX_GOAL_SCOPE_GLOBS} globs"),
                 ));
             }
             for glob in globs {
                 normalize_claim_glob(glob).map_err(|_| {
                     Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         format!(
                             "goal {name} globs are project-relative with / separators and *, ** and ? only"
                         ),
@@ -470,7 +477,7 @@ impl GoalDefinition {
     pub fn require_auto_bound(&self) -> Result<()> {
         if self.cadence_ms.is_none() && self.max_turns.is_none() && self.max_rounds.is_none() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal without a cadence drives automatically on idle and needs max_turns or max_rounds",
             ));
         }
@@ -566,7 +573,7 @@ impl GoalCounters {
         ] {
             if value < 0 {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("goal counter {name} must be nonnegative"),
                 ));
             }
@@ -574,10 +581,16 @@ impl GoalCounters {
         if let Some(observation) = &self.last_observation
             && observation.len() > MAX_GOAL_OBSERVATION_BYTES
         {
-            return Err(Error::new("invalid", "goal observation exceeds 4 KiB"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal observation exceeds 4 KiB",
+            ));
         }
         if self.cost_spent_micros.is_some_and(|spent| spent < 0) {
-            return Err(Error::new("invalid", "goal spent cost must be nonnegative"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal spent cost must be nonnegative",
+            ));
         }
         Ok(())
     }
@@ -683,7 +696,10 @@ impl GoalMarkerState {
         match value {
             "running" => Ok(Self::Running),
             "unknown" => Ok(Self::Unknown),
-            _ => Err(Error::new("internal", "invalid stored goal marker state")),
+            _ => Err(Error::new(
+                ErrorCode::Internal,
+                "invalid stored goal marker state",
+            )),
         }
     }
 }
@@ -702,19 +718,19 @@ impl GoalRoundMarker {
     pub fn validate(&self) -> Result<()> {
         if self.round_key.trim().is_empty() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal round marker key must be nonempty",
             ));
         }
         if self.generation < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal round marker generation must be nonnegative",
             ));
         }
         if self.revision < 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal round marker revision must be nonnegative",
             ));
         }
@@ -763,23 +779,32 @@ impl GoalView {
     pub fn validate(&self) -> Result<()> {
         validate_agent(&self.agent)?;
         if self.generation < 0 {
-            return Err(Error::new("invalid", "goal generation must be nonnegative"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal generation must be nonnegative",
+            ));
         }
         if self.revision < 0 {
-            return Err(Error::new("invalid", "goal revision must be nonnegative"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal revision must be nonnegative",
+            ));
         }
         if self.cadence_anchor_ms.is_some_and(|anchor| anchor < 0) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal cadence anchor must be nonnegative",
             ));
         }
         if self.definition.cadence_ms.is_none() && self.cadence_anchor_ms.is_some() {
-            return Err(Error::new("invalid", "goal cadence anchor needs a cadence"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal cadence anchor needs a cadence",
+            ));
         }
         if self.definition.cadence_ms.is_some() && self.cadence_anchor_ms.is_none() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "cadenced goal needs its captured anchor",
             ));
         }
@@ -790,12 +815,15 @@ impl GoalView {
             .is_some_and(|at| at < 0 || self.definition.max_cost.is_none())
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal cost baseline observation is invalid",
             ));
         }
         if self.cost_status.trim().is_empty() || self.cost_status.len() > 256 {
-            return Err(Error::new("invalid", "goal cost status must be short text"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal cost status must be short text",
+            ));
         }
         if let Some(marker) = &self.round_marker {
             marker.validate()?;
@@ -821,7 +849,10 @@ fn default_mode() -> GoalMode {
 impl GoalSetRequest {
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new("invalid", "goal set id must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal set id must be nonempty",
+            ));
         }
         validate_agent(&self.agent)?;
         self.definition.validate()?;
@@ -841,7 +872,7 @@ impl GoalSetRequest {
             || response.validate().is_err()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "goal.set response does not match the requested goal",
             ));
         }
@@ -873,7 +904,7 @@ impl GoalGetRequest {
             || view.validate().is_err()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "goal.get response does not match the requested goal",
             ));
         }
@@ -895,14 +926,17 @@ pub struct GoalPauseRequest {
 impl GoalPauseRequest {
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new("invalid", "goal pause id must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal pause id must be nonempty",
+            ));
         }
         validate_agent(&self.agent)?;
         if let Some(reason) = &self.reason
             && (reason.trim().is_empty() || reason.len() > MAX_GOAL_OBSERVATION_BYTES)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "goal pause reason must be nonempty and at most 4 KiB",
             ));
         }
@@ -916,7 +950,7 @@ impl GoalPauseRequest {
             || response.validate().is_err()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "goal.pause response does not match the requested goal",
             ));
         }
@@ -936,7 +970,10 @@ pub struct GoalClearRequest {
 impl GoalClearRequest {
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new("invalid", "goal clear id must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal clear id must be nonempty",
+            ));
         }
         validate_agent(&self.agent)
     }
@@ -948,7 +985,7 @@ impl GoalClearRequest {
             || response.validate().is_err()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "goal.clear response does not match the requested goal",
             ));
         }
@@ -968,7 +1005,10 @@ pub struct GoalResumeRequest {
 impl GoalResumeRequest {
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new("invalid", "goal resume id must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal resume id must be nonempty",
+            ));
         }
         validate_agent(&self.agent)
     }
@@ -980,7 +1020,7 @@ impl GoalResumeRequest {
             || response.validate().is_err()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "goal.resume response does not match the requested goal",
             ));
         }
@@ -1011,7 +1051,10 @@ impl GoalRoundCloseRequest {
         {
             return Ok((kind, number));
         }
-        Err(Error::new("invalid", "round must be idle:SEQ or slot:N"))
+        Err(Error::new(
+            ErrorCode::Invalid,
+            "round must be idle:SEQ or slot:N",
+        ))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1021,7 +1064,10 @@ impl GoalRoundCloseRequest {
             || self.generation.is_some_and(|n| n < 1)
             || self.revision.is_some_and(|n| n < 1)
         {
-            return Err(Error::new("invalid", "invalid Goal round close binding"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid Goal round close binding",
+            ));
         }
         Ok(())
     }
@@ -1037,7 +1083,7 @@ impl GoalRoundCloseRequest {
             || response.event_seq < 1
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "Goal round close receipt does not match the request",
             ));
         }
@@ -1075,26 +1121,32 @@ pub struct GoalRoundRequest {
 impl GoalRoundRequest {
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() || self.id.len() > MAX_TEXT_BYTES {
-            return Err(Error::new("invalid", "goal round id must be nonempty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "goal round id must be nonempty",
+            ));
         }
         validate_agent(&self.agent)?;
         match (self.idle_seq, self.slot) {
             (Some(idle_seq), None) => {
                 if idle_seq < 0 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "goal round idle_seq must be nonnegative",
                     ));
                 }
             }
             (None, Some(slot)) => {
                 if slot < 1 {
-                    return Err(Error::new("invalid", "goal round slot must be at least 1"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "goal round slot must be at least 1",
+                    ));
                 }
             }
             _ => {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "goal round needs exactly one of idle_seq, slot",
                 ));
             }
@@ -1110,7 +1162,7 @@ impl GoalRoundRequest {
             || response.view.validate().is_err()
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "goal.round response does not match the requested goal",
             ));
         }
@@ -1122,13 +1174,13 @@ impl GoalRoundRequest {
                     .is_none_or(|id| id.trim().is_empty() || id == self.id)
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "goal.round continuation does not match the requested mutation",
                     ));
                 }
                 let Some(continuation) = &response.continuation else {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "goal.round continuation omits its admitted command",
                     ));
                 };
@@ -1138,13 +1190,13 @@ impl GoalRoundRequest {
                     || continuation.linked_command.is_some()
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "goal.round continuation does not match the requested mutation",
                     ));
                 }
                 if response.reason.is_some() {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "continued goal.round response must not carry a block reason",
                     ));
                 }
@@ -1158,7 +1210,7 @@ impl GoalRoundRequest {
                     || response.continuation.is_some()
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "blocked or retryable goal.round response must carry only a reason",
                     ));
                 }
@@ -1174,7 +1226,7 @@ impl GoalRoundRequest {
                         ))
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "retryable goal.round response requires an active Goal and a recognized retry reason",
                     ));
                 }
@@ -1185,7 +1237,7 @@ impl GoalRoundRequest {
                     || response.continuation.is_some()
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "completed goal.round response must not carry a continuation",
                     ));
                 }
@@ -1263,7 +1315,10 @@ pub struct GoalRoundResponse {
 
 fn validate_agent(agent: &str) -> Result<()> {
     if agent.trim().is_empty() {
-        return Err(Error::new("invalid", "goal agent must be nonempty"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "goal agent must be nonempty",
+        ));
     }
     Ok(())
 }

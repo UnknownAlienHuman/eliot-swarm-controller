@@ -1,4 +1,5 @@
 //! Owner-triggered retention maintenance pass values.
+use crate::ErrorCode;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -48,7 +49,7 @@ impl MaintenanceRunResponse {
         ] {
             if value < 0 {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("maintenance.run response {name} is negative"),
                 ));
             }
@@ -69,7 +70,7 @@ impl MaintenancePurgeLegacyAttentionRequest {
     pub fn validate(&self) -> Result<()> {
         if self.expected_message_count.is_some_and(|count| count < 0) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "expected_message_count must be non-negative",
             ));
         }
@@ -91,7 +92,7 @@ impl MaintenancePurgeLegacyAttentionRequest {
         };
         if !valid {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "maintenance purge response does not match its request",
             ));
         }
@@ -114,7 +115,7 @@ impl MaintenancePurgeLegacyAttentionResponse {
     pub fn validate(&self) -> Result<()> {
         if self.matching_count < 0 || self.deleted_count < 0 {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "maintenance purge response contains a negative count",
             ));
         }
@@ -122,7 +123,7 @@ impl MaintenancePurgeLegacyAttentionResponse {
             || (self.applied && self.deleted_count != self.matching_count)
         {
             return Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "maintenance purge response has inconsistent counts",
             ));
         }
@@ -144,7 +145,10 @@ pub struct RetentionPreviewRequest {
 impl RetentionPreviewRequest {
     pub fn validate(&self) -> Result<()> {
         if self.events_days.is_some() && self.events_seconds.is_some() {
-            return Err(Error::new("invalid", "set only one event retention window"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "set only one event retention window",
+            ));
         }
         if [
             self.events_days,
@@ -157,7 +161,10 @@ impl RetentionPreviewRequest {
         .flatten()
         .any(|value| value <= 0)
         {
-            return Err(Error::new("invalid", "retention windows must be positive"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "retention windows must be positive",
+            ));
         }
         Ok(())
     }
