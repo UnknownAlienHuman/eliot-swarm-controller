@@ -5,6 +5,7 @@ use super::{
     commit_transaction, decode_json, encode_json, insert_write_tx, load_agent_by_num,
     require_nonempty, sql_error, validate_id_age, write_binding,
 };
+use eliot_core::ErrorCode;
 mod admin;
 use admin::{clear_hold_tx, get, get_many, list_page};
 
@@ -474,7 +475,10 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let Some(agent) = load_agent_by_num(&tx, num)? else {
-                return Err(Error::new("not_found", "provider probe Agent disappeared"));
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    "provider probe Agent disappeared",
+                ));
             };
             if !agent.is_automatic_provider_probe()
                 || !matches!(
@@ -484,7 +488,7 @@ impl Store {
                 || agent.active_turn.is_some()
                 || !agent.pending.is_empty()
             {
-                return Err(Error::new("busy", "provider probe has not ended"));
+                return Err(Error::new(ErrorCode::Busy, "provider probe has not ended"));
             }
             if let Some(blocker) =
                 super::agent_lifecycle::custody_blocker_tx(&tx, num, false, None)?
@@ -906,7 +910,7 @@ impl Store {
         request.validate()?;
         if principal != "owner" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "provider hold correction requires the owner principal",
             ));
         }
@@ -924,7 +928,7 @@ impl Store {
 
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "provider hold write id is already used by a command",
             ));
         }
@@ -941,13 +945,13 @@ impl Store {
                 || old_digest != payload_digest
             {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "provider hold write id is bound to another principal, method, or payload",
                 ));
             }
             let value =
                 serde_json::from_value::<ProviderClearHoldResponse>(decode_json(&old_result)?)
-                    .map_err(|error| Error::new("internal", error.to_string()))?;
+                    .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change {
@@ -964,7 +968,7 @@ impl Store {
         ) {
             Ok(cleared) => cleared,
             Err(error)
-                if error.code == "bad_state"
+                if error.code == ErrorCode::BadState
                     && request.expected_probe_command.is_some()
                     && get(&tx, &request.scope)?.is_none() =>
             {
@@ -1016,7 +1020,7 @@ pub(super) fn require_unheld_tx(tx: &Transaction<'_>, agent: &Agent) -> Result<(
     let scope = core::frozen_provider_scope(agent)?;
     if get(tx, &scope)?.is_some() {
         return Err(Error::new(
-            "provider_held",
+            ErrorCode::ProviderHeld,
             format!("provider scope {scope} is held pending owner correction or an eligible probe"),
         ));
     }
@@ -1027,9 +1031,8 @@ pub(super) fn require_model_unheld(connection: &rusqlite::Connection, agent: &Ag
     if let Some(hold) = get(connection, &core::model_hold_scope(&agent.profile))?
         && let Some(mismatch) = hold.source.and_then(|source| source.model_mismatch)
     {
-        return Err(
-            Error::new("provider_held", mismatch.reason()).with_where("provider.model_mismatch")
-        );
+        return Err(Error::new(ErrorCode::ProviderHeld, mismatch.reason())
+            .with_where("provider.model_mismatch"));
     }
     Ok(())
 }
@@ -1072,7 +1075,7 @@ pub(super) fn launch_probe(
         None => Ok(false),
         Some(hold) if at.is_some_and(|now| automatic_probe_due(&hold, now)) => Ok(true),
         Some(_) => Err(Error::new(
-            "provider_held",
+            ErrorCode::ProviderHeld,
             format!("provider scope {scope} is held pending owner correction or an eligible probe"),
         )),
     }
@@ -1116,7 +1119,7 @@ pub(super) fn admit_send_tx(
         && agent.profile_snapshot.get(core::PROVIDER_PROBE_LAUNCH_ARG) == Some(&Value::Bool(true))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "provider probe sessions accept only their bound input",
         ));
     }
@@ -1124,7 +1127,7 @@ pub(super) fn admit_send_tx(
     let Some(hold) = get(tx, &scope)? else {
         return if probe {
             Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "a provider probe requires an eligible rate-limit or quota hold",
             ))
         } else {
@@ -1149,13 +1152,13 @@ pub(super) fn admit_send_tx(
         .is_some_and(|retry_after| retry_after > now)
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "provider probe is not eligible before retry_after",
         ));
     }
     if automatic && !automatic_probe_due(&hold, now) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "automatic provider probe is not due",
         ));
     }
@@ -1171,7 +1174,7 @@ pub(super) fn admit_send_tx(
             .map_err(sql_error)?;
         if !owner {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "this provider hold requires Owner action",
             ));
         }
@@ -1189,7 +1192,7 @@ pub(super) fn admit_send_tx(
         .map_err(sql_error)?;
     if !command_is_probe {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "provider probe claim is not bound to its admitted SEND",
         ));
     }
@@ -1280,14 +1283,14 @@ pub(super) fn require_dispatch_tx(
             || command.args[core::PROVIDER_PROBE_LAUNCH_ARG].as_str() != Some(scope.as_str()))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "provider probe launch lost its daemon-owned chat binding",
         ));
     }
     let Some(hold) = get(tx, &scope)? else {
         if command.probe || background_launch {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "provider probe lost its durable hold claim",
             ));
         }
@@ -1362,7 +1365,7 @@ pub(super) fn terminal_tx(
         || agent.observe_only
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "provider hold fact is not bound to the controlled terminal turn",
         ));
     }
@@ -1373,7 +1376,7 @@ pub(super) fn terminal_tx(
         .map(|command_id| -> Result<_> {
             let command = super::load_command_record(tx, command_id)?.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "provider hold terminal references an unknown command",
                 )
             })?;
@@ -1384,7 +1387,7 @@ pub(super) fn terminal_tx(
                 || command.state != CommandState::Applied
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "provider hold terminal is not bound to the exact applied SEND",
                 ));
             }
@@ -1456,7 +1459,7 @@ pub(super) fn terminal_tx(
                 .map_err(sql_error)?;
             if changed != 1 {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "provider probe hold changed before successful terminal commit",
                 ));
             }
@@ -1599,12 +1602,12 @@ pub(super) fn model_mismatch_tx(
         || turn.is_none()
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "model mismatch is not bound to the owned turn",
         ));
     }
     let mismatch: core::ProviderModelMismatch = serde_json::from_value(evidence.clone())
-        .map_err(|_| Error::new("invalid", "invalid model mismatch hold evidence"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "invalid model mismatch hold evidence"))?;
     mismatch.validate()?;
     let turn_id = turn.unwrap_or_default();
     tx.execute(
@@ -1968,7 +1971,7 @@ fn has_intervening_same_scope_restriction_tx(
     // the scan below is complete.
     let accepted_seq = accepted_seq.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "provider probe has no durable admission event",
         )
     })?;
@@ -1992,7 +1995,7 @@ fn has_intervening_same_scope_restriction_tx(
         .map_err(sql_error)?;
     let terminal_seq = terminal_seq.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "provider probe terminal event was not stored before settlement",
         )
     })?;
@@ -2081,7 +2084,7 @@ fn next_automatic_probe_at(now: i64, completed_probes: i64) -> i64 {
 
 fn provider_held() -> Error {
     Error::new(
-        "provider_held",
+        ErrorCode::ProviderHeld,
         "provider scope is held pending owner correction or an eligible probe",
     )
 }

@@ -1,5 +1,6 @@
 //! Transactional Owner transfer over the current assignment and the existing H1/H2 edits.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalStatus, HandoffRequest, HierarchyLimits, PROJECT_TRANSFER_METHOD, ProjectAssignment,
     ProjectManagerIdentity, ProjectTransferAction, ProjectTransferBlocker, ProjectTransferOutcome,
@@ -40,7 +41,7 @@ pub(super) fn open_intent(conn: &Connection, project: &str) -> Result<Option<Str
 pub(super) fn require_no_intent(conn: &Connection, project: &str) -> Result<()> {
     if let Some(active) = intent(conn, project)? {
         return Err(Error::new(
-            "transfer_in_progress",
+            ErrorCode::TransferInProgress,
             format!("finish or cancel project transfer {}", active.id),
         ));
     }
@@ -57,7 +58,7 @@ pub(super) fn require_deletable(tx: &Transaction<'_>, agent: &Agent) -> Result<(
     ));
     if assigned_or_staged {
         return Err(Error::new(
-            "transfer_in_progress",
+            ErrorCode::TransferInProgress,
             "cancel or complete transfer before deleting this manager",
         ));
     }
@@ -74,7 +75,7 @@ fn identity(agent: &Agent) -> ProjectManagerIdentity {
 fn source(conn: &Connection, assignment: &ProjectAssignment) -> Result<Agent> {
     transfer_source(conn, assignment)?.ok_or_else(|| {
         Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "transfer launch requires a retained native team",
         )
     })
@@ -95,7 +96,7 @@ fn transfer_source(conn: &Connection, assignment: &ProjectAssignment) -> Result<
         }
         None => {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "project requires a current manager",
             ));
         }
@@ -105,7 +106,7 @@ fn transfer_source(conn: &Connection, assignment: &ProjectAssignment) -> Result<
         || current.project != assignment.project
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "the assigned manager is no longer the project root",
         ));
     }
@@ -114,10 +115,10 @@ fn transfer_source(conn: &Connection, assignment: &ProjectAssignment) -> Result<
 
 fn exact_agent(conn: &Connection, id: &str, generation: i64) -> Result<Agent> {
     let agent = load_agent_by_num(conn, parse_agent_id(id)?)?
-        .ok_or_else(|| Error::new("not_found", "transfer manager was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "transfer manager was not found"))?;
     if agent.generation != generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "transfer manager generation changed",
         ));
     }
@@ -127,7 +128,12 @@ fn exact_agent(conn: &Connection, id: &str, generation: i64) -> Result<Agent> {
 fn required_intent(conn: &Connection, project: &str, id: &str) -> Result<Intent> {
     intent(conn, project)?
         .filter(|current| current.id == id)
-        .ok_or_else(|| Error::new("stale_assignment", "transfer intent is no longer current"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::StaleAssignment,
+                "transfer intent is no longer current",
+            )
+        })
 }
 
 fn current_assignment(
@@ -137,7 +143,7 @@ fn current_assignment(
     let assignment = read_assignment(conn, &request.project)?;
     if assignment.revision != request.expected_revision {
         return Err(Error::new(
-            "stale_assignment",
+            ErrorCode::StaleAssignment,
             "project assignment revision changed",
         ));
     }
@@ -178,8 +184,12 @@ impl Store {
         now: i64,
     ) -> Result<Change<ProjectTransferResult>> {
         request.validate()?;
-        let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new("internal", "cannot encode project transfer request"))?;
+        let payload = serde_json::to_value(request).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "cannot encode project transfer request",
+            )
+        })?;
         let write =
             AssignmentWrite::new(&request.id, PROJECT_TRANSFER_METHOD, "owner", request, now)?;
         let limits = self.hierarchy_limits;
@@ -187,10 +197,10 @@ impl Store {
         let remote_manager_policy = self.remote_manager_policy.clone();
         self.change_project_assignment(write, |tx| {
             if policy.contains_value(&payload) {
-                return Err(Error::new("secret_in_payload", "project transfer contains a known credential"));
+                return Err(Error::new(ErrorCode::SecretInPayload, "project transfer contains a known credential"));
             }
             let assignment = current_assignment(tx, request)?;
-            let source_identity = assignment.manager.clone().ok_or_else(|| Error::new("bad_state", "project requires a current manager"))?;
+            let source_identity = assignment.manager.clone().ok_or_else(|| Error::new(ErrorCode::BadState, "project requires a current manager"))?;
             let mut value = ProjectTransferResult {
                 id: request.id.clone(),
                 intent: request.id.clone(),
@@ -215,7 +225,7 @@ impl Store {
                         && matches!(value.source, ProjectManagerIdentity::Local { .. })
                         && from.as_ref().is_some_and(Agent::is_terminal)
                     {
-                        return Err(Error::new("bad_state", "record the continuation before stopping the source"));
+                        return Err(Error::new(ErrorCode::BadState, "record the continuation before stopping the source"));
                     }
                     db!(tx.execute(
                         "INSERT INTO project_transfers(project,intent,saved_context) VALUES (?1,?2,?3)",
@@ -253,13 +263,13 @@ impl Store {
                     value.destination = Some(destination.clone());
                     value.saved_context = transfer.saved_context;
                     if value.source == *destination {
-                        return Err(Error::new("invalid", "transfer requires a different manager"));
+                        return Err(Error::new(ErrorCode::Invalid, "transfer requires a different manager"));
                     }
                     append_remote_blocker(tx, &mut value)?;
                     if let ProjectManagerIdentity::Remote { instance, grant_revision } = destination {
                         let grant = remote_managers::configured_grant(remote_manager_policy.as_deref(), instance, *grant_revision, &request.project)?;
                         if value.saved_context.is_some() || task_command.is_some() || !commands.is_empty() {
-                            return Err(Error::new("invalid", "remote destination has no native handoff recipient"));
+                            return Err(Error::new(ErrorCode::Invalid, "remote destination has no native handoff recipient"));
                         }
                         finish_remote_transfer(tx, from.as_ref(), &grant, &mut value, limits, now, &mut events)?;
                         annotate_owner_events(tx, &mut events, owner_process)?;
@@ -269,7 +279,7 @@ impl Store {
                     let to = exact_agent(tx, agent, *generation)?;
                     let Some(from) = from else {
                         if task_command.is_some() || !commands.is_empty() {
-                            return Err(Error::new("invalid", "native delivery requires a retained native source"));
+                            return Err(Error::new(ErrorCode::Invalid, "native delivery requires a retained native source"));
                         }
                         finish_anchorless_transfer(tx, &to, &mut value, now, &mut events, capacity_policy.as_deref())?;
                         annotate_owner_events(tx, &mut events, owner_process)?;
@@ -321,11 +331,11 @@ impl Store {
                             }
                             Err(error) if matches!(error.code.as_str(), "busy" | "bad_state" | "claim_limit" | "fanout_limit") => {
                                 db!(tx.execute_batch("ROLLBACK TO project_transfer_commit; RELEASE project_transfer_commit"));
-                                value.blockers.push(blocker(&error.code, None));
+                                value.blockers.push(blocker(error.code.as_str(), None));
                             }
                             Err(error) if matches!(error.code.as_str(), "capacity_unavailable" | "mailbox_full" | "project_transfer_child_cleanup_blocked") => {
                                 db!(tx.execute_batch("ROLLBACK TO project_transfer_commit; RELEASE project_transfer_commit"));
-                                value.blockers.push(blocker(&error.code, Some(*error.message)));
+                                value.blockers.push(blocker(error.code.as_str(), Some(*error.message)));
                             }
                             Err(error) => return Err(error),
                         }
@@ -431,7 +441,7 @@ fn finish_anchorless_transfer(
 ) -> Result<()> {
     let project = &value.assignment.project;
     let registration = projects::project_registration_tx(tx, project)?
-        .ok_or_else(|| Error::new("not_found", "project registration was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration was not found"))?;
     if to.project != *project
         || to.root != to.id
         || to.parent.is_some()
@@ -442,7 +452,7 @@ fn finish_anchorless_transfer(
         || value.saved_context.is_some()
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "transfer requires an eligible native root in the registered project without native handoff input",
         ));
     }
@@ -471,7 +481,7 @@ fn finish_anchorless_transfer(
                 != core::workspace_path_key(&registration.repo_common_dir))
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "retained manager worktree is not ready in the registered repository",
         ));
     }
@@ -648,7 +658,7 @@ fn read_blockers(
 
 fn require_destination(conn: &Connection, from: &Agent, to: &Agent) -> Result<()> {
     let registration = projects::project_registration_tx(conn, &from.project)?
-        .ok_or_else(|| Error::new("not_found", "project registration was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration was not found"))?;
     if to.id == from.id
         || to.project != from.project
         || to.project_scope() != from.project_scope()
@@ -662,7 +672,7 @@ fn require_destination(conn: &Connection, from: &Agent, to: &Agent) -> Result<()
         || !registration.profiles.contains(&to.profile)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "destination requires an approved root in the same project and workspace",
         ));
     }
@@ -671,8 +681,12 @@ fn require_destination(conn: &Connection, from: &Agent, to: &Agent) -> Result<()
 
 fn replacement_occupies_workspace(conn: &Connection, id: Option<&str>) -> Result<Option<Command>> {
     let Some(id) = id else { return Ok(None) };
-    let launch = load_command(conn, id)?
-        .ok_or_else(|| Error::new("source_integrity", "transfer launch was not retained"))?;
+    let launch = load_command(conn, id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "transfer launch was not retained",
+        )
+    })?;
     if matches!(
         launch.state,
         CommandState::Accepted
@@ -682,13 +696,15 @@ fn replacement_occupies_workspace(conn: &Connection, id: Option<&str>) -> Result
     ) {
         return Ok(Some(launch));
     }
-    let target = launch
-        .target
-        .as_deref()
-        .ok_or_else(|| Error::new("source_integrity", "replacement launch has no target"))?;
+    let target = launch.target.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "replacement launch has no target",
+        )
+    })?;
     let Some(agent) = load_agent_by_num(conn, parse_agent_id(target)?)? else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "replacement Agent was removed",
         ));
     };
@@ -715,14 +731,14 @@ fn stage_launch(
     capacity_policy: Option<&capacity::PolicyLoader>,
 ) -> Result<()> {
     let registration = projects::project_registration_tx(tx, &from.project)?
-        .ok_or_else(|| Error::new("not_found", "project registration was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration was not found"))?;
     if !registration
         .profiles
         .iter()
         .any(|allowed| allowed == profile)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "replacement profile is outside project policy",
         ));
     }
@@ -790,15 +806,19 @@ fn stage_launch(
     if !value.blockers.is_empty() {
         return Ok(());
     }
-    let mut launch = launch
-        .ok_or_else(|| Error::new("internal", "missing replacement launch preparation"))??;
+    let mut launch = launch.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "missing replacement launch preparation",
+        )
+    })??;
     if launch.verb != "launch"
         || launch.args["profile"].as_str() != Some(profile)
         || launch.args["workspace"].as_str() != from.workspace.as_deref()
         || launch.args["project"].as_str() != Some(from.project_scope())
     {
         return Err(Error::new(
-            "stale_assignment",
+            ErrorCode::StaleAssignment,
             "replacement preparation differs from the source workspace",
         ));
     }
@@ -839,14 +859,14 @@ fn stage_launch(
         capacity_policy,
     ) {
         Ok(admission) => admission,
-        Err(error) if error.code == "capacity_unavailable" => {
+        Err(error) if error.code == ErrorCode::CapacityUnavailable => {
             db!(tx.execute_batch(
                 "ROLLBACK TO project_transfer_launch; RELEASE project_transfer_launch"
             ));
             value.outcome = ProjectTransferOutcome::WaitingCapacity;
             value
                 .blockers
-                .push(blocker(&error.code, Some(*error.message)));
+                .push(blocker(error.code.as_str(), Some(*error.message)));
             return Ok(());
         }
         Err(error) => return Err(error),
@@ -875,7 +895,7 @@ fn commit_transfer(
 ) -> Result<Vec<Event>> {
     if value.assignment.workspace.is_some() && value.assignment.workspace != from.workspace {
         return Err(Error::new(
-            "stale_assignment",
+            ErrorCode::StaleAssignment,
             "the source no longer matches its workspace binding",
         ));
     }
@@ -898,7 +918,7 @@ fn commit_transfer(
         let member = exact_agent(tx, &member.agent, member.generation)?;
         if member.project != from.project {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "a retained worker belongs to a different registered project",
             ));
         }
@@ -976,7 +996,7 @@ pub(super) fn fence(
         && read_assignment(conn, &caller.project)?.manager == Some(identity(caller))
     {
         return Err(Error::new(
-            "transfer_in_progress",
+            ErrorCode::TransferInProgress,
             "project manager is draining for transfer",
         ));
     }
@@ -992,7 +1012,7 @@ pub(super) fn fence(
         && read_assignment(conn, &target.project)?.manager == Some(identity(target))
     {
         return Err(Error::new(
-            "transfer_in_progress",
+            ErrorCode::TransferInProgress,
             "project manager is draining for transfer",
         ));
     }
@@ -1006,7 +1026,7 @@ pub(super) fn check_automation_target(conn: &Connection, target: &Agent) -> Resu
             || (target.id == agent && intent(conn, &target.project)?.is_some()))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "automation target is outside the current project assignment",
         ));
     }
@@ -1031,7 +1051,7 @@ pub(super) fn successor_launch(
     let assignment = read_assignment(conn, &target.project)?;
     let from = source(conn, &assignment)?;
     let registration = projects::project_registration_tx(conn, &target.project)?
-        .ok_or_else(|| Error::new("not_found", "project registration was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "project registration was not found"))?;
     Ok(transfer.saved_context.is_some()
         && transfer.launch.as_deref() == Some(id)
         && registration.actions.iter().any(|action| action == "launch")

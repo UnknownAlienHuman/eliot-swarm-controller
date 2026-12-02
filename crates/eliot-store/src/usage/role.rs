@@ -1,3 +1,4 @@
+use eliot_core::ErrorCode;
 use eliot_core::{
     Error, Result, TurnUsage,
     api::{UsageRoleSummary, UsageRoleTotals},
@@ -54,12 +55,15 @@ impl RoleUsage {
         // Decoding folds cache writes into uncached input when the vendor
         // reports them separately. Add cache reads once to that normalized input.
         for value in input.into_iter().flatten() {
-            let value = u64::try_from(value)
-                .map_err(|_| Error::new("source_integrity", "negative input token count"))?;
-            totals.input = totals
-                .input
-                .checked_add(value)
-                .ok_or_else(|| Error::new("source_integrity", "role input token count overflow"))?;
+            let value = u64::try_from(value).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "negative input token count")
+            })?;
+            totals.input = totals.input.checked_add(value).ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "role input token count overflow",
+                )
+            })?;
         }
         if let Some(output) = usage.output_tokens.filter(|tokens| *tokens >= 0) {
             totals.output += i128::from(output);

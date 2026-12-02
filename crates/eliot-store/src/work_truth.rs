@@ -1,6 +1,7 @@
 //! Where an Agent's work is recorded in Git. The daemon writes the Git objects;
 //! Store keeps the latest fact per generation and the event history.
 use super::*;
+use eliot_core::ErrorCode;
 mod task_records;
 
 pub enum HandoffTaskBinding {
@@ -139,7 +140,7 @@ impl CheckpointRestoreFailure {
 pub(super) fn require_no_checkpoint_restore(conn: &Connection, workspace: &str) -> Result<()> {
     if checkpoint_restore_overlaps(conn, workspace)? {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "workspace is reserved for checkpoint restore",
         ));
     }
@@ -181,18 +182,22 @@ fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &str) -> Resu
         }
         if !matches!(state.as_str(), "stopped" | "failed" | "lost") {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!(
                     "restore workspace overlaps active Agent {}",
                     format_agent_id(id)
                 ),
             ));
         }
-        let agent = load_agent_by_num(tx, id)?
-            .ok_or_else(|| Error::new("source_integrity", "restore workspace Agent is missing"))?;
+        let agent = load_agent_by_num(tx, id)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "restore workspace Agent is missing",
+            )
+        })?;
         if let Some(blocker) = handoff::session_exit_blocker(tx, &agent)? {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!(
                     "restore workspace Agent {} has unproven exit: {blocker}",
                     agent.id
@@ -201,7 +206,7 @@ fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &str) -> Resu
         }
         if has_pending_resume_tx(tx, id, agent.generation, "")? {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "restore workspace has a pending Agent Resume",
             ));
         }
@@ -211,7 +216,7 @@ fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &str) -> Resu
 
 fn restore_digest(request: &CheckpointRestoreRequest) -> Result<Vec<u8>> {
     let args = serde_json::to_value(request)
-        .map_err(|_| Error::new("internal", "cannot encode checkpoint restore"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode checkpoint restore"))?;
     canonical::digest(&args)
 }
 
@@ -225,17 +230,21 @@ fn checkpoint_restore_receipt(
     };
     if principal != "owner" || method != CHECKPOINT_RESTORE || saved_digest != digest {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "checkpoint restore id is already bound",
         ));
     }
     let outcome: Option<std::result::Result<CheckpointRestoreResponse, CheckpointRestoreFailure>> =
-        serde_json::from_str(&saved)
-            .map_err(|_| Error::new("source_integrity", "checkpoint restore receipt is invalid"))?;
+        serde_json::from_str(&saved).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "checkpoint restore receipt is invalid",
+            )
+        })?;
     Ok(Some(outcome.map_or_else(
         || {
             Err(Error::new(
-                "unknown",
+                ErrorCode::Unknown,
                 "checkpoint restore effect has no retained outcome",
             ))
         },
@@ -246,7 +255,7 @@ fn checkpoint_restore_receipt(
 fn require_restore_intent_update(changed: rusqlite::Result<usize>) -> Result<()> {
     if changed.map_err(sql_error)? != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "checkpoint restore intent changed",
         ));
     }
@@ -269,7 +278,7 @@ fn settle_restore_receipt(
 
 fn interrupted_restore() -> Error {
     Error::new(
-        "unknown",
+        ErrorCode::Unknown,
         "checkpoint restore was interrupted; inspect the worktree",
     )
 }
@@ -430,7 +439,10 @@ pub(super) fn require_no_checkpoint_intent_tx(tx: &Transaction<'_>, source: &Age
         )
         .map_err(sql_error)?;
     if pending {
-        return Err(Error::new("busy", "source checkpoint has not finished"));
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "source checkpoint has not finished",
+        ));
     }
     Ok(())
 }
@@ -510,7 +522,7 @@ impl Store {
             }
             if command_binding(&tx, &request.id)?.is_some() {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "restore id is already used by a command",
                 ));
             }
@@ -533,7 +545,7 @@ impl Store {
                 .map_err(sql_error)?
                 .ok_or_else(|| {
                     Error::new(
-                        "not_found",
+                        ErrorCode::NotFound,
                         "checkpoint reference is not retained for restore",
                     )
                 })?;
@@ -542,7 +554,7 @@ impl Store {
             require_restore_workspace_idle(&tx, workspace)?;
             if repo_git_write_conflicts_tx(&tx, "", common_dir)? {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "restore repository has a pending Git write",
                 ));
             }
@@ -588,12 +600,15 @@ impl Store {
                 .optional()
                 .map_err(sql_error)?
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "checkpoint restore intent is missing")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "checkpoint restore intent is missing",
+                    )
                 })?;
             let outcome = if armed || applying {
                 outcome.map_err(|error| {
                     Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         format!(
                             "checkpoint restore did not settle; inspect the worktree: {}",
                             error.message
@@ -718,7 +733,10 @@ impl Store {
                         .map(serde_json::from_str)
                         .transpose()
                         .map_err(|_| {
-                            Error::new("source_integrity", "restore writer identity is invalid")
+                            Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "restore writer identity is invalid",
+                            )
                         })?,
                 })
             })
@@ -786,7 +804,7 @@ impl Store {
                 require_nonempty(reason, "restore abandonment reason")?;
                 if reason.len() > 1024 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "restore abandonment reason exceeds 1024 bytes",
                     ));
                 }
@@ -802,7 +820,7 @@ impl Store {
             {
                 if principal != "owner" || saved_method != method || saved_digest != digest {
                     return Err(Error::new(
-                        "id_conflict",
+                        ErrorCode::IdConflict,
                         "restore release id is already bound",
                     ));
                 }
@@ -811,13 +829,13 @@ impl Store {
             validate_id_age(action_id, now)?;
             if command_binding(&tx, action_id)?.is_some() || digest_id_bound(&tx, action_id)? {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "restore release id is already bound",
                 ));
             }
             if !writer_closed && abandon.is_none() {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "checkpoint restore writer exit is unproven",
                 ));
             }
@@ -838,14 +856,17 @@ impl Store {
                 .map_err(sql_error)?;
             if released != 1 {
                 return Err(Error::new(
-                    "stale_item",
+                    ErrorCode::StaleItem,
                     "checkpoint restore no longer needs release",
                 ));
             }
             let mut response = json!({"restore_id": restore_id, "released": true});
             if let Some((reason, writer)) = abandon {
                 let writer = serde_json::to_value(writer).map_err(|_| {
-                    Error::new("internal", "cannot encode restore writer observation")
+                    Error::new(
+                        ErrorCode::Internal,
+                        "cannot encode restore writer observation",
+                    )
                 })?;
                 let updated = tx.execute(
                     "UPDATE writes SET result = json_set(result, '$.Err.writer_at_abandonment', json(?2))
@@ -855,7 +876,7 @@ impl Store {
                 ).map_err(sql_error)?;
                 if updated != 1 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "checkpoint restore has no retained failure",
                     ));
                 }
@@ -934,7 +955,7 @@ impl Store {
                 completion.data["turn_id"].as_str(),
             ) else {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "checkpoint completion is unbound",
                 ));
             };
@@ -960,7 +981,7 @@ impl Store {
             };
             if !retained {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "checkpoint completion is no longer retained",
                 ));
             }
@@ -1079,7 +1100,10 @@ impl Store {
                 )
                 .map_err(sql_error)?;
             if changed != 1 {
-                return Err(Error::new("source_integrity", "checkpoint intent was lost"));
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "checkpoint intent was lost",
+                ));
             }
             Ok(())
         })();
@@ -1115,7 +1139,10 @@ impl Store {
                 generation,
                 workspace,
                 input: serde_json::from_str(&input).map_err(|_| {
-                    Error::new("source_integrity", "invalid stored checkpoint intent")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "invalid stored checkpoint intent",
+                    )
                 })?,
             })
         })
@@ -1421,10 +1448,14 @@ impl Store {
                 });
                 break;
             }
-            let command = load_command(&self.connection, &id)?
-                .ok_or_else(|| Error::new("source_integrity", "task correction disappeared"))?;
+            let command = load_command(&self.connection, &id)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "task correction disappeared")
+            })?;
             let text = input_before_owner_rules(&command).ok_or_else(|| {
-                Error::new("source_integrity", "task correction text is unreadable")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "task correction text is unreadable",
+                )
             })?;
             if let Some(mut input) =
                 crate::TaskInstruction::from_command(&command, policy.redact_text(text))
@@ -1706,7 +1737,10 @@ impl Store {
                 )
                 .map_err(sql_error)?;
             if removed != 1 {
-                return Err(Error::new("source_integrity", "checkpoint intent was lost"));
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "checkpoint intent was lost",
+                ));
             }
             if load_agent_by_num(&tx, num)?.is_none() {
                 commit_transaction(tx, &self.write_faulted)?;
@@ -1904,11 +1938,14 @@ impl Store {
                         checkpoint_ref: reference,
                         oid,
                         paths: serde_json::from_str(&paths).map_err(|_| {
-                            Error::new("source_integrity", "checkpoint paths are invalid")
+                            Error::new(ErrorCode::SourceIntegrity, "checkpoint paths are invalid")
                         })?,
                         paths_truncated: truncated,
                         withheld: serde_json::from_str(&withheld).map_err(|_| {
-                            Error::new("source_integrity", "checkpoint withheld list is invalid")
+                            Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "checkpoint withheld list is invalid",
+                            )
                         })?,
                         withheld_truncated,
                         error,

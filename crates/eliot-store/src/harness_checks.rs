@@ -10,6 +10,7 @@
 use super::{
     Error, Result, Store, agent_from_record, agent_record_from_row, commit_transaction, sql_error,
 };
+use eliot_core::ErrorCode;
 use eliot_core::{
     self as core, HARNESS_CHECK_QUOTA_RETRY_SECS, MAX_HARNESS_CHECK_ERROR_BYTES,
     MAX_HARNESS_CHECK_VERSION_BYTES, NOT_CHECKED_NEW_VERSION, NOT_CHECKED_QUOTA, OUTCOME_FAILED,
@@ -80,7 +81,7 @@ impl HarnessCheckRow {
 fn bound_version(version: &str) -> Result<String> {
     let trimmed = version.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_HARNESS_CHECK_VERSION_BYTES {
-        return Err(Error::new("invalid", "harness version is invalid"));
+        return Err(Error::new(ErrorCode::Invalid, "harness version is invalid"));
     }
     Ok(trimmed.to_owned())
 }
@@ -88,21 +89,27 @@ fn bound_version(version: &str) -> Result<String> {
 fn bound_error(error: &str) -> Result<String> {
     let trimmed = error.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_HARNESS_CHECK_ERROR_BYTES {
-        return Err(Error::new("invalid", "harness check error is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "harness check error is invalid",
+        ));
     }
     Ok(trimmed.to_owned())
 }
 
 fn check_harness(harness: &str) -> Result<()> {
     if !core::api::is_supported_harness(harness) {
-        return Err(Error::new("invalid", "unsupported harness"));
+        return Err(Error::new(ErrorCode::Invalid, "unsupported harness"));
     }
     Ok(())
 }
 
 fn check_step(step: &str) -> Result<()> {
     if !core::CHECK_STEPS.contains(&step) {
-        return Err(Error::new("invalid", "harness check step is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "harness check step is invalid",
+        ));
     }
     Ok(())
 }
@@ -327,7 +334,10 @@ impl Store {
         if profile.len() > core::api::harness::MAX_HARNESS_PROFILE_BYTES
             || profile.chars().any(char::is_control)
         {
-            return Err(Error::new("invalid", "harness check profile is invalid"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "harness check profile is invalid",
+            ));
         }
         self.ensure_writer_healthy()?;
         let result = (|| {
@@ -344,7 +354,10 @@ impl Store {
                 .optional()
                 .map_err(sql_error)?;
             let Some(current) = current else {
-                return Err(Error::new("invalid", "harness check fact is missing"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "harness check fact is missing",
+                ));
             };
             let attempted: Option<String> = tx
                 .query_row(
@@ -500,7 +513,7 @@ impl Store {
                 .map_err(sql_error)?;
             if changed != 1 {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "harness check run was not claimed for this version",
                 ));
             }

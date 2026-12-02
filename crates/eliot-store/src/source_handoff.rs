@@ -2,6 +2,7 @@
 //! only: coverage and checkpoints survive independently of visible native facts.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::{SourceHandoff, SourceHandoffAck, api::SourceOwner};
 
 pub(super) fn owner_bindings(
@@ -32,7 +33,7 @@ pub(super) fn owner_bindings(
         .map_err(sql_error)?;
     if owners.len() > MAX_PAGE_ENTRIES || encode_json(&owners)?.len() > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "source ownership readback exceeds its bound",
         ));
     }
@@ -82,7 +83,7 @@ impl Store {
     ) -> Result<Change<SourceHandoffAck>> {
         if reserved_source(&handoff.source) || reserved_source(&handoff.successor) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "native handoff cannot claim daemon monitor sources",
             ));
         }
@@ -91,13 +92,13 @@ impl Store {
                 "session" | "turn" | "message" | "tool" | "request" => {}
                 "child" | "goal" | "usage" => {
                     return Err(Error::new(
-                        "unsupported",
+                        ErrorCode::Unsupported,
                         "handoff family is not implemented",
                     ));
                 }
                 _ => {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "native handoff cannot claim daemon families",
                     ));
                 }
@@ -106,16 +107,16 @@ impl Store {
         handoff.validate()?;
         if handoff.families.len() > MAX_NATIVE_FAMILIES as usize {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "handoff family set exceeds its bound",
             ));
         }
         handoff.families.sort_unstable();
         let data = serde_json::to_value(&handoff)
-            .map_err(|error| Error::new("invalid", error.to_string()))?;
+            .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?;
         if encode_json(&data)?.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "source handoff exceeds its event bound",
             ));
         }
@@ -132,10 +133,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let agent = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "handoff Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "handoff Agent was not found"))?;
         if handoff.generation <= 0 || handoff.generation != agent.generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "handoff requires the current admitted generation",
             ));
         }
@@ -150,7 +151,7 @@ impl Store {
                 })
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "observer handoff is outside its live-fact grant",
                 ));
             }
@@ -159,7 +160,7 @@ impl Store {
         }
         if agent.is_terminal() {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "handoff cannot revive a terminal Agent",
             ));
         }
@@ -169,7 +170,7 @@ impl Store {
         let predecessor = load_source_state(&tx, agent_num, handoff.generation, &handoff.source)?
             .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "handoff predecessor has no committed state",
             )
         })?;
@@ -180,7 +181,7 @@ impl Store {
                 .is_some_and(|source| source.state != "open")
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "handoff source is closed; reopening is forbidden",
             ));
         }
@@ -203,12 +204,18 @@ impl Store {
                 .as_deref()
                 .map(|encoded| {
                     serde_json::from_str(encoded).map_err(|_| {
-                        Error::new("internal", "stored handoff acknowledgement is malformed")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "stored handoff acknowledgement is malformed",
+                        )
                     })
                 })
                 .transpose()?
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "handoff acknowledgement is missing")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "handoff acknowledgement is missing",
+                    )
                 })?;
             handoff
                 .validate_ack(&ack)
@@ -237,7 +244,7 @@ impl Store {
         }
         if !all_predecessor {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "named families do not all have the expected predecessor",
             ));
         }
@@ -247,7 +254,7 @@ impl Store {
             .is_some_and(|cursor| predecessor.cursor.as_ref() != Some(cursor))
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "handoff cursor is not the committed exclusive checkpoint; an explicit gap is required",
             ));
         }
@@ -257,14 +264,14 @@ impl Store {
             if predecessor.gap_id.as_deref() == Some(gap.gap_id.as_str()) {
                 if predecessor.gap_digest.as_deref() != gap_digest.as_deref() {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "handoff gap_id conflicts with its retained boundary",
                     ));
                 }
                 gap_seq = predecessor.gap_seq;
                 if gap_seq.is_none_or(|seq| seq <= 0) {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "retained gap acknowledgement is missing",
                     ));
                 }
@@ -276,8 +283,9 @@ impl Store {
                     "source",
                     Some(agent_num),
                     Some(handoff.generation),
-                    gap_data
-                        .ok_or_else(|| Error::new("internal", "handoff gap data is missing"))?,
+                    gap_data.ok_or_else(|| {
+                        Error::new(ErrorCode::Internal, "handoff gap data is missing")
+                    })?,
                 )?;
                 db!(tx.execute(
                     "UPDATE source_state SET gap_id = ?1, gap_digest = ?2, gap_from = ?3, gap_to = ?4,
@@ -314,7 +322,7 @@ impl Store {
                 .map_err(sql_error)?;
             if changed != 1 {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "handoff predecessor changed before transfer",
                 ));
             }
@@ -330,7 +338,7 @@ impl Store {
         )?;
         if gap_seq.is_some_and(|seq| seq >= event.seq) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "handoff gap does not precede its acknowledgement",
             ));
         }
@@ -352,7 +360,7 @@ impl Store {
         ).map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "handoff predecessor changed before acknowledgement",
             ));
         }
@@ -391,10 +399,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "exited plugin Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "exited plugin Agent was not found"))?;
         if generation <= 0 || current.generation != generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "exited plugin generation is no longer current",
             ));
         }
@@ -446,11 +454,15 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "unavailable reader Agent was not found"))?;
+        let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "unavailable reader Agent was not found",
+            )
+        })?;
         if generation <= 0 || generation > current.generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "native reader generation does not exist",
             ));
         }
@@ -498,10 +510,10 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "native source Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "native source Agent was not found"))?;
         if generation <= 0 || generation > current.generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "native source generation does not exist",
             ));
         }
@@ -523,7 +535,7 @@ impl Store {
         drop(statement);
         if sources.len() > MAX_PAGE_ENTRIES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "native source closure exceeds its row bound",
             ));
         }
@@ -580,7 +592,7 @@ pub(super) fn native_unavailable_tx(
     drop(statement);
     if sources.len() > MAX_PAGE_ENTRIES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "native reader unavailability exceeds its row bound",
         ));
     }
@@ -599,7 +611,7 @@ pub(super) fn native_unavailable_tx(
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native source changed before unavailable commit",
             ));
         }
@@ -664,7 +676,7 @@ fn native_exit_gaps_tx(
         if is_native_family(&owner.family) {
             if reserved_source(&owner.source) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "native family has a daemon source owner",
                 ));
             }
@@ -675,7 +687,7 @@ fn native_exit_gaps_tx(
     for (source, families) in groups {
         let state = load_source_state(tx, agent_num, generation, &source)?.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native owner has no committed source state",
             )
         })?;
@@ -687,7 +699,7 @@ fn native_exit_gaps_tx(
         });
         if encode_json(&data)?.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "native exit gap exceeds its event bound",
             ));
         }
@@ -700,7 +712,7 @@ fn native_exit_gaps_tx(
                 || state.gap_seq.is_none_or(|seq| seq <= 0)
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "native exit gap conflicts with its retained boundary",
                 ));
             }
@@ -711,7 +723,7 @@ fn native_exit_gaps_tx(
                 continue;
             }
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native owner source is already closed",
             ));
         }
@@ -743,7 +755,7 @@ fn native_exit_gaps_tx(
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "native source changed before exit gap commit",
             ));
         }
@@ -754,7 +766,7 @@ fn native_exit_gaps_tx(
 
 fn retained_mismatch() -> Error {
     Error::new(
-        "source_integrity",
+        ErrorCode::SourceIntegrity,
         "retained handoff no longer matches current owners and boundary",
     )
 }

@@ -2,6 +2,7 @@
 mod page;
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     FleetTotals, HarnessCount, LifecycleTotals, NativeChildView, OverviewCoverage,
     OverviewManagerView, OverviewWorkerView, ProjectAssignment, ProjectAssignmentState,
@@ -52,7 +53,7 @@ impl DetailAccess {
             return Ok(Self::Owner);
         };
         let caller = load_agent_by_num(conn, num)?
-            .ok_or_else(|| Error::new("stale_generation", "overview caller disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::StaleGeneration, "overview caller disappeared"))?;
         if caller.project.is_empty()
             || caller.root != id
             || projects::project_registration_tx(conn, &caller.project)?.is_none()

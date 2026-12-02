@@ -1,5 +1,6 @@
 //! Atomic Owner hierarchy edits. Native identity, custody and snapshots stay put.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{ReparentRequest, ReparentResponse, ReparentedAgent};
 use std::collections::HashSet;
 
@@ -24,11 +25,14 @@ impl Store {
     ) -> Result<Change<ReparentResponse>> {
         request.validate()?;
         if principal != "owner" {
-            return Err(Error::new("not_allowed", "only Owner may change a manager"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "only Owner may change a manager",
+            ));
         }
         let digest = canonical::digest(
             &serde_json::to_value(request)
-                .map_err(|_| Error::new("internal", "cannot encode reparent request"))?,
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode reparent request"))?,
         )?;
         let tx = self
             .connection
@@ -37,17 +41,24 @@ impl Store {
         // Retained admission precedes generation, topology and fanout checks.
         if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mutation id is used by a command",
             ));
         }
         if let Some((old_principal, method, old_digest, result)) = write_binding(&tx, &request.id)?
         {
             if old_principal != principal || method != "swarm.reparent" || old_digest != digest {
-                return Err(Error::new("id_conflict", "mutation id has another binding"));
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "mutation id has another binding",
+                ));
             }
-            let value = serde_json::from_value(decode_json(&result)?)
-                .map_err(|_| Error::new("source_integrity", "invalid retained reparent result"))?;
+            let value = serde_json::from_value(decode_json(&result)?).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "invalid retained reparent result",
+                )
+            })?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change {
                 value,
@@ -63,7 +74,7 @@ impl Store {
         let Change { value, events } =
             reparent_tx(&tx, request, self.hierarchy_limits, now, false)?;
         let result = serde_json::to_value(&value)
-            .map_err(|_| Error::new("internal", "cannot encode reparent result"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode reparent result"))?;
         coordination::retain_write_tx(
             &tx,
             &request.id,
@@ -87,22 +98,25 @@ pub(super) fn reparent_tx(
     controlled_only: bool,
 ) -> Result<Change<ReparentResponse>> {
     let source = load_agent_by_num(tx, parse_agent_id(request.source()?)?)?
-        .ok_or_else(|| Error::new("not_found", "source Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent was not found"))?;
     let parent_num = parse_agent_id(&request.parent)?;
     let parent = load_agent_by_num(tx, parent_num)?
-        .ok_or_else(|| Error::new("not_found", "new parent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "new parent was not found"))?;
     if source.generation != request.expected_generation
         || parent.generation != request.parent_generation
     {
-        return Err(Error::new("stale_generation", "reparent generation moved"));
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "reparent generation moved",
+        ));
     }
     observer::require_controlled(&parent)?;
     if parent.is_terminal() {
-        return Err(Error::new("bad_state", "new parent is terminal"));
+        return Err(Error::new(ErrorCode::BadState, "new parent is terminal"));
     }
     if source.observe_only {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "native child parentage is harness-owned",
         ));
     }
@@ -132,7 +146,7 @@ pub(super) fn reparent_tx(
     let mut moves = Vec::new();
     for root in roots {
         let root_agent = load_agent_by_num(tx, root)?
-            .ok_or_else(|| Error::new("source_integrity", "moving root disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "moving root disappeared"))?;
         let members = if controlled_only {
             hierarchy::controlled_subtree_member_nums(tx, root, cap)?
         } else {
@@ -141,38 +155,45 @@ pub(super) fn reparent_tx(
         for num in members {
             if !seen.insert(num) || moves.len() as i64 >= cap {
                 return Err(Error::new(
-                    "fanout_limit",
+                    ErrorCode::FanoutLimit,
                     "reparent expansion exceeds limit",
                 ));
             }
             if num == parent_num {
-                return Err(Error::new("invalid", "reparent would create a cycle"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "reparent would create a cycle",
+                ));
             }
-            let agent = load_agent_by_num(tx, num)?
-                .ok_or_else(|| Error::new("source_integrity", "moving member disappeared"))?;
+            let agent = load_agent_by_num(tx, num)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "moving member disappeared")
+            })?;
             if agent.observe_only {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "native child parentage is harness-owned",
                 ));
             }
             if agent.project_scope() != parent.project_scope() {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "reparent must stay in the same project",
                 ));
             }
             let relative_depth = agent
                 .depth
                 .checked_sub(root_agent.depth)
-                .ok_or_else(|| Error::new("fanout_limit", "reparent depth overflow"))?;
+                .ok_or_else(|| Error::new(ErrorCode::FanoutLimit, "reparent depth overflow"))?;
             let depth = parent
                 .depth
                 .checked_add(1)
                 .and_then(|depth| depth.checked_add(relative_depth))
-                .ok_or_else(|| Error::new("fanout_limit", "reparent depth overflow"))?;
+                .ok_or_else(|| Error::new(ErrorCode::FanoutLimit, "reparent depth overflow"))?;
             if depth > limits.max_depth || depth < 1 {
-                return Err(Error::new("fanout_limit", "reparent depth exceeds limit"));
+                return Err(Error::new(
+                    ErrorCode::FanoutLimit,
+                    "reparent depth exceeds limit",
+                ));
             }
             moves.push((
                 num,
@@ -208,7 +229,7 @@ pub(super) fn reparent_tx(
         || hierarchy::count_tree_tx(tx, parse_agent_id(&parent.root)?)? > limits.max_tree_agents
     {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "reparent exceeds destination fanout",
         ));
     }

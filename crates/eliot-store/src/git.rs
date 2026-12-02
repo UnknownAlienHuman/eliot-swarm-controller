@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use std::collections::BTreeSet;
 
 pub(super) fn recover_ended_git_sources_tx(
@@ -56,7 +57,7 @@ pub(super) fn close_ended_git_source_tx(
     }
     let source = match require_git_source(tx, agent, generation) {
         Ok(source) => source,
-        Err(error) if error.code == "source_integrity" => return Ok(()),
+        Err(error) if error.code == ErrorCode::SourceIntegrity => return Ok(()),
         Err(error) => return Err(error),
     };
     let Ok(cursor) = git_source_cursor(&source) else {
@@ -250,8 +251,9 @@ impl Store {
                 continue;
             }
             if let Some(entries) = entries {
-                let entries: Vec<Value> = serde_json::from_str(&entries)
-                    .map_err(|_| Error::new("source_integrity", "tool edit paths are invalid"))?;
+                let entries: Vec<Value> = serde_json::from_str(&entries).map_err(|_| {
+                    Error::new(ErrorCode::SourceIntegrity, "tool edit paths are invalid")
+                })?;
                 partial |= truncated || entries.len() > 20;
                 for path in entries.iter().take(20).filter_map(Value::as_str) {
                     if paths.len() == core::api::MAX_DIFF_TEXT_FILES {
@@ -305,7 +307,7 @@ impl Store {
         validate_git_snapshot(snapshot)?;
         if hints.len() > MAX_PAGE_ENTRIES || encode_json(&hints)?.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "Git hint observation exceeds its bound",
             ));
         }
@@ -315,20 +317,20 @@ impl Store {
             .map_err(sql_error)?;
         if retained_git_workspace(&tx, agent, generation)? != snapshot.workspace {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Git workspace does not match its retained generation",
             ));
         }
         let agent_num = parse_agent_id(agent)?;
         let source = require_git_source(&tx, agent_num, generation)?;
         if source.state != "open" {
-            return Err(Error::new("bad_state", "Git source is closed"));
+            return Err(Error::new(ErrorCode::BadState, "Git source is closed"));
         }
         let (cursor, boundary) = check_git_cursor(&tx, &source, through)?;
         let scanned = scan_git_hints(&tx, agent, generation, cursor, boundary, MAX_PAGE_ENTRIES)?;
         if scanned.through != through {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Git hint cursor skips beyond a bounded scanned page",
             ));
         }
@@ -343,7 +345,7 @@ impl Store {
             .is_some_and(|observed_at| *observed_at > snapshot.observed_at)
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "Git snapshot predates the latest accepted observation",
             ));
         }
@@ -351,7 +353,7 @@ impl Store {
             validate_git_hint_batch(&tx, agent_num, generation, snapshot, hints, through, cursor)?;
         if (covered != expected || metadata_uncovered) && !file_gap {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Git cursor would skip an unconsumed in-scope native file-change path",
             ));
         }
@@ -442,7 +444,7 @@ fn check_git_cursor(
     let high_water = event_high_water(tx)?;
     if through < cursor || boundary > high_water {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Git hint cursor is outside the committed interval",
         ));
     }
@@ -461,7 +463,7 @@ fn load_and_check_git_baseline(
             .is_none_or(|workspace| workspace.base_oid != *base)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Git base is not the workspace's frozen base OID",
             ));
         }
@@ -471,7 +473,7 @@ fn load_and_check_git_baseline(
         .is_some_and(|old| old.updated_at > snapshot.observed_at)
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "Git snapshot predates the stored HEAD baseline",
         ));
     }
@@ -531,14 +533,14 @@ fn validate_git_hint_batch<'a>(
             ))
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Git hint has an invalid or repeated cause",
             ));
         }
         let event = load_native_git_hint(tx, agent_num, generation, hint.event_seq)?;
         if hint.ts != event.ts {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Git hint timestamp does not match its native cause",
             ));
         }
@@ -546,12 +548,20 @@ fn validate_git_hint_batch<'a>(
             .data
             .get("changed_paths")
             .and_then(Value::as_array)
-            .ok_or_else(|| Error::new("source_integrity", "native file change has no paths"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "native file change has no paths",
+                )
+            })?;
         let mut belongs = false;
         for path in paths {
-            let path = path
-                .as_str()
-                .ok_or_else(|| Error::new("source_integrity", "native changed path is not text"))?;
+            let path = path.as_str().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "native changed path is not text",
+                )
+            })?;
             if let Ok(path) = normalized_native_git_path(&snapshot.workspace, path) {
                 belongs |= git_path_key(&snapshot.workspace, &path)
                     == git_path_key(&snapshot.workspace, &hint.path);
@@ -559,7 +569,7 @@ fn validate_git_hint_batch<'a>(
         }
         if !belongs {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "claimed path is absent from its native file change",
             ));
         }
@@ -671,7 +681,8 @@ pub(super) fn work_fact(connection: &Connection, workspace: &str) -> Result<Stri
 fn to_i64_counter(value: Option<u64>) -> Result<Option<i64>> {
     value
         .map(|count| {
-            i64::try_from(count).map_err(|_| Error::new("invalid", "Git work counter overflows"))
+            i64::try_from(count)
+                .map_err(|_| Error::new(ErrorCode::Invalid, "Git work counter overflows"))
         })
         .transpose()
 }
@@ -1049,7 +1060,7 @@ fn bound_git_committed_data(snapshot: &GitSnapshot, commit: &GitCommit) -> Resul
             paths.clear();
         } else {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "Git commit identity exceeds its bound",
             ));
         }
@@ -1091,7 +1102,7 @@ fn compute_git_view(
         .is_some_and(|(_, at)| *at > snapshot.observed_at)
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "Git snapshot predates the committed Git view",
         ));
     }
@@ -1195,7 +1206,7 @@ fn compute_git_view(
             base_complete = false;
         } else {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "Git observation identity exceeds its bound",
             ));
         }
@@ -1345,7 +1356,10 @@ fn normalized_native_git_path(workspace: &str, path: &str) -> Result<String> {
         {
             if part == ".." {
                 if parts.pop().is_none() {
-                    return Err(Error::new("invalid", "file hint escapes its workspace"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "file hint escapes its workspace",
+                    ));
                 }
             } else {
                 parts.push(part);
@@ -1370,7 +1384,7 @@ fn normalized_native_git_path(workspace: &str, path: &str) -> Result<String> {
             })
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "native file hint is outside its workspace",
             ));
         }
@@ -1403,7 +1417,10 @@ fn validate_git_snapshot(snapshot: &GitSnapshot) -> Result<()> {
                 || dependency.verified != (dependency.tip.as_ref() == Some(&dependency.base_oid))
         })
     {
-        return Err(Error::new("invalid", "invalid Git base branch observation"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid Git base branch observation",
+        ));
     }
     if let Some(upstream) = &snapshot.upstream
         && (upstream.branch().is_none()
@@ -1414,7 +1431,7 @@ fn validate_git_snapshot(snapshot: &GitSnapshot) -> Result<()> {
             }))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Git upstream observation has an invalid branch or tip",
         ));
     }
@@ -1425,7 +1442,7 @@ fn validate_git_snapshot(snapshot: &GitSnapshot) -> Result<()> {
         || encode_json(snapshot)?.len() > MAX_PAGE_BYTES
     {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "Git snapshot exceeds its bound",
         ));
     }
@@ -1436,7 +1453,7 @@ fn validate_git_snapshot(snapshot: &GitSnapshot) -> Result<()> {
         validate_git_oid(base)?;
     } else if snapshot.base_complete || !snapshot.committed_paths.is_empty() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "unfrozen Git base cannot report complete base coverage or committed paths",
         ));
     }
@@ -1466,7 +1483,7 @@ fn validate_git_snapshot(snapshot: &GitSnapshot) -> Result<()> {
         validate_git_path(path)?;
         if snapshot.complete && dirty.contains(&git_path_key(&snapshot.workspace, path)) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "Git path is reported both dirty and clean",
             ));
         }

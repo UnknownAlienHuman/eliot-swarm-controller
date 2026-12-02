@@ -1,5 +1,6 @@
 //! Task transfer is one Store transaction and ordinary generation-bound SENDs.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     CommandCancelRequest, CommandCancelResponse, HandoffRequest, HandoffResponse, ReparentRequest,
     SendTransfer,
@@ -225,33 +226,39 @@ impl Store {
         request.validate()?;
         let digest = canonical::digest(
             &serde_json::to_value(request)
-                .map_err(|_| Error::new("internal", "cannot encode handoff"))?,
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff"))?,
         )?;
         let Some((p, method, binding)) = command_binding(&self.connection, &request.id)? else {
             if write_exists(&self.connection, &request.id)?
                 || digest_id_bound(&self.connection, &request.id)?
             {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "handoff id used by another write",
                 ));
             }
             if principal == "owner" || principal.starts_with("agent:") {
                 return Ok(None);
             }
-            return Err(Error::new("not_allowed", "only Owner may hand off tasks"));
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "only Owner may hand off tasks",
+            ));
         };
         if p != principal || method != METHOD || binding != digest {
-            return Err(Error::new("id_conflict", "handoff id has another binding"));
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "handoff id has another binding",
+            ));
         }
         let parent = load_command(&self.connection, &request.id)?
-            .ok_or_else(|| Error::new("source_integrity", "handoff parent missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff parent missing"))?;
         let value = serde_json::from_value(
             parent
                 .outcome
-                .ok_or_else(|| Error::new("source_integrity", "handoff result missing"))?,
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff result missing"))?,
         )
-        .map_err(|_| Error::new("source_integrity", "handoff result malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "handoff result malformed"))?;
         request.validate_response(&value)?;
         Ok(Some(value))
     }
@@ -261,9 +268,12 @@ impl Store {
     pub fn check_handoff_caller(&self, principal: &str, request: &HandoffRequest) -> Result<()> {
         self.ensure_committed_reads()?;
         let from = load_agent_by_num(&self.connection, parse_agent_id(&request.from)?)?
-            .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
         if from.generation != request.from_generation {
-            return Err(Error::new("stale_generation", "handoff generation moved"));
+            return Err(Error::new(
+                ErrorCode::StaleGeneration,
+                "handoff generation moved",
+            ));
         }
         let input_principal = if principal == "owner" {
             None
@@ -350,16 +360,19 @@ impl Store {
             .map_err(sql_error)?;
         if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "cancel id used by another mutation",
             ));
         }
         if let Some((p, m, d, result)) = write_binding(&tx, &request.id)? {
             if p != principal || m != "command.cancel" || d != digest {
-                return Err(Error::new("id_conflict", "cancel id has another binding"));
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "cancel id has another binding",
+                ));
             }
             let value = serde_json::from_value(decode_json(&result)?)
-                .map_err(|_| Error::new("source_integrity", "invalid cancel result"))?;
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cancel result"))?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change {
                 value,
@@ -368,13 +381,13 @@ impl Store {
         }
         validate_id_age(&request.id, now)?;
         let record = load_command_record(&tx, &request.command_id)?
-            .ok_or_else(|| Error::new("not_found", "input missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "input missing"))?;
         let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1 AND c.link_kind='handoff' AND p.method='swarm.handoff')",[&request.command_id],|row|row.get(0)).map_err(sql_error)?;
         let selector_eligible: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM commands c JOIN commands p ON p.id=c.parent_command WHERE c.id=?1 AND c.link_kind='selector' AND p.selector IS NOT NULL)",[&request.command_id],|row|row.get(0)).map_err(sql_error)?;
         let reason = if principal == "owner" {
             if !eligible {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "command.cancel supports only handoff SEND children; launch/resume inputs and ordinary commands cannot be withdrawn",
                 ));
             }
@@ -382,7 +395,7 @@ impl Store {
                 || !matches!(record.state, CommandState::Accepted | CommandState::Queued)
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "cancel requires an undispatched handoff SEND",
                 ));
             }
@@ -396,26 +409,30 @@ impl Store {
                 hierarchy::Caller::Agent { num, .. } => *num,
                 _ => {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "only Owner may withdraw a handoff input",
                     ));
                 }
             };
             let caller_agent = load_agent_by_num(&tx, caller_num)?.ok_or_else(|| {
-                Error::new("stale_generation", "caller generation is no longer current")
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "caller generation is no longer current",
+                )
             })?;
             observer::require_controlled(&caller_agent)?;
             if record.command.principal != principal {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "only the send issuer may cancel its queued input",
                 ));
             }
             let target_num = record
                 .target
-                .ok_or_else(|| Error::new("source_integrity", "input target missing"))?;
-            let target_agent = load_agent_by_num(&tx, target_num)?
-                .ok_or_else(|| Error::new("not_found", "cancel target is no longer retained"))?;
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "input target missing"))?;
+            let target_agent = load_agent_by_num(&tx, target_num)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "cancel target is no longer retained")
+            })?;
             observer::require_controlled(&target_agent)?;
             hierarchy::caller_may_command(&tx, &caller, &target_agent)?;
             let ordinary: bool = tx
@@ -435,14 +452,14 @@ impl Store {
                     .map_err(sql_error)?;
                 if parent_principal != principal {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "only the send issuer may cancel its queued input",
                     ));
                 }
             }
             if !eligible && !ordinary && !selector_eligible {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "command.cancel supports only own handoff SEND children, own ordinary SENDs and own selector SEND children; launch/resume inputs cannot be withdrawn",
                 ));
             }
@@ -451,7 +468,7 @@ impl Store {
                 || record.command.turn_id.is_some()
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "cancel requires an undispatched SEND",
                 ));
             }
@@ -462,11 +479,10 @@ impl Store {
             &tx,
             record
                 .target
-                .ok_or_else(|| Error::new("source_integrity", "input target missing"))?,
-            record
-                .command
-                .generation
-                .ok_or_else(|| Error::new("source_integrity", "input generation missing"))?,
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "input target missing"))?,
+            record.command.generation.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "input generation missing")
+            })?,
             &request.command_id,
             reason,
             now,
@@ -483,7 +499,7 @@ impl Store {
             "command.cancel",
             &digest,
             &serde_json::to_value(&value)
-                .map_err(|_| Error::new("internal", "cannot encode cancel"))?,
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode cancel"))?,
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -498,7 +514,7 @@ pub(super) fn continuation_stop_turn_tx(
     stop: &str,
 ) -> Result<String> {
     let record = load_command_record(tx, stop)?
-        .ok_or_else(|| Error::new("not_found", "continuation Stop is not retained"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "continuation Stop is not retained"))?;
     let command = record.command;
     if command.verb == "stop"
         && command.principal == "owner"
@@ -514,7 +530,7 @@ pub(super) fn continuation_stop_turn_tx(
         return Ok(turn);
     }
     Err(Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         "continuation requires an applied exact-turn Owner Stop with proven custody exit",
     ))
 }
@@ -553,14 +569,14 @@ pub(super) fn switch_transfer_commands(
     const SCAN_LIMIT: usize = 256;
     if commands.len() > core::api::MAX_HANDOFF_SENDS {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "switch has more transferable SENDs than one handoff can carry; settle some before switching",
         ));
     }
     for id in commands {
         if is_brief_tx(connection, id)? {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 format!("handoff brief {id} is context, not a transferable task SEND"),
             ));
         }
@@ -588,7 +604,7 @@ pub(super) fn switch_transfer_commands(
     for (index, row) in rows.enumerate() {
         if index == SCAN_LIMIT {
             return Err(Error::new(
-                "fanout_limit",
+                ErrorCode::FanoutLimit,
                 "switch SEND inventory exceeds its safe scan bound; settle older SENDs before switching",
             ));
         }
@@ -597,11 +613,11 @@ pub(super) fn switch_transfer_commands(
             continue;
         }
         let record = load_command_record(connection, &id)?
-            .ok_or_else(|| Error::new("source_integrity", "switch SEND disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "switch SEND disappeared"))?;
         if transferable_send(&record, stopped_source) && !transfer_commands.contains(&id) {
             if transfer_commands.len() == core::api::MAX_HANDOFF_SENDS {
                 return Err(Error::new(
-                    "fanout_limit",
+                    ErrorCode::FanoutLimit,
                     "switch has more transferable SENDs than one handoff can carry; settle some before switching",
                 ));
             }
@@ -623,14 +639,14 @@ pub(super) fn source_task(
         if let Some((_, issuer)) = binding {
             if principal.is_some_and(|principal| issuer.as_deref() != Some(principal)) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "handoff transfers only SENDs issued by the caller",
                 ));
             }
             return Ok(None);
         }
         return Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             format!("original task SEND {task_command} is not retained"),
         ));
     };
@@ -639,7 +655,7 @@ pub(super) fn source_task(
             && binding.is_none()
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             format!(
                 "original task {task_command} must be a SEND on {} generation {}",
                 from.id, from.generation
@@ -648,7 +664,7 @@ pub(super) fn source_task(
     }
     if principal.is_some_and(|principal| task.principal != principal) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "handoff transfers only SENDs issued by the caller",
         ));
     }
@@ -673,7 +689,7 @@ fn continuation_task(
         {
             if principal.is_some_and(|principal| issuer.as_deref() != Some(principal)) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "handoff transfers only SENDs issued by the caller",
                 ));
             }
@@ -685,13 +701,13 @@ fn continuation_task(
                 || task.args.get("text").and_then(Value::as_str).is_none()
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     format!("task {id} is not an instruction to {}", from.id),
                 ));
             }
             if principal.is_some_and(|principal| task.principal != principal) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "handoff transfers only SENDs issued by the caller",
                 ));
             }
@@ -729,7 +745,10 @@ fn source_sends(
     let mut originals = Vec::new();
     for id in commands {
         let record = load_command_record(connection, id)?.ok_or_else(|| {
-            Error::new("not_found", format!("selected SEND {id} is not retained"))
+            Error::new(
+                ErrorCode::NotFound,
+                format!("selected SEND {id} is not retained"),
+            )
         })?;
         let c = &record.command;
         if c.target.as_deref() != Some(&from.id)
@@ -742,7 +761,7 @@ fn source_sends(
                 "an undispatched plain SEND"
             };
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 format!(
                     "selected command {id} must be {required} on {} generation {}",
                     from.id, from.generation
@@ -751,13 +770,13 @@ fn source_sends(
         }
         if principal.is_some_and(|principal| c.principal != principal) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "handoff transfers only SENDs issued by the caller",
             ));
         }
         if policy.contains_value(&c.args) {
             return Err(Error::new(
-                "secret_in_payload",
+                ErrorCode::SecretInPayload,
                 "successor input contains a known secret",
             ));
         }
@@ -845,7 +864,10 @@ pub(super) fn handoff_tx(
             hierarchy::Caller::Owner => None,
             hierarchy::Caller::Agent { num, .. } => {
                 let caller_agent = load_agent_by_num(tx, *num)?.ok_or_else(|| {
-                    Error::new("stale_generation", "caller generation is no longer current")
+                    Error::new(
+                        ErrorCode::StaleGeneration,
+                        "caller generation is no longer current",
+                    )
                 })?;
                 observer::require_controlled(&caller_agent)?;
                 Some(caller)
@@ -853,7 +875,7 @@ pub(super) fn handoff_tx(
         }
     };
     let mut payload = serde_json::to_value(request)
-        .map_err(|_| Error::new("internal", "cannot encode handoff"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff"))?;
     if project_transfer
         && request.task_command.is_empty()
         && let Some(args) = payload.as_object_mut()
@@ -864,16 +886,19 @@ pub(super) fn handoff_tx(
     // Resolve the immutable operation binding before all mutable Agent/history gates.
     if let Some((old_principal, method, old_digest)) = command_binding(tx, &request.id)? {
         if old_principal != principal || method != METHOD || old_digest != digest {
-            return Err(Error::new("id_conflict", "handoff id has another binding"));
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "handoff id has another binding",
+            ));
         }
         let parent = load_command(tx, &request.id)?
-            .ok_or_else(|| Error::new("source_integrity", "handoff parent missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff parent missing"))?;
         let value: HandoffResponse = serde_json::from_value(
             parent
                 .outcome
-                .ok_or_else(|| Error::new("source_integrity", "handoff result missing"))?,
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "handoff result missing"))?,
         )
-        .map_err(|_| Error::new("source_integrity", "handoff result malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "handoff result malformed"))?;
         request.validate_response(&value)?;
         return Ok(HandoffAdmission {
             value,
@@ -883,23 +908,26 @@ pub(super) fn handoff_tx(
     }
     if write_exists(tx, &request.id)? || digest_id_bound(tx, &request.id)? {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "handoff id is used by another write",
         ));
     }
     validate_id_age(&request.id, now)?;
     if request.commands.len() as i64 > limits.max_selector_targets {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "handoff selection exceeds configured bound",
         ));
     }
     let from = load_agent_by_num(tx, parse_agent_id(&request.from)?)?
-        .ok_or_else(|| Error::new("not_found", "source Agent missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "source Agent missing"))?;
     let to = load_agent_by_num(tx, parse_agent_id(&request.to)?)?
-        .ok_or_else(|| Error::new("not_found", "destination Agent missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "destination Agent missing"))?;
     if from.generation != request.from_generation || to.generation != request.to_generation {
-        return Err(Error::new("stale_generation", "handoff generation moved"));
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "handoff generation moved",
+        ));
     }
     if enters_assignment {
         if principal != "owner"
@@ -910,13 +938,13 @@ pub(super) fn handoff_tx(
             || !request.commands.is_empty()
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project continuation carries only an Owner-authorized brief",
             ));
         }
     } else if from.project_scope() != to.project_scope() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "handoff must stay in one project",
         ));
     }
@@ -924,7 +952,7 @@ pub(super) fn handoff_tx(
         && (request.from == *caller_id || request.to == *caller_id)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "handoff endpoints must be workers, not the caller",
         ));
     }
@@ -961,7 +989,7 @@ pub(super) fn handoff_tx(
             || bound.as_ref().map(|(reference, _)| reference.as_str()) != Some(reference)
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "the source Git task binding changed after handoff preparation",
             ));
         }
@@ -999,7 +1027,7 @@ pub(super) fn handoff_tx(
         HandoffInput::Switch(plan) => {
             if policy.contains_text(&plan.brief.text) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "the frozen handoff input contains a known secret",
                 ));
             }
@@ -1113,10 +1141,10 @@ pub(super) fn handoff_tx(
         successor_gate: "queued_until_brief_applied".into(),
     };
     let outcome = serde_json::to_value(&value)
-        .map_err(|_| Error::new("internal", "cannot encode handoff result"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff result"))?;
     if encode_json(&outcome)?.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "handoff result exceeds retained command budget",
         ));
     }
@@ -1135,7 +1163,10 @@ pub(super) fn handoff_tx(
     for (original, transfer) in originals.iter().zip(&transfers) {
         let mut outcome = if original.state.is_terminal() {
             original.outcome.clone().ok_or_else(|| {
-                Error::new("source_integrity", "no-effect SEND outcome disappeared")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "no-effect SEND outcome disappeared",
+                )
             })?
         } else {
             cancel_pending_command_tx(
@@ -1210,9 +1241,9 @@ pub(super) fn handoff_tx(
     super::result_page::record_handoff_origin_tx(tx, parse_agent_id(&to.id)?, to.generation)?;
     refresh_parent_tx(tx, &brief_command, now)?;
     let parent = load_command(tx, &request.id)?
-        .ok_or_else(|| Error::new("internal", "handoff parent disappeared"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "handoff parent disappeared"))?;
     let value = serde_json::from_value(parent.outcome.unwrap())
-        .map_err(|_| Error::new("internal", "handoff result malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "handoff result malformed"))?;
     request.validate_response(&value)?;
     Ok(HandoffAdmission {
         value,
@@ -1231,7 +1262,7 @@ pub(super) fn transfer_source_ready(tx: &Transaction<'_>, agent: &Agent) -> Resu
     }
     if let Some(blocker) = session_exit_blocker(tx, agent)? {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!(
                 "Agent {} may still be writing to its worktree: {blocker}",
                 agent.id
@@ -1261,7 +1292,7 @@ fn live_source_ready(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
         .map_err(sql_error)?;
     if let Some(open) = open {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!(
                 "the running session of Agent {} may still apply {open}. Run `swarm stop {}`, then retry; the brief will name it",
                 agent.id, agent.id
@@ -1297,7 +1328,7 @@ pub(crate) fn current_successor(connection: &Connection, agent: i64) -> Result<O
 pub(crate) fn require_not_handed_off(connection: &Connection, agent: i64) -> Result<()> {
     match current_successor(connection, agent)? {
         Some(successor) => Err(Error::new(
-            "handed_off",
+            ErrorCode::HandedOff,
             format!(
                 "Agent {} handed its work to {successor}; send to {successor} instead",
                 format_agent_id(agent)
@@ -1359,7 +1390,7 @@ pub(super) fn quiescent(tx: &Transaction<'_>, agent: &Agent, destination: bool) 
         .map_err(sql_error)?;
     if let Some(command) = open {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!("Agent {} has unresolved command {command}", agent.id),
         ));
     }
@@ -1376,7 +1407,7 @@ fn require_idle(agent: &Agent, destination: bool) -> Result<()> {
         format!(". Run `swarm interrupt {}`, then retry", agent.id)
     };
     Err(Error::new(
-        "busy",
+        ErrorCode::Busy,
         format!(
             "handoff requires idle Agent {} generation {} with no active turn or pending request; its state is {}{remedy}",
             agent.id,
@@ -1396,7 +1427,7 @@ fn require_no_pending_request(tx: &Transaction<'_>, agent: &Agent, num: i64) -> 
         .map_err(sql_error)?;
     if pending {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!(
                 "Agent {} has an unresolved request blocking handoff",
                 agent.id
@@ -1409,7 +1440,7 @@ fn require_no_pending_request(tx: &Transaction<'_>, agent: &Agent, num: i64) -> 
 fn require_settled_input(tx: &Transaction<'_>, agent: &Agent, num: i64) -> Result<()> {
     if has_unknown_gate(tx, num)? || !send_outcome_gate_open(tx, num, agent.generation)? {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             format!(
                 "Agent {} generation {} has an unresolved outcome blocking handoff",
                 agent.id, agent.generation
@@ -1489,7 +1520,10 @@ pub(super) fn gate_tx(
         )
         .map_err(sql_error)?;
     if !is_brief_tx(tx, &brief_id)? {
-        return Err(Error::new("source_integrity", "invalid handoff child set"));
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "invalid handoff child set",
+        ));
     }
     if ordinal == 0 {
         return Ok(false);

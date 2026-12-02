@@ -29,6 +29,7 @@ mod launch_queue;
 mod launch_refusal;
 mod launch_result;
 mod online_backup;
+use eliot_core::ErrorCode;
 pub use launch_queue::{ArbitratedTimer, LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch, TimerWait};
 mod cleanup;
 pub use cleanup::{CleanupInventoryPage, CleanupJobReceipt, cleanup_worktree_command_id};
@@ -395,8 +396,12 @@ pub use background_wakes::{
 mod workspace;
 
 fn decode_owner_rules_delivery(value: &str) -> Result<StoredOwnerRulesDelivery> {
-    let stored: StoredOwnerRulesDelivery = serde_json::from_str(value)
-        .map_err(|_| Error::new("internal", "stored owner rules delivery is invalid"))?;
+    let stored: StoredOwnerRulesDelivery = serde_json::from_str(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "stored owner rules delivery is invalid",
+        )
+    })?;
     stored.view.validate()?;
     Ok(stored)
 }
@@ -408,16 +413,19 @@ fn sql_error(error: rusqlite::Error) -> Error {
             if message.as_str() == "switch_child_id_reserved"
     ) {
         Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "mutation id is reserved by an unsettled switch",
         )
     } else if matches!(
         error.sqlite_error_code(),
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     ) {
-        Error::new("busy", "SQLite lock unavailable for Store operation")
+        Error::new(
+            ErrorCode::Busy,
+            "SQLite lock unavailable for Store operation",
+        )
     } else {
-        Error::new("internal", error.to_string())
+        Error::new(ErrorCode::Internal, error.to_string())
     }
 }
 
@@ -429,7 +437,7 @@ fn validate_remote_command_context(
         remote.validate()?;
         if principal != "owner" && !remote_managers::is_remote(principal) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "remote provenance requires the authenticated owner bridge",
             ));
         }
@@ -455,12 +463,15 @@ fn commit_transaction(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result
         return Ok(());
     };
     let error = sql_error(error);
-    if error.code == "busy" {
+    if error.code == ErrorCode::Busy {
         if !tx.is_autocommit() && tx.rollback().is_ok() {
             return Err(error);
         }
         write_faulted.set(true);
-        return Err(Error::new("internal", "Store commit could not be settled"));
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "Store commit could not be settled",
+        ));
     }
     write_faulted.set(true);
     Err(error)
@@ -682,7 +693,7 @@ impl Store {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(Error::new(
-                        "platform_io",
+                        ErrorCode::PlatformIo,
                         format!("create private Store database: {error}"),
                     ));
                 }
@@ -757,7 +768,7 @@ impl Store {
     fn ensure_writer_healthy(&self) -> Result<()> {
         if self.write_faulted.get() {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "Store writer is faulted; reopen the Store before writing or dispatching",
             )
             .with_where("store.writer_fence"));
@@ -767,7 +778,7 @@ impl Store {
 
     fn fault_on_persistence_error<T>(&self, result: &Result<T>) {
         if let Err(error) = result
-            && error.code == "internal"
+            && error.code == ErrorCode::Internal
         {
             self.write_faulted.set(true);
         }
@@ -791,7 +802,7 @@ impl Store {
     pub fn ensure_committed_reads(&self) -> Result<()> {
         if !self.connection.is_autocommit() {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "Store transaction state is uncertain; retained commands cannot be read",
             ));
         }
@@ -845,7 +856,7 @@ impl Store {
             || (continuation_brief && !noted)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "restart Resume requires one exact-generation Agent request with no input or only new linked text",
             ));
         }
@@ -896,7 +907,7 @@ impl Store {
                 && (request.selector.is_some() || request.probe)
             {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "remote managers require a single explicit target",
                 ));
             }
@@ -937,7 +948,7 @@ impl Store {
                         .map(|agent| agent.project);
                     if admitted_project.as_deref() != Some(pass.project) {
                         return Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "direct launch project identity changed during arbitration",
                         ));
                     }
@@ -985,7 +996,7 @@ impl Store {
         }
         if write_exists(&self.connection, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mutation id is already used by another write",
             ));
         }
@@ -1013,17 +1024,22 @@ impl Store {
             || request.probe
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Git fetch replay lookup requires the exact targetless command shape",
             ));
         }
         let definition =
             serde_json::from_value::<core::api::GitFetchDefinitionArgs>(request.args.clone())
-                .map_err(|_| Error::new("invalid", "git.fetch definition args are malformed"))?;
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "git.fetch definition args are malformed",
+                    )
+                })?;
         definition.validate()?;
         if encode_json(request)?.len() > MAX_FRAME_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "command request exceeds 1 MiB",
             ));
         }
@@ -1039,7 +1055,7 @@ impl Store {
             let command = &admission.command;
             if command.verb != "git.fetch" || command.target.is_some() {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "retained Git fetch binding has another command shape",
                 ));
             }
@@ -1047,7 +1063,7 @@ impl Store {
         }
         if write_exists(&self.connection, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "command id is already bound to another write",
             ));
         }
@@ -1075,17 +1091,22 @@ impl Store {
             || request.probe
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "Git integration replay lookup requires the exact targetless command shape",
             ));
         }
         let definition =
             serde_json::from_value::<core::api::GitIntegrateDefinitionArgs>(request.args.clone())
-                .map_err(|_| Error::new("invalid", "git.integrate definition args are malformed"))?;
+                .map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "git.integrate definition args are malformed",
+                )
+            })?;
         let semantic_args = definition.binding_args(timeout_ms)?;
         if encode_json(request)?.len() > MAX_FRAME_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "command request exceeds 1 MiB",
             ));
         }
@@ -1099,7 +1120,7 @@ impl Store {
         )? {
             if admission.command.verb != "git.integrate" || admission.command.target.is_some() {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "retained Git integration binding has another command shape",
                 ));
             }
@@ -1107,7 +1128,7 @@ impl Store {
         }
         if write_exists(&self.connection, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "command id is already bound to another write",
             ));
         }
@@ -1175,7 +1196,7 @@ fn unknown_start_command(connection: &Connection, agent: i64) -> Result<Option<S
 fn require_resolved_start(connection: &Connection, agent: i64) -> Result<()> {
     if let Some(command) = unknown_start_command(connection, agent)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!("resolve unknown start command {command} before resuming this Agent"),
         ));
     }
@@ -1336,7 +1357,10 @@ impl Store {
         let digest = canonical::digest(semantic_payload)?;
         let result_json = encode_json(result)?;
         if result_json.len() > MAX_EVENT_BYTES {
-            return Err(Error::new("frame_too_large", "write result exceeds 64 KiB"));
+            return Err(Error::new(
+                ErrorCode::FrameTooLarge,
+                "write result exceeds 64 KiB",
+            ));
         }
         let tx = self
             .connection
@@ -1345,7 +1369,7 @@ impl Store {
         let mut restart_events = Vec::new();
         if command_binding(&tx, id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mutation id is already used by a command",
             ));
         }
@@ -1356,7 +1380,7 @@ impl Store {
         // `mail_send_digest_delivery`) may reuse the id.
         if digest_id_bound(&tx, id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "write id is already used by a completion digest",
             ));
         }
@@ -1369,14 +1393,14 @@ impl Store {
             .map_err(sql_error)?
         {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "write id is reserved by a switch child",
             ));
         }
         if let Some((old_principal, old_method, old_digest, old_result)) = write_binding(&tx, id)? {
             if old_principal != principal || old_method != method || old_digest != digest {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "write id is already bound to another principal, method, or payload",
                 ));
             }
@@ -1384,7 +1408,7 @@ impl Store {
             // cannot authorize sealing or restarting this daemon epoch.
             if seal {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "restart receipt is already recorded",
                 ));
             }
@@ -1402,7 +1426,10 @@ impl Store {
             // Recheck under the immediate transaction before gaps and receipt.
             let lossless = semantic_payload["lossless_drain"] == true;
             if has_restart_work_on(&tx, lossless)? {
-                return Err(Error::new("restart_busy", "admitted work is still running"));
+                return Err(Error::new(
+                    ErrorCode::RestartBusy,
+                    "admitted work is still running",
+                ));
             }
             if lossless {
                 let prepare_id = required_string(semantic_payload, "restart_id")?;
@@ -1410,11 +1437,12 @@ impl Store {
             }
             for (agent, generation) in native_sources {
                 let agent_num = parse_agent_id(agent)?;
-                let current = load_agent_by_num(&tx, agent_num)?
-                    .ok_or_else(|| Error::new("not_found", "restart gap Agent was not found"))?;
+                let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "restart gap Agent was not found")
+                })?;
                 if *generation <= 0 || current.generation != *generation {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "restart gap generation is no longer current",
                     ));
                 }
@@ -1456,7 +1484,7 @@ impl Store {
         {
             self.write_faulted.set(true);
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 format!("could not reopen Store writes after restart refusal: {error}"),
             ));
         }
@@ -1487,9 +1515,9 @@ impl Store {
                 workspace.target_generation,
                 now,
             )?;
-            let value = self
-                .get_command(id)?
-                .ok_or_else(|| Error::new("internal", "workspace stop command disappeared"))?;
+            let value = self.get_command(id)?.ok_or_else(|| {
+                Error::new(ErrorCode::Internal, "workspace stop command disappeared")
+            })?;
             return Ok(Change {
                 value,
                 events: change.events,
@@ -1504,12 +1532,12 @@ impl Store {
     /// the same transaction. The returned command retains its original args.
     pub fn dispatch_with_context(&mut self, id: &str, now: i64) -> Result<Change<ContextDispatch>> {
         self.ensure_writer_healthy()?;
-        let command = self
-            .get_command(id)?
-            .ok_or_else(|| Error::new("not_found", format!("command {id} was not found")))?;
+        let command = self.get_command(id)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, format!("command {id} was not found"))
+        })?;
         if command.verb != "send" {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "context can be claimed only with a send dispatch",
             ));
         }
@@ -1557,7 +1585,7 @@ impl Store {
                 .is_some_and(|command| command.verb == "run")
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "a Run is applied only with its atomic fixed child-set commit",
             ));
         }
@@ -1618,7 +1646,7 @@ impl Store {
             .map(|value| {
                 serde_json::from_str(&value).map_err(|error| {
                     Error::new(
-                        "internal",
+                        ErrorCode::Internal,
                         format!("invalid stored instruction delivery: {error}"),
                     )
                 })
@@ -1737,17 +1765,19 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let Some(command) = load_command(&tx, command_id)? else {
-                return Err(Error::new("not_found", "send command was not found"));
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    "send command was not found",
+                ));
             };
             if command.verb != "send"
                 || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
             {
                 return Ok(false);
             }
-            let target = command
-                .target
-                .as_deref()
-                .ok_or_else(|| Error::new("source_integrity", "send command has no Agent"))?;
+            let target = command.target.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "send command has no Agent")
+            })?;
             let agent_num = parse_agent_id(target)?;
             let agent: Option<(i64, Option<String>)> = tx
                 .query_row(
@@ -1792,7 +1822,7 @@ impl Store {
             }
             if command.args.get("text").and_then(Value::as_str) != Some(expected_text) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "send text changed before owner rules delivery",
                 ));
             }
@@ -1804,7 +1834,7 @@ impl Store {
             if let Some(delivered_text) = delivered_text {
                 if delivered_text.len() > MAX_TEXT_BYTES {
                     return Err(Error::new(
-                        "frame_too_large",
+                        ErrorCode::FrameTooLarge,
                         "owner rules exceed the input byte budget",
                     ));
                 }
@@ -1854,17 +1884,19 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let Some(launch) = load_command(&tx, command_id)? else {
-                return Err(Error::new("not_found", "launch command was not found"));
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    "launch command was not found",
+                ));
             };
             if launch.verb != "launch"
                 || !matches!(launch.state, CommandState::Accepted | CommandState::Queued)
             {
                 return Ok(false);
             }
-            let target = launch
-                .target
-                .as_deref()
-                .ok_or_else(|| Error::new("source_integrity", "launch command has no Agent"))?;
+            let target = launch.target.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "launch command has no Agent")
+            })?;
             let agent_num = parse_agent_id(target)?;
             let agent: Option<(i64, Option<String>, bool, Option<String>)> = tx
                 .query_row(
@@ -1875,25 +1907,31 @@ impl Store {
                 .optional()
                 .map_err(sql_error)?;
             let Some((generation, workspace, chat, existing)) = agent else {
-                return Err(Error::new("not_found", "launch Agent was not found"));
+                return Err(Error::new(
+                    ErrorCode::NotFound,
+                    "launch Agent was not found",
+                ));
             };
             if generation != 0 || chat || existing.is_some() {
                 return Ok(false);
             }
             if facts.source_workspace.as_deref() != workspace.as_deref() {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "instruction workspace changed before launch facts were committed",
                 ));
             }
 
             if let Some(delivered_text) = delivered_text {
                 let expected_text = expected_text.ok_or_else(|| {
-                    Error::new("invalid", "instruction delivery has no linked input text")
+                    Error::new(
+                        ErrorCode::Invalid,
+                        "instruction delivery has no linked input text",
+                    )
                 })?;
                 let mut linked = load_linked_command(&tx, command_id)?.ok_or_else(|| {
                     Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "launch input disappeared before instruction delivery",
                     )
                 })?;
@@ -1902,7 +1940,7 @@ impl Store {
                     || linked.args.get("text").and_then(Value::as_str) != Some(expected_text)
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "retained launch and linked input do not share the expected text",
                     ));
                 }
@@ -1920,7 +1958,7 @@ impl Store {
                     .map_err(sql_error)?;
                 if changed != 1 {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "launch input settled before instruction delivery committed",
                     ));
                 }
@@ -2437,7 +2475,7 @@ impl Store {
             return Ok(None);
         }
         let command = load_command(&self.connection, id)?
-            .ok_or_else(|| Error::new("internal", "recovery command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "recovery command disappeared"))?;
         let linked_command = load_linked_command(&self.connection, id)?
             .filter(|linked| matches!(linked.state, CommandState::Accepted | CommandState::Queued));
         Ok(Some(Admission {
@@ -2776,7 +2814,7 @@ impl Store {
         let agent_num = parse_agent_id(agent)?;
         let Some(agent_row) = load_agent_by_num(&self.connection, agent_num)? else {
             return Err(Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("Agent {agent} was not found"),
             ));
         };
@@ -2868,7 +2906,10 @@ impl Store {
     ) -> Result<Vec<Event>> {
         validate_limit(limit)?;
         if after < 0 || through.is_some_and(|bound| bound < after) {
-            return Err(Error::new("invalid", "invalid event sequence bounds"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid event sequence bounds",
+            ));
         }
         let mut statement = self
             .connection
@@ -2916,14 +2957,17 @@ impl Store {
     ) -> Result<Vec<Event>> {
         validate_limit(limit)?;
         if after < 0 || through < after {
-            return Err(Error::new("invalid", "invalid event sequence bounds"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "invalid event sequence bounds",
+            ));
         }
         if [agents.len(), kinds.len(), sources.len(), var_scopes.len()]
             .into_iter()
             .any(|len| len > MAX_PAGE_ENTRIES)
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "agent event reads take at most 1,000 Agents, kinds or sources",
             ));
         }
@@ -2996,7 +3040,7 @@ impl Store {
         let retained = retention::coverage_pruned_through(&self.connection)?;
         if after < retained {
             return Err(Error::new(
-                "history_gap",
+                ErrorCode::HistoryGap,
                 format!(
                     "requested event history is no longer fully retained. Earliest resume cursor is {retained}."
                 ),
@@ -3042,7 +3086,7 @@ impl Store {
             .map_err(sql_error)?;
         let start_ms = start_ms.ok_or_else(|| {
             Error::new(
-                "workspace_branch_unattributed",
+                ErrorCode::WorkspaceBranchUnattributed,
                 "the preceding generation's applied start is no longer retained",
             )
         })?;
@@ -3145,10 +3189,17 @@ impl Store {
                 start_data,
                 terminal_data,
             ) = row.map_err(sql_error)?;
-            let start: Value = serde_json::from_str(&start_data)
-                .map_err(|_| Error::new("source_integrity", "invalid native tool start event"))?;
+            let start: Value = serde_json::from_str(&start_data).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "invalid native tool start event",
+                )
+            })?;
             let terminal: Value = serde_json::from_str(&terminal_data).map_err(|_| {
-                Error::new("source_integrity", "invalid native tool terminal event")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "invalid native tool terminal event",
+                )
             })?;
             let Some(checkout) = workspace::native_branch_checkout(&start, &terminal, start_ts)
             else {
@@ -3163,7 +3214,7 @@ impl Store {
             }
             if candidates.len() == 64 {
                 return Err(Error::new(
-                    "workspace_branch_unattributed",
+                    ErrorCode::WorkspaceBranchUnattributed,
                     "native checkout evidence reached its read bound",
                 ));
             }
@@ -3357,11 +3408,11 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let current = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new("not_found", "owned-exit Agent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "owned-exit Agent was not found"))?;
             observer::require_controlled(&current)?;
             if generation <= 0 || generation > current.generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "owned-exit generation does not exist",
                 ));
             }
@@ -3427,11 +3478,12 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", format!("Agent {agent} was not found")))?;
+        let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+        })?;
         if current.generation != generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 format!("Agent {agent} is at generation {}", current.generation),
             ));
         }
@@ -3515,7 +3567,7 @@ impl Store {
         self.ensure_writer_healthy()?;
         if encode_json(snapshot)?.len() > MAX_FRAME_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "workspace process snapshot exceeds frame bound",
             ));
         }
@@ -3585,14 +3637,14 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "process source Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "process source Agent was not found"))?;
         validate_process_generation(&tx, &current, generation, scope, true)?;
         if matches!(scope, ProcessSourceKind::Agent)
             && !current.observe_only
             && current.state != AgentState::Starting
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "controlled startup requires the current Starting generation",
             ));
         }
@@ -3635,7 +3687,7 @@ impl Store {
             }
             _ => {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "process source ownership is missing, conflicting, or terminal",
                 ));
             }
@@ -3677,7 +3729,7 @@ impl Store {
     ) -> Result<Vec<Event>> {
         if !matches!(health, "ok" | "slow" | "stale" | "error") {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "process source health must be ok, slow, stale, or error",
             ));
         }
@@ -3687,18 +3739,19 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "process source Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "process source Agent was not found"))?;
         validate_process_generation(&tx, &current, generation, scope, false)?;
         let source = require_process_source(&tx, agent_num, generation, scope)?;
         if closed {
             if matches!(scope, ProcessSourceKind::Workspace) {
-                let workspace = workspace::load_workspace(&tx, agent_num)?
-                    .ok_or_else(|| Error::new("not_found", "managed preparation was not found"))?;
+                let workspace = workspace::load_workspace(&tx, agent_num)?.ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "managed preparation was not found")
+                })?;
                 if workspace.target_generation == generation
                     && workspace.phase != WorkspacePhase::Removed
                 {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "workspace process source remains open for later preparation or removal work",
                     ));
                 }
@@ -3713,7 +3766,7 @@ impl Store {
                 .map_err(sql_error)?;
             if retained {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "OS source cannot close while a process is running or unknown",
                 ));
             }
@@ -3903,7 +3956,7 @@ impl Store {
                     .any(|(source, mechanism)| source != GIT_SOURCE || mechanism != "git")
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "Git source ownership is missing, conflicting, or terminal",
                 ));
             }
@@ -4036,7 +4089,7 @@ impl Store {
         let result = (|| {
             if !matches!(health, "ok" | "slow" | "stale" | "error") {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "Git source health must be ok, slow, stale, or error",
                 ));
             }
@@ -4046,10 +4099,10 @@ impl Store {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let current = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new("not_found", "Git source Agent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git source Agent was not found"))?;
             if generation <= 0 || generation > current.generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "Git source generation is not committed",
                 ));
             }
@@ -4057,7 +4110,7 @@ impl Store {
             if closed && pending_git_hints(&tx, agent_num, generation, git_source_cursor(&source)?)?
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "Git source still has unconsumed native file-change hints",
                 ));
             }
@@ -4097,10 +4150,10 @@ impl Store {
 fn retained_git_workspace(connection: &Connection, agent: &str, generation: i64) -> Result<String> {
     let agent_num = parse_agent_id(agent)?;
     let current = load_agent_by_num(connection, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "Git observation Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git observation Agent was not found"))?;
     if generation <= 0 || generation > current.generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "Git generation is not committed",
         ));
     }
@@ -4115,15 +4168,20 @@ fn retained_git_workspace(connection: &Connection, agent: &str, generation: i64)
             .and_then(Value::as_str)
             .filter(|workspace| !workspace.trim().is_empty())
             .map(ToOwned::to_owned)
-            .ok_or_else(|| Error::new("source_integrity", "Git source has no retained workspace"));
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Git source has no retained workspace",
+                )
+            });
     }
     if generation == current.generation {
         return current
             .workspace
-            .ok_or_else(|| Error::new("invalid", "Git workspace is missing"));
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Git workspace is missing"));
     }
     Err(Error::new(
-        "source_integrity",
+        ErrorCode::SourceIntegrity,
         "historical Git workspace evidence is unavailable",
     ))
 }
@@ -4207,22 +4265,24 @@ fn current_git_agent(
     workspace: Option<&str>,
 ) -> Result<Agent> {
     let current = load_agent_by_num(connection, parse_agent_id(agent)?)?
-        .ok_or_else(|| Error::new("not_found", "Git observation Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Git observation Agent was not found"))?;
     observer::require_controlled(&current)?;
     if generation <= 0 || generation != current.generation {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "Git observation generation is not current",
         ));
     }
-    let admitted = current
-        .workspace
-        .as_deref()
-        .ok_or_else(|| Error::new("invalid", "Git observation requires an admitted workspace"))?;
+    let admitted = current.workspace.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "Git observation requires an admitted workspace",
+        )
+    })?;
     require_nonempty(admitted, "Git workspace")?;
     if workspace.is_some_and(|value| value != admitted) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git workspace does not match the Agent",
         ));
     }
@@ -4244,12 +4304,12 @@ fn require_git_source(
         .map_err(sql_error)?;
     if count != 2 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Git/file ownership was not committed before observation",
         ));
     }
     load_source_state(connection, agent, generation, GIT_SOURCE)?
-        .ok_or_else(|| Error::new("source_integrity", "Git source state is missing"))
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Git source state is missing"))
 }
 
 fn git_source_cursor(source: &SourceStateRecord) -> Result<u64> {
@@ -4258,7 +4318,7 @@ fn git_source_cursor(source: &SourceStateRecord) -> Result<u64> {
         .as_deref()
         .unwrap_or("0")
         .parse::<u64>()
-        .map_err(|_| Error::new("internal", "invalid stored Git hint cursor"))
+        .map_err(|_| Error::new(ErrorCode::Internal, "invalid stored Git hint cursor"))
 }
 
 fn load_git_baseline(connection: &Connection, workspace: &str) -> Result<Option<GitBaseline>> {
@@ -4276,8 +4336,12 @@ fn load_git_baseline(connection: &Connection, workspace: &str) -> Result<Option<
 }
 
 fn git_sequence(seq: u64) -> Result<i64> {
-    i64::try_from(seq)
-        .map_err(|_| Error::new("invalid", "Git cursor exceeds signed 64-bit event sequence"))
+    i64::try_from(seq).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "Git cursor exceeds signed 64-bit event sequence",
+        )
+    })
 }
 
 fn is_native_file_hint(event: &Event) -> bool {
@@ -4309,7 +4373,7 @@ fn scan_git_hints(
     let after = git_sequence(after)?;
     if after > through {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Git cursor exceeds committed high-water",
         ));
     }
@@ -4386,7 +4450,7 @@ fn load_native_git_hint(
         .map_err(sql_error)?
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "file hint has no exact authoritative native event",
             )
         })?;
@@ -4395,7 +4459,7 @@ fn load_native_git_hint(
         || event.data.get("redacted").and_then(Value::as_bool) == Some(true)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "file hint is not a completed native file change",
         ));
     }
@@ -4413,7 +4477,7 @@ fn validate_git_path(path: &str) -> Result<()> {
             .any(|part| part.is_empty() || part == "." || part == "..")
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Git path must be normalized and workspace-relative",
         ));
     }
@@ -4423,7 +4487,7 @@ fn validate_git_path(path: &str) -> Result<()> {
 fn validate_git_oid(oid: &str) -> Result<()> {
     if !is_git_oid(oid) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "Git object id must be a full SHA-1 or SHA-256 hex id",
         ));
     }
@@ -4433,11 +4497,14 @@ fn validate_git_oid(oid: &str) -> Result<()> {
 fn validate_process_identity(identity: &ProcessIdentity) -> Result<i64> {
     require_nonempty(&identity.host_boot_id, "host_boot_id")?;
     if identity.pid == 0 {
-        return Err(Error::new("invalid", "process PID must be positive"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "process PID must be positive",
+        ));
     }
     i64::try_from(identity.start_time).map_err(|_| {
         Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "process start_time exceeds a signed 64-bit integer",
         )
     })
@@ -4487,12 +4554,12 @@ fn require_process_source(
         .map_err(sql_error)?;
     if !owned {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "OS process ownership was not committed before observation",
         ));
     }
     load_source_state(connection, agent, generation, scope.source())?
-        .ok_or_else(|| Error::new("source_integrity", "OS source state is missing"))
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "OS source state is missing"))
 }
 
 fn close_finished_workspace_process_source(
@@ -4502,8 +4569,12 @@ fn close_finished_workspace_process_source(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
-    let workspace = workspace::load_workspace(tx, agent)?
-        .ok_or_else(|| Error::new("not_found", "workspace process lifetime has no preparation"))?;
+    let workspace = workspace::load_workspace(tx, agent)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotFound,
+            "workspace process lifetime has no preparation",
+        )
+    })?;
     if workspace.target_generation < generation
         || workspace.target_generation == generation && workspace.phase != WorkspacePhase::Removed
     {
@@ -4571,7 +4642,7 @@ fn validate_process_generation(
     }
     if generation <= 0 {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "process generation must be positive",
         ));
     }
@@ -4580,7 +4651,7 @@ fn validate_process_generation(
             if generation > agent.generation || installing && generation != agent.generation =>
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "process generation is not the admitted Agent generation",
             ));
         }
@@ -4588,7 +4659,7 @@ fn validate_process_generation(
             let workspace = workspace::load_workspace(connection, parse_agent_id(&agent.id)?)?
                 .ok_or_else(|| {
                     Error::new(
-                        "not_found",
+                        ErrorCode::NotFound,
                         "workspace process source requires a managed preparation",
                     )
                 })?;
@@ -4600,7 +4671,7 @@ fn validate_process_generation(
                     && generation > agent.generation
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "process generation is not the exact managed preparation target",
                 ));
             }
@@ -4995,7 +5066,12 @@ fn agent_from_record(connection: &Connection, record: AgentRecord) -> Result<Age
             .transpose()?
             .map(serde_json::from_value)
             .transpose()
-            .map_err(|_| Error::new("source_integrity", "stored routing decision is malformed"))?,
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "stored routing decision is malformed",
+                )
+            })?,
         native_scope: record.native_scope,
         native_ref: record.native_ref,
         workspace: record.workspace,
@@ -5284,7 +5360,7 @@ pub(crate) fn resume_parent_payload_matches(
     }))?;
     let Some((principal, method, stored_digest)) = command_binding(connection, &parent.id)? else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resume parent has no retained command binding",
         ));
     };
@@ -5363,7 +5439,7 @@ pub(crate) fn ensure_no_digest_id(
     what: &'static str,
 ) -> Result<()> {
     if digest_id_bound(connection, id)? {
-        return Err(Error::new("id_conflict", what));
+        return Err(Error::new(ErrorCode::IdConflict, what));
     }
     Ok(())
 }
@@ -5401,7 +5477,7 @@ fn admit_command(
 ) -> Result<Event> {
     if event_data.get("command_id").and_then(Value::as_str) != Some(command.id) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "command admission event does not match its command row",
         ));
     }
@@ -5445,7 +5521,7 @@ fn annotate_new_command_cause_tx(
     validate_event_cause_shape(&cause, Some(command_id))?;
     if cause.depth > 5 {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "rule cause depth exceeds the firing limit",
         ));
     }
@@ -5454,7 +5530,7 @@ fn annotate_new_command_cause_tx(
         || command_event.data.get("command_id").and_then(Value::as_str) != Some(command_id)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "command cause annotation does not match its new command event",
         ));
     }
@@ -5475,7 +5551,7 @@ fn annotate_new_command_cause_tx(
         .map_err(sql_error)?;
     if changed != 1 && command_cause_tx(tx, command_id)?.as_ref() != Some(&cause) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "new command cause could not be bound to its exact command",
         ));
     }
@@ -5499,7 +5575,7 @@ fn annotate_admission_event_cause_tx(
             .is_some_and(|old| old.command_id != cause.command_id)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "admission event is not bound to its causal command",
         ));
     }
@@ -5523,7 +5599,7 @@ fn annotate_admission_event_cause_tx(
             .flatten();
         if decode_event_cause(stored.as_deref(), Some(&cause.command_id)).as_ref() != Some(cause) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "admission event cause changed before annotation",
             ));
         }
@@ -5546,7 +5622,7 @@ fn annotate_admission_command_cause_tx(
         })
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "new admission has no matching command event",
             )
         })?;
@@ -5573,7 +5649,7 @@ fn annotate_new_event_cause_tx(
     validate_event_cause_shape(&cause, None)?;
     if event.source != "daemon" {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "only a newly committed daemon event can inherit a controller cause",
         ));
     }
@@ -5596,7 +5672,7 @@ fn annotate_new_event_cause_tx(
             .flatten();
         if decode_event_cause(stored.as_deref(), None).as_ref() != Some(&cause) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "event cause could not be bound to its newly committed event",
             ));
         }
@@ -5653,7 +5729,7 @@ impl CommandSubmission {
     pub fn resume_continuation(request: SubmitCommand, text: String) -> Result<Self> {
         if request.kind() != core::CommandVerb::Resume {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "continuation Resume requires an exact Stop command ID",
             ));
         }
@@ -5685,7 +5761,7 @@ impl SubmissionContext<'_> {
         validate_remote_command_context(principal, self.remote)?;
         if (self.owner_process.is_some() || self.owner_automation) && principal != "owner" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Owner provenance requires an Owner submission",
             ));
         }
@@ -5735,8 +5811,12 @@ fn annotate_remote_submission(
     remote: &core::RemoteCallContext,
     previous_command_rowid: i64,
 ) -> Result<()> {
-    let root_cause = command_cause_tx(tx, &admission.command.id)?
-        .ok_or_else(|| Error::new("source_integrity", "new admission has no command cause"))?;
+    let root_cause = command_cause_tx(tx, &admission.command.id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "new admission has no command cause",
+        )
+    })?;
     for event in &mut admission.events {
         annotate_remote_admission_event_tx(tx, event, &root_cause, remote, previous_command_rowid)?;
     }
@@ -5756,13 +5836,17 @@ fn annotate_remote_admission_event_tx(
 ) -> Result<()> {
     if event.source != "daemon" {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "admission provenance requires a daemon event",
         ));
     }
     let mut cause = event.cause.clone().unwrap_or_else(|| root_cause.clone());
-    let stored = command_cause_tx(tx, &cause.command_id)?
-        .ok_or_else(|| Error::new("source_integrity", "admission event has no bound command"))?;
+    let stored = command_cause_tx(tx, &cause.command_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "admission event has no bound command",
+        )
+    })?;
     if stored.command_id != cause.command_id
         || stored.rule != cause.rule
         || stored.depth != cause.depth
@@ -5772,7 +5856,7 @@ fn annotate_remote_admission_event_tx(
             .is_some_and(|known| known != remote)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "admission event differs from its command cause",
         ));
     }
@@ -5792,7 +5876,7 @@ fn annotate_remote_admission_event_tx(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "remote cause does not name a newly admitted command",
         ));
     }
@@ -5849,7 +5933,7 @@ fn admit_linked_send(
 fn reject_shaped_command_args(args: &Value) -> Result<()> {
     if core::SecretPolicy::default().contains_native_value(args) {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "command arguments contain a credential",
         ));
     }
@@ -5864,7 +5948,7 @@ fn insert_command(
     validate_event_cause_shape(cause, Some(command.id))?;
     if cause.depth != 0 || cause.rule.is_some() {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "ordinary command admission must start at cause depth zero",
         ));
     }
@@ -5939,11 +6023,11 @@ fn update_command_state(
         })
         .optional()
         .map_err(sql_error)?
-        .ok_or_else(|| Error::new("not_found", "command state row was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "command state row was not found"))?;
     let previous: CommandState = parse_enum(&previous, "command state")?;
     if !core::command_transition_allowed(previous, state) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "command state transition is not allowed",
         ));
     }
@@ -6039,7 +6123,7 @@ fn encode_command_outcome(outcome: Option<&Value>) -> Result<Option<String>> {
         .map(|value| {
             if policy.contains_native_key(value) {
                 return Err(Error::new(
-                    "secret_in_payload",
+                    ErrorCode::SecretInPayload,
                     "command outcome key contains a credential",
                 ));
             }
@@ -6142,13 +6226,13 @@ fn insert_daemon_event_for_command(
         .is_some_and(|event_command_id| event_command_id != command_id)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "daemon event command id differs from its verified producer",
         ));
     }
     let command = load_command_record(tx, command_id)?.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "daemon command event references a missing command",
         )
     })?;
@@ -6173,9 +6257,12 @@ fn insert_daemon_event_for_command(
 }
 
 fn bind_run_settlement(data: &mut Value, state: &str, principal: &str) -> Result<()> {
-    let fields = data
-        .as_object_mut()
-        .ok_or_else(|| Error::new("source_integrity", "Run settlement event must be an object"))?;
+    let fields = data.as_object_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Run settlement event must be an object",
+        )
+    })?;
     fields.insert("verb".to_owned(), json!("run"));
     fields.insert("state".to_owned(), json!(state));
     if let Some(project) = principal.strip_prefix("project:") {
@@ -6229,7 +6316,10 @@ fn insert_native_event(tx: &Transaction<'_>, event: NativeEventInsert<'_>) -> Re
 fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Event> {
     if event.kind == "turn.unknown" {
         let fields = event.data.as_object_mut().ok_or_else(|| {
-            Error::new("source_integrity", "unknown turn event must be an object")
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "unknown turn event must be an object",
+            )
         })?;
         fields.insert("outcome".to_owned(), json!(core::TurnOutcome::Unknown));
         if let Some(cause) = event.cause.as_ref() {
@@ -6252,7 +6342,7 @@ fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Even
         || policy.contains_native_key(&event.data)
     {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "event binding contains a credential",
         ));
     }
@@ -6260,7 +6350,7 @@ fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Even
     let data_json = encode_json(&event.data)?;
     if data_json.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "persisted event data exceeds 64 KiB",
         ));
     }
@@ -6275,7 +6365,7 @@ fn insert_event(tx: &Transaction<'_>, mut event: EventInsert<'_>) -> Result<Even
         .any(|value| policy.contains_native_secret(value))
     {
         return Err(Error::new(
-            "secret_in_payload",
+            ErrorCode::SecretInPayload,
             "event subject or cause contains a credential",
         ));
     }
@@ -6342,7 +6432,7 @@ fn event_from_record(record: EventRecord) -> Result<Event> {
         .transpose()?
         .map(|value| {
             serde_json::from_value::<EventSubject>(value)
-                .map_err(|error| Error::new("internal", error.to_string()))
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
         })
         .transpose()?;
     let cause = decode_event_cause(record.cause.as_deref(), None);
@@ -6367,7 +6457,7 @@ fn validate_event_cause_shape(
     cause.validate()?;
     if expected_command_id.is_some_and(|expected| expected != cause.command_id) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "event cause binding is invalid",
         ));
     }
@@ -6458,7 +6548,7 @@ fn decode_turn_outcome(
         (Some(TurnResolutionSource::Unknown), _) => Some(TurnOutcome::Unknown),
         (_, Some(value)) => Some(
             TurnOutcome::parse(value)
-                .ok_or_else(|| Error::new("internal", "invalid stored turn outcome"))?,
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "invalid stored turn outcome"))?,
         ),
         (_, None) if state == TurnState::Completed => Some(
             TurnOutcome::classify_legacy_status_for_harness(harness, status),
@@ -6470,13 +6560,23 @@ fn decode_turn_outcome(
 fn decode_turn_usage(value: &str, harness: &str) -> Result<TurnUsage> {
     serde_json::from_str(value)
         .map(|usage: TurnUsage| usage.normalized(harness))
-        .map_err(|error| Error::new("internal", format!("invalid stored turn usage: {error}")))
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("invalid stored turn usage: {error}"),
+            )
+        })
 }
 
 fn decode_session_usage(value: &str, harness: &str) -> Result<SessionUsage> {
     serde_json::from_str(value)
         .map(|usage: SessionUsage| usage.normalized(harness))
-        .map_err(|error| Error::new("internal", format!("invalid stored session usage: {error}")))
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                format!("invalid stored session usage: {error}"),
+            )
+        })
 }
 
 /// Fleet fallback for generations whose newest terminal turn carries no
@@ -6586,7 +6686,7 @@ struct HeavyRollupEpisode {
 }
 
 fn heavy_rollup_error(_: serde_json::Error) -> Error {
-    Error::new("internal", "heavy episode data is malformed")
+    Error::new(ErrorCode::Internal, "heavy episode data is malformed")
 }
 
 fn project_heavy_rollup(
@@ -6612,7 +6712,10 @@ fn project_heavy_rollup(
         total_cpu_ms = total_cpu_ms.saturating_add(episode.cpu_ms);
     }
     let Some(category) = latest_category.filter(|category| !category.trim().is_empty()) else {
-        return Err(Error::new("internal", "heavy episode data is malformed"));
+        return Err(Error::new(
+            ErrorCode::Internal,
+            "heavy episode data is malformed",
+        ));
     };
     Ok(Some(HeavySummaryView {
         episodes: count as u64,
@@ -6638,7 +6741,7 @@ impl Store {
             .map_err(sql_error)?;
         raw.map(|raw| {
             serde_json::from_str(&raw)
-                .map_err(|_| Error::new("internal", "event data is malformed"))
+                .map_err(|_| Error::new(ErrorCode::Internal, "event data is malformed"))
         })
         .transpose()
     }
@@ -6704,7 +6807,7 @@ impl Store {
         for row in rows {
             let (agent, generation, raw) = row.map_err(sql_error)?;
             let data: Value = serde_json::from_str(&raw)
-                .map_err(|_| Error::new("internal", "heavy episode data is malformed"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "heavy episode data is malformed"))?;
             episodes.push(HeavyWindowRow {
                 agent: format_agent_id(agent),
                 generation,
@@ -6998,7 +7101,7 @@ pub fn family_for_kind(kind: &str) -> Result<&'static str> {
         "hook.before_model" => Ok("turn"),
         "request.opened" | "request.resolved" | "request.closed" => Ok("request"),
         other => Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             format!("L1 Store does not persist native event {other}"),
         )),
     }
@@ -7006,7 +7109,10 @@ pub fn family_for_kind(kind: &str) -> Result<&'static str> {
 
 fn send_gate_open(connection: &Connection, agent_num: i64, generation: i64) -> Result<bool> {
     let Some(agent) = load_agent_by_num(connection, agent_num)? else {
-        return Err(Error::new("not_found", "send target Agent was not found"));
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "send target Agent was not found",
+        ));
     };
     if agent.generation != generation
         || agent.state != AgentState::Idle
@@ -7026,7 +7132,10 @@ fn send_input_gate_open(connection: &Connection, agent_num: i64, generation: i64
         return Ok(true);
     }
     let Some(agent) = load_agent_by_num(connection, agent_num)? else {
-        return Err(Error::new("not_found", "send target Agent was not found"));
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "send target Agent was not found",
+        ));
     };
     if !core::api::HarnessCapabilities::of(&agent.harness).accepts_send_during_native_turn {
         return Ok(false);
@@ -7212,7 +7321,7 @@ fn command_admission_key(connection: &Connection, id: &str) -> Result<(i64, i64)
         )
         .optional()
         .map_err(sql_error)?
-        .ok_or_else(|| Error::new("internal", "queued command disappeared"))
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "queued command disappeared"))
 }
 
 /// Earliest not-yet-terminal `configure` for one Agent generation, with its
@@ -7390,17 +7499,17 @@ fn capture_single_pending_request(
     }
     match pending.len() {
         0 => Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             "Agent has no pending native request",
         )),
         1 => {
-            let (id, turn_id, kind, details) = pending
-                .pop()
-                .ok_or_else(|| Error::new("internal", "captured pending request disappeared"))?;
+            let (id, turn_id, kind, details) = pending.pop().ok_or_else(|| {
+                Error::new(ErrorCode::Internal, "captured pending request disappeared")
+            })?;
             decode_pending_request(id, turn_id, kind, details)
         }
         _ => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "request_id is required when multiple native requests are pending",
         )),
     }
@@ -7430,18 +7539,18 @@ fn validate_resume_ready_subject_tx(
     }
     if count != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resumed generation has multiple retained start commands",
         ));
     }
     let command_id = command_id.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resumed generation has no retained start command id",
         )
     })?;
     let command = load_command_record(tx, &command_id)?
-        .ok_or_else(|| Error::new("source_integrity", "resume command row is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "resume command row is missing"))?;
     let old_generation = command
         .command
         .expected_generation
@@ -7451,7 +7560,12 @@ fn validate_resume_ready_subject_tx(
                 .generation
                 .and_then(|value| value.checked_sub(1))
         })
-        .ok_or_else(|| Error::new("source_integrity", "resume command has no old generation"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "resume command has no old generation",
+            )
+        })?;
     let command_id_matches = match native_event.data.get("command_id") {
         None | Some(Value::Null) => true,
         Some(Value::String(reported)) => reported == &command_id,
@@ -7464,7 +7578,7 @@ fn validate_resume_ready_subject_tx(
         || !command_id_matches
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "session readiness does not match the exact resumed generation",
         ));
     }
@@ -7488,7 +7602,7 @@ fn validate_resume_ready_subject_tx(
             })
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "fresh restart readiness requires a new native subject",
             ));
         }
@@ -7498,14 +7612,19 @@ fn validate_resume_ready_subject_tx(
         .native_scope
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| Error::new("source_integrity", "resume lost its retained native scope"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "resume lost its retained native scope",
+            )
+        })?;
     let retained_ref = projection
         .native_ref
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "resume lost its retained native reference",
             )
         })?;
@@ -7517,7 +7636,7 @@ fn validate_resume_ready_subject_tx(
         || native_event.data.get("native_ref").and_then(Value::as_str) != Some(retained_ref)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resumed session readiness changed its retained native subject",
         ));
     }
@@ -7586,7 +7705,7 @@ fn update_agent_projection(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
     let pending = encode_json(&agent.pending)?;
     if agent.pending.len() > MAX_PAGE_ENTRIES || pending.len() > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "Agent pending request projection exceeds its bound",
         ));
     }
@@ -7613,7 +7732,7 @@ fn update_agent_projection(tx: &Transaction<'_>, agent: &Agent) -> Result<()> {
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "not_found",
+            ErrorCode::NotFound,
             format!("Agent {} was not found", agent.id),
         ));
     }
@@ -7658,7 +7777,7 @@ fn fail_unstarted_launch_tx(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     let command = load_command_record(tx, command_id)?
-        .ok_or_else(|| Error::new("not_found", "initial launch command was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "initial launch command was not found"))?;
     if command.target != Some(agent_num)
         || command.command.verb != "launch"
         || command.command.generation != Some(0)
@@ -7668,15 +7787,15 @@ fn fail_unstarted_launch_tx(
         )
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "initial launch no longer has its exact pre-dispatch binding",
         ));
     }
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("not_found", "initial launch Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "initial launch Agent was not found"))?;
     if agent.generation != 0 || agent.state != AgentState::Created {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "initial launch Agent changed before its pre-dispatch failure was committed",
         ));
     }
@@ -7692,7 +7811,7 @@ fn fail_unstarted_launch_tx(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "initial launch Agent changed before failure settlement",
         ));
     }
@@ -7726,11 +7845,15 @@ fn cancel_unstarted_launch_input(
     let Some(linked) = load_linked_command(tx, command_id)? else {
         return Ok(());
     };
-    let linked = load_command_record(tx, &linked.id)?
-        .ok_or_else(|| Error::new("source_integrity", "linked launch input disappeared"))?;
+    let linked = load_command_record(tx, &linked.id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "linked launch input disappeared",
+        )
+    })?;
     if linked.target != Some(agent_num) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "linked launch input no longer matches its exact parent",
         ));
     }
@@ -7880,7 +8003,10 @@ fn terminalize_generation_commands(
 
 fn require_nonempty(value: &str, field: &str) -> Result<()> {
     if value.trim().is_empty() {
-        return Err(Error::new("invalid", format!("{field} must not be empty")));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            format!("{field} must not be empty"),
+        ));
     }
     Ok(())
 }
@@ -7891,7 +8017,12 @@ fn required_string(value: &Value, field: &str) -> Result<String> {
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
         .map(ToOwned::to_owned)
-        .ok_or_else(|| Error::new("invalid", format!("{field} must be a non-empty string")))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                format!("{field} must be a non-empty string"),
+            )
+        })
 }
 
 fn optional_string(value: &Value, field: &str) -> Result<Option<String>> {
@@ -7899,14 +8030,17 @@ fn optional_string(value: &Value, field: &str) -> Result<Option<String>> {
         None => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(Value::Null) => Ok(None),
-        Some(_) => Err(Error::new("invalid", format!("{field} must be a string"))),
+        Some(_) => Err(Error::new(
+            ErrorCode::Invalid,
+            format!("{field} must be a string"),
+        )),
     }
 }
 
 fn check_input(text: &str) -> Result<()> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "inline input exceeds 512 KiB",
         ));
     }
@@ -7922,7 +8056,7 @@ fn check_rpc_frame(method: &str, params: &impl serde::Serialize) -> Result<()> {
     });
     if encode_json(&frame)?.len() > MAX_FRAME_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "encoded plugin request exceeds 1 MiB",
         ));
     }
@@ -7932,7 +8066,7 @@ fn check_rpc_frame(method: &str, params: &impl serde::Serialize) -> Result<()> {
 fn validate_limit(limit: usize) -> Result<()> {
     if !(1..=MAX_PAGE_ENTRIES).contains(&limit) {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "page limit must be between 1 and 1,000",
         ));
     }
@@ -7984,7 +8118,7 @@ fn enforce_page_bytes<T: serde::Serialize>(items: &mut Vec<T>) -> Result<()> {
     if keep == 0 {
         items.clear();
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "one page entry exceeds the 900 KiB response bound",
         ));
     }
@@ -7993,25 +8127,29 @@ fn enforce_page_bytes<T: serde::Serialize>(items: &mut Vec<T>) -> Result<()> {
 }
 
 fn encode_json(value: &impl serde::Serialize) -> Result<String> {
-    serde_json::to_string(value).map_err(|error| Error::new("invalid", error.to_string()))
+    serde_json::to_string(value).map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))
 }
 
 fn decode_json(value: &str) -> Result<Value> {
-    serde_json::from_str(value).map_err(|error| Error::new("internal", error.to_string()))
+    serde_json::from_str(value).map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))
 }
 
 fn decode_pending_requests(value: &str) -> Result<Vec<PendingRequest>> {
     serde_json::from_str(value).map_err(|error| {
         Error::new(
-            "internal",
+            ErrorCode::Internal,
             format!("invalid stored pending requests: {error}"),
         )
     })
 }
 
 fn parse_enum<T: DeserializeOwned>(value: &str, what: &str) -> Result<T> {
-    serde_json::from_value(Value::String(value.to_owned()))
-        .map_err(|error| Error::new("internal", format!("invalid stored {what}: {error}")))
+    serde_json::from_value(Value::String(value.to_owned())).map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            format!("invalid stored {what}: {error}"),
+        )
+    })
 }
 
 fn format_agent_id(id: i64) -> String {
@@ -8036,7 +8174,7 @@ fn validate_id_age(id: &str, now: i64) -> Result<()> {
     let created_at = ulid_timestamp_ms(id).unwrap_or(i64::MAX);
     if now.saturating_sub(created_at) > RETRY_WINDOW_MS {
         return Err(Error::new(
-            "id_expired",
+            ErrorCode::IdExpired,
             "mutation id is older than the 24-hour retry window",
         )
         .with_field(
@@ -8050,7 +8188,7 @@ fn validate_id_age(id: &str, now: i64) -> Result<()> {
     // mail `history_gap`) after pruning instead of a re-admitted-as-new id.
     if created_at.saturating_sub(now) > RETRY_CLOCK_SKEW_MS {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "mutation id is more than the allowed clock skew in the future",
         )
         .with_field(

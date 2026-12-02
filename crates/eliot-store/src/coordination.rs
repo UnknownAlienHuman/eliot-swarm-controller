@@ -20,6 +20,7 @@ use super::{
     provider_holds, sql_error, validate_id_age, validate_limit, validate_ulid, write_binding,
 };
 use crate::LEGACY_ATTENTION_ADVISORY_MAIL_PREDICATE;
+use eliot_core::ErrorCode;
 use eliot_core::{
     Agent, AgentState, CommandState,
     api::{
@@ -97,7 +98,7 @@ fn retained_write_binding(
         return Ok(None);
     };
     if old_principal != principal || old_method != method || old_digest != payload_digest {
-        return Err(Error::new("id_conflict", conflict_message));
+        return Err(Error::new(ErrorCode::IdConflict, conflict_message));
     }
     Ok(Some(old_result))
 }
@@ -115,7 +116,7 @@ fn retained_digest_write_binding(
         || digest != payload_digest
     {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "mail write id is bound to another principal, method, or payload",
         ));
     }
@@ -235,17 +236,20 @@ pub(super) fn parse_sender(principal: &str, domain: &str) -> Result<Sender> {
     if let Some(rest) = principal.strip_prefix("agent:") {
         let Some((id, generation)) = rest.split_once(':') else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!("{domain} principal is not an Agent"),
             ));
         };
         let num = parse_agent_id(id)?;
         let generation = generation.parse::<i64>().map_err(|_| {
-            Error::new("not_allowed", format!("{domain} principal is not an Agent"))
+            Error::new(
+                ErrorCode::NotAllowed,
+                format!("{domain} principal is not an Agent"),
+            )
         })?;
         if generation < 0 {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 format!("{domain} principal is not an Agent"),
             ));
         }
@@ -256,7 +260,7 @@ pub(super) fn parse_sender(principal: &str, domain: &str) -> Result<Sender> {
         });
     }
     Err(Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         "coordination needs the owner or an Agent principal",
     ))
 }
@@ -313,11 +317,14 @@ impl Store {
         } = &sender
         {
             let agent = load_agent_by_num(&self.connection, *num)?.ok_or_else(|| {
-                Error::new("stale_generation", "sender generation is no longer current")
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "sender generation is no longer current",
+                )
             })?;
             if agent.generation != *generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "sender generation is no longer current",
                 ));
             }
@@ -412,19 +419,24 @@ impl Store {
             MailSendKind::Ordinary => parse_sender(principal, "mail")?,
             MailSendKind::Service if principal == "owner" => Sender::Owner,
             MailSendKind::Digest if principal == SWARM_MAIL_SENDER => Sender::Owner,
-            _ => return Err(Error::new("not_allowed", "invalid service mail binding")),
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "invalid service mail binding",
+                ));
+            }
         };
         self.ensure_committed_reads()?;
         let prepared = self.prepare_mail_send(sender, request)?;
         if command_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mail write id is already used by a command",
             ));
         }
         if !allow_digest_id && digest_id_bound(&self.connection, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mail write id is already used by a completion digest",
             ));
         }
@@ -437,7 +449,7 @@ impl Store {
         // the driver would advance the delivered mark off it.
         if allow_digest_id && !digest_id_bound(&self.connection, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "completion digest registration is required",
             ));
         }
@@ -452,7 +464,7 @@ impl Store {
             )?
         {
             let value = serde_json::from_str::<MailSendResponse>(&retained)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             return Ok(MailSendResult {
                 value,
@@ -494,7 +506,7 @@ impl Store {
     ) -> Result<(i64, i64)> {
         if expected_message_count.is_some_and(|count| count < 0) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "expected_message_count must be non-negative",
             ));
         }
@@ -523,7 +535,7 @@ impl Store {
             let matching = count_matches(&tx)?;
             if matching != expected {
                 return Err(Error::new(
-                    "conflict",
+                    ErrorCode::Conflict,
                     format!("legacy advisory preview was {expected} but {matching} now match"),
                 ));
             }
@@ -537,7 +549,7 @@ impl Store {
                 .map_err(sql_error)?;
             if i64::try_from(deleted).ok() != Some(matching) {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "legacy advisory delete count disagrees with its preview",
                 ));
             }
@@ -587,7 +599,10 @@ impl Store {
             return Err(absent_delivery_error(&request.delivery_id, mailbox, now));
         };
         if delivery.recipient != mailbox_name(mailbox) {
-            return Err(Error::new("not_found", "mail delivery was not found"));
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "mail delivery was not found",
+            ));
         }
         delivery.validate()?;
         request.validate_response(&delivery)?;
@@ -609,7 +624,7 @@ impl Store {
         let prepared = self.prepare_mail_ack(principal, request)?;
         if command_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mail write id is already used by a command",
             ));
         }
@@ -627,7 +642,7 @@ impl Store {
             "mail write id is bound to another principal, method, or payload",
         )? {
             let value = serde_json::from_str::<MailAckResponse>(&retained)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             return Ok(Change {
                 value,
@@ -674,7 +689,12 @@ impl Store {
         if requests.is_empty() || requests.len() > MAX_VAR_WRITE_GROUP {
             return requests
                 .iter()
-                .map(|_| Err(Error::new("invalid", "variable write group exceeds bound")))
+                .map(|_| {
+                    Err(Error::new(
+                        ErrorCode::Invalid,
+                        "variable write group exceeds bound",
+                    ))
+                })
                 .collect();
         }
         let mut replies = Vec::with_capacity(requests.len());
@@ -714,7 +734,7 @@ impl Store {
                         .map_err(sql_error)?;
                     let change = Self::var_set_tx(&tx, principal, request, prepared, now);
                     if let Err(error) = &change {
-                        if error.code == "internal" {
+                        if error.code == ErrorCode::Internal {
                             return Err(error.clone());
                         }
                         tx.execute_batch("ROLLBACK TO variable_write")
@@ -777,7 +797,7 @@ impl Store {
             .optional()
             .map_err(sql_error)?;
         let Some((value, version, set_by, note, set_at)) = row else {
-            return Err(Error::new("not_found", "variable was not found"));
+            return Err(Error::new(ErrorCode::NotFound, "variable was not found"));
         };
         let response = VarGetResponse {
             scope: scope.encoded(),
@@ -809,13 +829,13 @@ impl Store {
         let after = if let Some(cursor) = &request.cursor {
             if cursor.scope != scope {
                 return Err(Error::new(
-                    "invalid_cursor",
+                    ErrorCode::InvalidCursor,
                     "variable list cursor has a different scope",
                 ));
             }
             if cursor.revision != revision {
                 return Err(Error::new(
-                    "stale_cursor",
+                    ErrorCode::StaleCursor,
                     "variables in this scope changed; restart the list",
                 ));
             }
@@ -828,7 +848,7 @@ impl Store {
                 .map_err(sql_error)?;
             if !exists {
                 return Err(Error::new(
-                    "invalid_cursor",
+                    ErrorCode::InvalidCursor,
                     "variable list cursor key does not exist",
                 ));
             }
@@ -883,7 +903,7 @@ impl Store {
         let encoded_value = encode_json(&request.value)?;
         if encoded_value.len() > eliot_core::api::MAX_VAR_VALUE_BYTES {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "variable value exceeds the 16 KiB bound",
             ));
         }
@@ -917,7 +937,7 @@ impl Store {
     ) -> Result<Option<Change<VarSetResponse>>> {
         if command_binding(&self.connection, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "variable write id is already used by a command",
             ));
         }
@@ -938,7 +958,7 @@ impl Store {
             return Ok(None);
         };
         let value = serde_json::from_str::<VarSetResponse>(&retained)
-            .map_err(|error| Error::new("internal", error.to_string()))?;
+            .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
         request.validate_response(&value)?;
         Ok(Some(Change {
             value,
@@ -1093,14 +1113,14 @@ impl Store {
             Sender::Owner => {
                 let Some(agent) = agent else {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "owner mail access must name the mailbox explicitly",
                     ));
                 };
                 let num = parse_agent_id(agent)?;
                 if load_agent_by_num(&self.connection, num)?.is_none() {
                     return Err(Error::new(
-                        "not_found",
+                        ErrorCode::NotFound,
                         format!("Agent {agent} was not found"),
                     ));
                 }
@@ -1113,16 +1133,19 @@ impl Store {
             } => {
                 if agent.is_some_and(|mailbox| mailbox != id) {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "Agents read only their own mailbox",
                     ));
                 }
                 let current = load_agent_by_num(&self.connection, num)?.ok_or_else(|| {
-                    Error::new("stale_generation", "Agent generation is no longer current")
+                    Error::new(
+                        ErrorCode::StaleGeneration,
+                        "Agent generation is no longer current",
+                    )
                 })?;
                 if current.generation != generation {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "Agent generation is no longer current",
                     ));
                 }
@@ -1143,11 +1166,14 @@ impl Store {
         } = &sender
         {
             let current = load_agent_by_num(&self.connection, *num)?.ok_or_else(|| {
-                Error::new("stale_generation", "Agent generation is no longer current")
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "Agent generation is no longer current",
+                )
             })?;
             if current.generation != *generation {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "Agent generation is no longer current",
                 ));
             }
@@ -1156,13 +1182,16 @@ impl Store {
             (Some(scope), _) => parse_var_scope(scope)?,
             (None, Sender::Agent { num, .. }) => {
                 let agent = load_agent_by_num(&self.connection, *num)?.ok_or_else(|| {
-                    Error::new("stale_generation", "sender generation is no longer current")
+                    Error::new(
+                        ErrorCode::StaleGeneration,
+                        "sender generation is no longer current",
+                    )
                 })?;
                 VarScope::Project(agent.project_scope().to_owned())
             }
             (None, Sender::Owner) => {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "owner variable access must name the scope explicitly",
                 ));
             }
@@ -1171,17 +1200,20 @@ impl Store {
             (VarScope::Global, Sender::Owner) => Ok(resolved),
             (VarScope::Global, Sender::Agent { .. }) if !write => Ok(resolved),
             (VarScope::Global, Sender::Agent { .. }) => Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "only the owner writes global variables",
             )),
             (VarScope::Project(_), Sender::Owner) => Ok(resolved),
             (VarScope::Project(project), Sender::Agent { num, .. }) => {
                 let agent = load_agent_by_num(&self.connection, *num)?.ok_or_else(|| {
-                    Error::new("stale_generation", "sender generation is no longer current")
+                    Error::new(
+                        ErrorCode::StaleGeneration,
+                        "sender generation is no longer current",
+                    )
                 })?;
                 if agent.project_scope() != *project {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "Agents access only their own project variables",
                     ));
                 }
@@ -1196,11 +1228,14 @@ impl Store {
         } = parse_sender(principal, "variable")?
         {
             let current = load_agent_by_num(&self.connection, num)?.ok_or_else(|| {
-                Error::new("stale_generation", "Agent is no longer current and live")
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "Agent is no longer current and live",
+                )
             })?;
             if current.generation != generation || current.is_terminal() {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "Agent is no longer current and live",
                 ));
             }
@@ -1214,30 +1249,31 @@ impl Store {
         request: &MailInboxRequest,
         now: i64,
     ) -> Result<Vec<MailDelivery>> {
-        let after_row: Option<i64> = match request.after.as_deref() {
-            None => None,
-            Some(after) => {
-                let row: Option<i64> = self
-                    .connection
-                    .query_row(
-                        "SELECT id FROM messages WHERE delivery_id = ?1 AND recipient = ?2",
-                        params![after, mailbox],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_error)?;
-                Some(row.ok_or_else(|| {
+        let after_row: Option<i64> =
+            match request.after.as_deref() {
+                None => None,
+                Some(after) => {
+                    let row: Option<i64> = self
+                        .connection
+                        .query_row(
+                            "SELECT id FROM messages WHERE delivery_id = ?1 AND recipient = ?2",
+                            params![after, mailbox],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(sql_error)?;
+                    Some(row.ok_or_else(|| {
                     if delivery_may_be_pruned(after, mailbox, now) {
                         Error::new(
-                            "history_gap",
+                            ErrorCode::HistoryGap,
                             "mail inbox cursor names removed history; restart from the first page",
                         )
                     } else {
-                        Error::new("invalid", "mail inbox cursor names no delivery here")
+                        Error::new(ErrorCode::Invalid, "mail inbox cursor names no delivery here")
                     }
                 })?)
-            }
-        };
+                }
+            };
         let mut statement = self
             .connection
             .prepare(&format!(
@@ -1282,7 +1318,7 @@ impl Store {
         limits.validate()?;
         if request.mode != MailMode::Queue {
             return Err(Error::new(
-                "unsupported",
+                ErrorCode::Unsupported,
                 "only queued mail is connected; presentation modes are not",
             ));
         }
@@ -1299,7 +1335,7 @@ impl Store {
             .map_err(sql_error)?;
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mail write id is already used by a command",
             ));
         }
@@ -1318,7 +1354,7 @@ impl Store {
                         || request.thread.as_deref() != Some(expected_thread.as_str())
                     {
                         return Err(Error::new(
-                            "id_conflict",
+                            ErrorCode::IdConflict,
                             "digest mail must target the registered parent recipient on the frozen completion thread",
                         ));
                     }
@@ -1348,12 +1384,12 @@ impl Store {
                             .map_err(sql_error)?;
                         if stored_thread.flatten().as_deref() != Some(expected_thread.as_str()) {
                             return Err(Error::new(
-                                "id_conflict",
+                                ErrorCode::IdConflict,
                                 "retained mail is not this digest's conversion",
                             ));
                         }
                         let value = serde_json::from_str::<MailSendResponse>(&old_result)
-                            .map_err(|error| Error::new("internal", error.to_string()))?;
+                            .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
                         request.validate_response(&value)?;
                         if let Some(delivery) = value.deliveries.first() {
                             Self::mark_digest_delivered_in_tx(
@@ -1381,7 +1417,7 @@ impl Store {
                         retained_digest_write_binding(&tx, &request.id, payload_digest)?
                     {
                         let value = serde_json::from_str::<MailSendResponse>(&old_result)
-                            .map_err(|error| Error::new("internal", error.to_string()))?;
+                            .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
                         request.validate_response(&value)?;
                         commit_transaction(tx, &self.write_faulted)?;
                         return Ok(MailSendResult {
@@ -1391,14 +1427,14 @@ impl Store {
                         });
                     }
                     return Err(Error::new(
-                        "id_conflict",
+                        ErrorCode::IdConflict,
                         "mail write id is already used by a completion digest",
                     ));
                 }
             }
         } else if !allow_digest_id && digest_id_bound(&tx, &request.id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mail write id is already used by a completion digest",
             ));
         }
@@ -1413,7 +1449,7 @@ impl Store {
             )?
         {
             let value = serde_json::from_str::<MailSendResponse>(&old_result)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(MailSendResult {
@@ -1476,14 +1512,14 @@ impl Store {
                 MAIL_SEND_METHOD,
                 payload_digest,
                 &serde_json::to_value(&value)
-                    .map_err(|error| Error::new("internal", error.to_string()))?,
+                    .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
                 now,
             )?;
             let delivery_id = value
                 .deliveries
                 .first()
                 .map(|d| d.delivery_id.clone())
-                .ok_or_else(|| Error::new("internal", "digest mail delivered nothing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "digest mail delivered nothing"))?;
             Self::mark_digest_delivered_in_tx(&tx, &request.id, &delivery_id, now)?;
         } else {
             retain_write_tx(
@@ -1493,7 +1529,7 @@ impl Store {
                 MAIL_SEND_METHOD,
                 payload_digest,
                 &serde_json::to_value(&value)
-                    .map_err(|error| Error::new("internal", error.to_string()))?,
+                    .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
                 now,
             )?;
         }
@@ -1528,9 +1564,12 @@ impl Store {
                 history_expired(head.strip_prefix("rule:").unwrap_or(head), now)
             });
             return Err(if gap {
-                Error::new("history_gap", "replied-to delivery is no longer retained")
+                Error::new(
+                    ErrorCode::HistoryGap,
+                    "replied-to delivery is no longer retained",
+                )
             } else {
-                Error::new("not_found", "replied-to delivery was not found")
+                Error::new(ErrorCode::NotFound, "replied-to delivery was not found")
             });
         };
         let mut participants = vec![recipient_num];
@@ -1540,7 +1579,7 @@ impl Store {
         for agent in recipients {
             if !participants.contains(&parse_agent_id(&agent.id)?) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "a reply addresses only the original participants",
                 ));
             }
@@ -1549,7 +1588,7 @@ impl Store {
             && !participants.contains(num)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "a reply comes from an original participant",
             ));
         }
@@ -1571,7 +1610,7 @@ impl Store {
             .map_err(sql_error)?;
         if command_binding(&tx, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "mail write id is already used by a command",
             ));
         }
@@ -1589,7 +1628,7 @@ impl Store {
             "mail write id is bound to another principal, method, or payload",
         )? {
             let value = serde_json::from_str::<MailAckResponse>(&old_result)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change {
@@ -1638,7 +1677,7 @@ impl Store {
             MAIL_ACK_METHOD,
             payload_digest,
             &serde_json::to_value(&value)
-                .map_err(|error| Error::new("internal", error.to_string()))?,
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -1676,7 +1715,7 @@ impl Store {
         let encoded_value = &prepared.encoded_value;
         if command_binding(tx, &request.id)?.is_some() {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "variable write id is already used by a command",
             ));
         }
@@ -1694,7 +1733,7 @@ impl Store {
             "variable write id is bound to another principal, method, or payload",
         )? {
             let value = serde_json::from_str::<VarSetResponse>(&retained)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             return Ok(Change {
                 value,
@@ -1728,7 +1767,7 @@ impl Store {
             VAR_SET_METHOD,
             payload_digest,
             &serde_json::to_value(&value)
-                .map_err(|error| Error::new("internal", error.to_string()))?,
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?,
             now,
         )?;
         Ok(Change {
@@ -1838,7 +1877,10 @@ impl Store {
         for recipient in to {
             let num = parse_agent_id(recipient)?;
             let agent = load_agent_by_num(tx, num)?.ok_or_else(|| {
-                Error::new("not_found", format!("Agent {recipient} was not found"))
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!("Agent {recipient} was not found"),
+                )
             })?;
             recipients.push(agent);
         }
@@ -1857,7 +1899,7 @@ impl Store {
                 .map_err(sql_error)?;
             if unread >= limits.max_unread_messages_per_agent {
                 return Err(Error::new(
-                    "mailbox_full",
+                    ErrorCode::MailboxFull,
                     format!("mailbox {} has no unread room", agent.id),
                 ));
             }
@@ -1871,7 +1913,7 @@ impl Store {
                 .map_err(sql_error)?;
             if bytes.saturating_add(addition) > limits.max_unread_bytes_per_agent {
                 return Err(Error::new(
-                    "mailbox_full",
+                    ErrorCode::MailboxFull,
                     format!("mailbox {} has no unread room", agent.id),
                 ));
             }
@@ -1930,7 +1972,7 @@ impl Store {
                     sender: &sender_name,
                     thread,
                 })
-                .map_err(|error| Error::new("invalid", error.to_string()))?,
+                .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?,
             );
             if let Some(id) = command_id {
                 input.cause = super::command_cause_tx(tx, id)?;
@@ -1984,7 +2026,7 @@ impl Store {
                 message.push_str(value);
             }
             message.push(')');
-            return Err(Error::new("version_conflict", message));
+            return Err(Error::new(ErrorCode::VersionConflict, message));
         }
         let version = current + 1;
         db!(tx.execute(
@@ -2010,7 +2052,7 @@ impl Store {
             set_by: principal.to_owned(),
         };
         let data = serde_json::to_value(&response)
-            .map_err(|error| Error::new("invalid", error.to_string()))?;
+            .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?;
         let input = DaemonEventInput::new(now, "var.changed", "coordination", None, None, data);
         let event = match command_id {
             Some(id) => insert_daemon_event_for_command(tx, id, input)?,
@@ -2031,7 +2073,7 @@ impl Store {
         if principal == "owner" {
             let Some(scope) = scope else {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "owner variable access must name the scope explicitly",
                 ));
             };
@@ -2039,13 +2081,13 @@ impl Store {
         }
         let Some(project) = principal.strip_prefix("project:") else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "coordination needs the owner or a project rule principal",
             ));
         };
         if project.is_empty() || project.contains(':') {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project rule principal is not authorized",
             ));
         }
@@ -2056,7 +2098,7 @@ impl Store {
                 let resolved = parse_var_scope(scope)?;
                 if resolved.encoded() != expected {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project rules write only their own project variables",
                     ));
                 }
@@ -2079,14 +2121,14 @@ impl Store {
         } else if let Some(project) = principal.strip_prefix("project:") {
             if project.is_empty() || project.contains(':') {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "project rule principal is not authorized",
                 ));
             }
             Some(project)
         } else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "coordination needs the owner or a project rule principal",
             ));
         };
@@ -2094,12 +2136,15 @@ impl Store {
         for recipient in to {
             let num = parse_agent_id(recipient)?;
             let agent = load_agent_by_num(tx, num)?.ok_or_else(|| {
-                Error::new("not_found", format!("Agent {recipient} was not found"))
+                Error::new(
+                    ErrorCode::NotFound,
+                    format!("Agent {recipient} was not found"),
+                )
             })?;
             if let Some(project) = project {
                 if agent.project_scope() != project {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "project rules send mail only within their own project",
                     ));
                 }
@@ -2149,7 +2194,10 @@ impl Store {
     ) -> Result<Option<NoticeClaim>> {
         let num = parse_agent_id(recipient)?;
         if notice_command.trim().is_empty() {
-            return Err(Error::new("invalid", "notice command id must not be empty"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "notice command id must not be empty",
+            ));
         }
         let tx = self
             .connection
@@ -2457,7 +2505,7 @@ fn bind_inline_mail_tx(
         ));
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "mail presentation binding changed during inline claim",
             ));
         }
@@ -2563,7 +2611,7 @@ fn notice_suppressed_tx(tx: &Transaction<'_>, num: i64, agent: &Agent, now: i64)
     }
     match provider_holds::require_unheld_tx(tx, agent) {
         Ok(()) => Ok(false),
-        Err(error) if error.code == "provider_held" => Ok(true),
+        Err(error) if error.code == ErrorCode::ProviderHeld => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -2595,11 +2643,11 @@ fn delivery_may_be_pruned(delivery_id: &str, mailbox: i64, now: i64) -> bool {
 fn absent_delivery_error(delivery_id: &str, mailbox: i64, now: i64) -> Error {
     if delivery_may_be_pruned(delivery_id, mailbox, now) {
         Error::new(
-            "history_gap",
+            ErrorCode::HistoryGap,
             "mail delivery is no longer retained; unread mail is never pruned",
         )
     } else {
-        Error::new("not_found", "mail delivery was not found")
+        Error::new(ErrorCode::NotFound, "mail delivery was not found")
     }
 }
 
@@ -2632,7 +2680,7 @@ pub(super) fn retain_write_tx_allow_digest(
     let result_json = encode_json(result)?;
     if result_json.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "coordination write result exceeds 64 KiB",
         ));
     }

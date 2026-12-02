@@ -1,5 +1,6 @@
 use super::status_views::{AgentStatusLookup, AgentStatusProjection};
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     AGENT_LIST_STATES, AgentListOrder, AgentStateTotal, AgentSummary, decode_recent_cursor,
     encode_recent_cursor,
@@ -95,7 +96,7 @@ impl Store {
         };
         // One extra row probes continuation; the byte bound may trim further.
         let probe = i64::try_from(limit)
-            .map_err(|_| Error::new("invalid", "page limit must fit the index bound"))?
+            .map_err(|_| Error::new(ErrorCode::Invalid, "page limit must fit the index bound"))?
             + 1;
         let page = agent_list_select(
             filter,
@@ -220,10 +221,11 @@ impl Store {
                     .iter_mut()
                     .find(|entry| entry.state == state)
                     .ok_or_else(|| {
-                        Error::new("internal", "Agent state missing from state totals")
+                        Error::new(ErrorCode::Internal, "Agent state missing from state totals")
                     })?;
-                entry.total = usize::try_from(total)
-                    .map_err(|_| Error::new("internal", "Agent state count exceeds usize"))?;
+                entry.total = usize::try_from(total).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "Agent state count exceeds usize")
+                })?;
             }
             Some(totals)
         } else {
@@ -275,7 +277,7 @@ impl Store {
             None
         };
         let probe = i64::try_from(limit)
-            .map_err(|_| Error::new("invalid", "page limit must fit the index bound"))?
+            .map_err(|_| Error::new(ErrorCode::Invalid, "page limit must fit the index bound"))?
             + 1;
         let page = agent_list_select_recent(
             filter,
@@ -318,7 +320,10 @@ impl Store {
             .collect();
         let progress = native_children::native_progress_for_page(&self.connection, &agents)?;
         if progress.len() != records.len() {
-            return Err(Error::new("internal", "Agent progress page is incomplete"));
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "Agent progress page is incomplete",
+            ));
         }
         let mut lookups = Vec::with_capacity(records.len());
         let mut provider_scopes: HashMap<_, String> = HashMap::new();
@@ -348,7 +353,10 @@ impl Store {
         }
         let statuses = self.project_agent_statuses(&lookups)?;
         if statuses.len() != records.len() {
-            return Err(Error::new("internal", "Agent status page is incomplete"));
+            return Err(Error::new(
+                ErrorCode::Internal,
+                "Agent status page is incomplete",
+            ));
         }
         let mut facts = self.fleet_page_facts(&agents)?;
         records
@@ -359,7 +367,10 @@ impl Store {
                 let facts = facts
                     .remove(&(record.id, record.generation))
                     .ok_or_else(|| {
-                        Error::new("internal", "Agent summary page facts are incomplete")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Agent summary page facts are incomplete",
+                        )
                     })?;
                 self.summary_from_record(
                     record,
@@ -652,7 +663,10 @@ fn decode_terminal_turn(
         .transpose()?;
     let canonical = match outcome {
         Some(value) => TurnOutcome::parse(&value).ok_or_else(|| {
-            Error::new("internal", format!("invalid stored turn outcome: {value}"))
+            Error::new(
+                ErrorCode::Internal,
+                format!("invalid stored turn outcome: {value}"),
+            )
         })?,
         None => TurnOutcome::classify_legacy_status_for_harness(harness, status.as_deref()),
     };
@@ -697,7 +711,7 @@ impl AgentListFilter {
                     .enumerate()
                     .any(|(i, state)| states[..i].contains(state)))
         {
-            return Err(Error::new("invalid", "invalid Agent state set"));
+            return Err(Error::new(ErrorCode::Invalid, "invalid Agent state set"));
         }
         if let Some(project) = &self.project {
             require_filter_text(project)?;
@@ -846,7 +860,10 @@ struct AgentListSelect {
 
 fn require_filter_text(value: &str) -> Result<()> {
     if value.trim().is_empty() {
-        return Err(Error::new("invalid", "Agent list filter must be nonblank"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Agent list filter must be nonblank",
+        ));
     }
     Ok(())
 }

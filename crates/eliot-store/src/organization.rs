@@ -9,6 +9,7 @@
 //! menu write whose revision moved is refused.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{
     ArchivedFilter, ChatAttachRequest, ChatDetachRequest, ChatGroupRequest,
     ChatOrganizationMutationResponse, ChatOrganizationRequest, ChatOrganizationResponse,
@@ -35,7 +36,10 @@ fn owner_only(principal: &str, what: &str) -> Result<()> {
     if principal == "owner" {
         Ok(())
     } else {
-        Err(Error::new("not_allowed", format!("only Owner may {what}")))
+        Err(Error::new(
+            ErrorCode::NotAllowed,
+            format!("only Owner may {what}"),
+        ))
     }
 }
 
@@ -63,9 +67,12 @@ fn default_visible(conn: &Connection) -> Result<String> {
 
 pub(super) fn decode_tags(raw: &str) -> Result<Vec<String>> {
     let tags: Vec<String> = serde_json::from_str(raw)
-        .map_err(|_| Error::new("source_integrity", "stored tags invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "stored tags invalid"))?;
     if tags.len() > eliot_core::api::MAX_ORG_TAGS {
-        return Err(Error::new("source_integrity", "stored tags exceed bound"));
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored tags exceed bound",
+        ));
     }
     let mut seen = std::collections::HashSet::new();
     for tag in &tags {
@@ -75,7 +82,10 @@ pub(super) fn decode_tags(raw: &str) -> Result<Vec<String>> {
             || tag.contains(char::is_control)
             || !seen.insert(tag)
         {
-            return Err(Error::new("source_integrity", "stored tags invalid"));
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "stored tags invalid",
+            ));
         }
     }
     Ok(tags)
@@ -98,8 +108,12 @@ fn decode_overlay(
 
 fn decode_content_source(raw: Option<&str>) -> Result<Option<WaitTurnRef>> {
     raw.map(|json| {
-        serde_json::from_str(json)
-            .map_err(|_| Error::new("source_integrity", "organization content source malformed"))
+        serde_json::from_str(json).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "organization content source malformed",
+            )
+        })
     })
     .transpose()
 }
@@ -125,10 +139,15 @@ fn content_tags(
         )
         .optional()
         .map_err(sql_error)?
-        .ok_or_else(|| Error::new("not_found", "organization source turn was not retained"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "organization source turn was not retained",
+            )
+        })?;
     let text = text.filter(|text| !text.trim().is_empty()).ok_or_else(|| {
         Error::new(
-            "content_unavailable",
+            ErrorCode::ContentUnavailable,
             "source turn has no bounded completed text",
         )
     })?;
@@ -140,7 +159,7 @@ fn content_tags(
         .collect();
     if tags.is_empty() {
         return Err(Error::new(
-            "no_match",
+            ErrorCode::NoMatch,
             "no content grouping rule matched the source turn",
         ));
     }
@@ -189,7 +208,12 @@ impl LinkRequest<'_> {
             LinkRequest::Tag(request) => serde_json::to_value(request),
             LinkRequest::Group(request) => serde_json::to_value(request),
         }
-        .map_err(|_| Error::new("internal", "organization request could not be encoded"))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "organization request could not be encoded",
+            )
+        })
     }
 }
 
@@ -458,7 +482,7 @@ fn organization_members(
 ) -> Result<()> {
     let archived = read.archived;
     let take = i64::try_from(take)
-        .map_err(|_| Error::new("internal", "organization page bound is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "organization page bound is invalid"))?;
     // The index seeks either a project or the unplaced bucket. Fetch full
     // member fields only after the inner scan has selected the page's IDs.
     let mut statement = conn
@@ -578,7 +602,7 @@ impl Store {
             && overview::list_overview_projects(conn, request.project.as_deref(), None)?.is_empty()
         {
             return Err(Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!(
                     "project {} was not found",
                     request.project.as_deref().unwrap_or_default()
@@ -863,12 +887,14 @@ impl Store {
         {
             if old_principal != principal || old_method != method || old_digest != digest {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "organization operation id is already bound",
                 ));
             }
-            let value: ChatOrganizationMutationResponse = serde_json::from_str(&result)
-                .map_err(|_| Error::new("source_integrity", "organization result malformed"))?;
+            let value: ChatOrganizationMutationResponse =
+                serde_json::from_str(&result).map_err(|_| {
+                    Error::new(ErrorCode::SourceIntegrity, "organization result malformed")
+                })?;
             return Ok(Change {
                 value,
                 events: Vec::new(),
@@ -876,7 +902,7 @@ impl Store {
         }
         if write_exists(&self.connection, id)? || digest_id_bound(&self.connection, id)? {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "organization operation id is already in use",
             ));
         }
@@ -892,11 +918,11 @@ impl Store {
             for agent in agents {
                 let num = parse_agent_id(agent)?;
                 let row = load_agent_by_num(&tx, num)?.ok_or_else(|| {
-                    Error::new("not_found", format!("Agent {agent} was not found"))
+                    Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
                 })?;
                 if matches!(request, LinkRequest::Attach(_) | LinkRequest::Detach(_)) && !row.chat {
                     return Err(Error::new(
-                        "not_allowed",
+                        ErrorCode::NotAllowed,
                         "organization placement moves chats only",
                     ));
                 }
@@ -906,7 +932,7 @@ impl Store {
                 && projects::project_registration_tx(&tx, &request.project)?.is_none()
             {
                 return Err(Error::new(
-                    "not_found",
+                    ErrorCode::NotFound,
                     format!("project {} was not found", request.project),
                 ));
             }
@@ -939,12 +965,15 @@ impl Store {
                 });
                 if expected.is_some_and(|entries| entries[index] != current.revision) {
                     return Err(Error::new(
-                        "conflict",
+                        ErrorCode::Conflict,
                         format!("Agent {agent} was reorganized since it was read; read it again"),
                     ));
                 }
                 let revision = current.revision.checked_add(1).ok_or_else(|| {
-                    Error::new("source_integrity", "organization revision exhausted")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "organization revision exhausted",
+                    )
                 })?;
                 let (link, tags, content_source) = match &request {
                     LinkRequest::Attach(request) => (
@@ -962,7 +991,7 @@ impl Store {
                             && !decode_tags(&current.tags)?.is_empty()
                         {
                             return Err(Error::new(
-                                "manual_tags",
+                                ErrorCode::ManualTags,
                                 "content grouping requires replace_manual_tags to replace manual tags",
                             ));
                         }
@@ -1009,8 +1038,9 @@ impl Store {
                 principal,
                 method,
                 &digest,
-                &serde_json::to_value(&value)
-                    .map_err(|_| Error::new("internal", "cannot encode organization result"))?,
+                &serde_json::to_value(&value).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "cannot encode organization result")
+                })?,
                 now,
             )?;
             // The projection advertises the event watermark as its change
@@ -1030,8 +1060,9 @@ impl Store {
                 "organization",
                 None,
                 None,
-                serde_json::to_value(&change)
-                    .map_err(|_| Error::new("internal", "cannot encode organization event"))?,
+                serde_json::to_value(&change).map_err(|_| {
+                    Error::new(ErrorCode::Internal, "cannot encode organization event")
+                })?,
             )?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {

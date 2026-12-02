@@ -1,5 +1,6 @@
 use super::status_views::AgentStatusLookup;
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::{is_request_reply_verb, is_start_verb};
 use std::collections::HashMap;
 
@@ -148,7 +149,7 @@ pub(super) fn agent_native_notices(
         .map(|lookup| {
             notices
                 .remove(&(lookup.agent_num, lookup.generation))
-                .ok_or_else(|| Error::new("internal", "Agent notice page is incomplete"))
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "Agent notice page is incomplete"))
         })
         .collect()
 }
@@ -162,12 +163,16 @@ fn native_notice_from_event(
         return Ok(None);
     };
     let data: Value = decode_json(&raw)?;
-    let notice: eliot_core::api::NativeNotice = serde_json::from_value(data)
-        .map_err(|_| Error::new("source_integrity", "retained native notice is invalid"))?;
+    let notice: eliot_core::api::NativeNotice = serde_json::from_value(data).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "retained native notice is invalid",
+        )
+    })?;
     notice.validate()?;
     if notice.turn_id != turn_id {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "retained native notice turn binding changed",
         ));
     }
@@ -463,7 +468,7 @@ fn persist_turn_associated(
     } = scope;
     let command = load_command_record(tx, command_id)?.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "turn.started references an unknown command",
         )
     })?;
@@ -479,7 +484,7 @@ fn persist_turn_associated(
             .is_some_and(|expected| expected != turn_id)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "turn.started does not match an unresolved send command and expected turn",
         ));
     }
@@ -497,14 +502,14 @@ fn persist_turn_associated(
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "turn.input_bound does not target a running unbound native turn",
             ));
         }
     } else {
         if load_turn(tx, agent_num, generation, turn_id)?.is_some() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 format!("turn {turn_id} already exists in this Agent generation"),
             ));
         }
@@ -568,7 +573,7 @@ fn persist_turn_associated(
         let mut config = get_agent_config_tx(tx, agent_num, generation, command.config_revision)?
             .ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "send command revision has no retained agent_config",
             )
         })?;
@@ -650,7 +655,7 @@ pub(super) fn native_wake_cancellation(
     turn_id: &str,
 ) -> Result<Option<core::NativeWakeCancellation>> {
     let (reason, message) = match provider_holds::require_unheld_tx(tx, agent) {
-        Err(error) if error.code == "provider_held" => {
+        Err(error) if error.code == ErrorCode::ProviderHeld => {
             let reason = if error.failure_where.as_deref() == Some("provider.model_mismatch") {
                 "model_mismatch"
             } else {
@@ -702,7 +707,7 @@ fn persist_native_turn_started(
     } = scope;
     if load_turn(tx, agent_num, generation, turn_id)?.is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("turn {turn_id} already exists in this Agent generation"),
         ));
     }
@@ -766,7 +771,7 @@ fn require_unbound_native_turn(scope: EffectScope<'_, '_>, turn_id: &str) -> Res
         return Ok(());
     }
     Err(Error::new(
-        "source_integrity",
+        ErrorCode::SourceIntegrity,
         format!(
             "{} has no command for a send-bound turn",
             scope.native_event.kind
@@ -799,7 +804,7 @@ fn persist_request_effect(
         || required_string(&native_event.data, "turn_id")?.as_str() != turn_id
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request effect is not bound to its exact native request and turn",
         ));
     }
@@ -810,13 +815,13 @@ fn persist_request_effect(
     let command_id = required_string(&native_event.data, "command_id")?;
     let command = load_command_record(tx, &command_id)?.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request event references an unknown command",
         )
     })?;
     if command.target != Some(agent_num) || command.command.generation != Some(generation) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request event command is bound to another Agent or generation",
         ));
     }
@@ -852,14 +857,22 @@ fn persist_request_opened(
     if let Some((command, command_id)) = command {
         require_effect_command(command, agent_num, generation, "send", command_id)?;
     }
-    let kind =
-        kind.ok_or_else(|| Error::new("source_integrity", "request.opened is missing its kind"))?;
-    let details = details
-        .ok_or_else(|| Error::new("source_integrity", "request.opened is missing its details"))?;
+    let kind = kind.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "request.opened is missing its kind",
+        )
+    })?;
+    let details = details.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "request.opened is missing its details",
+        )
+    })?;
     require_nonempty(kind, "request kind")?;
     if encode_json(details)?.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "pending request details exceed 64 KiB",
         ));
     }
@@ -868,7 +881,7 @@ fn persist_request_opened(
             || command.command.turn_id.as_deref() != Some(turn_id)
     }) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request.opened is not bound to its exact applied send turn",
         ));
     }
@@ -880,7 +893,7 @@ fn persist_request_opened(
     };
     if !next_agent.pending.contains(&projected) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request.opened is missing from the next Agent projection",
         ));
     }
@@ -901,7 +914,7 @@ fn persist_request_opened(
         }
         Some(_) => {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "request id was reused with another pending binding",
             ));
         }
@@ -935,7 +948,7 @@ fn persist_request_resolved(
     } = scope;
     if kind.is_some() || details.is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request.resolved unexpectedly carries open-request details",
         ));
     }
@@ -951,7 +964,7 @@ fn persist_request_resolved(
         )
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request.resolved is not bound to its exact dispatched reply",
         ));
     }
@@ -961,7 +974,7 @@ fn persist_request_resolved(
         .any(|request| request.id.as_str() == request_id && request.turn_id.as_str() == turn_id)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request.resolved remains in the next Agent projection",
         ));
     }
@@ -991,13 +1004,13 @@ fn settle_pending_request_tx(
     let Some((existing, state)) = load_pending_request(tx, agent_num, generation, request_id)?
     else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("{event} references no durable pending request"),
         ));
     };
     if state != "pending" || existing.turn_id.as_str() != turn_id {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("{event} does not match its durable pending binding"),
         ));
     }
@@ -1011,7 +1024,7 @@ fn settle_pending_request_tx(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("pending request changed before {stored_detail} was stored"),
         ));
     }
@@ -1041,7 +1054,7 @@ fn persist_request_closed(
             .any(|request| request.id.as_str() == request_id)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "request.closed is not an exact pending-request cleanup",
         ));
     }
@@ -1071,14 +1084,14 @@ fn persist_message_completed(
     } = scope;
     if text.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "final message exceeds 64 KiB",
         ));
     }
     if let Some(command_id) = command_id {
         let command = load_command_record(tx, command_id)?.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "message.completed references an unknown command",
             )
         })?;
@@ -1087,7 +1100,7 @@ fn persist_message_completed(
             || command.command.state != CommandState::Applied
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "message.completed is not bound to the command's exact active turn",
             ));
         }
@@ -1104,7 +1117,7 @@ fn persist_message_completed(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "message.completed does not target the exact running turn",
         ));
     }
@@ -1268,21 +1281,21 @@ fn persist_turn_terminal(
         && text.len() > MAX_EVENT_BYTES
     {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "turn final text exceeds 64 KiB",
         ));
     }
     if let Some(command_id) = command_id {
         let command = load_command_record(tx, command_id)?.ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "turn terminal event references an unknown command",
             )
         })?;
         require_effect_command(&command, agent_num, generation, "send", command_id)?;
         if command.command.turn_id.as_deref() != Some(turn_id) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "turn terminal command is not associated with this exact turn",
             ));
         }
@@ -1290,7 +1303,7 @@ fn persist_turn_terminal(
         && !native_terminal_for_unbound_turn(scope, turn_id)?
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "turn.completed has no command for a send-bound turn",
         ));
     }
@@ -1308,7 +1321,7 @@ fn persist_turn_terminal(
             ));
         } else if native_event.kind != "session.ended" || state != TurnState::Unknown {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "an unknown turn resolves only from its native turn.completed",
             ));
         }
@@ -1370,7 +1383,7 @@ fn persist_turn_terminal(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("terminal event references missing turn {turn_id}"),
         ));
     }
@@ -1400,7 +1413,7 @@ fn persist_turn_terminal(
         .any(|request| request.turn_id.as_str() == turn_id)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "terminal turn retains pending requests in the Agent projection",
         ));
     }
@@ -1476,14 +1489,14 @@ pub(super) fn persist_session_usage_snapshot(
     let snapshot = encode_json(usage)?;
     if snapshot.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "session usage snapshot exceeds 64 KiB",
         ));
     }
     let observed_at = usage.observed_at.unwrap_or(now);
     if observed_at < 0 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "session usage observed_at must be nonnegative",
         ));
     }
@@ -1564,7 +1577,7 @@ pub(super) fn verified_native_event_cause_tx(
     // a future multi-effect fact until its causal command selection is explicit.
     if effects.len() > 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "native event has multiple reducer effects for causal attribution",
         ));
     }
@@ -1717,7 +1730,7 @@ fn require_effect_command(
         || command.command.verb != verb
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             format!("native event command {command_id} is bound to another Agent or generation"),
         ));
     }

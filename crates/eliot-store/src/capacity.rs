@@ -1,5 +1,6 @@
 //! Durable Store reservations for configured live Agent capacity.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::ScopeLimits;
 use eliot_core::{CapacityScope, ScriptCustody};
 
@@ -217,7 +218,7 @@ pub(super) fn require_restart_resume_candidate_tx(
         .map_err(sql_error)?;
     if !candidate {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "restart Resume eligibility changed before admission. Run swarm why {agent} and review swarm inbox for unsettled work"
             ),
@@ -225,7 +226,7 @@ pub(super) fn require_restart_resume_candidate_tx(
     }
     if !has_owned_exit_and_reader_drain_tx(connection, agent_num, generation)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "the prior process exit or reader drain is unproven. Run swarm why {agent} and swarm processes {agent} to inspect custody"
             ),
@@ -233,7 +234,7 @@ pub(super) fn require_restart_resume_candidate_tx(
     }
     if restart_ancestor_fences_resume_tx(connection, agent_num)? {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "a restart-affected ancestor must resume first. Run swarm show {agent} to identify its parent and resolve the ancestor's Resume"
             ),
@@ -260,7 +261,7 @@ pub(super) fn require_restart_resume_candidate_tx(
             Ok(())
         }
         Some(_) => Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             format!(
                 "the captured launch input could not be verified. Run swarm why {agent} to review the launch and SEND outcomes before giving fresh input"
             ),
@@ -503,7 +504,7 @@ impl Store {
                 .unwrap_or(Path::new("."));
             let canonical = std::fs::canonicalize(parent).map_err(|error| {
                 Error::new(
-                    "platform_io",
+                    ErrorCode::PlatformIo,
                     format!("canonicalize Store data directory: {error}"),
                 )
             })?;
@@ -525,7 +526,9 @@ impl Store {
             {
                 canonical
                     .to_str()
-                    .ok_or_else(|| Error::new("invalid", "unsupported Store path encoding"))?
+                    .ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "unsupported Store path encoding")
+                    })?
                     .as_bytes()
                     .to_vec()
             }
@@ -761,8 +764,9 @@ impl Store {
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
-            let current = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new("not_found", "restart capacity Agent was not found"))?;
+            let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "restart capacity Agent was not found")
+            })?;
             observer::require_controlled(&current)?;
             if !matches!(current.state, AgentState::Lost | AgentState::Stopped)
                 || current.generation != generation
@@ -783,7 +787,7 @@ impl Store {
                 .map_err(sql_error)?;
             if open_native {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "restart capacity release requires reconciled native sources",
                 ));
             }
@@ -893,7 +897,7 @@ pub(super) fn scopes(agent: &Agent) -> Result<Vec<CapacityScope>> {
     let mut scopes: Vec<CapacityScope> = match agent.profile_snapshot.get("capacity_scopes") {
         None => Vec::new(),
         Some(value) => serde_json::from_value(value.clone())
-            .map_err(|_| Error::new("invalid", "frozen capacity scopes are malformed"))?,
+            .map_err(|_| Error::new(ErrorCode::Invalid, "frozen capacity scopes are malformed"))?,
     };
     let profile_scope = format!("profile:{}", agent.profile);
     if !scopes.iter().any(|scope| scope.scope == profile_scope) {
@@ -916,7 +920,7 @@ pub(super) fn scopes(agent: &Agent) -> Result<Vec<CapacityScope>> {
             .unwrap_or("");
         if !seen.insert(&scope.scope) || kind == "profile" && scope.scope != profile_scope {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "capacity scopes do not match the frozen profile",
             ));
         }
@@ -935,7 +939,7 @@ pub(super) fn reserve_tx(
     }
     if generation <= 0 {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "capacity target generation must be positive",
         ));
     }
@@ -945,7 +949,7 @@ pub(super) fn reserve_tx(
         Some(reserved) if reserved == generation => return Ok(()),
         Some(reserved) => {
             return Err(Error::new(
-                "capacity_unavailable",
+                ErrorCode::CapacityUnavailable,
                 format!(
                     "generation {reserved} retains its capacity reservation until its custody is proven closed"
                 ),
@@ -1051,11 +1055,15 @@ pub(super) fn reject_if_uses_blocked_scope_tx(
     let Some(target) = target else {
         return Ok(());
     };
-    let agent = load_agent_by_num(tx, parse_agent_id(target)?)?
-        .ok_or_else(|| Error::new("internal", "admitted queued launch Agent disappeared"))?;
+    let agent = load_agent_by_num(tx, parse_agent_id(target)?)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Internal,
+            "admitted queued launch Agent disappeared",
+        )
+    })?;
     if agent_uses_any_scope_tx(tx, &agent, 1, policy, blocked_scopes)? {
         return Err(Error::new(
-            "arbitration_retry",
+            ErrorCode::ArbitrationRetry,
             "blocked capacity scope became available during arbitration pass",
         ));
     }
@@ -1120,7 +1128,10 @@ pub(super) fn capacity_scope_usage(conn: &Connection, scope: &str) -> Result<usi
     if let Some(project) = scope.strip_prefix("manager_assignment:") {
         return Ok(assignment_usage(conn, project, None)?.0);
     }
-    Err(Error::new("internal", "invalid daemon capacity scope"))
+    Err(Error::new(
+        ErrorCode::Internal,
+        "invalid daemon capacity scope",
+    ))
 }
 
 fn frozen_scope_usage(conn: &Connection, id: i64, scope: &str) -> Result<usize> {
@@ -1220,7 +1231,7 @@ impl Store {
         let mut candidate = Agent::new("a1", "routing", harness, profile, 0);
         candidate.profile_snapshot = snapshot.clone();
         if let Err(error) = provider_holds::launch_probe(&self.connection, &candidate, probe_at) {
-            return if error.code == "provider_held" {
+            return if error.code == ErrorCode::ProviderHeld {
                 Ok(Some(error))
             } else {
                 Err(error)
@@ -1228,7 +1239,7 @@ impl Store {
         }
         match require_free(&self.connection, &candidate, 0) {
             Ok(()) => Ok(None),
-            Err(error) if error.code == "capacity_unavailable" => Ok(Some(error)),
+            Err(error) if error.code == ErrorCode::CapacityUnavailable => Ok(Some(error)),
             Err(error) => Err(error),
         }
     }
@@ -1241,7 +1252,7 @@ pub(super) fn require_reservation_tx(
 ) -> Result<()> {
     if reservation_generation_tx(tx, agent)? != Some(generation) {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "native start has no matching capacity reservation",
         ));
     }
@@ -1621,7 +1632,7 @@ fn set_reservation_generation_tx(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "capacity_unavailable",
+            ErrorCode::CapacityUnavailable,
             "capacity reservation changed during admission",
         ));
     }

@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{MailLimits, ReparentedAgent};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +115,7 @@ pub(super) fn require_automatic_removal_tx(
     }
     let Some((parent, parent_generation, Some(apply_id), state)) = job else {
         return Err(Error::new(
-            "manager_stop_required",
+            ErrorCode::ManagerStopRequired,
             "automatic removal requires a direct manager's settled completion Stop",
         ));
     };
@@ -127,13 +128,13 @@ pub(super) fn require_automatic_removal_tx(
         })
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "the stopped child or its manager binding changed before automatic removal",
         ));
     }
     if child.archived || current_parent.is_some_and(|manager| manager.archived) {
         return Err(Error::new(
-            "owner_hold",
+            ErrorCode::OwnerHold,
             "the child or its manager is archived",
         ));
     }
@@ -152,7 +153,7 @@ pub(super) fn require_automatic_removal_tx(
         .map_err(sql_error)?;
     if another_stopper {
         return Err(Error::new(
-            "owner_hold",
+            ErrorCode::OwnerHold,
             "another principal's Stop is recorded for the child generation",
         ));
     }
@@ -168,7 +169,7 @@ pub(super) fn require_automatic_removal_tx(
         .map_err(sql_error)?;
     let Some((artifact_id, state, expires_at)) = artifact else {
         return Err(Error::new(
-            "identity_changed",
+            ErrorCode::IdentityChanged,
             "the owned worktree artifact changed",
         ));
     };
@@ -180,13 +181,13 @@ pub(super) fn require_automatic_removal_tx(
     }
     if expires_at.is_some_and(|expires| expires > now) {
         return Err(Error::new(
-            "not_expired",
+            ErrorCode::NotExpired,
             "the worktree is held until its recorded expiry",
         ));
     }
     if cleanup_worktree_command_id(&apply_id, &artifact_id)? != command_id {
         return Err(Error::new(
-            "manager_stop_required",
+            ErrorCode::ManagerStopRequired,
             "automatic removal is outside the manager completion cleanup",
         ));
     }
@@ -228,7 +229,7 @@ pub(super) fn follow_project_transfer(
 ) -> Result<()> {
     if from.id == to.id {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "project transfer managers must differ",
         ));
     }
@@ -344,7 +345,7 @@ pub(super) fn follow_project_transfer(
 
 fn cleanup_transfer_blocked(job: &ChildCleanupJob, reason: &str) -> Error {
     Error::new(
-        "project_transfer_child_cleanup_blocked",
+        ErrorCode::ProjectTransferChildCleanupBlocked,
         format!("child {} cleanup {reason}", job.child),
     )
 }
@@ -363,7 +364,7 @@ impl Store {
             )
         {
             return Err(Error::new(
-                "child_cleanup_rebound",
+                ErrorCode::ChildCleanupRebound,
                 "child cleanup moved to the successor manager",
             ));
         }
@@ -373,7 +374,7 @@ impl Store {
     /// Return due cleanup rows and kept rows whose notice still needs delivery.
     pub fn child_cleanup_due(&self, now: i64, limit: usize) -> Result<Vec<ChildCleanupJob>> {
         let limit = i64::try_from(limit)
-            .map_err(|_| Error::new("invalid", "child cleanup limit is too large"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "child cleanup limit is too large"))?;
         let sql = format!(
             "{CHILD_CLEANUP_SELECT} WHERE not_before <= ?1
             AND (state = 'pending' OR (state = 'kept' AND notice_delivered = 0))
@@ -408,7 +409,10 @@ impl Store {
             .optional()
             .map_err(sql_error)?;
         let Some(existing) = existing else {
-            return Err(Error::new("not_found", "child cleanup job was not found"));
+            return Err(Error::new(
+                ErrorCode::NotFound,
+                "child cleanup job was not found",
+            ));
         };
         if existing.plan_id.is_none() {
             db!(tx.execute(
@@ -459,7 +463,7 @@ impl Store {
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "child cleanup has no pending action",
             ));
         }
@@ -490,7 +494,10 @@ impl Store {
             )
             .map_err(sql_error)?;
         if changed != 1 {
-            return Err(Error::new("bad_state", "child cleanup job is not pending"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "child cleanup job is not pending",
+            ));
         }
         Ok(())
     }
@@ -508,7 +515,7 @@ impl Store {
         ).map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "kept child cleanup notice is not reserved",
             ));
         }

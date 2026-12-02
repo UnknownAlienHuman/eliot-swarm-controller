@@ -1,5 +1,6 @@
 //! Transactional reads of the persisted Git task index.
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::{TaskListCursor, TaskListItem, TaskListRequest};
 
 pub struct TaskRecordPage {
@@ -26,7 +27,7 @@ impl Store {
         if let Some(cursor) = cursor {
             if cursor.revision != revision {
                 return Err(Error::new(
-                    "stale_cursor",
+                    ErrorCode::StaleCursor,
                     "task list changed; restart the list",
                 ));
             }
@@ -37,7 +38,7 @@ impl Store {
             ).map_err(sql_error)?;
             if !exists {
                 return Err(Error::new(
-                    "invalid_cursor",
+                    ErrorCode::InvalidCursor,
                     "task cursor command does not exist",
                 ));
             }

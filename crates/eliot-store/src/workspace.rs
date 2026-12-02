@@ -1,5 +1,6 @@
 use super::lifecycle::cancel_unstarted_resume_input_tx;
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
 
 const WORKSPACE_COLUMNS: &str = "agent, target_generation, start_command_id, project, repo_path,
@@ -43,7 +44,7 @@ pub(super) fn workspace_from_row(
             12,
             rusqlite::types::Type::Integer,
             Box::new(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "stored setup index exceeds the frozen setup length",
             )),
         ));
@@ -299,11 +300,15 @@ fn valid_native_branch_switch_evidence(
     let Some((start, start_ts, terminal)) = pair else {
         return Ok(false);
     };
-    let start: Value = serde_json::from_str(&start)
-        .map_err(|_| Error::new("source_integrity", "invalid persisted native tool start"))?;
+    let start: Value = serde_json::from_str(&start).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "invalid persisted native tool start",
+        )
+    })?;
     let terminal: Value = serde_json::from_str(&terminal).map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "invalid persisted native tool completion",
         )
     })?;
@@ -356,7 +361,7 @@ pub(super) fn workspace_removal_fence_tx(
 ) -> Result<Option<String>> {
     if parse_agent_id(&workspace.agent)? != agent_num {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "workspace removal fence belongs to another Agent",
         ));
     }
@@ -370,7 +375,7 @@ pub(super) fn workspace_removal_fence_tx(
         .map(str::to_owned);
     if marker.is_some() && marker_command_id.is_none() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "workspace removal marker has no exact command ID",
         ));
     }
@@ -387,7 +392,7 @@ pub(super) fn workspace_removal_fence_tx(
                 .is_some_and(|generation| generation.as_i64() != Some(workspace.target_generation))
         {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace removal marker does not match its exact command scope",
             ));
         }
@@ -401,7 +406,7 @@ pub(super) fn workspace_removal_fence_tx(
             }
             CommandState::Applied => {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "applied worktree removal does not match the retained workspace phase",
                 ));
             }
@@ -422,7 +427,7 @@ pub(super) fn workspace_removal_fence_tx(
                 ) =>
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "settled worktree removal does not match the retained workspace phase",
                 ));
             }
@@ -473,7 +478,7 @@ pub(super) fn workspace_removal_fence_tx(
         }
         let args: Value = serde_json::from_str(&args).map_err(|_| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "retained worktree removal arguments are invalid",
             )
         })?;
@@ -481,7 +486,7 @@ pub(super) fn workspace_removal_fence_tx(
             Some(value) => {
                 let target_generation = value.as_i64().ok_or_else(|| {
                     Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "retained worktree removal has an invalid target generation",
                     )
                 })?;
@@ -496,7 +501,7 @@ pub(super) fn workspace_removal_fence_tx(
             }
             None => {
                 return Err(Error::new(
-                    "unknown",
+                    ErrorCode::Unknown,
                     format!("legacy worktree removal {command_id} has no exact workspace scope"),
                 ));
             }
@@ -590,13 +595,13 @@ pub(super) fn require_workspace_owner_deletable(tx: &Transaction<'_>, agent: &Ag
     {
         if project_assignment::workspace_path_bound(tx, &workspace.worktree_path)? {
             return Err(Error::new(
-                "workspace_path_bound",
+                ErrorCode::WorkspacePathBound,
                 "worktree is bound to a current project assignment",
             ));
         }
         if workspace_has_borrowers(tx, &agent.id, &workspace.worktree_path)? {
             return Err(Error::new(
-                "workspace_has_borrowers",
+                ErrorCode::WorkspaceHasBorrowers,
                 "another nonterminal Agent references this worktree or a descendant",
             ));
         }
@@ -640,7 +645,7 @@ pub(super) fn require_absolute_workspace_path(path: &str) -> Result<()> {
         || path.replace('\\', "/").split('/').any(|part| part == "..")
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "workspace reference must be an absolute non-traversing path",
         ));
     }
@@ -654,7 +659,7 @@ pub(super) fn validate_setup_file(file: &FrozenSetupFile) -> Result<()> {
         || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "invalid frozen setup file size or SHA-256",
         ));
     }
@@ -688,30 +693,39 @@ fn finalize_generated_naming(
         Some(explicit) => {
             require_nonempty(explicit, "requested workspace branch")?;
             if explicit.starts_with('-') || explicit.contains('\0') {
-                return Err(Error::new("invalid", "invalid requested workspace branch"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "invalid requested workspace branch",
+                ));
             }
             explicit.to_owned()
         }
         None => core::standard_branch(&naming.project_slug, agent_id),
     };
     if branch.starts_with('-') || branch.contains('\0') {
-        return Err(Error::new("invalid", "invalid generated workspace branch"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid generated workspace branch",
+        ));
     }
     require_branch_namespace_free(connection, &input.repo_common_dir, &branch)?;
     let parent = std::path::Path::new(&input.worktree_path)
         .parent()
-        .ok_or_else(|| Error::new("invalid", "generated worktree path has no parent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "generated worktree path has no parent"))?;
     let path = parent.join(core::standard_leaf(agent_id, &naming.task_slug));
-    let path = path
-        .to_str()
-        .ok_or_else(|| Error::new("invalid", "generated worktree path is not valid UTF-8"))?;
+    let path = path.to_str().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "generated worktree path is not valid UTF-8",
+        )
+    })?;
     require_absolute_workspace_path(path)?;
     // The finalized leaf is longer than the frozen placeholder, so the
     // complete destination is budgeted here; device names (such as `aux`)
     // are refused even though the slugs escape them by construction.
     if path.len() >= MAX_FINAL_PATH_LEN {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "generated worktree path exceeds the Windows length limit",
         ));
     }
@@ -725,19 +739,19 @@ fn finalize_generated_naming(
         })
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "generated worktree path carries a Windows device name",
         ));
     }
     if path == input.repo_path {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "prepared worktree must differ from owner repository",
         ));
     }
     if load_workspace_by_path(connection, path)?.is_some() {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "generated worktree path is already managed",
         ));
     }
@@ -771,7 +785,7 @@ fn require_branch_namespace_free(
         })
     {
         return Err(Error::new(
-            "already_exists",
+            ErrorCode::AlreadyExists,
             "managed worktrees cannot share an Agent branch namespace",
         ));
     }
@@ -786,7 +800,7 @@ fn require_branch_namespace_free(
         }
         if existing.iter().any(|other| other == &prefix) {
             return Err(Error::new(
-                "already_exists",
+                ErrorCode::AlreadyExists,
                 "generated worktree branch conflicts with an existing branch",
             ));
         }
@@ -794,7 +808,7 @@ fn require_branch_namespace_free(
     let nested = format!("{branch}/");
     if existing.iter().any(|other| other.starts_with(&nested)) {
         return Err(Error::new(
-            "already_exists",
+            ErrorCode::AlreadyExists,
             "generated worktree branch conflicts with an existing branch namespace",
         ));
     }
@@ -822,14 +836,17 @@ fn is_agent_id_component(agent: &str) -> bool {
 pub(super) fn validate_workspace_input(input: &WorkspacePreparationInput) -> Result<()> {
     if encode_json(input)?.len() > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "workspace preparation exceeds its bound",
         ));
     }
     require_nonempty(&input.project, "workspace project")?;
     require_nonempty(&input.requested_branch, "workspace branch")?;
     if input.requested_branch.starts_with('-') || input.requested_branch.contains('\0') {
-        return Err(Error::new("invalid", "invalid requested workspace branch"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid requested workspace branch",
+        ));
     }
     if let Some(base) = &input.base_ref {
         require_nonempty(base, "workspace base ref")?;
@@ -844,19 +861,22 @@ pub(super) fn validate_workspace_input(input: &WorkspacePreparationInput) -> Res
     }
     if input.repo_path == input.worktree_path {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "prepared worktree must differ from owner repository",
         ));
     }
     for setup in &input.frozen_setup {
         validate_setup_file(&setup.program)?;
         if setup.timeout_ms == 0 || setup.timeout_ms > i64::MAX as u64 {
-            return Err(Error::new("invalid", "invalid setup timeout"));
+            return Err(Error::new(ErrorCode::Invalid, "invalid setup timeout"));
         }
         for arg in &setup.args {
             match arg {
                 WorkspaceSetupArg::Literal(value) if value.contains('\0') => {
-                    return Err(Error::new("invalid", "setup argument contains NUL"));
+                    return Err(Error::new(
+                        ErrorCode::Invalid,
+                        "setup argument contains NUL",
+                    ));
                 }
                 WorkspaceSetupArg::Literal(_) => {}
                 WorkspaceSetupArg::File(file) => validate_setup_file(file)?,
@@ -909,7 +929,7 @@ pub(super) fn require_managed_path_ready(connection: &Connection, path: &str) ->
     for root in roots {
         if managed_path_contains(&root.map_err(sql_error)?, path) {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "containing managed workspace is not ready or was removed",
             ));
         }
@@ -932,26 +952,29 @@ pub(super) fn launch_snapshot_with_native_store(
         || expected.profile_snapshot != agent.profile_snapshot
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "launch target changed during native store verification",
         ));
     }
     let binding = &preparation.binding;
     let mut snapshot = agent.profile_snapshot.clone();
-    let object = snapshot
-        .as_object_mut()
-        .ok_or_else(|| Error::new("invalid", "frozen profile snapshot must be an object"))?;
+    let object = snapshot.as_object_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "frozen profile snapshot must be an object",
+        )
+    })?;
     if let Some(retained) = object.get("native_store_binding") {
         let retained: NativeStoreBinding =
             serde_json::from_value(retained.clone()).map_err(|_| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "retained native store binding is invalid",
                 )
             })?;
         if retained != *binding {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "retained native store binding cannot be replaced",
             ));
         }
@@ -959,7 +982,7 @@ pub(super) fn launch_snapshot_with_native_store(
         object.insert(
             "native_store_binding".to_owned(),
             serde_json::to_value(binding)
-                .map_err(|error| Error::new("invalid", error.to_string()))?,
+                .map_err(|error| Error::new(ErrorCode::Invalid, error.to_string()))?,
         );
     }
     // A child may inherit its parent's frozen profile, including that
@@ -1003,7 +1026,7 @@ pub(super) fn gate_workspace_start(
             || agent.workspace.as_deref() != Some(workspace.worktree_path.as_str()))
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "native start requires its exact ready workspace preparation",
         ));
     }
@@ -1044,7 +1067,7 @@ pub(super) fn require_workspace_removable(
     // borrowed or not: release the assignment first.
     if assignment_overlaps_workspace(connection, &workspace.worktree_path)? {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "worktree is bound to a current project assignment",
         ));
     }
@@ -1056,27 +1079,31 @@ pub(super) fn require_workspace_removable(
         )
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "worktree removal requires a terminal owner and a settled preparation",
         ));
     }
-    let start = load_command_record(connection, &workspace.start_command_id)?
-        .ok_or_else(|| Error::new("source_integrity", "workspace start command is missing"))?;
+    let start = load_command_record(connection, &workspace.start_command_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "workspace start command is missing",
+        )
+    })?;
     if matches!(start.state, CommandState::Accepted | CommandState::Queued) {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "cancel the pending start before removing its workspace",
         ));
     }
     if workspace_has_borrowers(connection, &agent.id, &workspace.worktree_path)? {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "another nonterminal Agent references this worktree or a descendant",
         ));
     }
     if !fresh_refusal && workspace_quiet_until(connection, agent, workspace)? > now {
         return Err(Error::new(
-            "busy",
+            ErrorCode::Busy,
             "worktree has not been quiet for the required removal period",
         ));
     }
@@ -1092,7 +1119,7 @@ pub(super) fn require_workspace_removable(
         let (dependent, source) = source.map_err(sql_error)?;
         if managed_path_contains(&workspace.worktree_path, &source) {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 format!(
                     "another retained worktree depends on this source repository; preserve its work and run swarm worktree remove a{dependent} first"
                 ),
@@ -1115,13 +1142,16 @@ pub(super) fn require_workspace_removable(
     for input in inputs {
         let (setup, index) = input.map_err(sql_error)?;
         let setup: Vec<core::WorkspaceSetup> = serde_json::from_str(&setup).map_err(|error| {
-            Error::new("internal", format!("invalid retained setup input: {error}"))
+            Error::new(
+                ErrorCode::Internal,
+                format!("invalid retained setup input: {error}"),
+            )
         })?;
         let index = usize::try_from(index)
-            .map_err(|_| Error::new("internal", "invalid retained setup index"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "invalid retained setup index"))?;
         if index > setup.len() {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "retained setup index exceeds input length",
             ));
         }
@@ -1136,7 +1166,7 @@ pub(super) fn require_workspace_removable(
                     });
             if referenced {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "pending setup retains a declared input inside this worktree",
                 ));
             }
@@ -1197,7 +1227,7 @@ fn workspace_quiet_until(
         {
             if !matches!(state.as_str(), "stopped" | "failed" | "lost") {
                 return Err(Error::new(
-                    "busy",
+                    ErrorCode::Busy,
                     "a borrower has no terminal quiet period",
                 ));
             }
@@ -1208,7 +1238,12 @@ fn workspace_quiet_until(
     }
     latest
         .checked_add(WORKSPACE_REMOVAL_QUIET_MS)
-        .ok_or_else(|| Error::new("invalid", "worktree quiet-period timestamp overflowed"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "worktree quiet-period timestamp overflowed",
+            )
+        })
 }
 
 fn terminal_agent_ended_at(
@@ -1254,7 +1289,7 @@ pub(super) fn persist_workspace(
 ) -> Result<()> {
     if encode_json(next)?.len() > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "workspace row exceeds readback bound",
         ));
     }
@@ -1268,7 +1303,7 @@ pub(super) fn persist_workspace(
     ).map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "workspace preparation marker changed",
         ));
     }
@@ -1390,7 +1425,7 @@ fn apply_removed_workspace(
     } = outcome
     else {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "workspace removal has no definite readback",
         ));
     };
@@ -1407,7 +1442,7 @@ fn apply_removed_workspace(
         || !(*branch_retained && !branch_absent_before_remove || absent_before_remove)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "removal readback must prove exact absence and either retain the branch or prove its prior absence without a Git write",
         ));
     }
@@ -1464,7 +1499,7 @@ pub(super) fn resolve_legacy_removal_tx(
         })
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "legacy removal no longer matches its exact no-write absence readback",
         ));
     }
@@ -1562,16 +1597,16 @@ pub(super) fn admit_workspace_preparation(
     events: &mut Vec<Event>,
 ) -> Result<()> {
     let command = load_command_record(tx, &request.id)?
-        .ok_or_else(|| Error::new("internal", "start command disappeared"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "start command disappeared"))?;
     let agent_num = command
         .target
-        .ok_or_else(|| Error::new("internal", "start has no Agent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "start has no Agent"))?;
     let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new("internal", "start Agent disappeared"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "start Agent disappeared"))?;
     let target = agent
         .generation
         .checked_add(1)
-        .ok_or_else(|| Error::new("bad_state", "generation overflow"))?;
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "generation overflow"))?;
     if request.verb == "launch" {
         let Some(input) = input else {
             return Ok(());
@@ -1594,7 +1629,7 @@ pub(super) fn admit_workspace_preparation(
             .map_err(sql_error)?;
         if branch_reserved {
             return Err(Error::new(
-                "already_exists",
+                ErrorCode::AlreadyExists,
                 "workspace branch is already reserved by a managed worktree in this repository",
             ));
         }
@@ -1621,7 +1656,7 @@ pub(super) fn admit_workspace_preparation(
         };
         if encode_json(&workspace)?.len() > MAX_PAGE_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "workspace row exceeds readback bound",
             ));
         }
@@ -1649,16 +1684,16 @@ pub(super) fn admit_workspace_preparation(
             || workspace.setup_index != workspace.frozen_setup.len()
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "resume requires a previously ready retained worktree",
             ));
         }
         if let Some(input) = input {
             let retained: WorkspacePreparationInput = serde_json::from_value(json!(&workspace))
-                .map_err(|_| Error::new("internal", "invalid retained workspace"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "invalid retained workspace"))?;
             if *input != retained {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "resume cannot replace frozen workspace inputs",
                 ));
             }
@@ -1694,7 +1729,7 @@ pub(super) fn admit_workspace_preparation(
         close_finished_workspace_process_source(tx, agent_num, old.target_generation, now, events)?;
     } else if input.is_some() {
         return Err(Error::new(
-            "unsupported",
+            ErrorCode::Unsupported,
             "resume does not create a replacement for an unmanaged workspace",
         ));
     }
@@ -1706,9 +1741,9 @@ pub(super) fn preparation_command(
     workspace: &WorkspacePreparation,
 ) -> Result<(CommandRecord, Agent)> {
     let command = load_command_record(connection, &workspace.start_command_id)?
-        .ok_or_else(|| Error::new("not_found", "workspace start command was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace start command was not found"))?;
     let agent = load_agent_by_num(connection, parse_agent_id(&workspace.agent)?)?
-        .ok_or_else(|| Error::new("not_found", "workspace Agent was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace Agent was not found"))?;
     if command.target != Some(parse_agent_id(&workspace.agent)?)
         || !is_start_verb(command.command.verb.as_str())
         || agent.generation.checked_add(1) != Some(workspace.target_generation)
@@ -1723,7 +1758,7 @@ pub(super) fn preparation_command(
         || (command.command.verb == "resume" && !agent.is_terminal())
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "preparation no longer precedes its exact native dispatch",
         ));
     }
@@ -1775,7 +1810,7 @@ pub(super) fn settle_preparation_command(
     ) || !core::workspace_preparation_transition_allowed(command.state, state)
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "workspace start is already settled or dispatched",
         ));
     }
@@ -1823,7 +1858,7 @@ pub(super) fn settle_preparation_command(
             )?
             .ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "confirmed resume cancellation lost its retained workspace",
                 )
             })?,
@@ -1912,7 +1947,7 @@ fn workspace_cancel_marker(
     }
     if encode_json(&marker)?.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "workspace outcome exceeds its bound",
         ));
     }
@@ -1953,7 +1988,7 @@ fn settle_workspace_cancel_tx(
     let (start, agent) = preparation_command(tx, old)?;
     let agent_num = parse_agent_id(&agent.id)?;
     let stop = load_command_record(tx, stop_id)?
-        .ok_or_else(|| Error::new("not_found", "stop command was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop command was not found"))?;
     if !workspace_cancel_requested(old)
         || old
             .outcome
@@ -1968,7 +2003,7 @@ fn settle_workspace_cancel_tx(
         || !matches!(stop.state, CommandState::Dispatched | CommandState::Unknown)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "cancellation is not bound to its dispatched stop command",
         ));
     }
@@ -1985,7 +2020,7 @@ fn settle_workspace_cancel_tx(
         && owner_resolved_failure(&start);
     if !pending_start && !owner_resolved_resume {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "workspace cancellation start is already settled",
         ));
     }
@@ -2018,7 +2053,7 @@ fn settle_workspace_cancel_tx(
             )?
             .ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "owner-resolved resume cancellation lost its retained workspace",
                 )
             })?,
@@ -2072,12 +2107,12 @@ impl Store {
         self.ensure_committed_reads()?;
         let id = parse_agent_id(agent)?;
         let preparation = load_workspace(&self.connection, id)?
-            .ok_or_else(|| Error::new("not_found", "managed workspace was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "managed workspace was not found"))?;
         let owner = load_agent_by_num(&self.connection, id)?
-            .ok_or_else(|| Error::new("not_found", "workspace owner was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
         if let Some(command_id) = workspace_removal_fence_tx(&self.connection, id, &preparation)? {
             return Err(Error::new(
-                "prior_cleanup_attempt",
+                ErrorCode::PriorCleanupAttempt,
                 format!("worktree removal {command_id} already owns this workspace scope"),
             ));
         }
@@ -2132,7 +2167,7 @@ impl Store {
                 .filter(|path| !path.trim().is_empty())
                 .ok_or_else(|| {
                     Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "open Git source has no retained workspace identity",
                     )
                 })?;
@@ -2180,7 +2215,7 @@ impl Store {
         enforce_page_bytes(&mut workspaces)?;
         more |= workspaces.len() < fetched;
         let total = usize::try_from(total)
-            .map_err(|_| Error::new("source_integrity", "workspace count is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "workspace count is invalid"))?;
         Ok((workspaces, total, more))
     }
 
@@ -2268,7 +2303,7 @@ impl Store {
             }
             if records.len() >= 256 {
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     "stand workspace count exceeds cleanup bound",
                 ));
             }
@@ -2302,13 +2337,13 @@ impl Store {
             .map_err(sql_error)?;
         let agent = parse_agent_id(&expected.agent)?;
         let old = load_workspace(&tx, agent)?
-            .ok_or_else(|| Error::new("not_found", "workspace preparation disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace preparation disappeared"))?;
         let mut next = old.clone();
         let outcome = next
             .outcome
             .as_mut()
             .and_then(Value::as_object_mut)
-            .ok_or_else(|| Error::new("bad_state", "workspace removal marker is absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::BadState, "workspace removal marker is absent"))?;
         if old.target_generation != expected.target_generation
             || old.worktree_path != expected.worktree_path
             || !matches!(
@@ -2318,7 +2353,10 @@ impl Store {
             || outcome.get("stage").and_then(Value::as_str) != Some("removal")
             || outcome.get("command_id").and_then(Value::as_str) != Some(command_id)
         {
-            return Err(Error::new("bad_state", "workspace removal marker changed"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "workspace removal marker changed",
+            ));
         }
         if let Some(guard) = guard {
             if old.phase != WorkspacePhase::Removing
@@ -2326,7 +2364,7 @@ impl Store {
                 || encode_json(&guard)?.len() > 64 * 1024
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "workspace write guard cannot be retained",
                 ));
             }
@@ -2368,19 +2406,21 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let agent_num = parse_agent_id(&expected.agent)?;
-        let workspace = load_workspace(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "workspace preparation was not found"))?;
+        let workspace = load_workspace(&tx, agent_num)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, "workspace preparation was not found")
+        })?;
         if workspace != *expected {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "workspace preparation changed before native Git reservation",
             ));
         }
-        let command = load_command_record(&tx, command_id)?
-            .ok_or_else(|| Error::new("not_found", "workspace Git command was not found"))?;
+        let command = load_command_record(&tx, command_id)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, "workspace Git command was not found")
+        })?;
         if command.target != Some(agent_num) {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "workspace Git command targets another Agent",
             ));
         }
@@ -2398,7 +2438,7 @@ impl Store {
             .is_some();
         if reuse && resume_previous {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "retained Resume readback does not start a native Git mutation",
             ));
         }
@@ -2414,13 +2454,13 @@ impl Store {
             && command.command.verb == "worktree.remove";
         if !creation_identity && !removal_identity {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "native Git reservation requires its exact workspace create or remove",
             ));
         }
         if removal_identity != removal_tip.is_some() {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "only a removal requires its verified branch tip",
             ));
         }
@@ -2430,7 +2470,7 @@ impl Store {
 
         if removal_identity {
             let agent = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new("not_found", "workspace owner was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
             if command.command.generation != Some(agent.generation)
                 || workspace.target_generation != agent.generation
                 || !agent.is_terminal()
@@ -2439,7 +2479,7 @@ impl Store {
                 || command.command.request_id.is_some()
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "worktree removal no longer targets its terminal workspace generation",
                 ));
             }
@@ -2451,7 +2491,7 @@ impl Store {
         } else {
             if preparation_command(&tx, &workspace)?.0.command.id != command_id {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "workspace start command changed before native Git reservation",
                 ));
             }
@@ -2477,7 +2517,7 @@ impl Store {
             Some(false) => {}
             Some(true) | None => {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "workspace Git marker is outside a native creation/removal phase",
                 ));
             }
@@ -2491,7 +2531,7 @@ impl Store {
         };
         if !eligible {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "workspace Git command is not at its native mutation boundary",
             ));
         }
@@ -2511,7 +2551,12 @@ impl Store {
             .outcome
             .as_mut()
             .and_then(Value::as_object_mut)
-            .ok_or_else(|| Error::new("source_integrity", "workspace outcome is not an object"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "workspace outcome is not an object",
+                )
+            })?;
         marker.insert("native_git_write_dispatched".to_owned(), Value::Bool(true));
         if let Some(tip) = removal_tip {
             marker.insert("branch_tip_before_remove".to_owned(), json!(tip));
@@ -2552,42 +2597,45 @@ impl Store {
             let reason = error_outcome
                 .get("reason")
                 .and_then(Value::as_str)
-                .ok_or_else(|| Error::new("invalid", "rejection requires a reason"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "rejection requires a reason"))?;
             require_nonempty(reason, "reason")?;
             let tx = self
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sql_error)?;
             let record = load_command_record(&tx, command_id)?
-                .ok_or_else(|| Error::new("not_found", "workspace resume was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace resume was not found"))?;
             if record.command.verb != "resume"
                 || !matches!(record.state, CommandState::Accepted | CommandState::Queued)
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "only an accepted or queued workspace resume can be withdrawn",
                 ));
             }
-            let agent_num = record
-                .target
-                .ok_or_else(|| Error::new("source_integrity", "workspace resume has no Agent"))?;
+            let agent_num = record.target.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "workspace resume has no Agent")
+            })?;
             let old_generation = record.command.generation.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "workspace resume has no retained generation",
                 )
             })?;
-            let next_generation = old_generation
-                .checked_add(1)
-                .ok_or_else(|| Error::new("stale_generation", "resume generation overflow"))?;
+            let next_generation = old_generation.checked_add(1).ok_or_else(|| {
+                Error::new(ErrorCode::StaleGeneration, "resume generation overflow")
+            })?;
             let workspace = load_workspace(&tx, agent_num)?.ok_or_else(|| {
-                Error::new("stale_generation", "resume workspace marker is absent")
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "resume workspace marker is absent",
+                )
             })?;
             if workspace.start_command_id != command_id
                 || workspace.target_generation != next_generation
             {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "resume no longer owns the exact next-generation workspace marker",
                 ));
             }
@@ -2601,7 +2649,7 @@ impl Store {
                 || stop_fences_resume_tx(&tx, agent_num, old_generation)?
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "resume withdrawal requires its retained terminal generation without uncertain custody",
                 ));
             }
@@ -2612,7 +2660,7 @@ impl Store {
             outcome["target_generation"] = json!(next_generation);
             if encode_json(&outcome)?.len() > MAX_EVENT_BYTES {
                 return Err(Error::new(
-                    "frame_too_large",
+                    ErrorCode::FrameTooLarge,
                     "workspace resume rejection exceeds 64 KiB",
                 ));
             }
@@ -2644,12 +2692,12 @@ impl Store {
             )?;
             if restored.is_none() {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "managed resume withdrawal lost its workspace marker",
                 ));
             }
             let command = load_command(&tx, command_id)?
-                .ok_or_else(|| Error::new("internal", "withdrawn resume disappeared"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Internal, "withdrawn resume disappeared"))?;
             commit_transaction(tx, &self.write_faulted)?;
             Ok(Change {
                 value: command,
@@ -2762,19 +2810,20 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let command = load_command_record(&tx, command_id)?
-            .ok_or_else(|| Error::new("not_found", "workspace command was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace command was not found"))?;
         let agent_num = command
             .target
-            .ok_or_else(|| Error::new("invalid", "workspace command has no Agent"))?;
-        let mut workspace = load_workspace(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "workspace preparation was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "workspace command has no Agent"))?;
+        let mut workspace = load_workspace(&tx, agent_num)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, "workspace preparation was not found")
+        })?;
         let old = workspace.clone();
         let removal = matches!(&action, WorkspaceAction::Removal(_));
         if workspace.target_generation != target
             || (!removal && workspace.start_command_id != command_id)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "workspace command or target generation changed",
             ));
         }
@@ -2822,7 +2871,7 @@ impl Store {
         }
         if encode_json(&marker)?.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "workspace outcome exceeds its bound",
             ));
         }
@@ -2863,7 +2912,7 @@ impl Store {
         let mut result_state = None;
         if removal {
             let agent = load_agent_by_num(&tx, agent_num)?
-                .ok_or_else(|| Error::new("not_found", "workspace owner was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "workspace owner was not found"))?;
             if command.command.verb != "worktree.remove"
                 || command.command.generation != Some(agent.generation)
                 || !agent.is_terminal()
@@ -2889,7 +2938,7 @@ impl Store {
                     != Some(command_id)
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "removal settlement requires its exact removing/unknown marker",
                 ));
             }
@@ -2900,14 +2949,17 @@ impl Store {
                 CommandState::Accepted | CommandState::Queued | CommandState::Unknown
             ) {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "native start was already dispatched or settled",
                 ));
             }
             if workspace_cancel_requested(&workspace)
                 && !matches!(&action, WorkspaceAction::Cancel(_, _))
             {
-                return Err(Error::new("bad_state", "workspace cancellation is pending"));
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "workspace cancellation is pending",
+                ));
             }
         }
         match action {
@@ -2958,7 +3010,7 @@ impl Store {
                         }
                 {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "creation readback cannot resolve an unknown setup/removal",
                     ));
                 }
@@ -3023,7 +3075,7 @@ impl Store {
                             || (!reuse && head != workspace.base_oid)
                         {
                             return Err(Error::new(
-                                "source_integrity",
+                                ErrorCode::SourceIntegrity,
                                 format!(
                                     "worktree readback does not match its frozen identity: original branch '{}' and observed branch '{}'",
                                     workspace.requested_branch, branch
@@ -3054,7 +3106,7 @@ impl Store {
                                 CommandState::Accepted,
                             ) {
                                 return Err(Error::new(
-                                    "bad_state",
+                                    ErrorCode::BadState,
                                     "workspace creation readback transition is not allowed",
                                 ));
                             }
@@ -3082,7 +3134,7 @@ impl Store {
                             && (reuse || command.command.verb != "launch")
                         {
                             return Err(Error::new(
-                                "unknown",
+                                ErrorCode::Unknown,
                                 "reused workspace creation cannot settle absent",
                             ));
                         }
@@ -3098,7 +3150,7 @@ impl Store {
             WorkspaceAction::Begin(index) => {
                 if workspace.phase == WorkspacePhase::SetupRunning {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "setup entry already has a running marker; never spawn it again",
                     ));
                 }
@@ -3108,7 +3160,7 @@ impl Store {
                     || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
                 {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "setup requires the exact next unperformed entry",
                     ));
                 }
@@ -3123,7 +3175,7 @@ impl Store {
                     || !matches!(command.state, CommandState::Accepted | CommandState::Queued)
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "setup result does not match its live running marker",
                     ));
                 }
@@ -3137,7 +3189,10 @@ impl Store {
                         };
                     }
                     WorkspaceSetupOutcome::Failed { exit_code: 0 } => {
-                        return Err(Error::new("invalid", "zero exit code must use succeeded"));
+                        return Err(Error::new(
+                            ErrorCode::Invalid,
+                            "zero exit code must use succeeded",
+                        ));
                     }
                     WorkspaceSetupOutcome::Failed { .. }
                     | WorkspaceSetupOutcome::NotStarted { .. } => {
@@ -3152,7 +3207,7 @@ impl Store {
             }
             WorkspaceAction::Cancel(_, _) => {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "workspace cancellation requires its dedicated settlement path",
                 ));
             }
@@ -3165,7 +3220,7 @@ impl Store {
                     && !matches!(outcome, WorkspaceRemovalOutcome::Unknown { .. })
                 {
                     return Err(Error::new(
-                        "unknown",
+                        ErrorCode::Unknown,
                         "workspace permissions are still unsettled",
                     ));
                 }
@@ -3182,13 +3237,16 @@ impl Store {
                             .cloned()
                             .ok_or_else(|| {
                                 Error::new(
-                                    "source_integrity",
+                                    ErrorCode::SourceIntegrity,
                                     "removal has no previous preparation phase",
                                 )
                             })?;
                         let previous: WorkspacePhase =
                             serde_json::from_value(previous).map_err(|_| {
-                                Error::new("source_integrity", "invalid previous removal phase")
+                                Error::new(
+                                    ErrorCode::SourceIntegrity,
+                                    "invalid previous removal phase",
+                                )
                             })?;
                         if !matches!(
                             previous,
@@ -3197,7 +3255,7 @@ impl Store {
                                 | WorkspacePhase::Unknown
                         ) {
                             return Err(Error::new(
-                                "source_integrity",
+                                ErrorCode::SourceIntegrity,
                                 "removal cannot restore an active or removed preparation",
                             ));
                         }
@@ -3265,7 +3323,7 @@ pub(super) fn pending_workspace_for_stop(
         return Ok(None);
     }
     let start = load_command_record(connection, &workspace.start_command_id)?
-        .ok_or_else(|| Error::new("source_integrity", "workspace start disappeared"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "workspace start disappeared"))?;
     Ok(matches!(
         start.state,
         CommandState::Accepted | CommandState::Queued | CommandState::Unknown
@@ -3291,13 +3349,13 @@ pub(super) fn request_workspace_cancel_tx(
         == Some("removal")
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "workspace cancellation cannot replace removal or terminal preparation",
         ));
     }
     let (start, agent) = preparation_command(tx, workspace)?;
     let stop = load_command_record(tx, stop_id)?
-        .ok_or_else(|| Error::new("not_found", "stop command was not found"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "stop command was not found"))?;
     project_assignment::check_dispatch(tx, &stop)?;
     projects::validate_project_command_dispatch_tx(tx, &stop)?;
     if stop.command.verb != "stop"
@@ -3311,7 +3369,7 @@ pub(super) fn request_workspace_cancel_tx(
         || !matches!(stop.state, CommandState::Accepted | CommandState::Queued)
     {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "preparation cancellation requires its exact undispatched stop",
         ));
     }
@@ -3325,7 +3383,7 @@ pub(super) fn request_workspace_cancel_tx(
                 || "A Stop already requested workspace cancellation. Read back the workspace state.".to_owned(),
                 |id| format!("Stop {id} already requested workspace cancellation. Read back that command."),
             );
-        return Err(Error::new("unknown", message)
+        return Err(Error::new(ErrorCode::Unknown, message)
             .with_where("store.dispatch.workspace_cancel")
             .with_origin(
                 core::FailureOrigin::Swarm,

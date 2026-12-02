@@ -1,6 +1,7 @@
 //! Artifact custody and durable, non-replayed cleanup attempts. SQL lives here.
 use super::coordination::{Sender, parse_sender, retain_write_tx};
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::api::*;
 use rusqlite::named_params;
 
@@ -95,7 +96,7 @@ pub enum CleanupJobReceipt {
 
 fn read_cleanup_receipt<T: DeserializeOwned>(json: &str) -> Result<T> {
     serde_json::from_str(json)
-        .map_err(|_| Error::new("source_integrity", "invalid cleanup receipt"))
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup receipt"))
 }
 
 pub(super) fn replay_cleanup_write<T: DeserializeOwned>(
@@ -108,14 +109,17 @@ pub(super) fn replay_cleanup_write<T: DeserializeOwned>(
     if let Some((p, m, d, result)) = write_binding(conn, id)? {
         if p != principal || m != method || d != digest {
             return Err(Error::new(
-                "id_conflict",
+                ErrorCode::IdConflict,
                 "cleanup write id has another binding",
             ));
         }
         return read_cleanup_receipt(&result).map(Some);
     }
     if command_binding(conn, id)?.is_some() || digest_id_bound(conn, id)? {
-        return Err(Error::new("id_conflict", "cleanup id is already in use"));
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "cleanup id is already in use",
+        ));
     }
     Ok(None)
 }
@@ -180,7 +184,8 @@ impl Store {
             .optional()
             .map_err(sql_error)?;
         body.map(|s| {
-            serde_json::from_str(&s).map_err(|_| Error::new("source_integrity", "invalid artifact"))
+            serde_json::from_str(&s)
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact"))
         })
         .transpose()
     }
@@ -210,13 +215,13 @@ impl Store {
             || expected.state != "registered"
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "artifact is not a registered plugin instance directory",
             ));
         }
         if !self.cleanup_agent_quiescent(expected)? {
             return Err(Error::new(
-                "agent_not_quiescent",
+                ErrorCode::AgentNotQuiescent,
                 "plugin instance generation is not terminal and quiescent",
             ));
         }
@@ -256,7 +261,7 @@ impl Store {
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "plugin instance artifact registration changed before settlement",
             ));
         }
@@ -284,7 +289,7 @@ impl Store {
         ).optional().map_err(sql_error)?;
         body.map(|body| {
             serde_json::from_str(&body)
-                .map_err(|_| Error::new("source_integrity", "invalid artifact root"))
+                .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact root"))
         })
         .transpose()
     }
@@ -299,10 +304,10 @@ impl Store {
             Sender::Agent { id, generation, .. } => {
                 let manager = self
                     .get_agent(&id)?
-                    .ok_or_else(|| Error::new("not_found", "cleanup manager absent"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "cleanup manager absent"))?;
                 if manager.generation != generation {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "cleanup manager generation changed",
                     ));
                 }
@@ -360,8 +365,9 @@ impl Store {
             let (seq, body) = row.map_err(sql_error)?;
             Ok((
                 seq,
-                serde_json::from_str(&body)
-                    .map_err(|_| Error::new("source_integrity", "invalid owned artifact root"))?,
+                serde_json::from_str(&body).map_err(|_| {
+                    Error::new(ErrorCode::SourceIntegrity, "invalid owned artifact root")
+                })?,
             ))
         })
         .collect()
@@ -435,7 +441,7 @@ impl Store {
     ) -> Result<()> {
         let command = self
             .get_command(command_id)?
-            .ok_or_else(|| Error::new("not_found", "artifact start command absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact start command absent"))?;
         if !core::is_start_verb(&command.verb)
             || !matches!(
                 command.state,
@@ -446,7 +452,7 @@ impl Store {
             || artifact.kind != ArtifactKind::NativeSession
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "artifact start binding changed",
             ));
         }
@@ -491,13 +497,13 @@ impl Store {
         self.ensure_writer_healthy()?;
         let agent = self
             .get_agent(&artifact.agent)?
-            .ok_or_else(|| Error::new("not_found", "artifact Agent absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact Agent absent"))?;
         if artifact.generation > agent.generation
             || (agent.generation != artifact.generation
                 && !self.contains_owned_cleanup_child(&artifact)?)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "automatic artifact generation changed",
             ));
         }
@@ -525,7 +531,7 @@ impl Store {
             && workspace.agent != artifact.agent
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "worktree artifact custody changed",
             ));
         }
@@ -539,11 +545,12 @@ impl Store {
             .optional()
             .map_err(sql_error)?;
         if let Some(body) = existing_id {
-            let existing: ArtifactView = serde_json::from_str(&body)
-                .map_err(|_| Error::new("source_integrity", "invalid artifact custody row"))?;
+            let existing: ArtifactView = serde_json::from_str(&body).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "invalid artifact custody row")
+            })?;
             if !same_known_custody(&existing, &artifact) {
                 return Err(Error::new(
-                    "conflict",
+                    ErrorCode::Conflict,
                     "daemon artifact custody ID collides with another binding",
                 ));
             }
@@ -578,8 +585,9 @@ impl Store {
             .optional()
             .map_err(sql_error)?;
         if let Some(body) = existing_path {
-            let mut existing: ArtifactView = serde_json::from_str(&body)
-                .map_err(|_| Error::new("source_integrity", "invalid artifact custody row"))?;
+            let mut existing: ArtifactView = serde_json::from_str(&body).map_err(|_| {
+                Error::new(ErrorCode::SourceIntegrity, "invalid artifact custody row")
+            })?;
             if same_known_custody(&existing, &artifact) {
                 return commit_transaction(tx, &self.write_faulted);
             }
@@ -601,7 +609,7 @@ impl Store {
                 return commit_transaction(tx, &self.write_faulted);
             }
             return Err(Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "daemon artifact custody path has another binding",
             ));
         }
@@ -650,8 +658,10 @@ impl Store {
             .map_err(sql_error)?;
         let mut out = Vec::new();
         for body in rows {
-            let artifact: ArtifactView = serde_json::from_str(&body.map_err(sql_error)?)
-                .map_err(|_| Error::new("source_integrity", "invalid artifact ledger row"))?;
+            let artifact: ArtifactView =
+                serde_json::from_str(&body.map_err(sql_error)?).map_err(|_| {
+                    Error::new(ErrorCode::SourceIntegrity, "invalid artifact ledger row")
+                })?;
             out.push(artifact);
         }
         Ok(out)
@@ -702,10 +712,10 @@ impl Store {
             Sender::Owner => Ok(true),
             Sender::Agent { id, generation, .. } => {
                 let manager = load_agent_by_num(connection, parse_agent_id(&id)?)?
-                    .ok_or_else(|| Error::new("not_found", "cleanup manager absent"))?;
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "cleanup manager absent"))?;
                 if manager.generation != generation || cleanup_terminal(manager.state) {
                     return Err(Error::new(
-                        "stale_generation",
+                        ErrorCode::StaleGeneration,
                         "cleanup manager is not current",
                     ));
                 }
@@ -756,21 +766,24 @@ impl Store {
         request.validate()?;
         if limit > MAX_CLEANUP_ITEMS {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "cleanup inventory page exceeds bound",
             ));
         }
         let caller = parse_sender(principal, "cleanup")?;
         if !matches!(caller, Sender::Owner) && request.scope != CleanupScope::SelfTree {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Agents may clean only their own subtree",
             ));
         }
         if matches!(caller, Sender::Owner)
             && !matches!(request.scope, CleanupScope::Project | CleanupScope::All)
         {
-            return Err(Error::new("invalid", "Owner must select project or all"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Owner must select project or all",
+            ));
         }
         let snapshot: i64 = match page.snapshot_seq {
             Some(snapshot) => snapshot,
@@ -805,23 +818,29 @@ impl Store {
                         )
                         .map_err(|error| match error {
                             rusqlite::Error::QueryReturnedNoRows => {
-                                Error::new("invalid", "cleanup continuation is stale")
+                                Error::new(ErrorCode::Invalid, "cleanup continuation is stale")
                             }
                             other => sql_error(other),
                         })?;
                     let kind: ArtifactKind =
                         serde_json::from_value(Value::String(kind)).map_err(|_| {
-                            Error::new("source_integrity", "invalid artifact ledger row")
+                            Error::new(ErrorCode::SourceIntegrity, "invalid artifact ledger row")
                         })?;
                     if seq > snapshot {
-                        return Err(Error::new("invalid", "cleanup continuation is stale"));
+                        return Err(Error::new(
+                            ErrorCode::Invalid,
+                            "cleanup continuation is stale",
+                        ));
                     }
                     (rank_of(kind, &purpose), Some(seq))
                 }
             },
         };
         if after_seq.is_some_and(|seq| seq > snapshot) {
-            return Err(Error::new("invalid", "cleanup continuation is stale"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "cleanup continuation is stale",
+            ));
         }
         if rank == 3 {
             return Ok(CleanupInventoryPage {
@@ -883,7 +902,7 @@ impl Store {
                     }
                     Err(_) => {
                         return Err(Error::new(
-                            "source_integrity",
+                            ErrorCode::SourceIntegrity,
                             "invalid artifact ledger row",
                         ));
                     }
@@ -996,8 +1015,10 @@ impl Store {
         let mut items = Vec::with_capacity(MAX_CLEANUP_ITEMS);
         let mut truncated = false;
         for body in rows {
-            let artifact: ArtifactView = serde_json::from_str(&body.map_err(sql_error)?)
-                .map_err(|_| Error::new("source_integrity", "invalid artifact ledger row"))?;
+            let artifact: ArtifactView =
+                serde_json::from_str(&body.map_err(sql_error)?).map_err(|_| {
+                    Error::new(ErrorCode::SourceIntegrity, "invalid artifact ledger row")
+                })?;
             if items.len() == MAX_CLEANUP_ITEMS {
                 truncated = true;
                 break;
@@ -1085,14 +1106,14 @@ impl Store {
     pub fn cleanup_job_receipt(&self, principal: &str, id: &str) -> Result<CleanupJobReceipt> {
         self.ensure_committed_reads()?;
         let Some((author, method, _, result)) = write_binding(&self.connection, id)? else {
-            return Err(Error::new("not_found", "cleanup receipt absent"));
+            return Err(Error::new(ErrorCode::NotFound, "cleanup receipt absent"));
         };
         if !matches!(method.as_str(), "cleanup.apply" | "cleanup.apply_all") {
-            return Err(Error::new("not_found", "cleanup receipt absent"));
+            return Err(Error::new(ErrorCode::NotFound, "cleanup receipt absent"));
         }
         if author != principal {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "cleanup receipt belongs to another principal",
             ));
         }
@@ -1156,7 +1177,7 @@ impl Store {
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
         let mut result = serde_json::to_value(result)
-            .map_err(|_| Error::new("internal", "cleanup receipt cannot encode"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cleanup receipt cannot encode"))?;
         if let Some(finished_at) = finished_at {
             result["finished_at"] = Value::from(finished_at);
         }
@@ -1199,7 +1220,7 @@ impl Store {
         self.ensure_writer_healthy()?;
         request.validate()?;
         let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new("invalid", "artifact cannot encode"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "artifact cannot encode"))?;
         if let Some(value) =
             self.cleanup_replay(principal, &request.id, "artifact.register", &payload)?
         {
@@ -1210,7 +1231,7 @@ impl Store {
             && (expires_at <= 0 || expires_at > now.saturating_add(MAX_ARTIFACT_TTL_MS))
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "artifact expiry is out of range (must be positive and within 30 days)",
             ));
         }
@@ -1219,22 +1240,27 @@ impl Store {
         } = parse_sender(principal, "artifact")?
         else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "artifact registration requires an Agent",
             ));
         };
         let agent = self
             .get_agent(&format!("a{num}"))?
-            .ok_or_else(|| Error::new("not_found", "artifact Agent is absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact Agent is absent"))?;
         if agent.generation != generation || cleanup_terminal(agent.state) {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "artifact needs a current live Agent",
             ));
         }
         let root = self
             .agent_artifact_root(&agent.id, generation)?
-            .ok_or_else(|| Error::new("not_allowed", "Agent has no Swarm-created artifact root"))?;
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Agent has no Swarm-created artifact root",
+                )
+            })?;
         let normalized = |path: &str| {
             if cfg!(windows) {
                 cleanup_path(&path.to_lowercase())
@@ -1246,7 +1272,7 @@ impl Store {
         let owned = normalized(&root.path);
         if proposed == owned || !proposed.starts_with(&owned) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "artifact is outside the Agent generation's durable root",
             ));
         }
@@ -1254,7 +1280,10 @@ impl Store {
         let mut current = Some(agent.clone());
         while let Some(row) = current {
             if tree.len() >= 64 {
-                return Err(Error::new("unavailable", "artifact ancestry exceeds bound"));
+                return Err(Error::new(
+                    ErrorCode::Unavailable,
+                    "artifact ancestry exceeds bound",
+                ));
             }
             tree.push(format!("{}:{}", row.id, row.generation));
             current = row
@@ -1286,7 +1315,7 @@ impl Store {
             .map_err(sql_error)?;
         if active_artifact_count(&tx)? >= ACTIVE_ARTIFACT_LIMIT {
             return Err(Error::new(
-                "unavailable",
+                ErrorCode::Unavailable,
                 "active artifact registration limit reached; see Owner artifact capacity status",
             ));
         }
@@ -1301,7 +1330,7 @@ impl Store {
                 let existing = normalized(&existing.map_err(sql_error)?);
                 if existing.starts_with(&proposed) || proposed.starts_with(&existing) {
                     return Err(Error::new(
-                        "conflict",
+                        ErrorCode::Conflict,
                         "artifact overlaps an existing ownership record",
                     ));
                 }
@@ -1325,7 +1354,7 @@ impl Store {
             "artifact.register",
             &canonical::digest(&payload)?,
             &serde_json::to_value(&artifact)
-                .map_err(|_| Error::new("invalid", "artifact cannot encode"))?,
+                .map_err(|_| Error::new(ErrorCode::Invalid, "artifact cannot encode"))?,
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -1341,18 +1370,18 @@ impl Store {
             })
             .optional()
             .map_err(sql_error)?
-            .ok_or_else(|| Error::new("not_found", "artifact absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "artifact absent"))?;
         let artifact: ArtifactView = serde_json::from_str(&body)
-            .map_err(|_| Error::new("source_integrity", "invalid artifact row"))?;
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid artifact row"))?;
         if artifact.state != "unknown" {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "artifact custody is no longer unknown",
             ));
         }
         if Arc::strong_count(&self.cleanup_attempts) > 1 {
             return Err(Error::new(
-                "busy",
+                ErrorCode::Busy,
                 "an artifact cleanup attempt is still running",
             ));
         }
@@ -1392,7 +1421,7 @@ impl Store {
         self.ensure_writer_healthy()?;
         request.validate()?;
         let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new("invalid", "artifact reconciliation cannot encode"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "artifact reconciliation cannot encode"))?;
         if let Some(replay) =
             self.cleanup_replay("owner", &request.id, "artifact.reconcile", &payload)?
         {
@@ -1402,13 +1431,13 @@ impl Store {
         let mut artifact = self.unknown_cleanup_artifact(&request.artifact)?;
         if encode_json(&artifact)? != encode_json(observed)? {
             return Err(Error::new(
-                "identity_changed",
+                ErrorCode::IdentityChanged,
                 "artifact custody changed during readback",
             ));
         }
         if !self.artifact_reconciliation_quiescent(&artifact, request.release_custody.is_some())? {
             return Err(Error::new(
-                "agent_not_quiescent",
+                ErrorCode::AgentNotQuiescent,
                 "artifact Agent custody is still active",
             ));
         }
@@ -1445,7 +1474,7 @@ impl Store {
             "artifact.reconcile",
             &canonical::digest(&payload)?,
             &serde_json::to_value(&artifact)
-                .map_err(|_| Error::new("invalid", "artifact cannot encode"))?,
+                .map_err(|_| Error::new(ErrorCode::Invalid, "artifact cannot encode"))?,
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -1470,7 +1499,7 @@ impl Store {
     ) -> Result<()> {
         self.ensure_writer_healthy()?;
         if plan.items.len() > MAX_CLEANUP_ITEMS {
-            return Err(Error::new("invalid", "cleanup plan exceeds bound"));
+            return Err(Error::new(ErrorCode::Invalid, "cleanup plan exceeds bound"));
         }
         let tx = self
             .connection
@@ -1484,7 +1513,7 @@ impl Store {
             if count >= MAX_CLEANUP_PLANS {
                 let stranded = count_stranded_consumed_plans_tx(&tx)?;
                 return Err(Error::new(
-                    "unavailable",
+                    ErrorCode::Unavailable,
                     if stranded > 0 {
                         format!(
                             "cleanup plan ledger is full (1024 entries); {stranded} consumed plans stranded by uncertain settlement (receipt pruned)"
@@ -1519,15 +1548,16 @@ impl Store {
             )
             .optional()
             .map_err(sql_error)?;
-        let (author, body) = row.ok_or_else(|| Error::new("not_found", "cleanup plan absent"))?;
+        let (author, body) =
+            row.ok_or_else(|| Error::new(ErrorCode::NotFound, "cleanup plan absent"))?;
         if author != principal {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "cleanup plan belongs to another principal",
             ));
         }
         serde_json::from_str(&body)
-            .map_err(|_| Error::new("source_integrity", "invalid cleanup plan row"))
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup plan row"))
     }
 
     /// Persist unknown outcomes before any external effect. A consumed plan cannot
@@ -1542,7 +1572,7 @@ impl Store {
         self.ensure_writer_healthy()?;
         request.validate()?;
         let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new("invalid", "cleanup request cannot encode"))?;
+            .map_err(|_| Error::new(ErrorCode::Invalid, "cleanup request cannot encode"))?;
         // Exact replay precedes plan load: a settled plan may already have
         // been reclaimed from the ledger while its receipt is retained, and
         // the retry must still read back the retained response instead of
@@ -1555,7 +1585,7 @@ impl Store {
         )? {
             let plan = match self.cleanup_plan(principal, &request.plan_id) {
                 Ok(plan) => plan,
-                Err(error) if error.code == "not_found" => CleanupPlan {
+                Err(error) if error.code == ErrorCode::NotFound => CleanupPlan {
                     plan_id: request.plan_id.clone(),
                     created_at: 0,
                     items: Vec::new(),
@@ -1607,7 +1637,7 @@ impl Store {
             })
         {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "cleanup selection names an artifact that is not a safe candidate of the plan",
             ));
         }
@@ -1659,7 +1689,7 @@ impl Store {
             .map_err(sql_error)?;
         if retained_binding != project_assignment::coordination_binding(&tx, principal)? {
             return Err(Error::new(
-                "stale_assignment",
+                ErrorCode::StaleAssignment,
                 "project assignment changed after cleanup planning",
             ));
         }
@@ -1671,7 +1701,7 @@ impl Store {
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "cleanup plan is already consumed; read the original apply id",
             ));
         }
@@ -1681,7 +1711,10 @@ impl Store {
             if item.artifact.kind == ArtifactKind::ProjectRegistration {
                 if attempted(item) {
                     if principal != "owner" {
-                        return Err(Error::new("not_allowed", "project cleanup requires Owner"));
+                        return Err(Error::new(
+                            ErrorCode::NotAllowed,
+                            "project cleanup requires Owner",
+                        ));
                     }
                     if prior_project_cleanup(&tx, &request.id, &item.artifact)? {
                         response.items[index].outcome = "skipped".to_owned();
@@ -1727,8 +1760,9 @@ impl Store {
                     .map_err(sql_error)?;
                 let current: Option<ArtifactView> = body
                     .map(|body| {
-                        serde_json::from_str(&body)
-                            .map_err(|_| Error::new("source_integrity", "invalid artifact row"))
+                        serde_json::from_str(&body).map_err(|_| {
+                            Error::new(ErrorCode::SourceIntegrity, "invalid artifact row")
+                        })
                     })
                     .transpose()?;
                 if !current.is_some_and(|a| {
@@ -1772,7 +1806,7 @@ impl Store {
             "cleanup.apply",
             &canonical::digest(&payload)?,
             &serde_json::to_value(&response)
-                .map_err(|_| Error::new("invalid", "cleanup response cannot encode"))?,
+                .map_err(|_| Error::new(ErrorCode::Invalid, "cleanup response cannot encode"))?,
             now,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
@@ -1953,10 +1987,9 @@ impl Store {
             .map_err(sql_error)?;
         }
         if artifact.kind == ArtifactKind::Worktree && outcome.outcome == "removed" {
-            let git = artifact
-                .git
-                .as_ref()
-                .ok_or_else(|| Error::new("source_integrity", "worktree Git binding absent"))?;
+            let git = artifact.git.as_ref().ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "worktree Git binding absent")
+            })?;
             // The workspace row is keyed by agent; its target generation
             // advances past the artifact's creation-time fence on resume,
             // restart-resume and switch, so the live row is found by
@@ -1988,7 +2021,7 @@ impl Store {
             });
             if !settled {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "worktree removal has not settled in its workspace row",
                 ));
             }
@@ -2047,7 +2080,7 @@ fn require_daemon_custody_room(connection: &Connection, agent: i64, generation: 
         .map_err(sql_error)?;
     if count >= DAEMON_CUSTODY_LIMIT_PER_GENERATION {
         return Err(Error::new(
-            "unavailable",
+            ErrorCode::Unavailable,
             "daemon artifact custody limit reached for this Agent generation",
         ));
     }
@@ -2071,8 +2104,12 @@ fn known_native_session_artifact(
         .optional()
         .map_err(sql_error)?;
     body.map(|body| {
-        serde_json::from_str(&body)
-            .map_err(|_| Error::new("source_integrity", "invalid native session artifact"))
+        serde_json::from_str(&body).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid native session artifact",
+            )
+        })
     })
     .transpose()
 }
@@ -2214,7 +2251,7 @@ fn update_cleanup_result(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "cleanup receipt disappeared",
         ));
     }
@@ -2269,7 +2306,7 @@ const STARTUP_NATIVE_SESSION_PURPOSE: &str = "failed native start";
 /// the current native session has been removed but before its Agent is deleted.
 fn manager_cleanup_refused() -> Error {
     Error::new(
-        "not_allowed",
+        ErrorCode::NotAllowed,
         "worktree removal has no matching manager cleanup reservation",
     )
 }
@@ -2293,9 +2330,9 @@ fn reserved_manager_worktree(
         .map_err(sql_error)?;
     let (receipt, plan) = row.ok_or_else(manager_cleanup_refused)?;
     let receipt: CleanupApplyResponse = serde_json::from_str(&receipt)
-        .map_err(|_| Error::new("source_integrity", "invalid cleanup receipt"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup receipt"))?;
     let plan: CleanupPlan = serde_json::from_str(&plan)
-        .map_err(|_| Error::new("source_integrity", "invalid cleanup plan row"))?;
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "invalid cleanup plan row"))?;
     let reserved = receipt.items.iter().any(|item| {
         item.artifact_id == artifact_id
             && item.outcome == "unknown"
@@ -2376,7 +2413,7 @@ pub(super) fn require_no_cleanup_attempt(connection: &Connection, agent: &Agent)
         .map_err(sql_error)?;
     if pending {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "Agent has a cleanup attempt or removed native session",
         ));
     }

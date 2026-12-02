@@ -5,6 +5,7 @@
 //! invalidates any unread part of that window with `history_gap`.
 
 use super::*;
+use eliot_core::ErrorCode;
 
 const INVENTORY_QUERY_VERSION: u32 = INFERENCE_INVENTORY_QUERY_VERSION;
 const RETENTION_METHOD: &str = "inference.retention.advance";
@@ -34,7 +35,7 @@ impl Store {
             )
             .optional()
             .map_err(sql_error)?
-            .ok_or_else(|| Error::new("not_allowed", "inference client is absent"))
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "inference client is absent"))
     }
 
     pub fn inference_list(
@@ -55,10 +56,10 @@ impl Store {
             )
             .optional()
             .map_err(sql_error)?
-            .ok_or_else(|| Error::new("not_allowed", "inference client is absent"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "inference client is absent"))?;
         if request.call_through_seq > call_hi || request.write_through_seq > write_hi {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "inference inventory bounds exceed the observed high-water",
             ));
         }
@@ -66,7 +67,7 @@ impl Store {
         let (after_call, after_write) = if let Some(cursor) = &request.cursor {
             if cursor.client_id != client || cursor.query_version != INVENTORY_QUERY_VERSION {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "inference inventory cursor belongs to another client or query version",
                 ));
             }
@@ -79,7 +80,7 @@ impl Store {
         // complete membership, even if this particular page looked empty.
         if request.call_after_seq < call_floor || request.write_after_seq < write_floor {
             return Err(Error::new(
-                "history_gap",
+                ErrorCode::HistoryGap,
                 "inference inventory window crosses a pruned history floor",
             ));
         }
@@ -208,7 +209,7 @@ impl Store {
                 || request.write_retain_after_seq < write_floor
             {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "inference retention request is stale or moves a floor backward",
                 ));
             }
@@ -357,7 +358,7 @@ impl Store {
                 |row| row.get(0),
             ).map_err(sql_error)?;
             if retention_receipts >= MAX_INFERENCE_RETENTION_RECEIPTS {
-                return Err(Error::new("capacity", "inference retention receipt capacity reached; reconcile release and retention"));
+                return Err(Error::new(ErrorCode::Capacity, "inference retention receipt capacity reached; reconcile release and retention"));
             }
             db!(tx.execute(
                 "UPDATE inference_clients SET retain_after_seq=?2,write_retain_after_seq=?3,expired_id_through_ms=?4

@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 const SCRIPT_ACTION_ID_DOMAIN: &str = "eliot.script.action.command.v1";
 
@@ -10,7 +11,7 @@ fn valid_script_output_action_request(request: &SubmitCommand) -> bool {
 
 fn invalid_script_action() -> Error {
     Error::new(
-        "invalid",
+        ErrorCode::Invalid,
         "script output must contain an id-free stop, send, interrupt or emit command",
     )
 }
@@ -55,18 +56,22 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let run = load_command_record(&tx, run_id)?
-            .ok_or_else(|| Error::new("not_found", "script Run command was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "script Run command was not found"))?;
         if run.command.verb != "run" {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "script output can be admitted only for a Run command",
             ));
         }
 
         if run.command.state == CommandState::Applied {
             let children = fixed_script_children(&tx, &run.command)?;
-            let command = load_command(&tx, run_id)?
-                .ok_or_else(|| Error::new("source_integrity", "applied Run command disappeared"))?;
+            let command = load_command(&tx, run_id)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "applied Run command disappeared",
+                )
+            })?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(ScriptRunAdmission {
                 command,
@@ -77,13 +82,13 @@ impl Store {
         }
         if run.command.state == CommandState::Unknown {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "unknown Run output cannot be replayed or admitted",
             ));
         }
         if run.command.state != CommandState::Dispatched {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "script output requires a dispatched Run command",
             ));
         }
@@ -94,7 +99,7 @@ impl Store {
         .validate()?;
         if encode_json(&actions)?.len() > MAX_FRAME_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "script action output exceeds the 1 MiB command bound",
             ));
         }
@@ -129,12 +134,13 @@ impl Store {
             } else {
                 None
             };
-            let ordinal = i64::try_from(index)
-                .map_err(|_| Error::new("frame_too_large", "script action ordinal overflowed"))?;
+            let ordinal = i64::try_from(index).map_err(|_| {
+                Error::new(ErrorCode::FrameTooLarge, "script action ordinal overflowed")
+            })?;
             action.id = derived_script_action_id(run_id, ordinal)?;
             let origin = origin.as_ref().ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "script output action has no saved rule origin",
                 )
             })?;
@@ -157,7 +163,7 @@ impl Store {
             )?;
             if !admission.is_new {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "derived script child exists without its committed Run child set",
                 ));
             }
@@ -173,7 +179,7 @@ impl Store {
                 .map_err(sql_error)?;
             if linked != 1 {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "new script child could not be bound to its Run",
                 ));
             }
@@ -196,7 +202,7 @@ impl Store {
         };
         applied.validate()?;
         let mut outcome = serde_json::to_value(applied)
-            .map_err(|_| Error::new("internal", "applied Run result cannot be encoded"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "applied Run result cannot be encoded"))?;
         let null_bytes = encode_json(&Value::Null)?.len();
         let wrapper_bytes = encode_json(&json!({
             "command_id": run_id,
@@ -210,10 +216,10 @@ impl Store {
             MAX_EVENT_BYTES.saturating_sub(wrapper_bytes),
         );
         let applied = serde_json::from_value::<core::ScriptRunApplied>(outcome.clone())
-            .map_err(|_| Error::new("source_integrity", "bounded Run result is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "bounded Run result is invalid"))?;
         applied
             .validate()
-            .map_err(|_| Error::new("source_integrity", "bounded Run result is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "bounded Run result is invalid"))?;
         let event_data = json!({
             "command_id": run_id,
             "state": "applied",
@@ -221,7 +227,7 @@ impl Store {
         });
         if encode_json(&event_data)?.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "applied Run event exceeds the persisted event bound after stderr trimming",
             ));
         }
@@ -244,7 +250,7 @@ impl Store {
         )?);
 
         let command = load_command(&tx, run_id)?
-            .ok_or_else(|| Error::new("internal", "applied Run command disappeared"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "applied Run command disappeared"))?;
         let children = fixed_script_children(&tx, &command)?;
         commit_transaction(tx, &self.write_faulted)?;
         Ok(ScriptRunAdmission {
@@ -257,8 +263,13 @@ impl Store {
 }
 
 pub(super) fn decode_frozen_run(args: &Value) -> Result<core::api::FrozenScriptRun> {
-    let frozen = serde_json::from_value::<core::api::FrozenScriptRun>(args.clone())
-        .map_err(|_| Error::new("invalid", "run args must be a frozen script snapshot"))?;
+    let frozen =
+        serde_json::from_value::<core::api::FrozenScriptRun>(args.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "run args must be a frozen script snapshot",
+            )
+        })?;
     frozen.validate()?;
     Ok(frozen)
 }
@@ -279,25 +290,25 @@ pub(super) fn validate_rule_run_context_tx(
     } = &frozen.context
     else {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "event rule firing requires an event Run context",
         ));
     };
     if frozen_rule.id != rule || frozen_rule.revision != revision || frozen_event.seq != event_seq {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "frozen Run context does not match its rule firing",
         ));
     }
     let event = load_event_tx(tx, event_seq)?;
     if frozen_event.as_ref() != &event || frozen_subject != &event.subject {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "frozen Run context does not match the committed event and subject",
         ));
     }
     if principal.trim().is_empty() {
-        return Err(Error::new("invalid", "Run principal is empty"));
+        return Err(Error::new(ErrorCode::Invalid, "Run principal is empty"));
     }
     Ok(())
 }
@@ -317,7 +328,7 @@ pub(super) fn load_event_tx(tx: &Transaction<'_>, seq: i64) -> Result<Event> {
     )
     .optional()
     .map_err(sql_error)?
-    .ok_or_else(|| Error::new("not_found", "frozen script event was not found"))
+    .ok_or_else(|| Error::new(ErrorCode::NotFound, "frozen script event was not found"))
     .and_then(event_from_record)
 }
 
@@ -329,7 +340,7 @@ fn derived_script_action_id(run_id: &str, ordinal: i64) -> Result<String> {
     }))?;
     let bytes: [u8; 16] = digest[..16]
         .try_into()
-        .map_err(|_| Error::new("internal", "script action digest is too short"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "script action digest is too short"))?;
     Ok(Ulid::from_bytes(bytes).to_string())
 }
 
@@ -366,7 +377,7 @@ fn fixed_script_children(tx: &Transaction<'_>, run: &Command) -> Result<Vec<Comm
             })
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Run child rows differ from its committed fixed child set",
         ));
     }
@@ -374,19 +385,32 @@ fn fixed_script_children(tx: &Transaction<'_>, run: &Command) -> Result<Vec<Comm
     expected
         .iter()
         .map(|id| {
-            load_command(tx, id)?
-                .ok_or_else(|| Error::new("source_integrity", "committed Run child is missing"))
+            load_command(tx, id)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "committed Run child is missing")
+            })
         })
         .collect()
 }
 
 fn decode_script_run_applied(outcome: Option<&Value>) -> Result<core::ScriptRunApplied> {
-    let outcome = outcome
-        .ok_or_else(|| Error::new("source_integrity", "applied Run has no retained result"))?;
-    let applied = serde_json::from_value::<core::ScriptRunApplied>(outcome.clone())
-        .map_err(|_| Error::new("source_integrity", "stored applied Run result is invalid"))?;
-    applied
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "stored applied Run result is invalid"))?;
+    let outcome = outcome.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "applied Run has no retained result",
+        )
+    })?;
+    let applied =
+        serde_json::from_value::<core::ScriptRunApplied>(outcome.clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "stored applied Run result is invalid",
+            )
+        })?;
+    applied.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored applied Run result is invalid",
+        )
+    })?;
     Ok(applied)
 }

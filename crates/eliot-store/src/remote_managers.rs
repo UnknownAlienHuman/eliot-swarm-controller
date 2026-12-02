@@ -1,6 +1,7 @@
 //! Delegated authority and remote endpoints of the project transfer protocol.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::{
     RemoteCallContext, RemoteManagerGrant,
     api::{
@@ -28,14 +29,19 @@ pub(super) fn configured_grant(
         })
         .ok_or_else(|| {
             Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "remote manager grant does not authorize this project and revision",
             )
         })
 }
 
 fn grants(load: Option<&PolicyLoader>) -> Result<Vec<RemoteManagerGrant>> {
-    load.ok_or_else(|| Error::new("not_allowed", "remote manager grants are unavailable"))?()
+    load.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "remote manager grants are unavailable",
+        )
+    })?()
 }
 
 fn principal_grant(load: Option<&PolicyLoader>, principal: &str) -> Result<RemoteManagerGrant> {
@@ -43,11 +49,16 @@ fn principal_grant(load: Option<&PolicyLoader>, principal: &str) -> Result<Remot
         .strip_prefix("remote:")
         .and_then(|value| value.split_once(':'))
         .and_then(|(instance, revision)| Some((instance, revision.parse::<i64>().ok()?)))
-        .ok_or_else(|| Error::new("not_allowed", "invalid remote manager principal"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "invalid remote manager principal"))?;
     grants(load)?
         .into_iter()
         .find(|grant| grant.instance == instance && grant.revision == revision)
-        .ok_or_else(|| Error::new("not_allowed", "remote manager grant changed or was revoked"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "remote manager grant changed or was revoked",
+            )
+        })
 }
 
 pub(super) fn check_command(
@@ -64,7 +75,7 @@ pub(super) fn check_command(
     }
     if !matches!(verb, "send" | "interrupt" | "stop") {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "remote managers may send, interrupt, or stop",
         ));
     }
@@ -74,24 +85,28 @@ pub(super) fn check_command(
     });
     if remote.is_none() {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "remote command has no matching verified identity",
         ));
     }
-    let target =
-        target.ok_or_else(|| Error::new("invalid", "remote command requires one exact Agent"))?;
+    let target = target.ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "remote command requires one exact Agent",
+        )
+    })?;
     let agent = member(tx, &grant, target)?;
     if !projects::project_registration_tx(tx, &grant.project)?
         .is_some_and(|registration| registration.actions.iter().any(|action| action == verb))
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project policy does not approve this remote command",
         ));
     }
     if generation != Some(agent.generation) || agent.is_terminal() {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "remote command requires the live Agent generation",
         ));
     }
@@ -111,7 +126,7 @@ fn member(conn: &Connection, grant: &RemoteManagerGrant, target: &str) -> Result
         || projects::project_registration_tx(conn, &grant.project)?.is_none()
     {
         return Err(Error::new(
-            "stale_assignment",
+            ErrorCode::StaleAssignment,
             "remote manager is no longer assigned to the project",
         ));
     }
@@ -125,7 +140,12 @@ fn member(conn: &Connection, grant: &RemoteManagerGrant, target: &str) -> Result
                     .as_ref()
                     .is_none_or(|root| &agent.root == root && &agent.id != root)
         })
-        .ok_or_else(|| Error::new("not_allowed", "Agent is outside the remote manager's team"))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotAllowed,
+                "Agent is outside the remote manager's team",
+            )
+        })
 }
 
 pub(super) fn team_anchor(conn: &Connection, project: &str) -> Result<Option<(i64, i64)>> {
@@ -179,7 +199,7 @@ impl Store {
         )?;
         if grant != *actor {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "project is outside the remote manager grant",
             ));
         }
@@ -219,19 +239,19 @@ impl Store {
         }) = &request.manager
         else {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "remote claim requires an explicit manager identity",
             ));
         };
         let expected = request.expected_revision.ok_or_else(|| {
             Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "remote claim requires the current assignment revision",
             )
         })?;
         if principal != "owner" && (!is_remote(principal) || actor.is_none()) {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "remote claim requires Owner or the verified grant",
             ));
         }
@@ -247,7 +267,9 @@ impl Store {
             let grant =
                 configured_grant(load.as_deref(), instance, *grant_revision, &request.project)?;
             let registration = projects::project_registration_tx(tx, &request.project)?
-                .ok_or_else(|| Error::new("not_found", "project registration was not found"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "project registration was not found")
+                })?;
             if actor.is_some_and(|actor| {
                 *actor != grant
                     || !registration
@@ -256,7 +278,7 @@ impl Store {
                         .any(|action| action == core::api::PROJECT_ASSIGNMENT_CLAIM_ACTION)
             }) {
                 return Err(Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "remote manager may claim only its configured project and grant",
                 ));
             }
@@ -264,7 +286,7 @@ impl Store {
             let current = project_assignment::read_assignment(tx, &request.project)?;
             if current.revision != expected {
                 return Err(Error::new(
-                    "stale_assignment",
+                    ErrorCode::StaleAssignment,
                     "project assignment revision changed",
                 ));
             }
@@ -273,7 +295,7 @@ impl Store {
             } else {
                 if !organization::retained_root_writers(tx, &request.project, None, 1)?.is_empty() {
                     return Err(Error::new(
-                        "legacy_project_writers",
+                        ErrorCode::LegacyProjectWriters,
                         "retained native writers require an Owner transfer",
                     ));
                 }

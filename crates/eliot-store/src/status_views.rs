@@ -1,6 +1,7 @@
 //! Batched, generation-bound status projections shared by fleet and direct reads.
 
 use super::*;
+use eliot_core::ErrorCode;
 use std::collections::BTreeSet;
 
 pub(super) struct AgentStatusLookup {
@@ -44,7 +45,7 @@ impl Store {
         let mut projections = self.project_agent_statuses(std::slice::from_ref(&lookup))?;
         let projection = projections
             .pop()
-            .ok_or_else(|| Error::new("internal", "Agent status projection is missing"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "Agent status projection is missing"))?;
         Ok((projection.provider_hold, projection.native_notice))
     }
 
@@ -73,7 +74,7 @@ impl Store {
         let notices = native_events::agent_native_notices(&self.connection, lookups)?;
         if notices.len() != lookups.len() {
             return Err(Error::new(
-                "internal",
+                ErrorCode::Internal,
                 "Agent native notice page is incomplete",
             ));
         }

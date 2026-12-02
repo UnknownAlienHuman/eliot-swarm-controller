@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
 
 impl Store {
@@ -35,26 +36,26 @@ impl Store {
     ) -> Result<()> {
         if generation <= 0 {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "install_plugin_sources requires an admitted generation",
             ));
         }
         if plan.len() > MAX_NATIVE_FAMILIES as usize {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "plugin source plan exceeds its bound",
             ));
         }
         for (family, mechanism) in plan {
             if !source_handoff::is_native_family(family) {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     format!("plugin source family {family} is not a common native family"),
                 ));
             }
             if mechanism != INITIAL_SOURCE {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "plugin source plan mechanism must be stream",
                 ));
             }
@@ -65,24 +66,25 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        let current = load_agent_by_num(&tx, agent_num)?
-            .ok_or_else(|| Error::new("not_found", format!("Agent {agent} was not found")))?;
+        let current = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
+            Error::new(ErrorCode::NotFound, format!("Agent {agent} was not found"))
+        })?;
         observer::require_controlled(&current)?;
         if current.generation != generation || current.state != AgentState::Starting {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "install_plugin_sources requires the current Starting generation",
             ));
         }
         let record = load_command_record(&tx, start_command_id)?
-            .ok_or_else(|| Error::new("not_found", "plugin start command was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "plugin start command was not found"))?;
         if record.state != CommandState::Dispatched
             || record.target != Some(agent_num)
             || !is_start_verb(record.command.verb.as_str())
             || record.command.generation != Some(generation)
         {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "plugin source plan does not match the dispatched start command generation",
             ));
         }
@@ -123,7 +125,7 @@ impl Store {
                 }
                 Some(_) => {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "plugin source stream is already closed",
                     ));
                 }
@@ -132,14 +134,14 @@ impl Store {
         }
         if !existing.is_empty() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "plugin source plan conflicts with already installed ownership",
             ));
         }
         if let Some(state) = &source {
             if state.state != "open" {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "plugin source stream is already closed",
                 ));
             }
@@ -149,7 +151,7 @@ impl Store {
                 || state.last_store_seq.is_some()
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "native facts are already committed for this generation",
                 ));
             }

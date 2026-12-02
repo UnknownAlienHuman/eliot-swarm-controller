@@ -4,6 +4,7 @@
 //! `docs/spec/plugin-protocol.md` commit acknowledgement digests.
 //! Donor: mature `serde_json` + `sha2` dependencies per `docs/reference/donors.md` L1-L2 map; no vendored code.
 
+use eliot_core::ErrorCode;
 use serde_json::Value;
 
 /// Compute SHA-256 (32 bytes) over deterministic canonical JSON.
@@ -13,12 +14,12 @@ use serde_json::Value;
 pub(crate) fn digest(value: &Value) -> eliot_core::Result<Vec<u8>> {
     eliot_core::canonical_json_sha256(value)
         .map(|digest| digest.to_vec())
-        .map_err(|err| eliot_core::Error::new("invalid", err.to_string()))
+        .map_err(|err| eliot_core::Error::new(ErrorCode::Invalid, err.to_string()))
 }
 
 /// Canonicalize a typed semantic payload through the same JSON representation.
 pub(crate) fn digest_serializable(value: &impl serde::Serialize) -> eliot_core::Result<Vec<u8>> {
     let value = serde_json::to_value(value)
-        .map_err(|error| eliot_core::Error::new("invalid", error.to_string()))?;
+        .map_err(|error| eliot_core::Error::new(ErrorCode::Invalid, error.to_string()))?;
     digest(&value)
 }

@@ -4,6 +4,7 @@
 //! event cursor, action accounting, and the parent/child admission transaction.
 
 use super::*;
+use eliot_core::ErrorCode;
 use eliot_core::{is_coordination_verb, is_request_reply_verb, is_start_verb, is_user_event_verb};
 
 #[path = "rule_history.rs"]
@@ -34,25 +35,38 @@ impl RuleDefinitionInput {
     pub fn validated_value(&self) -> Result<serde_json::Value> {
         if self.canonical_definition.len() > 128 * 1024 {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "canonical rule definition exceeds 128 KiB",
             ));
         }
-        let value: serde_json::Value = serde_json::from_str(&self.canonical_definition)
-            .map_err(|_| Error::new("invalid", "canonical rule definition is invalid JSON"))?;
-        let canonical = serde_json::to_string(&value)
-            .map_err(|_| Error::new("invalid", "canonical rule definition cannot be encoded"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(&self.canonical_definition).map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "canonical rule definition is invalid JSON",
+                )
+            })?;
+        let canonical = serde_json::to_string(&value).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "canonical rule definition cannot be encoded",
+            )
+        })?;
         if canonical != self.canonical_definition {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule definition must use canonical JSON encoding",
             ));
         }
-        let digest = core::canonical_json_sha256(&value)
-            .map_err(|_| Error::new("invalid", "rule definition cannot be canonicalized"))?;
+        let digest = core::canonical_json_sha256(&value).map_err(|_| {
+            Error::new(
+                ErrorCode::Invalid,
+                "rule definition cannot be canonicalized",
+            )
+        })?;
         if digest != self.definition_digest {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "rule definition digest does not match its canonical content",
             ));
         }
@@ -66,7 +80,7 @@ fn rule_limit_from_value(value: &serde_json::Value) -> Result<Option<core::api::
         return Ok(None);
     };
     let limit: core::api::RuleLimit = serde_json::from_value(value.clone())
-        .map_err(|_| Error::new("invalid", "rule limit is invalid"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "rule limit is invalid"))?;
     limit.validate()?;
     Ok(Some(limit))
 }
@@ -76,8 +90,12 @@ fn validate_rule_key_inputs(
     once_per_key: Option<&[u8; 32]>,
     rate_key: Option<&[u8; 32]>,
 ) -> Result<()> {
-    let value: Value = serde_json::from_str(definition)
-        .map_err(|_| Error::new("source_integrity", "stored rule definition is invalid"))?;
+    let value: Value = serde_json::from_str(definition).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored rule definition is invalid",
+        )
+    })?;
     let expects_once_per = value.get("once_per").is_some();
     let limit = rule_limit_from_value(&value)?;
     let expects_rate_key = limit
@@ -85,7 +103,7 @@ fn validate_rule_key_inputs(
         .is_some_and(|limit| limit.per == core::api::RuleLimitScope::Key);
     if expects_once_per != once_per_key.is_some() || expects_rate_key != rate_key.is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rendered rule keys do not match the stored definition",
         ));
     }
@@ -250,12 +268,14 @@ impl<'a> RuleFiringKey<'a> {
     }
 
     fn with_firing_fields(&self, fields: impl serde::Serialize) -> Result<Value> {
-        let mut args =
-            self.args.as_object().cloned().ok_or_else(|| {
-                Error::new("source_integrity", "rule firing args must be an object")
-            })?;
+        let mut args = self.args.as_object().cloned().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "rule firing args must be an object",
+            )
+        })?;
         let fields = serde_json::to_value(fields)
-            .map_err(|_| Error::new("internal", "rule firing event cannot encode"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "rule firing event cannot encode"))?;
         if let Value::Object(fields) = fields {
             args.extend(fields);
         }
@@ -271,7 +291,7 @@ impl<'a> RuleFiringKey<'a> {
             "message".to_owned(),
             json!(bounded_rule_rejection_message(
                 &rejection.message,
-                &rejection.code
+                rejection.code.as_str()
             )),
         );
         if let Some((_, where_)) = capacity_metadata(rejection) {
@@ -284,7 +304,7 @@ impl<'a> RuleFiringKey<'a> {
         let depth = next_rule_cause_depth(self.trigger_cause.as_ref());
         if depth > 5 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rule cause depth exceeds the firing limit",
             ));
         }
@@ -406,7 +426,7 @@ impl Store {
             last_refusal,
         };
         view.validate()
-            .map_err(|_| Error::new("source_integrity", "stored rule status is invalid"))?;
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "stored rule status is invalid"))?;
         tx.commit().map_err(sql_error)?;
         Ok(Some(view))
     }
@@ -432,13 +452,13 @@ impl Store {
                 validate_principal_rule(principal, &definition.id)?;
                 values.push(definition.validated_value()?);
                 if !definition_ids.insert(definition.id.as_str()) {
-                    return Err(Error::new("invalid", "rule IDs must be unique"));
+                    return Err(Error::new(ErrorCode::Invalid, "rule IDs must be unique"));
                 }
             }
             let absent: HashSet<_> = absent_from_source.iter().copied().collect();
             if !absent.is_subset(&definition_ids) {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "retiring rule IDs must belong to the reconciled definitions",
                 ));
             }
@@ -448,7 +468,7 @@ impl Store {
                     || !timer_ids.insert(timer.id.as_str())
                 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "timer inputs must name unique rules in the snapshot",
                     ));
                 }
@@ -488,8 +508,9 @@ impl Store {
                     .iter()
                     .find(|definition| definition.id == timer.id)
                     .expect("timer IDs were checked against definitions");
-                let stored = load_rule_state(&tx, principal, &timer.id)?
-                    .ok_or_else(|| Error::new("internal", "reconciled rule state is absent"))?;
+                let stored = load_rule_state(&tx, principal, &timer.id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::Internal, "reconciled rule state is absent")
+                })?;
                 // A new edit is deferred while the previous revision retires. Do
                 // not apply its timer schedule until the matching definition does.
                 if stored.canonical_definition == definition.canonical_definition
@@ -500,8 +521,9 @@ impl Store {
             }
 
             for definition in definitions {
-                let stored = load_rule_state(&tx, principal, &definition.id)?
-                    .ok_or_else(|| Error::new("internal", "reconciled rule state is absent"))?;
+                let stored = load_rule_state(&tx, principal, &definition.id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::Internal, "reconciled rule state is absent")
+                })?;
                 if stored.canonical_definition == definition.canonical_definition
                     && stored.view.enabled == definition.enabled
                     && !timer_ids.contains(definition.id.as_str())
@@ -559,12 +581,12 @@ impl Store {
                 .map_err(sql_error)?;
             validate_rule_principal_tx(&tx, principal)?;
             let mut stored = load_rule_state(&tx, principal, &state.id)?
-                .ok_or_else(|| Error::new("not_found", "rule state was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule state was not found"))?;
 
             let retiring = rule_cursor_is_retiring(&stored.view, through);
             let cursor = if retiring {
                 stored.view.retiring_cursor.ok_or_else(|| {
-                    Error::new("source_integrity", "retiring cursor is incomplete")
+                    Error::new(ErrorCode::SourceIntegrity, "retiring cursor is incomplete")
                 })?
             } else {
                 stored.view.current_cursor
@@ -579,23 +601,26 @@ impl Store {
                 });
             }
             if stored.view != *state {
-                return Err(Error::new("bad_state", "rule cursor view is stale"));
+                return Err(Error::new(ErrorCode::BadState, "rule cursor view is stale"));
             }
             if through > event_high_water(&tx)? {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "rule cursor cannot advance past the captured event high-water",
                 ));
             }
             if retiring && through > stored.view.retire_through.unwrap_or_default() {
                 return Err(Error::new(
-                    "invalid",
+                    ErrorCode::Invalid,
                     "retiring rule cursor cannot advance past its captured boundary",
                 ));
             }
             let revision = if retiring {
                 stored.view.retiring_revision.ok_or_else(|| {
-                    Error::new("source_integrity", "retiring revision is incomplete")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "retiring revision is incomplete",
+                    )
                 })?
             } else {
                 stored.view.revision
@@ -607,7 +632,7 @@ impl Store {
                 RuleCursorOutcome::Disabled => {
                     if stored.view.enabled {
                         return Err(Error::new(
-                            "bad_state",
+                            ErrorCode::BadState,
                             "an enabled rule cannot advance as a disabled range",
                         ));
                     }
@@ -638,7 +663,7 @@ impl Store {
                         through,
                         now,
                         &Error::new(
-                            "rule_key_unavailable",
+                            ErrorCode::RuleKeyUnavailable,
                             "event did not supply a usable rule key",
                         ),
                     )?);
@@ -648,7 +673,7 @@ impl Store {
                     let cause_depth = next_rule_cause_depth(trigger.cause.as_ref());
                     if cause_depth <= 5 {
                         return Err(Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "rule event is not over the cause-depth limit",
                         ));
                     }
@@ -691,7 +716,7 @@ impl Store {
                     if code != "capacity_unavailable" || failure_where != "store.admission.capacity"
                     {
                         return Err(Error::new(
-                            "invalid",
+                            ErrorCode::Invalid,
                             "rule capacity rejection metadata is invalid",
                         ));
                     }
@@ -733,7 +758,10 @@ impl Store {
             require_nonempty(principal, "principal")?;
             state.validate()?;
             if max_events < 0 {
-                return Err(Error::new("invalid", "maximum rule backlog is negative"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "maximum rule backlog is negative",
+                ));
             }
             let tx = self
                 .connection
@@ -741,13 +769,19 @@ impl Store {
                 .map_err(sql_error)?;
             validate_rule_principal_tx(&tx, principal)?;
             let stored = load_rule_state(&tx, principal, &state.id)?
-                .ok_or_else(|| Error::new("not_found", "rule state was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule state was not found"))?;
             if stored.view != *state {
-                return Err(Error::new("bad_state", "rule backlog view is stale"));
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "rule backlog view is stale",
+                ));
             }
             let high_water = event_high_water(&tx)?;
             if through > high_water || through < state.current_cursor {
-                return Err(Error::new("invalid", "rule backlog boundary is invalid"));
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "rule backlog boundary is invalid",
+                ));
             }
             let oldest = if state.enabled {
                 state
@@ -793,7 +827,7 @@ impl Store {
                 .map_err(sql_error)?;
                 if tx.changes() != 1 {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "rule backlog state changed concurrently",
                     ));
                 }
@@ -811,8 +845,9 @@ impl Store {
                         }),
                     )?);
                 }
-                load_rule_processing_state(&tx, principal, &state.id)?
-                    .ok_or_else(|| Error::new("internal", "paused rule state disappeared"))?
+                load_rule_processing_state(&tx, principal, &state.id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::Internal, "paused rule state disappeared")
+                })?
             } else {
                 RuleProcessingState::from(stored)
             };
@@ -857,12 +892,12 @@ impl Store {
         require_nonempty(&state.id, "rule id")?;
         if revision <= 0 || event_seq <= 0 {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "rule replay revision and event sequence must be positive",
             ));
         }
         let stored = load_rule_state(&self.connection, principal, &state.id)?
-            .ok_or_else(|| Error::new("not_found", "rule state was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule state was not found"))?;
         load_retained_rule_event_action(&self.connection, principal, &stored, revision, event_seq)
     }
 
@@ -883,7 +918,10 @@ impl Store {
         require_nonempty(principal, "principal")?;
         require_nonempty(&state.id, "rule id")?;
         if event_seq <= 0 {
-            return Err(Error::new("invalid", "event sequence must be positive"));
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "event sequence must be positive",
+            ));
         }
 
         let tx = self
@@ -891,21 +929,22 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
         let stored = load_rule_state(&tx, principal, &state.id)?
-            .ok_or_else(|| Error::new("not_found", "rule state was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule state was not found"))?;
         let retiring = rule_cursor_is_retiring(&stored.view, event_seq);
         let cursor = if retiring {
-            stored
-                .view
-                .retiring_cursor
-                .ok_or_else(|| Error::new("source_integrity", "retiring cursor is incomplete"))?
+            stored.view.retiring_cursor.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "retiring cursor is incomplete")
+            })?
         } else {
             stored.view.current_cursor
         };
         let revision = if retiring {
-            stored
-                .view
-                .retiring_revision
-                .ok_or_else(|| Error::new("source_integrity", "retiring revision is incomplete"))?
+            stored.view.retiring_revision.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "retiring revision is incomplete",
+                )
+            })?
         } else {
             stored.view.revision
         };
@@ -928,16 +967,16 @@ impl Store {
 
         if cursor >= event_seq {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rule event was already scanned without its deterministic parent",
             ));
         }
         if stored.view != *state {
-            return Err(Error::new("bad_state", "rule cursor view is stale"));
+            return Err(Error::new(ErrorCode::BadState, "rule cursor view is stale"));
         }
         if !stored.view.enabled {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "disabled rules cannot admit actions",
             ));
         }
@@ -979,10 +1018,9 @@ impl Store {
         }
 
         let canonical_definition = if retiring {
-            stored
-                .retiring_definition
-                .as_deref()
-                .ok_or_else(|| Error::new("source_integrity", "retiring definition is absent"))?
+            stored.retiring_definition.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "retiring definition is absent")
+            })?
         } else {
             &stored.canonical_definition
         };
@@ -1045,7 +1083,7 @@ impl Store {
             });
         }
         if let Err(error) = validate_project_rule_action_tx(&tx, principal, &request) {
-            if core::is_deterministic_pre_admission_rejection(&error.code) {
+            if core::is_deterministic_pre_admission_rejection(error.code.as_str()) {
                 request.id = key.child_id.clone();
                 return reject_rule_event(tx, &self.write_faulted, &key, &error, now);
             }
@@ -1091,7 +1129,7 @@ impl Store {
             || rule_min_interval_reached(last_action_at, &limit, now)
             || global_count >= GLOBAL_RULE_ACTION_LIMIT
         {
-            let error = Error::new("rate_limited", "rule action rate limit reached");
+            let error = Error::new(ErrorCode::RateLimited, "rule action rate limit reached");
             return reject_rate_limited_rule_event(tx, &self.write_faulted, &key, &error, now);
         }
 
@@ -1118,7 +1156,7 @@ impl Store {
             Some(secret_policy),
         ) {
             Ok(admission) => admission,
-            Err(error) if core::is_deterministic_pre_admission_rejection(&error.code) => {
+            Err(error) if core::is_deterministic_pre_admission_rejection(error.code.as_str()) => {
                 return reject_rule_event(tx, &self.write_faulted, &key, &error, now);
             }
             Err(error) => return Err(error),
@@ -1129,7 +1167,7 @@ impl Store {
         if limit.per == core::api::RuleLimitScope::Key {
             let rate_key = key.rate_key.as_ref().ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "key-scoped rule limit has no rendered key",
                 )
             })?;
@@ -1240,8 +1278,12 @@ fn load_last_rule_action_outcome(
     let Some((state, settled_at, encoded_outcome)) = retained else {
         return Ok(None);
     };
-    let state = serde_json::from_value::<CommandState>(json!(state))
-        .map_err(|_| Error::new("source_integrity", "stored rule action state is invalid"))?;
+    let state = serde_json::from_value::<CommandState>(json!(state)).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored rule action state is invalid",
+        )
+    })?;
     let outcome = encoded_outcome.as_deref().map(decode_json).transpose()?;
     let process = outcome.as_ref().and_then(|value| value.get("process"));
     let exit_code = process
@@ -1307,15 +1349,22 @@ fn load_last_rule_refusal(
         return Ok(None);
     };
     let data = decode_json(&encoded_data)?;
-    let code = data
-        .get("code")
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "retained rule refusal has no code"))?;
+    let code = data.get("code").and_then(Value::as_str).ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "retained rule refusal has no code",
+        )
+    })?;
     let event_seq = data
         .get("event_seq")
         .and_then(Value::as_i64)
         .or_else(|| data.get("through_seq").and_then(Value::as_i64))
-        .ok_or_else(|| Error::new("source_integrity", "retained rule refusal has no event"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "retained rule refusal has no event",
+            )
+        })?;
     let reason = data
         .get("message")
         .and_then(Value::as_str)
@@ -1338,8 +1387,12 @@ fn load_rate_limited_firings(tx: &Transaction<'_>, principal: &str, rule: &str) 
             |row| row.get(0),
         )
         .map_err(sql_error)?;
-    u64::try_from(count)
-        .map_err(|_| Error::new("source_integrity", "stored rule limit counter is negative"))
+    u64::try_from(count).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored rule limit counter is negative",
+        )
+    })
 }
 
 fn validate_principal_rule(principal: &str, rule: &str) -> Result<()> {
@@ -1353,12 +1406,15 @@ fn rule_project_id(principal: &str) -> Result<Option<String>> {
     }
     let Some(project) = principal.strip_prefix("project:") else {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "rule principal is not authorized",
         ));
     };
     if project.is_empty() || project.trim() != project || project.contains(':') {
-        return Err(Error::new("invalid", "rule project principal is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "rule project principal is invalid",
+        ));
     }
     Ok(Some(project.to_owned()))
 }
@@ -1371,13 +1427,16 @@ fn validate_rule_principal_tx(
         return Ok(None);
     };
     let registration = super::projects::project_registration_tx(tx, &project_id)?
-        .ok_or_else(|| Error::new("not_allowed", "project rule registration is absent"))?;
-    registration
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "stored project registration is invalid"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project rule registration is absent"))?;
+    registration.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored project registration is invalid",
+        )
+    })?;
     if registration.id != project_id {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "project registration does not match its principal",
         ));
     }
@@ -1389,13 +1448,16 @@ fn validate_rule_principal_read(connection: &Connection, principal: &str) -> Res
         return Ok(());
     };
     let registration = super::projects::project_registration_tx(connection, &project_id)?
-        .ok_or_else(|| Error::new("not_allowed", "project rule registration is absent"))?;
-    registration
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "stored project registration is invalid"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project rule registration is absent"))?;
+    registration.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored project registration is invalid",
+        )
+    })?;
     if registration.id != project_id {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "project registration does not match its principal",
         ));
     }
@@ -1412,7 +1474,7 @@ fn validate_project_rule_definition(
     let actions = value
         .get("do")
         .and_then(Value::as_array)
-        .ok_or_else(|| Error::new("invalid", "project rule actions are invalid"))?;
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "project rule actions are invalid"))?;
     if actions.iter().any(|action| {
         action
             .get("action")
@@ -1420,7 +1482,7 @@ fn validate_project_rule_definition(
             .is_none_or(|action| !project.actions.iter().any(|approved| approved == action))
     }) {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "project rule uses an action not approved by its registration",
         ));
     }
@@ -1436,7 +1498,7 @@ fn validate_project_rule_action_tx(
         && principal != "owner"
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "provider probes, compact and switch rule actions require the Owner principal",
         ));
     }
@@ -1481,7 +1543,7 @@ fn validate_project_rule_action_tx(
         let frozen = super::projects::decode_frozen_git_fetch(&request.args)?;
         if frozen.repository != project_id {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Project git.fetch repository must match its saved principal",
             ));
         }
@@ -1495,7 +1557,7 @@ fn validate_project_rule_action_tx(
         let frozen = super::projects::decode_frozen_git_integrate(&request.args)?;
         if frozen.repository != project_id {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Project git.integrate repository must match its saved principal",
             ));
         }
@@ -1504,26 +1566,28 @@ fn validate_project_rule_action_tx(
     if request.verb == "git.publish" {
         let Some(project_id) = rule_project_id(principal)? else {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "git.publish requires an approved project rule",
             ));
         };
         let frozen = super::projects::decode_frozen_git_publish(&request.args)?;
         if frozen.repository != project_id {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "Project git.publish repository must match its saved principal",
             ));
         }
         return super::projects::validate_git_publish_intent_tx(tx, principal, &frozen).map(Some);
     }
     if request.verb == "resume" {
-        let target = request
-            .target
-            .as_deref()
-            .ok_or_else(|| Error::new("not_allowed", "project resume has no Agent target"))?;
+        let target = request.target.as_deref().ok_or_else(|| {
+            Error::new(ErrorCode::NotAllowed, "project resume has no Agent target")
+        })?;
         let generation = request.expected_generation.ok_or_else(|| {
-            Error::new("not_allowed", "project resume has no exact old generation")
+            Error::new(
+                ErrorCode::NotAllowed,
+                "project resume has no exact old generation",
+            )
         })?;
         let has_linked_input = request
             .args
@@ -1545,10 +1609,13 @@ fn validate_project_rule_action_tx(
     let target = request
         .target
         .as_deref()
-        .ok_or_else(|| Error::new("not_allowed", "project rule action has no target"))?;
-    let generation = request
-        .expected_generation
-        .ok_or_else(|| Error::new("not_allowed", "project rule action has no generation"))?;
+        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "project rule action has no target"))?;
+    let generation = request.expected_generation.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NotAllowed,
+            "project rule action has no generation",
+        )
+    })?;
     super::projects::validate_project_rule_admission_tx(
         tx,
         principal,
@@ -1592,7 +1659,7 @@ fn ensure_rule_state_tx(
             .view
             .revision
             .checked_add(1)
-            .ok_or_else(|| Error::new("invalid", "rule revision overflows"))?;
+            .ok_or_else(|| Error::new(ErrorCode::Invalid, "rule revision overflows"))?;
         let should_retire = existing.view.enabled && input.enabled;
         let retiring = should_retire && existing.view.current_cursor < high_water;
         let skipped_from = existing
@@ -1650,13 +1717,13 @@ fn ensure_rule_state_tx(
             .map_err(sql_error)?;
         if changed != 1 {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rule definition changed concurrently",
             ));
         }
         return load_rule_state(tx, principal, &input.id)?
             .map(|stored| stored.view)
-            .ok_or_else(|| Error::new("internal", "updated rule state disappeared"));
+            .ok_or_else(|| Error::new(ErrorCode::Internal, "updated rule state disappeared"));
     }
 
     tx.execute(
@@ -1748,7 +1815,10 @@ fn disable_deleted_rule_tx(
     )
     .map_err(sql_error)?;
     if tx.changes() != 1 {
-        return Err(Error::new("bad_state", "deleted rule changed concurrently"));
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "deleted rule changed concurrently",
+        ));
     }
     Ok(())
 }
@@ -1807,8 +1877,9 @@ fn list_rule_processing_states_tx(
     drop(statement);
     let mut states = Vec::with_capacity(ids.len());
     for id in ids {
-        let state = load_rule_processing_state(connection, principal, &id)?
-            .ok_or_else(|| Error::new("source_integrity", "listed rule state disappeared"))?;
+        let state = load_rule_processing_state(connection, principal, &id)?.ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "listed rule state disappeared")
+        })?;
         states.push(state);
     }
     enforce_page_bytes(&mut states)?;
@@ -1820,10 +1891,14 @@ fn rule_action_limit(rule: &StoredRuleState) -> Result<core::api::RuleLimit> {
 }
 
 fn rule_action_limit_for_definition(definition: &str) -> Result<core::api::RuleLimit> {
-    let value: Value = serde_json::from_str(definition)
-        .map_err(|_| Error::new("source_integrity", "stored rule definition is invalid"))?;
+    let value: Value = serde_json::from_str(definition).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored rule definition is invalid",
+        )
+    })?;
     rule_limit_from_value(&value)
-        .map_err(|_| Error::new("source_integrity", "stored rule limit is invalid"))
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "stored rule limit is invalid"))
         .map(|limit| {
             limit.unwrap_or(core::api::RuleLimit {
                 max: RULE_ACTION_LIMIT as u64,
@@ -1885,7 +1960,7 @@ fn validate_event_script_run_admitted_origin_tx(
     } = &frozen.context
     else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "event rule Run has no frozen event context",
         ));
     };
@@ -1899,40 +1974,48 @@ fn validate_event_script_run_admitted_origin_tx(
         .map_err(sql_error)?;
     let (Some(parent_id), Some(link_kind), Some(ordinal)) = link.ok_or_else(|| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script Run command has no stored parent link",
         )
     })?
     else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script Run command has incomplete parent ordering metadata",
         ));
     };
     if link_kind != "rule_action" || ordinal < 0 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script Run command is not an ordered rule action",
         ));
     }
-    let parent = load_command_record(tx, &parent_id)?
-        .ok_or_else(|| Error::new("source_integrity", "script Run rule parent is missing"))?;
+    let parent = load_command_record(tx, &parent_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "script Run rule parent is missing",
+        )
+    })?;
     if !matches!(parent.command.verb.as_str(), "rule" | "rule.catch_up")
         || parent.command.principal != run.principal
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script Run has an unsupported or differently-authorized rule parent",
         ));
     }
-    let firing_children = recorded_rule_children(&parent.command)
-        .ok_or_else(|| Error::new("source_integrity", "script rule parent has no child set"))?;
+    let firing_children = recorded_rule_children(&parent.command).ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "script rule parent has no child set",
+        )
+    })?;
     if !firing_children
         .iter()
         .any(|child| child.as_str() == Some(run.id.as_str()))
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script Run is absent from its rule parent's fixed child set",
         ));
     }
@@ -1941,21 +2024,36 @@ fn validate_event_script_run_admitted_origin_tx(
         .args
         .get("rule")
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::new("source_integrity", "script rule parent has no rule id"))?
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "script rule parent has no rule id",
+            )
+        })?
         .to_owned();
     let revision = parent
         .command
         .args
         .get("revision")
         .and_then(Value::as_i64)
-        .ok_or_else(|| Error::new("source_integrity", "script rule parent has no revision"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "script rule parent has no revision",
+            )
+        })?;
     let event_seq = match parent.command.verb.as_str() {
         "rule" => parent
             .command
             .args
             .get("event_seq")
             .and_then(Value::as_i64)
-            .ok_or_else(|| Error::new("source_integrity", "script rule parent has no event id"))?,
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "script rule parent has no event id",
+                )
+            })?,
         "rule.catch_up" => {
             let after_seq = parent
                 .command
@@ -1963,7 +2061,10 @@ fn validate_event_script_run_admitted_origin_tx(
                 .get("after_seq")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "catch-up parent has no lower bound")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "catch-up parent has no lower bound",
+                    )
                 })?;
             let through_seq = parent
                 .command
@@ -1971,12 +2072,15 @@ fn validate_event_script_run_admitted_origin_tx(
                 .get("through_seq")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| {
-                    Error::new("source_integrity", "catch-up parent has no upper bound")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "catch-up parent has no upper bound",
+                    )
                 })?;
             let event_seq = frozen_event.seq;
             if event_seq <= after_seq || event_seq > through_seq {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "script Run event is outside its stored catch-up range",
                 ));
             }
@@ -1986,20 +2090,20 @@ fn validate_event_script_run_admitted_origin_tx(
     };
     if frozen_rule.id != rule || frozen_rule.revision != revision || frozen_event.seq != event_seq {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored script context differs from its rule parent",
         ));
     }
     let event = scripts::load_event_tx(tx, event_seq)?;
     if frozen_event.as_ref() != &event || frozen_subject != &event.subject {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored script context differs from its committed event",
         ));
     }
 
     let cause = command_cause_tx(tx, &run.id)?
-        .ok_or_else(|| Error::new("source_integrity", "script Run has no stored cause"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "script Run has no stored cause"))?;
     let expected_depth = next_rule_cause_depth(event.cause.as_ref());
     if cause.command_id != run.id
         || cause.rule.as_deref() != Some(rule.as_str())
@@ -2007,12 +2111,16 @@ fn validate_event_script_run_admitted_origin_tx(
         || cause.depth > 5
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script Run cause does not match its verified rule and event",
         ));
     }
-    let parent_cause = command_cause_tx(tx, &parent_id)?
-        .ok_or_else(|| Error::new("source_integrity", "script rule parent has no cause"))?;
+    let parent_cause = command_cause_tx(tx, &parent_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "script rule parent has no cause",
+        )
+    })?;
     let parent_depth_matches = match parent.command.verb.as_str() {
         "rule" => parent_cause.depth == cause.depth,
         "rule.catch_up" => parent_cause.depth == 1,
@@ -2023,7 +2131,7 @@ fn validate_event_script_run_admitted_origin_tx(
         || !parent_depth_matches
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script Run cause differs from its stored rule parent",
         ));
     }
@@ -2041,7 +2149,7 @@ fn resolve_event_script_run_origin_tx(
     } = &frozen.context
     else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "event rule Run has no frozen event context",
         ));
     };
@@ -2054,12 +2162,13 @@ fn resolve_event_script_run_origin_tx(
         let rate_key_digest = script_run_parent_rate_key(parent.outcome.as_ref())?;
         if limit.per == core::api::RuleLimitScope::Key && rate_key_digest.is_none() {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "key-scoped Run has no frozen rate key",
             ));
         }
-        let cause = command_cause_tx(tx, &run.id)?
-            .ok_or_else(|| Error::new("source_integrity", "script Run has no stored cause"))?;
+        let cause = command_cause_tx(tx, &run.id)?.ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "script Run has no stored cause")
+        })?;
         return Ok(ScriptRunOrigin {
             principal: run.principal.clone(),
             rule: frozen_rule.id.clone(),
@@ -2071,29 +2180,28 @@ fn resolve_event_script_run_origin_tx(
     // Rows committed before the parent policy freeze fall back to the retained
     // current/retiring definition pair.
     let stored = load_rule_state(tx, &run.principal, &frozen_rule.id)?
-        .ok_or_else(|| Error::new("source_integrity", "script rule state was removed"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "script rule state was removed"))?;
     let definition = if stored.view.revision == frozen_rule.revision {
         stored.canonical_definition.as_str()
     } else if stored.view.retiring_revision == Some(frozen_rule.revision) {
-        stored
-            .retiring_definition
-            .as_deref()
-            .ok_or_else(|| Error::new("source_integrity", "retiring script rule is absent"))?
+        stored.retiring_definition.as_deref().ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "retiring script rule is absent")
+        })?
     } else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "script rule revision is no longer retained",
         ));
     };
     let limit = rule_action_limit_for_definition(definition)?;
     if limit.per == core::api::RuleLimitScope::Key {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "key-scoped Run has no frozen rate policy",
         ));
     }
     let cause = command_cause_tx(tx, &run.id)?
-        .ok_or_else(|| Error::new("source_integrity", "script Run has no stored cause"))?;
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "script Run has no stored cause"))?;
     Ok(ScriptRunOrigin {
         principal: run.principal.clone(),
         rule: frozen_rule.id.clone(),
@@ -2110,11 +2218,18 @@ fn script_run_parent_rate_limit(outcome: Option<&Value>) -> Result<Option<core::
     let Some(value) = outcome.and_then(|outcome| outcome.get("rate_limit")) else {
         return Ok(None);
     };
-    let limit = serde_json::from_value::<core::api::RuleLimit>(value.clone())
-        .map_err(|_| Error::new("source_integrity", "saved rule rate policy is invalid"))?;
-    limit
-        .validate()
-        .map_err(|_| Error::new("source_integrity", "saved rule rate policy is invalid"))?;
+    let limit = serde_json::from_value::<core::api::RuleLimit>(value.clone()).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "saved rule rate policy is invalid",
+        )
+    })?;
+    limit.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "saved rule rate policy is invalid",
+        )
+    })?;
     Ok(Some(limit))
 }
 
@@ -2124,7 +2239,7 @@ fn script_run_parent_rate_key(outcome: Option<&Value>) -> Result<Option<[u8; 32]
     };
     serde_json::from_value::<[u8; 32]>(value.clone())
         .map(Some)
-        .map_err(|_| Error::new("source_integrity", "saved rule rate key is invalid"))
+        .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "saved rule rate key is invalid"))
 }
 
 pub(super) fn validate_script_output_rate_tx(
@@ -2147,7 +2262,7 @@ pub(super) fn validate_script_output_rate_tx(
         || global_count >= GLOBAL_RULE_ACTION_LIMIT
     {
         return Err(Error::new(
-            "rate_limited",
+            ErrorCode::RateLimited,
             "script output exceeds the saved rule action rate limit",
         ));
     }
@@ -2163,7 +2278,7 @@ pub(super) fn record_script_output_rate_key_tx(
     if origin.limit.per == core::api::RuleLimitScope::Key {
         let key_digest = origin.rate_key_digest.as_ref().ok_or_else(|| {
             Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "key-scoped Run has no rendered rate key",
             )
         })?;
@@ -2369,9 +2484,14 @@ pub(super) fn rule_launch_preparation(
     match request.args.get("workspace_preparation") {
         Some(value) if request.verb == "launch" => serde_json::from_value(value.clone())
             .map(Some)
-            .map_err(|_| Error::new("invalid", "rule launch workspace preparation is malformed")),
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Invalid,
+                    "rule launch workspace preparation is malformed",
+                )
+            }),
         Some(_) => Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "workspace preparation requires a rule launch",
         )),
         None => Ok(None),
@@ -2409,7 +2529,7 @@ pub(super) fn rule_run_action_binding_error(
         &request.args,
     ) {
         Ok(()) => Ok(None),
-        Err(error) if error.code == "invalid" => Ok(Some("rule_action_binding_invalid")),
+        Err(error) if error.code == ErrorCode::Invalid => Ok(Some("rule_action_binding_invalid")),
         Err(error) => Err(error),
     }
 }
@@ -2503,7 +2623,7 @@ fn load_rule_state(
     };
     let definition_digest: [u8; 32] = digest_bytes.try_into().map_err(|_| {
         Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored rule digest has the wrong length",
         )
     })?;
@@ -2519,11 +2639,15 @@ fn load_rule_state(
         suppressed_count,
         paused_reason,
     };
-    view.validate()
-        .map_err(|_| Error::new("source_integrity", "stored rule cursor state is invalid"))?;
+    view.validate().map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored rule cursor state is invalid",
+        )
+    })?;
     if view.retiring_revision.is_some() != retiring_definition.is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored retiring rule definition and cursor state disagree",
         ));
     }
@@ -2576,7 +2700,10 @@ fn suppress_key_tx(
     )
     .map_err(sql_error)?;
     if tx.changes() != 1 {
-        return Err(Error::new("bad_state", "suppressed rule state disappeared"));
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "suppressed rule state disappeared",
+        ));
     }
     let first = state.suppressed_count == 0;
     state.suppressed_count = state.suppressed_count.saturating_add(1);
@@ -2604,12 +2731,15 @@ fn update_rule_cursor_tx(
 ) -> Result<core::api::RuleStateView> {
     let retiring = rule_cursor_is_retiring(state, through);
     let changed = if retiring {
-        let boundary = state
-            .retire_through
-            .ok_or_else(|| Error::new("source_integrity", "retiring boundary is incomplete"))?;
+        let boundary = state.retire_through.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "retiring boundary is incomplete",
+            )
+        })?;
         if through > boundary {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "retiring cursor cannot advance past its boundary",
             ));
         }
@@ -2662,7 +2792,10 @@ fn update_rule_cursor_tx(
         .map_err(sql_error)?
     };
     if changed != 1 {
-        return Err(Error::new("bad_state", "rule cursor changed concurrently"));
+        return Err(Error::new(
+            ErrorCode::BadState,
+            "rule cursor changed concurrently",
+        ));
     }
     let mut next = state.clone();
     if retiring {
@@ -2715,7 +2848,7 @@ fn derived_rule_id(
     }))?;
     let bytes: [u8; 16] = digest[..16]
         .try_into()
-        .map_err(|_| Error::new("internal", "rule command digest is too short"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "rule command digest is too short"))?;
     Ok(Ulid::from_bytes(bytes).to_string())
 }
 
@@ -2743,7 +2876,7 @@ fn load_rule_trigger(connection: &Connection, event_seq: i64) -> Result<StoredRu
         )
         .optional()
         .map_err(sql_error)?
-        .ok_or_else(|| Error::new("not_found", "rule trigger event was not found"))
+        .ok_or_else(|| Error::new(ErrorCode::NotFound, "rule trigger event was not found"))
         .map(|mut trigger| {
             trigger.cause = decode_event_cause(trigger.encoded_cause.as_deref(), None);
             trigger
@@ -2770,10 +2903,10 @@ struct RuleSwitchActionArgs {
 
 fn parse_rule_switch_args(args: &Value) -> Result<RuleSwitchActionArgs> {
     let parsed: RuleSwitchActionArgs = serde_json::from_value(args.clone())
-        .map_err(|_| Error::new("invalid", "switch action args are malformed"))?;
+        .map_err(|_| Error::new(ErrorCode::Invalid, "switch action args are malformed"))?;
     if parsed.commands.len() > core::api::MAX_HANDOFF_SENDS {
         return Err(Error::new(
-            "fanout_limit",
+            ErrorCode::FanoutLimit,
             "switch action exceeds the handoff command limit",
         ));
     }
@@ -2784,7 +2917,7 @@ fn parse_rule_switch_args(args: &Value) -> Result<RuleSwitchActionArgs> {
         .any(|id| core::validate_command_id(id).is_err() || !seen.insert(id))
     {
         return Err(Error::new(
-            "invalid",
+            ErrorCode::Invalid,
             "switch action commands must be distinct valid command IDs",
         ));
     }
@@ -2924,8 +3057,12 @@ fn should_suppress_own_event_send_or_run_tx(
     if !has_rule_input {
         return Ok(false);
     }
-    let definition: Value = serde_json::from_str(canonical_definition)
-        .map_err(|_| Error::new("source_integrity", "stored rule definition is invalid"))?;
+    let definition: Value = serde_json::from_str(canonical_definition).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "stored rule definition is invalid",
+        )
+    })?;
     if definition
         .get("allow_self")
         .and_then(Value::as_bool)
@@ -3036,12 +3173,12 @@ fn retained_rule_child_ids<'a>(
     invalid: &str,
 ) -> Result<Vec<&'a str>> {
     recorded_rule_children(parent)
-        .ok_or_else(|| Error::new("source_integrity", missing))?
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, missing))?
         .iter()
         .map(|child| {
             child
                 .as_str()
-                .ok_or_else(|| Error::new("source_integrity", invalid))
+                .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, invalid))
         })
         .collect()
 }
@@ -3099,7 +3236,7 @@ fn rule_action_counts(
         core::api::RuleLimitScope::Key => {
             let rate_key = rate_key.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "key-scoped rate policy has no rendered key",
                 )
             })?;
@@ -3144,13 +3281,16 @@ fn rule_limit_reached(count: i64, max: u64) -> bool {
 
 fn validate_rule_rejection_code(code: &str) -> Result<()> {
     if code.trim().is_empty() || code.len() > 128 {
-        return Err(Error::new("invalid", "rule rejection code is invalid"));
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "rule rejection code is invalid",
+        ));
     }
     Ok(())
 }
 
 fn capacity_metadata(error: &Error) -> Option<(&str, &str)> {
-    (error.code == "capacity_unavailable"
+    (error.code == ErrorCode::CapacityUnavailable
         && error.failure_where.as_deref() == Some("store.admission.capacity"))
     .then_some((error.message.as_str(), "store.admission.capacity"))
 }
@@ -3172,7 +3312,7 @@ fn rule_rejection_event(
     error: &Error,
     now: i64,
 ) -> Result<Option<Event>> {
-    validate_rule_rejection_code(&error.code)?;
+    validate_rule_rejection_code(error.code.as_str())?;
     let trigger = load_rule_trigger(tx, *range.end())?;
     if trigger.kind.starts_with("rule.") || next_rule_cause_depth(trigger.cause.as_ref()) > 5 {
         return Ok(None);
@@ -3184,7 +3324,7 @@ fn rule_rejection_event(
         "from_seq": range.start(),
         "through_seq": range.end(),
         "code": error.code,
-        "message": bounded_rule_rejection_message(&error.message, &error.code),
+        "message": bounded_rule_rejection_message(&error.message, error.code.as_str()),
     });
     if let Some((_, failure_where)) = capacity_metadata(error) {
         data["where"] = json!(failure_where);
@@ -3230,8 +3370,8 @@ fn insert_rule_parent(
     now: i64,
 ) -> Result<(Command, Event)> {
     let (parent, event) = insert_rule_parent_with_event_mode(tx, key, outcome_kind, now, true)?;
-    let event =
-        event.ok_or_else(|| Error::new("source_integrity", "rule parent event is absent"))?;
+    let event = event
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "rule parent event is absent"))?;
     Ok((parent, event))
 }
 
@@ -3244,7 +3384,7 @@ fn insert_rule_parent_without_event(
     let (parent, event) = insert_rule_parent_with_event_mode(tx, key, outcome_kind, now, false)?;
     if event.is_some() {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "silent rule parent unexpectedly emitted an event",
         ));
     }
@@ -3259,7 +3399,10 @@ fn insert_rule_parent_with_event_mode(
     emit_event: bool,
 ) -> Result<(Command, Option<Event>)> {
     if write_exists(tx, &key.parent_id)? {
-        return Err(Error::new("id_conflict", "rule parent id is already used"));
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "rule parent id is already used",
+        ));
     }
     let (child_ids, state, rejection) = match &outcome_kind {
         RuleParentOutcome::Admitted => (vec![key.child_id.clone()], CommandState::Applied, None),
@@ -3271,7 +3414,8 @@ fn insert_rule_parent_with_event_mode(
     let outcome = serde_json::to_value(RuleParentReply {
         children: &child_ids,
         code: rejection.map(|error| error.code.as_str()),
-        message: rejection.map(|error| bounded_rule_rejection_message(&error.message, &error.code)),
+        message: rejection
+            .map(|error| bounded_rule_rejection_message(&error.message, error.code.as_str())),
         failure_where: rejection
             .and_then(capacity_metadata)
             .map(|(_, where_)| where_),
@@ -3279,7 +3423,7 @@ fn insert_rule_parent_with_event_mode(
         rate_limit,
         rate_key_digest: key.rate_key.filter(|_| rate_limit.is_some()),
     })
-    .map_err(|_| Error::new("internal", "rule parent reply cannot encode"))?;
+    .map_err(|_| Error::new(ErrorCode::Internal, "rule parent reply cannot encode"))?;
     let digest = match &key.parent_digest {
         Some(digest) => digest.clone(),
         None => canonical::digest(&json!({
@@ -3357,7 +3501,7 @@ fn bind_new_rule_parent_cause_without_event_tx(
     validate_event_cause_shape(cause, Some(command_id))?;
     if cause.depth > 5 {
         return Err(Error::new(
-            "bad_state",
+            ErrorCode::BadState,
             "rule cause depth exceeds the firing limit",
         ));
     }
@@ -3371,7 +3515,7 @@ fn bind_new_rule_parent_cause_without_event_tx(
         .map_err(sql_error)?;
     if updated != 1 && command_cause_tx(tx, command_id)?.as_ref() != Some(cause) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "new rule parent cause could not be bound to its command",
         ));
     }
@@ -3394,7 +3538,7 @@ fn admit_rule_action_tx(
         && key.args.get("include") != Some(include)
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "brief inclusion requires an exact manual timer binding",
         ));
     }
@@ -3402,7 +3546,7 @@ fn admit_rule_action_tx(
         && key.principal != "owner"
     {
         return Err(Error::new(
-            "not_allowed",
+            ErrorCode::NotAllowed,
             "provider probes, compact and switch rule actions require the Owner principal",
         ));
     }
@@ -3418,27 +3562,26 @@ fn admit_rule_action_tx(
         (|| {
             let secret_policy = secret_policy.ok_or_else(|| {
                 Error::new(
-                    "not_allowed",
+                    ErrorCode::NotAllowed,
                     "rule switch requires the Owner secret policy",
                 )
             })?;
             let RuleFiringIdentity::Event { .. } = key.identity else {
                 return Err(Error::new(
-                    "unsupported",
+                    ErrorCode::Unsupported,
                     "switch actions require an event rule",
                 ));
             };
             let from = request
                 .target
                 .as_deref()
-                .ok_or_else(|| Error::new("invalid", "switch action target is missing"))?;
-            let from_generation = request
-                .expected_generation
-                .ok_or_else(|| Error::new("invalid", "switch action generation is missing"))?;
-            let turn_id = request
-                .expected_turn_id
-                .as_deref()
-                .ok_or_else(|| Error::new("invalid", "switch action turn binding is missing"))?;
+                .ok_or_else(|| Error::new(ErrorCode::Invalid, "switch action target is missing"))?;
+            let from_generation = request.expected_generation.ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "switch action generation is missing")
+            })?;
+            let turn_id = request.expected_turn_id.as_deref().ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "switch action turn binding is missing")
+            })?;
             let agent_num = core::parse_agent_id(from)?;
             let task_command: Option<String> = tx
                 .query_row(
@@ -3453,7 +3596,7 @@ fn admit_rule_action_tx(
                 .map_err(sql_error)?;
             let task_command = task_command.ok_or_else(|| {
                 Error::new(
-                    "not_found",
+                    ErrorCode::NotFound,
                     "switch event turn has no retained original command",
                 )
             })?;
@@ -3476,7 +3619,7 @@ fn admit_rule_action_tx(
             )?;
             let command = load_command(tx, &request.id)?.ok_or_else(|| {
                 Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "reserved rule switch command disappeared",
                 )
             })?;
@@ -3514,7 +3657,7 @@ fn admit_rule_action_tx(
     };
     if !child_admission.is_new {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule child exists without its deterministic parent",
         ));
     }
@@ -3552,7 +3695,7 @@ fn admit_rule_action_tx(
         .map_err(sql_error)?;
     if linked != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "new rule child could not be bound to its parent",
         ));
     }
@@ -3662,7 +3805,7 @@ fn suppress_rule_event_tx(
 ) -> Result<RuleEventAdmission> {
     let RuleFiringIdentity::Event { event_seq } = key.identity else {
         return Err(Error::new(
-            "internal",
+            ErrorCode::Internal,
             "event suppression has a non-event key",
         ));
     };
@@ -3674,7 +3817,10 @@ fn suppress_rule_event_tx(
         revision,
         event_seq,
         now,
-        &Error::new("once_per_duplicate", "rule already admitted this key"),
+        &Error::new(
+            ErrorCode::OncePerDuplicate,
+            "rule already admitted this key",
+        ),
     )?;
     let view = update_rule_cursor_tx(&tx, key.principal, &state, event_seq, now)?;
     commit_transaction(tx, write_faulted)?;
@@ -3714,7 +3860,7 @@ fn reject_rate_limited_rule_event(
         .map_err(sql_error)?;
     if updated != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rate-limited rule state is absent",
         ));
     }
@@ -3731,7 +3877,7 @@ fn reject_rule_event_with_record(
 ) -> Result<RuleEventAdmission> {
     let RuleFiringIdentity::Event { event_seq } = key.identity else {
         return Err(Error::new(
-            "internal",
+            ErrorCode::Internal,
             "event rejection has a non-event key",
         ));
     };
@@ -3790,12 +3936,16 @@ fn load_rule_child(
     };
     if child_id != expected_child_id {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule parent child id does not match its deterministic action id",
         ));
     }
-    let command = load_command(connection, &child_id)?
-        .ok_or_else(|| Error::new("source_integrity", "rule parent child command is missing"))?;
+    let command = load_command(connection, &child_id)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "rule parent child command is missing",
+        )
+    })?;
     Ok(Some(retained_action_admission(connection, command)?))
 }
 
@@ -3823,7 +3973,7 @@ pub(super) fn retained_action_admission(
             (false, None) => {}
             _ => {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "rule launch linked-send row differs from its retained command",
                 ));
             }
@@ -3835,10 +3985,16 @@ pub(super) fn retained_action_admission(
                     .expected_generation
                     .or(command.generation)
                     .ok_or_else(|| {
-                        Error::new("source_integrity", "rule resume has no old generation")
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "rule resume has no old generation",
+                        )
                     })?;
                 let next_generation = old_generation.checked_add(1).ok_or_else(|| {
-                    Error::new("source_integrity", "rule resume generation overflow")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "rule resume generation overflow",
+                    )
                 })?;
                 let parent_target = command
                     .target
@@ -3846,11 +4002,14 @@ pub(super) fn retained_action_admission(
                     .map(parse_agent_id)
                     .transpose()?
                     .ok_or_else(|| {
-                        Error::new("source_integrity", "rule resume has no Agent target")
+                        Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "rule resume has no Agent target",
+                        )
                     })?;
                 let linked_record =
                     load_command_record(connection, &linked.id)?.ok_or_else(|| {
-                        Error::new("source_integrity", "resume input row disappeared")
+                        Error::new(ErrorCode::SourceIntegrity, "resume input row disappeared")
                     })?;
                 let linked_turn_binding_matches = match (
                     linked_record.state,
@@ -3895,7 +4054,7 @@ pub(super) fn retained_action_admission(
                     && super::resume_parent_payload_matches(connection, &command, &linked.args)?;
                 if !exact_input {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "rule resume linked-send row differs from its retained request",
                     ));
                 }
@@ -3910,7 +4069,7 @@ pub(super) fn retained_action_admission(
                         )?;
                 if !no_input {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "rule resume is missing its retained linked input",
                     ));
                 }
@@ -3936,7 +4095,7 @@ fn trim_recovery_admission_page(admissions: &mut Vec<Admission>) -> Result<()> {
             break;
         }
         let command_len = serde_json::to_vec(&admission.command)
-            .map_err(|_| Error::new("internal", "recovered command cannot be encoded"))?
+            .map_err(|_| Error::new(ErrorCode::Internal, "recovered command cannot be encoded"))?
             .len();
         let next_command_bytes = command_bytes
             .saturating_add(command_len)
@@ -3945,7 +4104,12 @@ fn trim_recovery_admission_page(admissions: &mut Vec<Admission>) -> Result<()> {
         let mut next_has_linked_command = has_linked_command;
         if let Some(linked) = &admission.linked_command {
             let linked_len = serde_json::to_vec(linked)
-                .map_err(|_| Error::new("internal", "recovered linked command cannot be encoded"))?
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "recovered linked command cannot be encoded",
+                    )
+                })?
                 .len();
             next_linked_bytes = next_linked_bytes
                 .saturating_add(linked_len)
@@ -3971,7 +4135,7 @@ fn trim_recovery_admission_page(admissions: &mut Vec<Admission>) -> Result<()> {
 fn ensure_admission_page(admissions: &[Admission]) -> Result<()> {
     if admissions.len() > MAX_PAGE_ENTRIES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "admission page exceeds the bounded entry count",
         ));
     }
@@ -3984,12 +4148,16 @@ fn ensure_admission_page(admissions: &[Admission]) -> Result<()> {
         .filter_map(|admission| admission.linked_command.as_ref())
         .collect::<Vec<_>>();
     let command_bytes = serde_json::to_vec(&commands)
-        .map_err(|_| Error::new("internal", "recovered commands cannot be encoded"))?;
-    let linked_bytes = serde_json::to_vec(&linked)
-        .map_err(|_| Error::new("internal", "recovered linked commands cannot be encoded"))?;
+        .map_err(|_| Error::new(ErrorCode::Internal, "recovered commands cannot be encoded"))?;
+    let linked_bytes = serde_json::to_vec(&linked).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "recovered linked commands cannot be encoded",
+        )
+    })?;
     if command_bytes.len().saturating_add(linked_bytes.len()) > MAX_PAGE_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "recovered rule admissions exceed the page byte bound",
         ));
     }
@@ -4008,20 +4176,22 @@ fn validate_retained_rate_agent(
     };
     let Some(rate_agent) = value.as_i64().filter(|agent| *agent > 0) else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored rule rate Agent is invalid",
         ));
     };
     let definition = if stored.view.revision == revision {
         stored.canonical_definition.as_str()
     } else if stored.view.retiring_revision == Some(revision) {
-        stored
-            .retiring_definition
-            .as_deref()
-            .ok_or_else(|| Error::new("source_integrity", "retiring rule definition is absent"))?
+        stored.retiring_definition.as_deref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "retiring rule definition is absent",
+            )
+        })?
     } else {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule revision is not retained",
         ));
     };
@@ -4039,18 +4209,22 @@ fn validate_retained_rate_agent(
             revision,
             event_seq,
         )?;
-        let child = load_command(connection, &child_id)?
-            .ok_or_else(|| Error::new("source_integrity", "rate-scoped launch child is absent"))?;
+        let child = load_command(connection, &child_id)?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "rate-scoped launch child is absent",
+            )
+        })?;
         if child.verb != "launch" {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "rate Agent annotation is attached to a non-launch action",
             ));
         }
     }
     if expected_agent != Some(rate_agent) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "stored rule rate Agent does not match the event-time launch",
         ));
     }
@@ -4078,7 +4252,7 @@ fn load_retained_rule_event_action(
     };
     if !key.matches_parent(&parent, principal) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "derived rule parent id is bound to another action",
         ));
     }
@@ -4090,7 +4264,7 @@ fn load_retained_rule_event_action(
             .is_none_or(|cursor| cursor < event_seq)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "rule parent exists before its event cursor commit",
         ));
     }
@@ -4099,7 +4273,7 @@ fn load_retained_rule_event_action(
         CommandState::Rejected => Vec::new(),
         _ => {
             return Err(Error::new(
-                "source_integrity",
+                ErrorCode::SourceIntegrity,
                 "retained rule parent has a nonterminal admission state",
             ));
         }
@@ -4111,14 +4285,14 @@ fn load_retained_rule_event_action(
     )?;
     if recorded_children != expected_children {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "retained rule parent child set differs from its deterministic action",
         ));
     }
     let child = load_rule_child(connection, &key.parent_id, &key.child_id)?;
     if child.is_some() != (parent.state == CommandState::Applied) {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "retained rule child rows differ from the parent outcome",
         ));
     }

@@ -1,6 +1,7 @@
 //! Durable, revision-bound Goal audit intent and bounded Owner history.
 
 use super::*;
+use eliot_core::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 pub const GOAL_AUDIT_HISTORY_LIMIT: usize = 8;
@@ -121,7 +122,10 @@ fn step_for(store: &Store, row: GoalRow) -> Result<Option<GoalAuditStep>> {
                     auditor,
                     text,
                     stop_command: cycle.stop_command.ok_or_else(|| {
-                        Error::new("internal", "completed audit has no reserved STOP id")
+                        Error::new(
+                            ErrorCode::Internal,
+                            "completed audit has no reserved STOP id",
+                        )
                     })?,
                     cycle: cycle.cycle,
                 },
@@ -269,9 +273,9 @@ impl Store {
                 generation,
                 revision,
                 definition: serde_json::from_str(&definition)
-                    .map_err(|e| Error::new("internal", e.to_string()))?,
+                    .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?,
                 state: serde_json::from_str(&state)
-                    .map_err(|e| Error::new("internal", e.to_string()))?,
+                    .map_err(|e| Error::new(ErrorCode::Internal, e.to_string()))?,
                 last_round_key,
                 updated_at,
             };
@@ -298,11 +302,11 @@ impl Store {
             .map_err(sql_error)?;
         let agent_num = parse_agent_id(agent)?;
         let Some(mut row) = load_goal_row(&tx, agent_num, "eliot")? else {
-            return Err(Error::new("not_found", "audit source Goal missing"));
+            return Err(Error::new(ErrorCode::NotFound, "audit source Goal missing"));
         };
         let Some(cycle) = row.state.audit_cycle.as_ref() else {
             return Err(Error::new(
-                "stale_goal",
+                ErrorCode::StaleGoal,
                 "audit launch claim is no longer current",
             ));
         };
@@ -314,12 +318,15 @@ impl Store {
             || cycle.phase != "launch_pending"
         {
             return Err(Error::new(
-                "stale_goal",
+                ErrorCode::StaleGoal,
                 "audit launch claim is no longer current",
             ));
         }
         if load_command(&tx, launch)?.is_some() {
-            return Err(Error::new("bad_state", "audit launch command was admitted"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "audit launch command was admitted",
+            ));
         }
         row.state.audit_cycle = None;
         tx.execute(
@@ -342,7 +349,7 @@ impl Store {
     ) -> Result<Option<GoalAuditStep>> {
         if max_audits > GOAL_AUDIT_HISTORY_LIMIT as u8 || launch_command.is_empty() {
             return Err(Error::new(
-                "invalid_argument",
+                ErrorCode::InvalidArgument,
                 "invalid Goal audit bound or launch id",
             ));
         }
@@ -412,7 +419,7 @@ impl Store {
         if changed == 1 {
             Ok(Some(GoalAuditStep::Running {
                 source: load_agent_by_num(&self.connection, agent_num)?
-                    .ok_or_else(|| Error::new("not_found", "audit source Agent missing"))?,
+                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "audit source Agent missing"))?,
                 revision,
                 launch_command: launch_command.to_owned(),
                 cycle,
@@ -653,9 +660,9 @@ impl Store {
             if let Some(auditor) = launch.target.clone() {
                 cycle.auditor = Some(auditor.clone());
                 cycle.auditor_generation = Some(turn_generation);
-                let audit_text = turn
-                    .final_text
-                    .ok_or_else(|| Error::new("bad_state", "successful audit has no final text"))?;
+                let audit_text = turn.final_text.ok_or_else(|| {
+                    Error::new(ErrorCode::BadState, "successful audit has no final text")
+                })?;
                 let audit_text = policy.redact_bounded(&audit_text, MAX_GOAL_OBSERVATION_BYTES);
                 cycle.audit_text = Some(audit_text.clone());
                 if !row
@@ -719,7 +726,7 @@ impl Store {
     ) -> Result<()> {
         if reason.trim().is_empty() || reason.len() > 256 || reason.chars().any(char::is_control) {
             return Err(Error::new(
-                "invalid",
+                ErrorCode::Invalid,
                 "audit hold reason must be a short single line",
             ));
         }
@@ -730,17 +737,20 @@ impl Store {
             .map_err(sql_error)?;
         let agent_num = parse_agent_id(agent)?;
         let Some(mut row) = load_goal_row(&tx, agent_num, "eliot")? else {
-            return Err(Error::new("not_found", "audit source Goal missing"));
+            return Err(Error::new(ErrorCode::NotFound, "audit source Goal missing"));
         };
         let Some(cycle) = row.state.audit_cycle.as_mut() else {
-            return Err(Error::new("bad_state", "audit cycle missing"));
+            return Err(Error::new(ErrorCode::BadState, "audit cycle missing"));
         };
         if row.generation != generation
             || row.revision != revision
             || cycle.generation != generation
             || cycle.revision != revision
         {
-            return Err(Error::new("stale_goal", "audit cycle changed before hold"));
+            return Err(Error::new(
+                ErrorCode::StaleGoal,
+                "audit cycle changed before hold",
+            ));
         }
         cycle.phase = if outcome_unknown {
             "held"
@@ -774,14 +784,14 @@ pub(super) fn advance_goal_audit_tx(
         || cycle.switch_command.as_deref() != Some(switch_id)
     {
         return Err(Error::new(
-            "stale_goal",
+            ErrorCode::StaleGoal,
             "audit switch binding changed before transfer",
         ));
     }
     require_audit_stop_applied(tx, &cycle)?;
     let auditor = cycle
         .auditor
-        .ok_or_else(|| Error::new("bad_state", "audit cycle has no auditor"))?;
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "audit cycle has no auditor"))?;
     if let Some(entry) = state
         .audit_history
         .iter_mut()
@@ -796,7 +806,7 @@ pub(super) fn advance_goal_audit_tx(
             successor: Some(to.id.clone()),
             text: cycle
                 .audit_text
-                .ok_or_else(|| Error::new("bad_state", "audit cycle has no final text"))?,
+                .ok_or_else(|| Error::new(ErrorCode::BadState, "audit cycle has no final text"))?,
         });
         if state.audit_history.len() > GOAL_AUDIT_HISTORY_LIMIT {
             state.audit_history.remove(0);
@@ -825,9 +835,9 @@ fn require_audit_stop_applied(tx: &Transaction<'_>, cycle: &GoalAuditCycle) -> R
         return Ok(());
     };
     let stop = load_command(tx, stop_id)?
-        .ok_or_else(|| Error::new("bad_state", "bound audit STOP is missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "bound audit STOP is missing"))?;
     if stop.state != CommandState::Applied {
-        return Err(Error::new("busy", "audit STOP is not Applied"));
+        return Err(Error::new(ErrorCode::Busy, "audit STOP is not Applied"));
     }
     if stop.verb != "stop"
         || stop.target != cycle.auditor
@@ -836,7 +846,7 @@ fn require_audit_stop_applied(tx: &Transaction<'_>, cycle: &GoalAuditCycle) -> R
         })
     {
         return Err(Error::new(
-            "stale_generation",
+            ErrorCode::StaleGeneration,
             "audit STOP is not bound to the exact auditor generation",
         ));
     }
@@ -854,12 +864,12 @@ pub(crate) fn bind_goal_audit_switch_tx(
     validate_ulid(switch_id)?;
     let source_num = parse_agent_id(&source.id)?;
     let mut row = load_goal_row(tx, source_num, "eliot")?
-        .ok_or_else(|| Error::new("bad_state", "audit source Goal missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "audit source Goal missing"))?;
     let cycle = row
         .state
         .audit_cycle
         .as_mut()
-        .ok_or_else(|| Error::new("bad_state", "audit cycle missing"))?;
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "audit cycle missing"))?;
     if row.generation != source.generation
         || row.revision != revision
         || cycle.generation != source.generation
@@ -867,7 +877,7 @@ pub(crate) fn bind_goal_audit_switch_tx(
         || cycle.phase != "audit_complete"
     {
         return Err(Error::new(
-            "stale_goal",
+            ErrorCode::StaleGoal,
             "audit cycle changed before switch reservation",
         ));
     }
@@ -878,7 +888,7 @@ pub(crate) fn bind_goal_audit_switch_tx(
         .is_some_and(|old| old != switch_id)
     {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "audit cycle is already bound to another switch",
         ));
     }

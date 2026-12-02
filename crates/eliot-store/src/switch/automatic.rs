@@ -1,6 +1,7 @@
 //! Bounded selection and reservation of the daemon's own handoffs. Selection
 //! reads committed facts; the reservation rechecks them in one transaction.
 use super::*;
+use eliot_core::ErrorCode;
 
 pub const HANDOFF_QUEUED: &str = "handoff.queued";
 pub const HANDOFF_SETTLED: &str = "handoff.settled";
@@ -373,7 +374,7 @@ fn insert_lineage_generation_tx(
         && lineage_for(tx, agent, generation)?.map(|(current, _)| current) != Some(lineage_agent)
     {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "Agent generation is already bound to another task continuation",
         ));
     }
@@ -409,7 +410,7 @@ impl Store {
             lineage_for(tx, source_num, source.generation)?.and_then(|(_, successor)| successor);
         if current.is_some_and(|current| current != successor_num) {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "task continuation already has another successor",
             ));
         }
@@ -423,7 +424,7 @@ impl Store {
                 .map_err(sql_error)?;
             if changed != 1 {
                 return Err(Error::new(
-                    "stale_generation",
+                    ErrorCode::StaleGeneration,
                     "task continuation changed before switch completion",
                 ));
             }
@@ -443,7 +444,7 @@ impl Store {
             .is_some_and(|(_, successor)| successor.is_some())
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "a handed-off task cannot resume from its previous Agent",
             ));
         }
@@ -1214,14 +1215,14 @@ impl Store {
             }
             let checked = if owed.overflow {
                 Err(Error::new(
-                    "fanout_limit",
+                    ErrorCode::FanoutLimit,
                     "more input is queued than one handoff can carry; move it by hand",
                 ))
             } else {
                 source_tx(&tx, &request, self.hierarchy_limits, policy, false).map(|_| ())
             };
             if let Err(error) = checked {
-                if error.code == "busy" {
+                if error.code == ErrorCode::Busy {
                     commit_transaction(tx, &self.write_faulted)?;
                     return Ok(none());
                 }
@@ -1236,7 +1237,7 @@ impl Store {
                         "reason": candidate.reason,
                         "kind": candidate.kind,
                         "state": "refused",
-                        "error": core::bound_chars(&error.code, 128),
+                        "error": core::bound_chars(error.code.as_str(), 128),
                         "message": core::bound_chars(&policy.redact_text(&error.message), 512),
                     }),
                 )?;
@@ -1248,20 +1249,20 @@ impl Store {
                 });
             }
             let mut args = serde_json::to_value(&request)
-                .map_err(|_| Error::new("internal", "cannot encode handoff"))?;
+                .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff"))?;
             args[CONTINUATION] = serde_json::to_value(SwitchContinuation {
                 reason: candidate.reason,
                 kind: candidate.kind,
                 held_since: candidate.held_since,
                 withheld_fresh_session,
             })
-            .map_err(|_| Error::new("internal", "cannot encode handoff reason"))?;
+            .map_err(|_| Error::new(ErrorCode::Internal, "cannot encode handoff reason"))?;
             args[OWNER_AUTOMATION] = json!(true);
             let digest = canonical::digest(&args)?;
             let mut change = match reserve_switch_tx(&tx, &request, args, &digest, now, None, true)
             {
                 Ok(change) => change,
-                Err(error) if error.code == "switch_budget_unavailable" => {
+                Err(error) if error.code == ErrorCode::SwitchBudgetUnavailable => {
                     commit_transaction(tx, &self.write_faulted)?;
                     return Ok(none());
                 }
@@ -1269,7 +1270,10 @@ impl Store {
             };
             if withheld_fresh_session {
                 let (lineage, _) = lineage_for(&tx, num, agent.generation)?.ok_or_else(|| {
-                    Error::new("source_integrity", "fresh session has no task lineage")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "fresh session has no task lineage",
+                    )
                 })?;
                 let changed = tx
                     .execute(
@@ -1280,7 +1284,7 @@ impl Store {
                     .map_err(sql_error)?;
                 if changed != 1 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "fresh session has no reserved switch budget",
                     ));
                 }

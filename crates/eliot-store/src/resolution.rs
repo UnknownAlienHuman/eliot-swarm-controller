@@ -19,6 +19,7 @@
 //! Observe-only Agents have no resolvable commands or turns.
 
 mod evidence;
+use eliot_core::ErrorCode;
 pub use evidence::RemovalEvidence;
 
 use super::{
@@ -107,7 +108,7 @@ impl WorkspaceLaunchCleanup {
                     || location.trim().is_empty()
                 {
                     return Err(Error::new(
-                        "invalid",
+                        ErrorCode::Invalid,
                         "preserved workspace resolution needs a reason and location",
                     ));
                 }
@@ -124,7 +125,7 @@ impl WorkspaceLaunchCleanup {
         };
         if encode_json(&value)?.len() > MAX_EVENT_BYTES {
             return Err(Error::new(
-                "frame_too_large",
+                ErrorCode::FrameTooLarge,
                 "workspace launch resolution evidence exceeds 64 KiB",
             ));
         }
@@ -179,12 +180,12 @@ impl Store {
             if principal != OWNER_ASSERTION || method != SETTLE_STOPPED_METHOD || digest != payload
             {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "stop settlement id has another binding",
                 ));
             }
             let value = serde_json::from_value(decode_json(&result)?)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             return Ok(Change {
                 value,
                 events: Vec::new(),
@@ -194,7 +195,7 @@ impl Store {
         let mut value = historical_settlement_page(&tx, request)?;
         if value.review != *review {
             return Err(Error::new(
-                "conflict",
+                ErrorCode::Conflict,
                 "stop settlement evidence changed; preview the page again",
             ));
         }
@@ -203,7 +204,10 @@ impl Store {
         for stop in &value.stops {
             let agent_num = parse_agent_id(&stop.agent)?;
             let record = load_command_record(&tx, &stop.command_id)?.ok_or_else(|| {
-                Error::new("source_integrity", "reviewed stop command disappeared")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "reviewed stop command disappeared",
+                )
             })?;
             let command = CommandResolveRequest {
                 id: request.id.clone(),
@@ -252,7 +256,10 @@ impl Store {
         for reply in &value.request_replies {
             let agent_num = parse_agent_id(&reply.agent)?;
             let record = load_command_record(&tx, &reply.command_id)?.ok_or_else(|| {
-                Error::new("source_integrity", "reviewed request reply disappeared")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "reviewed request reply disappeared",
+                )
             })?;
             if record.state != CommandState::Unknown
                 || record.target != Some(agent_num)
@@ -263,7 +270,7 @@ impl Store {
                 || record.command.turn_id.as_deref() != Some(reply.turn_id.as_str())
             {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "reviewed request reply no longer matches its command binding",
                 ));
             }
@@ -386,7 +393,7 @@ impl Store {
         request.validate()?;
         if principal != "owner" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "command resolution requires the owner principal",
             ));
         }
@@ -411,13 +418,13 @@ impl Store {
         request.validate()?;
         if principal != OWNER_ASSERTION {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "command resolution requires the owner principal",
             ));
         }
         if request.resolution != CommandResolution::Failed {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "managed launch workspace cleanup resolves only as failed",
             ));
         }
@@ -433,9 +440,12 @@ impl Store {
         validate_id_age(&request.id, now)?;
 
         let record = load_command_record(&self.connection, &request.command_id)?
-            .ok_or_else(|| Error::new("not_found", "launch command was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch command was not found"))?;
         let Some(agent_num) = record.target else {
-            return Err(Error::new("bad_state", "launch command has no Agent"));
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "launch command has no Agent",
+            ));
         };
         let eligible = record.state == CommandState::Unknown
             && record.command.verb == "launch"
@@ -446,7 +456,7 @@ impl Store {
                 .as_ref()
                 .is_some_and(|outcome| outcome["stage"] == "workspace");
         let agent = load_agent_by_num(&self.connection, agent_num)?
-            .ok_or_else(|| Error::new("not_found", "launch Agent was not found"))?;
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch Agent was not found"))?;
         let stored_workspace = super::workspace::load_workspace(&self.connection, agent_num)?;
         if !eligible
             || preparation.agent
@@ -466,7 +476,7 @@ impl Store {
             || agent.native_scope.is_some()
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "launch, Agent, or workspace changed before cleanup preflight",
             ));
         }
@@ -476,9 +486,14 @@ impl Store {
                 .as_ref()
                 .and_then(|outcome| outcome.get("stop_command_id"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| Error::new("source_integrity", "workspace cancel has no stop"))?;
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "workspace cancel has no stop")
+                })?;
             let stop = load_command_record(&self.connection, stop_id)?.ok_or_else(|| {
-                Error::new("source_integrity", "workspace cancel stop was not found")
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "workspace cancel stop was not found",
+                )
             })?;
             if stop.command.verb != "stop"
                 || stop.target != record.target
@@ -486,7 +501,7 @@ impl Store {
                 || (!stop.state.is_terminal() && stop.state != CommandState::Unknown)
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "workspace stop is still in flight; read it back before resolving launch",
                 ));
             }
@@ -504,7 +519,7 @@ impl Store {
         request.validate()?;
         if principal != "owner" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "command resolution requires the owner principal",
             ));
         }
@@ -526,7 +541,7 @@ impl Store {
 
         let record = load_command_record(&tx, &request.command_id)?.ok_or_else(|| {
             Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("command {} was not found", request.command_id),
             )
         })?;
@@ -534,14 +549,14 @@ impl Store {
             && load_agent_by_num(&tx, target)?.is_some_and(|agent| agent.observe_only)
         {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "observe-only Agents have no resolvable commands",
             ));
         }
         if super::switch::has_releasable_switch_fence(&tx, &record.command)? {
             if request.resolution != CommandResolution::Failed {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "a switch fence releases only as failed",
                 ));
             }
@@ -573,7 +588,7 @@ impl Store {
         }
         if record.command.verb == "switch" {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "switch has no interrupted checkout fence to release",
             ));
         }
@@ -582,7 +597,7 @@ impl Store {
             && super::handoff::is_brief_tx(&tx, &request.command_id)?;
         if record.state != CommandState::Unknown && !failed_brief {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 if record.state.is_terminal() {
                     format!(
                         "command {} is already {}",
@@ -607,7 +622,7 @@ impl Store {
                 ))
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "rejected resolution requires a Send without a bound turn, a Steer, or an Interrupt",
             ));
         }
@@ -621,7 +636,7 @@ impl Store {
                 .is_some_and(|outcome| outcome["stage"] == "workspace");
         if is_start_verb(record.command.verb.as_str()) && state == CommandState::Applied {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "launch/resume resolution must be failed; an applied start needs its Agent transition",
             ));
         }
@@ -638,7 +653,7 @@ impl Store {
         if workspace_launch {
             let Some(CommandReadback::WorkspaceLaunch(proof, cleanup)) = readback else {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "managed launch resolution requires bounded Git cleanup or preservation readback",
                 ));
             };
@@ -650,12 +665,12 @@ impl Store {
                     != Some(proof)
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "workspace changed after Git cleanup readback",
                 ));
             }
             let agent = load_agent_by_num(&tx, parse_agent_id(&proof.agent)?)?
-                .ok_or_else(|| Error::new("not_found", "launch Agent was not found"))?;
+                .ok_or_else(|| Error::new(ErrorCode::NotFound, "launch Agent was not found"))?;
             if agent.generation != 0
                 || agent.state != eliot_core::AgentState::Created
                 || agent.observe_only
@@ -664,7 +679,7 @@ impl Store {
                 || agent.active_turn.is_some()
             {
                 return Err(Error::new(
-                    "bad_state",
+                    ErrorCode::BadState,
                     "launch Agent may have started before workspace cleanup resolution",
                 ));
             }
@@ -690,23 +705,26 @@ impl Store {
                     .and_then(|outcome| outcome.get("stop_command_id"))
                     .and_then(|value| value.as_str())
                     .ok_or_else(|| {
-                        Error::new("source_integrity", "workspace cancel has no stop")
+                        Error::new(ErrorCode::SourceIntegrity, "workspace cancel has no stop")
                     })?;
                 let stop = load_command_record(&tx, stop_id)?.ok_or_else(|| {
-                    Error::new("source_integrity", "workspace cancel stop was not found")
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "workspace cancel stop was not found",
+                    )
                 })?;
                 if stop.command.verb != "stop"
                     || stop.target != record.target
                     || stop.command.generation != record.command.generation
                 {
                     return Err(Error::new(
-                        "source_integrity",
+                        ErrorCode::SourceIntegrity,
                         "workspace cancel is bound to a different stop",
                     ));
                 }
                 if !stop.state.is_terminal() && stop.state != CommandState::Unknown {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "workspace stop is still in flight; read back the stop before resolving launch",
                     ));
                 }
@@ -717,7 +735,7 @@ impl Store {
             if state == CommandState::Applied && record.command.verb == "worktree.remove" {
                 let Some(CommandReadback::RemovalAbsent(preparation, outcome)) = readback else {
                     return Err(Error::new(
-                        "bad_state",
+                        ErrorCode::BadState,
                         "removal completion requires verified legacy no-write absence",
                     ));
                 };
@@ -818,7 +836,7 @@ impl Store {
         request.validate()?;
         if principal != "owner" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "turn resolution requires the owner principal",
             ));
         }
@@ -837,12 +855,12 @@ impl Store {
                 || old_digest != payload_digest
             {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "resolution write id is bound to another principal, method, or payload",
                 ));
             }
             let value = serde_json::from_value::<TurnResolveResponse>(decode_json(&old_result)?)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change {
@@ -855,32 +873,32 @@ impl Store {
         let agent_num = parse_agent_id(&request.agent)?;
         let agent = load_agent_by_num(&tx, agent_num)?.ok_or_else(|| {
             Error::new(
-                "not_found",
+                ErrorCode::NotFound,
                 format!("Agent {} was not found", request.agent),
             )
         })?;
         if agent.observe_only {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "observe-only Agents have no resolvable turns",
             ));
         }
         if request.generation > agent.generation {
             return Err(Error::new(
-                "stale_generation",
+                ErrorCode::StaleGeneration,
                 "turn resolution requires the Agent's current generation",
             ));
         }
         let turn =
             load_turn(&tx, agent_num, request.generation, &request.turn_id)?.ok_or_else(|| {
                 Error::new(
-                    "not_found",
+                    ErrorCode::NotFound,
                     format!("turn {} was not found", request.turn_id),
                 )
             })?;
         if turn.state != TurnState::Unknown {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 if turn.state == TurnState::Running {
                     format!("turn {} is still active", request.turn_id)
                 } else {
@@ -892,7 +910,7 @@ impl Store {
             && agent.active_turn.as_deref() == Some(request.turn_id.as_str())
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "turn retains its live native binding",
             ));
         }
@@ -906,7 +924,7 @@ impl Store {
         let superseded = request.generation < agent.generation;
         if !agent.state.is_terminal() && !proven_inactive && !superseded {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "turn resolution needs a stored terminal generation or a native readback proving the turn inactive",
             ));
         }
@@ -947,7 +965,7 @@ impl Store {
         request.validate()?;
         if principal != "owner" {
             return Err(Error::new(
-                "not_allowed",
+                ErrorCode::NotAllowed,
                 "turn resolution requires the owner principal",
             ));
         }
@@ -960,12 +978,12 @@ impl Store {
                 || old_digest != turn_resolution_digest(request)?
             {
                 return Err(Error::new(
-                    "id_conflict",
+                    ErrorCode::IdConflict,
                     "resolution write id is bound to another principal, method, or payload",
                 ));
             }
             let value = serde_json::from_value::<TurnResolveResponse>(decode_json(&old_result)?)
-                .map_err(|error| Error::new("internal", error.to_string()))?;
+                .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
             request.validate_response(&value)?;
             return Ok(Some(value));
         }
@@ -1096,7 +1114,7 @@ fn historical_settlement_page(
             (None, None) if interrupt_turn.is_none() => None,
             _ => {
                 return Err(Error::new(
-                    "source_integrity",
+                    ErrorCode::SourceIntegrity,
                     "linked interrupt fallback preview is incomplete",
                 ));
             }
@@ -1253,7 +1271,7 @@ fn command_resolution_digest(request: &CommandResolveRequest) -> Result<Vec<u8>>
 fn ensure_resolution_write_id(connection: &Connection, id: &str) -> Result<()> {
     if command_binding(connection, id)?.is_some() {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "resolution write id is already used by a command",
         ));
     }
@@ -1280,12 +1298,12 @@ fn stored_command_resolution(
         || old_digest != payload_digest
     {
         return Err(Error::new(
-            "id_conflict",
+            ErrorCode::IdConflict,
             "resolution write id is bound to another principal, method, or payload",
         ));
     }
     let value = serde_json::from_value::<CommandResolveResponse>(decode_json(&old_result)?)
-        .map_err(|error| Error::new("internal", error.to_string()))?;
+        .map_err(|error| Error::new(ErrorCode::Internal, error.to_string()))?;
     request.validate_response(&value)?;
     Ok(Some(value))
 }
@@ -1301,7 +1319,7 @@ fn resolve_configure_overlay(
         .map(|target| load_agent_by_num(tx, target))
         .transpose()?
         .flatten()
-        .ok_or_else(|| Error::new("bad_state", "configure has no retained Agent"))?;
+        .ok_or_else(|| Error::new(ErrorCode::BadState, "configure has no retained Agent"))?;
     let native = if eliot_core::api::configure_uses_native_session(
         &agent.harness,
         &record.command.args,
@@ -1314,7 +1332,7 @@ fn resolve_configure_overlay(
                 && Some(proof.generation) == record.command.generation
                 && agent.native_ref.as_deref() == Some(proof.native_ref.as_str())
                 && record.command.args.get("model").and_then(serde_json::Value::as_str) == Some(proof.model.as_str())
-        }).ok_or_else(|| Error::new("bad_state", "applying an unknown native configure requires exact live configuration readback"))?;
+        }).ok_or_else(|| Error::new(ErrorCode::BadState, "applying an unknown native configure requires exact live configuration readback"))?;
         Some((Some(proof.model.clone()), None))
     } else {
         None
@@ -1353,7 +1371,7 @@ fn resolve_command_tx(
     outcome["reason"] = json!(request.reason);
     if encode_json(&outcome)?.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "resolution outcome exceeds 64 KiB",
         ));
     }
@@ -1362,7 +1380,7 @@ fn resolve_command_tx(
             || !eliot_core::handoff_brief_resolution_allowed(record.state, state)
         {
             return Err(Error::new(
-                "bad_state",
+                ErrorCode::BadState,
                 "only a failed handoff brief may be owner-applied",
             ));
         }
@@ -1418,7 +1436,7 @@ fn resolve_turn_tx(
         .map_err(sql_error)?;
     if changed != 1 {
         return Err(Error::new(
-            "source_integrity",
+            ErrorCode::SourceIntegrity,
             "resolved turn changed before its assertion was stored",
         ));
     }
@@ -1451,7 +1469,7 @@ fn insert_resolution_write(
     let result_json = encode_json(value)?;
     if result_json.len() > MAX_EVENT_BYTES {
         return Err(Error::new(
-            "frame_too_large",
+            ErrorCode::FrameTooLarge,
             "resolution result exceeds 64 KiB",
         ));
     }

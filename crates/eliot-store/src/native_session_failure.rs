@@ -1,4 +1,5 @@
 use super::*;
+use eliot_core::ErrorCode;
 
 pub(super) fn is_broken(connection: &Connection, agent: i64, generation: i64) -> Result<bool> {
     connection
@@ -67,7 +68,7 @@ pub(super) fn record_broken_session(
 pub(super) fn require_usable(connection: &Connection, agent: &Agent) -> Result<()> {
     if is_broken(connection, parse_agent_id(&agent.id)?, agent.generation)? {
         return Err(Error::new(
-            "native_session_broken",
+            ErrorCode::NativeSessionBroken,
             "the native session is broken; switch to a fresh session in this worktree",
         ));
     }
