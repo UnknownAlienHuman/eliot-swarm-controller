@@ -239,6 +239,42 @@ impl OwnedChild {
         self.child.id()
     }
 
+    /// Read the exact root process birth identity while the child handle and
+    /// its platform custody remain owned by this daemon.
+    pub(crate) fn root_process_identity(&self) -> Result<eliot_core::ProcessIdentity> {
+        let pid = self.pid().ok_or_else(|| {
+            Error::new(
+                ErrorCode::ProcessIdentity,
+                "owned plugin child has no live process ID",
+            )
+        })?;
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_root_identity().ok_or_else(|| {
+                Error::new(
+                    ErrorCode::ProcessIdentity,
+                    "owned plugin process group identity is unavailable",
+                )
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(eliot_core::ProcessIdentity {
+                pid,
+                host_boot_id: super::windows::host_boot_id()?,
+                start_time: super::windows::process_start_time(pid)?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = pid;
+            Err(Error::new(
+                ErrorCode::ProcessIdentityUnsupported,
+                "exact plugin process birth identity is unsupported on this platform",
+            ))
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn linux_root_identity(&self) -> Option<eliot_core::ProcessIdentity> {
         let group = self.identity?;
@@ -774,6 +810,96 @@ pub enum RestartCustody {
     },
     /// Closure is not proven, so the reservation stays; names the missing proof.
     Retained { missing: &'static str },
+}
+
+/// The result of terminating a TaskAttempt's recorded plugin process family.
+/// This path is intentionally narrower than an Agent-generation stop: it
+/// accepts only the identity and namespace committed by Task start custody.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaskCustodyTermination {
+    AlreadyClosed,
+    TerminatedAndClosed,
+}
+
+/// Prove or terminate a recorded TaskAttempt process family. Linux signals
+/// only the birth-checked group whose recorded plugin leader is still present;
+/// Windows validates the exact root identity in the named Job before killing
+/// the Job. A reused, escaped, truncated, or otherwise ambiguous identity is
+/// left untouched and returns Unknown.
+pub(crate) fn terminate_recorded_task_custody(
+    namespace: &str,
+    scope_key: &str,
+    generation: i64,
+    identity: &eliot_core::ProcessIdentity,
+) -> Result<TaskCustodyTermination> {
+    if namespace.trim().is_empty()
+        || scope_key.trim().is_empty()
+        || scope_key.chars().any(char::is_control)
+        || generation <= 0
+        || identity.pid == 0
+        || identity.host_boot_id.trim().is_empty()
+        || identity.start_time == 0
+    {
+        return Err(Error::new(
+            ErrorCode::ProcessCustodyUnproven,
+            "Task custody binding is incomplete",
+        ));
+    }
+    let retained = eliot_store::RetainedGeneration {
+        agent: scope_key.to_owned(),
+        generation,
+        custody_namespace: Some(namespace.to_owned()),
+        processes: vec![eliot_store::RecordedProcess {
+            identity: identity.clone(),
+            role: "plugin".to_owned(),
+            exited: false,
+        }],
+        processes_truncated: false,
+    };
+    match restart_custody(&retained)? {
+        RestartCustody::Closed { .. } => return Ok(TaskCustodyTermination::AlreadyClosed),
+        RestartCustody::Retained { .. } => {}
+    }
+
+    #[cfg(windows)]
+    {
+        let name = agent_custody_name(namespace, scope_key, generation);
+        if !super::windows::terminate_named_task_job(&name, identity)? {
+            // The Job may have closed between the first read and the
+            // termination request. Re-read the exact recorded identity before
+            // classifying it as already closed.
+            return match restart_custody(&retained)? {
+                RestartCustody::Closed { .. } => Ok(TaskCustodyTermination::AlreadyClosed),
+                RestartCustody::Retained { .. } => Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task named Job disappeared without a closed-custody proof",
+                )),
+            };
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if identity.host_boot_id != super::unix::host_boot_id()? {
+            return Ok(TaskCustodyTermination::AlreadyClosed);
+        }
+        super::unix::terminate_recorded_task_group(identity.pid, identity.start_time)?;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = &retained;
+        return Err(Error::new(
+            ErrorCode::PlatformUnsupported,
+            "Task process-family termination is unsupported on this platform",
+        ));
+    }
+
+    match restart_custody(&retained)? {
+        RestartCustody::Closed { .. } => Ok(TaskCustodyTermination::TerminatedAndClosed),
+        RestartCustody::Retained { .. } => Err(Error::new(
+            ErrorCode::Unknown,
+            "Task process family termination did not prove closed custody",
+        )),
+    }
 }
 
 #[cfg(windows)]

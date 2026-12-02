@@ -45,6 +45,8 @@ use tokio::{
 };
 use ulid::Ulid;
 
+mod task;
+
 const OUTPUT_BYTES: usize = 128 * 1024;
 const CLEANUP_TIME: Duration = Duration::from_secs(5);
 const CANCEL_TIME: Duration = Duration::from_secs(15);

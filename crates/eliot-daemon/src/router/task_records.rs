@@ -2,8 +2,8 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
-    TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskListRequest,
-    TaskListResponse, TaskMutationResponse,
+    TaskCancelRequest, TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse,
+    TaskListRequest, TaskListResponse, TaskMutationResponse,
 };
 
 impl Router {
@@ -42,6 +42,20 @@ impl Router {
         task_reply(change.value)
     }
 
+    pub(super) async fn task_cancel(
+        &self,
+        params: RpcParams<'_, TaskCancelRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        let request = params.decode()?;
+        request.validate()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        let change = store.cancel_task(&principal_name(principal), &request, &policy, now_ms())?;
+        self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
     pub(super) async fn task_list(
         &self,
         params: RpcParams<'_, TaskListRequest>,
@@ -57,15 +71,17 @@ impl Router {
     ) -> Result<RpcReply<TaskGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        let (task, definition) = self
-            .inner
-            .store
-            .lock()
-            .await
-            .task_definition(&request.task_id)?;
+        let (task, definition, attempt, claim_blocker) = {
+            let store = self.inner.store.lock().await;
+            let (task, definition) = store.task_definition(&request.task_id)?;
+            let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
+            (task, definition, attempt, claim_blocker)
+        };
         let response = crate::work_truth::task_record_reads::read_task_definition_section(
             task,
             &definition,
+            attempt,
+            claim_blocker,
             &request,
             &self.secret_policy_snapshot(),
         )?;

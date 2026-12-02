@@ -7,7 +7,7 @@ use crate::{
         require_minimal_own_server, synthetic_apps_disable, synthetic_swarm_owner_disables,
     },
     native::{
-        NativeClient, NativeLaunch, NativeProcess,
+        NativeClient, NativeFrame, NativeLaunch, NativeProcess,
         types::{
             NativeClientInfo, NativeCollaborationMode, NativeCollaborationModeKind,
             NativeCollaborationSettings, NativeInitializeCapabilities, NativeInitializeParams,
@@ -25,8 +25,9 @@ use crate::{
 use eliot_core::ErrorCode;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
 use eliot_core::{
-    CompactionFailure, CompactionFailureStage, ContextOutcome, Error, InjectArgs, InjectPoint,
-    McpPolicy, NativeStoreBinding, Result, SecretPolicy,
+    CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, Error, InjectArgs,
+    InjectPoint, McpPolicy, NativeStoreBinding, Result, SecretPolicy, TaskAttemptInitialSendParams,
+    TaskAttemptStartParams,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
@@ -51,7 +52,7 @@ use eliot_plugin::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -77,6 +78,20 @@ struct CodexPlugin {
     failed_start: Option<FailedStart>,
     failed_attach: Option<FailedAttach>,
     observer: Option<ObserverSession>,
+    task_session: Option<TaskSession>,
+}
+
+/// A TaskAttempt native session is keyed only by the Task command scope. It
+/// deliberately shares neither AgentSession identity nor Agent event/source
+/// publication state.
+struct TaskSession {
+    scope: CommandScope,
+    native_ref: String,
+    selected_model: String,
+    selected_effort: Option<String>,
+    native: NativeProcess,
+    client: NativeClient,
+    initial_send_started: bool,
 }
 
 struct Initialized {
@@ -480,6 +495,83 @@ fn local_start_plan_profile_error(message: impl Into<String>) -> Error {
     )
 }
 
+/// Apply Codex MCP policy without adding the Agent-scoped Swarm MCP server or
+/// any Agent identity variables to a TaskAttempt's native process.
+fn task_args_with_mcp_disables(
+    mut args: Vec<OsString>,
+    servers: &[crate::mcp::EffectiveMcpServer],
+    plugins: &[String],
+    project_doc_max_bytes: Option<u64>,
+) -> Result<Vec<OsString>> {
+    let mut overrides = Vec::new();
+    if let Some(limit) = project_doc_max_bytes {
+        push_task_override(&mut overrides, "project_doc_max_bytes", limit.to_string());
+    }
+    for plugin in plugins {
+        if !crate::mcp::is_suppressible_plugin_id(plugin) {
+            return Err(local_start_plan_profile_error(
+                "Codex Task cannot suppress a native plugin whose id is not addressable",
+            ));
+        }
+        push_task_override(
+            &mut overrides,
+            &format!("plugins.{plugin}.enabled"),
+            "false".to_owned(),
+        );
+    }
+    for server in servers {
+        if !crate::mcp::is_addressable_override_name(&server.name) {
+            return Err(local_start_plan_profile_error(
+                "Codex Task cannot suppress a native server whose name is not addressable",
+            ));
+        }
+        if let Some(command) = &server.command {
+            push_task_override(
+                &mut overrides,
+                &format!("mcp_servers.{}.command", server.name),
+                toml_string(command)?,
+            );
+        }
+        if let Some(url) = &server.url {
+            push_task_override(
+                &mut overrides,
+                &format!("mcp_servers.{}.url", server.name),
+                toml_string(url)?,
+            );
+        }
+        if server.command.is_none() && server.url.is_none() {
+            return Err(local_start_plan_profile_error(
+                "Codex Task cannot suppress a native server without a usable transport",
+            ));
+        }
+        push_task_override(
+            &mut overrides,
+            &format!("mcp_servers.{}.enabled", server.name),
+            "false".to_owned(),
+        );
+    }
+    let position = args
+        .iter()
+        .position(|arg| arg == OsStr::new("app-server"))
+        .ok_or_else(|| local_start_plan_profile_error("Codex app-server route is unavailable"))?;
+    args.splice(position..position, overrides);
+    Ok(args)
+}
+
+fn push_task_override(args: &mut Vec<OsString>, key: &str, value: String) {
+    args.push(OsString::from("-c"));
+    args.push(OsString::from(format!("{key}={value}")));
+}
+
+fn toml_string(value: &str) -> Result<String> {
+    serde_json::to_string(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Codex Task override could not be encoded",
+        )
+    })
+}
+
 pub(crate) async fn run() -> Result<()> {
     let mut peer = Peer::stdio();
     let client = peer.client();
@@ -518,6 +610,13 @@ pub(crate) async fn run() -> Result<()> {
                             },
                         ).await;
                     }
+                    native_endpoint_retired = true;
+                    break;
+                }
+                () = eliot_plugin::native_lifecycle::wait_for_native_exit(
+                    plugin.task_session.as_mut().map(|session| &mut session.native.transport)
+                ), if plugin.task_session.is_some() => {
+                    plugin.task_session = None;
                     native_endpoint_retired = true;
                     break;
                 }
@@ -615,6 +714,8 @@ impl CodexPlugin {
             "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
             "agent.start" => Box::pin(self.start(&request.params, client)).await,
+            "task.start" => self.task_start(&request.params).await,
+            "task.initial_send" => self.task_initial_send(&request.params).await,
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
             "agent.command" => self.command(&request.params).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
@@ -1014,6 +1115,378 @@ impl CodexPlugin {
             .ok_or_else(|| not_initialized("Codex"))?;
         validate_start_plan(&params, initialized)?;
         Ok(json!({"validated": true}))
+    }
+
+    /// Open the native Codex thread for a TaskAttempt without entering the
+    /// Agent start/event path. The exact session binding is returned before
+    /// the daemon is allowed to call `task.initial_send`.
+    async fn task_start(&mut self, raw: &Value) -> Result<Value> {
+        if self.task_session.is_some() || self.session.is_some() {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Codex plugin already owns a controlled native session",
+            ));
+        }
+        let params: TaskAttemptStartParams =
+            decode(raw, "Codex TaskAttempt start params are invalid")?;
+        params.validate()?;
+        let initialized = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| not_initialized("Codex"))?;
+        let profile = params.profile.as_object().ok_or_else(|| {
+            local_start_plan_profile_error("TaskAttempt requires a frozen Codex profile")
+        })?;
+        if profile.get("harness").and_then(Value::as_str) != Some("codex") {
+            return Err(local_start_plan_profile_error(
+                "Codex TaskAttempt received a profile for another harness",
+            ));
+        }
+        let route = CodexRoute::from_profile(&params.profile)?;
+        let frozen_store = frozen_store_binding(profile)?;
+        let fields: ProfileFields =
+            serde_json::from_value(params.profile.clone()).map_err(|error| {
+                local_start_plan_profile_error(format!("Codex frozen profile is invalid: {error}"))
+            })?;
+        let requested_model = fields.model.filter(|value| !value.trim().is_empty());
+        let daemon_model = fields.daemon_model.filter(|value| !value.trim().is_empty());
+        if requested_model
+            .as_ref()
+            .zip(daemon_model.as_ref())
+            .is_some_and(|(requested, frozen)| requested != frozen)
+        {
+            return Err(local_start_plan_profile_error(
+                "Codex frozen daemon model does not match the requested model",
+            ));
+        }
+        let requested_effort = fields.effort.filter(|value| !value.trim().is_empty());
+        let sandbox_mode = match fields.permissions {
+            SandboxPermissions::ReadOnly => NativeSandboxMode::ReadOnly,
+            SandboxPermissions::WorkspaceWrite => NativeSandboxMode::WorkspaceWrite,
+            SandboxPermissions::DangerFullAccess => NativeSandboxMode::DangerFullAccess,
+        };
+        let approval_policy = fields.approval_policy.as_str().to_owned();
+        let workspace = PathBuf::from(&params.workspace);
+        if !workspace.is_dir() {
+            return Err(local_start_plan_profile_error(
+                "Codex TaskAttempt workspace must be an existing directory",
+            ));
+        }
+        let program = profile
+            .get("cmd")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                    .map(OsString::from)
+                    .ok_or_else(|| {
+                        local_start_plan_profile_error(
+                            "Codex profile cmd must be one executable path",
+                        )
+                    })
+            })
+            .transpose()?
+            .unwrap_or_else(|| OsString::from("codex"));
+        let mut target =
+            target_environment(Some(&params.target_environment), profile.get("pass_env"))?;
+        for (name, value) in [
+            ("ELIOT_TASK_ID", params.scope.task.as_str()),
+            ("ELIOT_TASK_OP_ID", params.scope.op_id.as_str()),
+            ("ELIOT_TASK_ATTEMPT_ID", params.scope.attempt_id.as_str()),
+        ] {
+            target
+                .variables
+                .push((OsString::from(name), OsString::from(value)));
+        }
+        let mut secrets = target.secrets;
+        let mut metadata_secrets = target.metadata_secrets;
+        route.capture_client_secret(
+            &target.variables,
+            &mut secrets,
+            &mut metadata_secrets,
+            true,
+        )?;
+        secrets.push(initialized.credential.clone());
+        metadata_secrets.push(initialized.credential.clone());
+        let base_args = route.args_with_native_subagents(fields.native_subagents.as_deref())?;
+        let launch = NativeLaunch {
+            program: program.clone(),
+            args: base_args.clone(),
+            cwd: workspace.clone(),
+            environment: target.variables.clone(),
+        };
+        let (mcp_policy, mcp_allow) = policy_from_profile(profile)?;
+        let cloud_hostname = cloud_hostname_from_profile(profile);
+        let executable = std::env::current_exe().map_err(|error| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                format!("resolve Eliot executable for Task MCP exclusion: {error}"),
+            )
+        })?;
+        let executable_text = executable.to_str();
+        let project_doc_max_bytes = crate::instructions::project_doc_override(profile);
+        let probe_surface = crate::discovery::read_effective_mcp_surface(
+            &launch,
+            &frozen_store,
+            &metadata_secrets,
+            &secrets,
+            Instant::now() + RPC_TIMEOUT,
+        )
+        .await?;
+        let (mut mcp_disables, plugin_disables) = if mcp_policy == McpPolicy::Minimal {
+            (
+                compute_disables(
+                    &probe_surface.servers,
+                    &mcp_allow,
+                    "",
+                    &metadata_secrets,
+                    executable_text,
+                    cloud_hostname.as_deref(),
+                )?,
+                compute_plugin_disables(&probe_surface.plugins, &mcp_allow)?,
+            )
+        } else {
+            (
+                compute_owner_disables(
+                    &probe_surface.servers,
+                    "",
+                    executable_text,
+                    cloud_hostname.as_deref(),
+                    &metadata_secrets,
+                )?,
+                Vec::new(),
+            )
+        };
+        for synthetic in synthetic_swarm_owner_disables() {
+            if !mcp_disables
+                .iter()
+                .any(|existing| existing.name == synthetic.name)
+            {
+                mcp_disables.push(synthetic);
+            }
+        }
+        if mcp_policy == McpPolicy::Minimal
+            && let Some(apps) = synthetic_apps_disable(&mcp_allow)
+            && !mcp_disables
+                .iter()
+                .any(|existing| existing.name == apps.name)
+        {
+            mcp_disables.push(apps);
+        }
+        let args = task_args_with_mcp_disables(
+            base_args,
+            &mcp_disables,
+            &plugin_disables,
+            project_doc_max_bytes,
+        )?;
+        let launch = NativeLaunch {
+            program,
+            args,
+            cwd: workspace.clone(),
+            environment: target.variables,
+        };
+        let launch = crate::discovery::pinned_launch_for_binding(&launch, &frozen_store)?;
+        let mut native =
+            NativeProcess::spawn(launch, SecretPolicy::new(secrets.iter().cloned())).await?;
+        let frames = native.take_frames()?;
+        let client = native.client();
+        // Task's launch slice only consumes exact thread/turn acknowledgments.
+        // Drain notifications so the native transport remains bounded; reject
+        // arbitrary server callbacks without granting a local Owner action.
+        let frame_client = client.clone();
+        tokio::spawn(async move {
+            let mut frames = frames;
+            while let Some(frame) = frames.recv().await {
+                if let NativeFrame::Request { id, method, params } = frame {
+                    let response = match method.as_str() {
+                        "item/commandExecution/requestApproval"
+                        | "item/fileChange/requestApproval" => {
+                            json!({"decision": "decline"})
+                        }
+                        "item/tool/requestUserInput" => {
+                            let answers = params
+                                .get("questions")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|question| question.get("id").and_then(Value::as_str))
+                                .map(|id| (id.to_owned(), json!({"answers": []})))
+                                .collect::<serde_json::Map<_, _>>();
+                            json!({"answers": answers})
+                        }
+                        _ => json!({}),
+                    };
+                    let _ = frame_client
+                        .reply_server_request(id, response, Instant::now() + RPC_TIMEOUT)
+                        .await;
+                }
+            }
+        });
+        let (selected, native_scope) = Self::initialize_native(
+            &client,
+            &workspace,
+            requested_model.as_deref(),
+            daemon_model.as_deref(),
+            requested_effort.as_deref(),
+            false,
+            NativeStartContext {
+                route: &route,
+                store: &frozen_store,
+                catalogue_digest: profile
+                    .get("native_launch_metadata")
+                    .and_then(|metadata| metadata.get("catalogue_digest"))
+                    .and_then(Value::as_str),
+                metadata_secrets: &metadata_secrets,
+                resuming: params.native_session.is_some(),
+            },
+        )
+        .await?;
+        let thread_method;
+        let thread_params = if let Some(session) = &params.native_session {
+            session.validate()?;
+            if session.native_scope != native_scope {
+                return Err(Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "TaskAttempt resume session is outside the authenticated Codex scope",
+                ));
+            }
+            thread_method = "thread/resume";
+            serde_json::to_value(NativeThreadResumeParams {
+                thread_id: session.native_ref.clone(),
+                exclude_turns: true,
+                model: Some(selected.id.clone()),
+                model_provider: Some(route.provider().to_owned()),
+                cwd: Some(workspace.to_string_lossy().into_owned()),
+                sandbox: Some(sandbox_mode),
+                approval_policy: Some(json!(approval_policy)),
+                developer_instructions: None,
+                config: NativeThreadConfigOverrides::from_profile(
+                    selected.effort.clone(),
+                    fields.native_subagents.as_deref(),
+                    false,
+                    &[],
+                ),
+            })
+        } else {
+            thread_method = "thread/start";
+            serde_json::to_value(NativeThreadStartParams {
+                cwd: Some(workspace.to_string_lossy().into_owned()),
+                model: Some(selected.id.clone()),
+                model_provider: Some(route.provider().to_owned()),
+                sandbox: Some(sandbox_mode),
+                approval_policy: Some(json!(approval_policy)),
+                developer_instructions: None,
+                config: NativeThreadConfigOverrides::from_profile(
+                    selected.effort.clone(),
+                    fields.native_subagents.as_deref(),
+                    false,
+                    &[],
+                ),
+                service_tier: None,
+                ephemeral: None,
+            })
+        }
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex TaskAttempt thread params could not be encoded",
+            )
+        })?;
+        let response = client
+            .call(thread_method, thread_params, Instant::now() + RPC_TIMEOUT)
+            .await?;
+        let readback: ThreadStartReadback = serde_json::from_value(response).map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Codex TaskAttempt thread response omitted its exact native session",
+            )
+        })?;
+        let native_ref = readback.thread.id;
+        if native_ref.trim().is_empty()
+            || params
+                .native_session
+                .as_ref()
+                .is_some_and(|expected| expected.native_ref != native_ref)
+        {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Codex TaskAttempt thread identity did not match its exact binding",
+            ));
+        }
+        let task_session = TaskSession {
+            scope: params.scope,
+            native_ref: native_ref.clone(),
+            selected_model: selected.id,
+            selected_effort: selected.effort,
+            native,
+            client,
+            initial_send_started: false,
+        };
+        self.task_session = Some(task_session);
+        Ok(json!({"native_scope": native_scope, "native_ref": native_ref}))
+    }
+
+    async fn task_initial_send(&mut self, raw: &Value) -> Result<Value> {
+        let params: TaskAttemptInitialSendParams =
+            decode(raw, "Codex TaskAttempt initial-send params are invalid")?;
+        params.validate()?;
+        let session = self.task_session.as_mut().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "Codex TaskAttempt session has not started",
+            )
+        })?;
+        if session.scope != params.scope {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Codex TaskAttempt initial-send scope does not match its session",
+            ));
+        }
+        if session.initial_send_started {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Codex TaskAttempt initial turn was already dispatched or is unresolved",
+            ));
+        }
+        session.initial_send_started = true;
+        let turn = session
+            .client
+            .call(
+                "turn/start",
+                serde_json::to_value(NativeTurnStartParams {
+                    thread_id: session.native_ref.clone(),
+                    input: vec![NativeUserInput::Text(NativeTextUserInput::text(
+                        params.text,
+                    ))],
+                    cwd: None,
+                    model: Some(session.selected_model.clone()),
+                    effort: session.selected_effort.clone(),
+                    collaboration_mode: None,
+                    sandbox_policy: None,
+                    client_user_message_id: None,
+                })
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Codex TaskAttempt initial-turn params could not be encoded",
+                    )
+                })?,
+                Instant::now() + RPC_TIMEOUT,
+            )
+            .await?;
+        let turn: NativeTurnStartResponse = serde_json::from_value(turn).map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Codex TaskAttempt initial turn omitted its exact turn identity",
+            )
+        })?;
+        if turn.turn.id.trim().is_empty() {
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Codex TaskAttempt initial turn returned an empty identity",
+            ));
+        }
+        Ok(json!({"turn_id": turn.turn.id}))
     }
 
     async fn start(&mut self, raw: &Value, peer: &PeerClient) -> Result<Value> {
@@ -3168,6 +3641,15 @@ impl CodexPlugin {
             }
         }
         self.observer = None;
+        if let Some(mut session) = self.task_session.take() {
+            let result = session
+                .native
+                .terminate(best_effort, Instant::now() + RPC_TIMEOUT)
+                .await;
+            if !best_effort {
+                result?;
+            }
+        }
         eliot_plugin::session::shutdown_session(
             self.session.as_mut(),
             best_effort,

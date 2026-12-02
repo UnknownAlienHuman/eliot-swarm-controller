@@ -863,6 +863,24 @@ legacy_writers = []
 callers = ["src/router/task_records.rs", "src/router/work_truth.rs"]
 
 [[table]]
+name = "task_attempts"
+owner = "src/task_attempts.rs"
+legacy_writers = []
+callers = ["src/router/command/task_execution.rs", "src/router/task_records.rs"]
+
+[[table]]
+name = "task_attempt_custody"
+owner = "src/task_attempts.rs"
+legacy_writers = []
+callers = ["src/plugin_host/host/task_runtime.rs", "src/router/command/task_execution.rs", "src/stand_cleanup.rs", "src/workspaces/task.rs"]
+
+[[table]]
+name = "task_runtime_intents"
+owner = "src/task_attempts.rs"
+legacy_writers = []
+callers = ["src/plugin_host/host/task_runtime.rs", "src/router/command/task_execution.rs"]
+
+[[table]]
 name = "task_admissions"
 owner = "src/tasks.rs"
 legacy_writers = []

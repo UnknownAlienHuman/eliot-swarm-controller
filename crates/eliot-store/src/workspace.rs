@@ -2255,6 +2255,21 @@ impl Store {
 pub struct StandWorkspaceRecord {
     pub preparation: WorkspacePreparation,
     pub scratch: Vec<String>,
+    /// Frozen Task Attempt custody when this worktree belongs to Task execution.
+    /// Stand cleanup uses it to prove the Attempt is stopped and to admit only
+    /// the exact generated `.swarm/task.md` file as managed scratch.
+    pub task_custody: Option<TaskWorkspaceCustody>,
+    pub task_attempt_status: Option<eliot_core::AttemptStatus>,
+}
+
+fn ensure_stand_workspace_capacity(current: usize) -> Result<()> {
+    if current >= 256 {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "stand workspace count exceeds cleanup bound",
+        ));
+    }
+    Ok(())
 }
 
 impl Store {
@@ -2282,42 +2297,173 @@ impl Store {
                 |row| row.get(0),
             )
             .map_err(sql_error)?;
-        if !table_exists {
-            return Ok((Vec::new(), 0));
-        }
-        let mut statement = connection
-            .prepare(&format!(
-                "SELECT {WORKSPACE_COLUMNS},
-                        (SELECT a.profile_snapshot FROM agents a WHERE a.id = workspaces.agent)
-                 AS profile_snapshot FROM workspaces ORDER BY agent"
-            ))
-            .map_err(sql_error)?;
-        let mut rows = statement.query([]).map_err(sql_error)?;
         let mut records = Vec::new();
         let mut skipped = 0;
-        while let Some(row) = rows.next().map_err(sql_error)? {
-            let worktree_path: String = row.get("worktree_path").map_err(sql_error)?;
-            if !owns_worktree(&worktree_path) {
-                skipped += 1;
-                continue;
+        if table_exists {
+            let mut statement = connection
+                .prepare(&format!(
+                    "SELECT {WORKSPACE_COLUMNS},
+                        (SELECT a.profile_snapshot FROM agents a WHERE a.id = workspaces.agent)
+                 AS profile_snapshot FROM workspaces ORDER BY agent"
+                ))
+                .map_err(sql_error)?;
+            let mut rows = statement.query([]).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                let worktree_path: String = row.get("worktree_path").map_err(sql_error)?;
+                if !owns_worktree(&worktree_path) {
+                    skipped += 1;
+                    continue;
+                }
+                ensure_stand_workspace_capacity(records.len())?;
+                let preparation = workspace_from_row(row).map_err(sql_error)?;
+                let snapshot_text: Option<String> =
+                    row.get("profile_snapshot").map_err(sql_error)?;
+                let scratch = snapshot_text
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|value| value.get("scratch").cloned())
+                    .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+                    .unwrap_or_default();
+                records.push(StandWorkspaceRecord {
+                    preparation,
+                    scratch,
+                    task_custody: None,
+                    task_attempt_status: None,
+                });
             }
-            if records.len() >= 256 {
+        }
+
+        // Task Attempt worktrees are stored with the Attempt, not in the
+        // Agent-owned `workspaces` table. Read them through their owner module
+        // on this same read-only connection so private-stand cleanup sees the
+        // exact custody that admitted the stand worktree.
+        let task_tables_exist = ["task_attempts", "task_attempt_custody"]
+            .into_iter()
+            .map(|table| {
+                connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                        [table],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(sql_error)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if task_tables_exist[0] != task_tables_exist[1] {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task workspace custody schema is incomplete",
+            ));
+        }
+        if task_tables_exist[0] {
+            let export_pending_exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='export_pending')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            if !export_pending_exists {
                 return Err(Error::new(
-                    ErrorCode::Unavailable,
-                    "stand workspace count exceeds cleanup bound",
+                    ErrorCode::SourceIntegrity,
+                    "Task definition revision schema is missing",
                 ));
             }
-            let preparation = workspace_from_row(row).map_err(sql_error)?;
-            let snapshot_text: Option<String> = row.get("profile_snapshot").map_err(sql_error)?;
-            let scratch = snapshot_text
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .and_then(|value| value.get("scratch").cloned())
-                .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
-                .unwrap_or_default();
-            records.push(StandWorkspaceRecord {
-                preparation,
-                scratch,
-            });
+            let mut after = None;
+            loop {
+                let page = super::task_attempts::task_workspace_custody_page_on(
+                    &connection,
+                    after
+                        .as_ref()
+                        .map(|(task, generation, attempt): &(String, i64, String)| {
+                            (task.as_str(), *generation, attempt.as_str())
+                        }),
+                    100,
+                )?;
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after = Some((
+                    last.scope.task.clone(),
+                    last.scope.r#gen,
+                    last.scope.attempt_id.clone(),
+                ));
+                for row in page {
+                    if row.project_id != row.custody.project_id || row.scope != row.custody.scope {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Task workspace page identity does not match its custody",
+                        ));
+                    }
+                    let attempt_status = row.attempt_status;
+                    let custody = row.custody;
+                    let Some(input) = custody.preparation.as_ref() else {
+                        // A non-reserved attempt has no workspace to clean.
+                        // Retain malformed/partial custody for the daemon's
+                        // fail-closed stand-custody check.
+                        if custody.state == "not_reserved" {
+                            continue;
+                        }
+                        ensure_stand_workspace_capacity(records.len())?;
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Task Attempt workspace custody has no frozen preparation",
+                        ));
+                    };
+                    if !owns_worktree(&input.worktree_path) {
+                        skipped += 1;
+                        continue;
+                    }
+                    ensure_stand_workspace_capacity(records.len())?;
+                    if custody.project_id != input.project
+                        || custody
+                            .task_definition
+                            .as_ref()
+                            .is_none_or(|definition| definition.project_id != custody.project_id)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "Task Attempt workspace definition does not match its custody",
+                        ));
+                    }
+                    let phase = match (custody.state.as_str(), custody.ready) {
+                        ("reserved", false) => WorkspacePhase::Creating,
+                        ("ready", true) => WorkspacePhase::Ready,
+                        ("removed", _) => WorkspacePhase::Removed,
+                        ("unknown", _) | ("reserved", true) | ("ready", false) => {
+                            WorkspacePhase::Unknown
+                        }
+                        _ => {
+                            return Err(Error::new(
+                                ErrorCode::SourceIntegrity,
+                                "Task Attempt workspace state is invalid",
+                            ));
+                        }
+                    };
+                    let preparation = WorkspacePreparation {
+                        agent: custody.scope.attempt_id.clone(),
+                        target_generation: custody.scope.r#gen,
+                        start_command_id: custody.scope.op_id.clone(),
+                        project: input.project.clone(),
+                        repo_path: input.repo_path.clone(),
+                        repo_common_dir: input.repo_common_dir.clone(),
+                        requested_branch: input.requested_branch.clone(),
+                        base_ref: input.base_ref.clone(),
+                        base_oid: input.base_oid.clone(),
+                        worktree_path: input.worktree_path.clone(),
+                        frozen_setup: input.frozen_setup.clone(),
+                        phase,
+                        setup_index: 0,
+                        outcome: None,
+                        updated_at: 0,
+                    };
+                    records.push(StandWorkspaceRecord {
+                        preparation,
+                        scratch: vec![".swarm".to_owned()],
+                        task_custody: Some(custody),
+                        task_attempt_status: Some(attempt_status),
+                    });
+                }
+            }
         }
         Ok((records, skipped))
     }

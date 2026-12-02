@@ -151,10 +151,21 @@ impl Store {
         if settled != 1 {
             return Err(qualification_changed());
         }
-        let event = if let (Some(task_id), Some(refusal)) = (task_id, &record.refusal)
+        let event = if record.refusal.is_none() {
+            Some(insert_daemon_event(
+                &tx,
+                record.checked_at_ms,
+                "task.route_qualified",
+                "daemon",
+                None,
+                None,
+                json!({"route_id": request.route_id}),
+            )?)
+        } else if let (Some(task_id), Some(refusal)) = (task_id, &record.refusal)
             && !prior_refusal.is_some_and(|prior| {
                 prior.binding == record.binding && prior.refusal == record.refusal
-            }) {
+            })
+        {
             Some(insert_daemon_event(
                 &tx,
                 record.checked_at_ms,
@@ -440,7 +451,10 @@ fn qualification_request(
     Ok(None)
 }
 
-fn latest_qualification(conn: &Connection, route_id: &str) -> Result<Option<RouteQualification>> {
+pub(super) fn latest_qualification(
+    conn: &Connection,
+    route_id: &str,
+) -> Result<Option<RouteQualification>> {
     conn.query_row(
         "SELECT result FROM route_qualifications WHERE route_id = ?1 AND result IS NOT NULL ORDER BY rowid DESC LIMIT 1",
         [route_id],

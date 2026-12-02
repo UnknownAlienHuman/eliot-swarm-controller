@@ -383,7 +383,13 @@ pub use switch::{
     SwitchLiveCheckout, SwitchReservation, SwitchWork,
 };
 mod swarm_usage;
+pub(crate) mod task_attempts;
 mod tasks;
+pub use task_attempts::{
+    TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome,
+    TaskDispatchState, TaskIntentKind, TaskRuntimeIntent, TaskStopProof, TaskWorkspaceCustody,
+    TaskWorkspaceCustodyRow,
+};
 pub use tasks::{TaskExport, TaskExportNotice};
 mod work_truth;
 pub use work_truth::{

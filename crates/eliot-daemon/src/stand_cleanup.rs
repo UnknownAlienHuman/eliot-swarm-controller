@@ -2043,6 +2043,7 @@ pub(crate) async fn plan_external_git(
         return Err(Error::new(ErrorCode::NotAllowed, message));
     }
     let (workspaces, _) = load_external_workspaces(stand_root)?;
+    require_task_workspace_custody_closed(&workspaces)?;
     if workspaces.is_empty() {
         return Ok(());
     }
@@ -2125,6 +2126,8 @@ async fn cleanup_stand_external_git_with_policy(
     registration: &mut StandRegistration,
     require_merged: bool,
 ) -> Result<StandExternalCleanupReport> {
+    let (task_workspaces, _) = load_external_workspaces(stand_root)?;
+    require_task_workspace_custody_closed(&task_workspaces)?;
     if let Some(pending) = registration.pending_write_guard.clone() {
         WorktreeWriteGuard::recover(Path::new(&pending.worktree_path), &pending.journal)?;
         registration.pending_write_guard = None;
@@ -2132,6 +2135,7 @@ async fn cleanup_stand_external_git_with_policy(
     }
     let unusable = unusable_worktree_records(registry, registry_file)?;
     let (workspaces, skipped_foreign_workspaces) = load_external_workspaces(stand_root)?;
+    require_task_workspace_custody_closed(&workspaces)?;
     let mut report = StandExternalCleanupReport {
         skipped_foreign_workspaces,
         ..StandExternalCleanupReport::default()
@@ -2485,7 +2489,14 @@ async fn remove_guarded_stand_worktree(
 ) -> GuardedOutcome {
     #[cfg(not(windows))]
     let _ = guard;
-    let scratch = if require_merged {
+    let task_markdown = match task_workspace_markdown(rec) {
+        Ok(markdown) => markdown,
+        Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
+    };
+    let task_scratch = [".swarm".to_owned()];
+    let scratch = if task_markdown.is_some() {
+        &task_scratch[..]
+    } else if require_merged {
         &[][..]
     } else {
         rec.scratch.as_slice()
@@ -2509,6 +2520,9 @@ async fn remove_guarded_stand_worktree(
         Ok(Err(error)) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
         Err(_) => return GuardedOutcome::Kept("unavailable".to_owned()),
     };
+    if require_merged && task_markdown.is_some() && tip != rec.preparation.base_oid {
+        return GuardedOutcome::Kept("task_workspace_branch_changed".to_owned());
+    }
     if require_merged
         && let Err(error) = git
             .require_automatic_removal_merge(&rec.preparation, &tip, deadline)
@@ -2517,12 +2531,39 @@ async fn remove_guarded_stand_worktree(
         return GuardedOutcome::Kept(error.code.as_str().to_owned());
     }
 
+    // A Task's one-way metadata file is the only unmerged leaf admitted by
+    // stand cleanup. Check every candidate before deleting any one of them so
+    // an unexpected sibling cannot leave a partially cleaned worktree.
+    if let Some(expected) = task_markdown.as_deref() {
+        for candidate in &files {
+            if !is_task_metadata_path(&rec.preparation, candidate) {
+                return GuardedOutcome::Kept("task_workspace_scratch_retained".to_owned());
+            }
+            let verified = match checked_stand_scratch_file(
+                stand_root,
+                &rec.preparation,
+                scratch,
+                candidate,
+                #[cfg(windows)]
+                guard,
+            ) {
+                Ok(file) => file,
+                Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
+            };
+            match read_stand_scratch_file(&verified) {
+                Ok(actual) if actual == expected => {}
+                Ok(_) => return GuardedOutcome::Kept("task_definition_changed".to_owned()),
+                Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
+            }
+        }
+    }
+
     let mut mutated = false;
     for candidate in files {
         let verified = match checked_stand_scratch_file(
             stand_root,
             &rec.preparation,
-            &rec.scratch,
+            scratch,
             &candidate,
             #[cfg(windows)]
             guard,
@@ -2539,6 +2580,28 @@ async fn remove_guarded_stand_worktree(
                 };
             }
         };
+        if let Some(expected) = task_markdown.as_deref() {
+            let matches_expected = read_stand_scratch_file(&verified)
+                .is_ok_and(|actual| actual.as_slice() == expected);
+            if !is_task_metadata_path(&rec.preparation, &candidate) || !matches_expected {
+                return GuardedOutcome::Kept("task_definition_changed".to_owned());
+            }
+            let Some(parent_path) = candidate.parent() else {
+                return GuardedOutcome::Kept("task_metadata_parent_changed".to_owned());
+            };
+            let parent = match Directory::open(parent_path) {
+                Ok(parent) => parent,
+                Err(error) => return GuardedOutcome::Kept(error.code.as_str().to_owned()),
+            };
+            mutated = true;
+            if parent.remove_file("task.md", expected).is_err() {
+                return GuardedOutcome::Unknown {
+                    code: "workspace_task_metadata_delete_unknown".to_owned(),
+                    leave_guard_active: false,
+                };
+            }
+            continue;
+        }
         mutated = true;
         #[cfg(windows)]
         let removed = {
@@ -2615,6 +2678,85 @@ async fn remove_guarded_stand_worktree(
             leave_guard_active: false,
         },
     }
+}
+
+fn task_workspace_markdown(rec: &StandWorkspaceRecord) -> Result<Option<Vec<u8>>> {
+    let Some(custody) = rec.task_custody.as_ref() else {
+        return Ok(None);
+    };
+    custody.scope.validate()?;
+    let definition = custody.task_definition.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task workspace has no frozen definition for metadata cleanup",
+        )
+    })?;
+    definition.validate()?;
+    if definition.project_id != custody.project_id || rec.preparation.project != custody.project_id
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task workspace definition does not match its frozen project",
+        ));
+    }
+    crate::work_truth::render_task_definition(&custody.scope.task, custody.scope.rev, definition)
+        .map(|text| Some(text.into_bytes()))
+}
+
+fn is_task_metadata_path(preparation: &WorkspacePreparation, candidate: &Path) -> bool {
+    let expected = Path::new(&preparation.worktree_path)
+        .join(".swarm")
+        .join("task.md");
+    workspace_path_key(&expected.to_string_lossy())
+        == workspace_path_key(&candidate.to_string_lossy())
+}
+
+fn read_stand_scratch_file(file: &StandScratchFile) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        let mut copy = file.file.try_clone().map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Task metadata file could not be read back",
+            )
+        })?;
+        crate::platform::script_file::read(&mut copy)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(file).map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Task metadata file could not be read back",
+            )
+        })
+    }
+}
+
+fn task_workspace_custody_closed(workspace: &StandWorkspaceRecord) -> bool {
+    let Some(custody) = workspace.task_custody.as_ref() else {
+        return true;
+    };
+    workspace.task_attempt_status == Some(eliot_core::AttemptStatus::Stopped)
+        && custody.stop_proof.is_some()
+        && match custody.state.as_str() {
+            "ready" => custody.ready,
+            "removed" => true,
+            _ => false,
+        }
+}
+
+fn require_task_workspace_custody_closed(workspaces: &[StandWorkspaceRecord]) -> Result<()> {
+    if workspaces
+        .iter()
+        .any(|workspace| !task_workspace_custody_closed(workspace))
+    {
+        return Err(Error::new(
+            ErrorCode::StandCustodyUnsettled,
+            "stand has live or unknown Task Attempt workspace custody",
+        ));
+    }
+    Ok(())
 }
 
 fn unregistered_worktree() -> Error {
@@ -2709,6 +2851,7 @@ fn require_stand_cleanup_custody_closed(stand_root: &Path) -> Result<()> {
     }
     // Foreign workspace rows belong to the source Store. The stand never acts on them.
     let (workspaces, _) = load_stand_workspaces(stand_root, &store_path)?;
+    require_task_workspace_custody_closed(&workspaces)?;
     if workspaces
         .iter()
         .any(|entry| entry.preparation.phase == eliot_core::WorkspacePhase::Unknown)

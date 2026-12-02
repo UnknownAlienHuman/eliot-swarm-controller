@@ -936,8 +936,11 @@ pub(crate) struct TaskArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum TaskCommand {
-    /// Create a Task from a complete JSON definition. Requires --id.
+    /// Create a Task under a registered Project from a complete JSON definition. Requires --project and --id.
     Create {
+        /// Registered Project ID that owns the Task.
+        #[arg(long)]
+        project: String,
         /// Read the JSON definition from FILE. Use - to read stdin.
         #[arg(
             long,
@@ -975,6 +978,15 @@ pub(crate) enum TaskCommand {
             required_unless_present = "definition"
         )]
         definition_json: Option<String>,
+    },
+    /// Cancel a Task at the expected revision. Requires --id.
+    Cancel {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long)]
+        reason: String,
     },
     /// List durable Tasks after an opaque cursor.
     List {

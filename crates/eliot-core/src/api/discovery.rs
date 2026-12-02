@@ -417,10 +417,13 @@ macro_rules! swarm_methods {
                 "Read one retained Agent-generation binding's task text, coverage manifest or a numbered source in a pinned revision.", {"agent":"a1","generation":1,"task_command":$crate::api::discovery::EXAMPLE_ID,"section":"manifest"};
             TaskCreate: "task.create", $crate::api::TaskCreateRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_create(request, principal),
-                "Commit a new Task definition. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+                "Commit a new Task definition under a registered Project. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"definition":{"project_id":"project-1","source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
             TaskEdit: "task.edit", $crate::api::TaskEditRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_edit(request, principal),
                 "Replace a ready Task's complete definition at its expected revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"definition":{"source_request":"Update the guide.","goal":"Document setup","criteria":["C1: Setup is documented"],"scope":["docs/**"],"kind":"change"}};
+            TaskCancel: "task.cancel", $crate::api::TaskCancelRequest => $crate::api::TaskMutationResponse,
+                true, [Owner], false, 30, direct task_cancel(request, principal),
+                "Cancel a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"No longer needed"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
                 false, [Owner], false, 30, direct task_list(request),
                 "Page current durable Tasks and their Git export progress.", {"limit":10};
@@ -977,6 +980,7 @@ checked_requests! {
     super::BindingGetRequest => super::BindingGetResponse, BindingGet;
     super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
     super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
+    super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
     super::TaskListRequest => super::TaskListResponse, TaskList;
     super::TaskGetRequest => super::TaskGetResponse, TaskGet;
     super::CheckpointListRequest => super::CheckpointListResponse, CheckpointList;

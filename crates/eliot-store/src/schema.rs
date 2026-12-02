@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = ROUTE_QUALIFICATION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_EXECUTION_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -55,6 +55,7 @@ const EVENT_PRUNE_COVERAGE_VERSION: i64 = 161;
 const ACCEPTED_DEFINITIONS_VERSION: i64 = 162;
 const TASK_DEFINITIONS_VERSION: i64 = 163;
 const ROUTE_QUALIFICATION_VERSION: i64 = 164;
+const TASK_EXECUTION_VERSION: i64 = 165;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3023,6 +3024,80 @@ impl Store {
                  CREATE INDEX route_qualifications_latest ON route_qualifications(route_id)
                      WHERE result IS NOT NULL;",
                 Some(ROUTE_QUALIFICATION_VERSION),
+            )?;
+        }
+        if current < TASK_EXECUTION_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE tasks ADD COLUMN project_id TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE tasks ADD COLUMN current_attempt_id TEXT;
+                 CREATE TABLE task_attempts (
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     gen INTEGER NOT NULL CHECK (gen > 0),
+                     attempt_id TEXT NOT NULL UNIQUE,
+                     authorized_rev INTEGER NOT NULL CHECK (authorized_rev > 0),
+                     role TEXT NOT NULL,
+                     n INTEGER NOT NULL CHECK (n > 0),
+                     status TEXT NOT NULL CHECK (status IN
+                         ('starting','running','stopping','stopped','lost','parked')),
+                     budget_charge TEXT NOT NULL CHECK (budget_charge IN
+                         ('reserved','spent','released')),
+                     native_work TEXT NOT NULL CHECK (native_work IN
+                         ('not_observed','confirmed_absent','observed','unknown')),
+                     deadline_ms INTEGER NOT NULL,
+                     route_binding_json TEXT NOT NULL CHECK (json_valid(route_binding_json)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY(task_id, gen, attempt_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_attempts_account_occupied ON task_attempts(
+                     json_extract(route_binding_json,'$.account_id'), status)
+                   WHERE status IN ('starting','running','stopping','lost');
+                 CREATE TABLE task_attempt_custody (
+                     task_id TEXT NOT NULL,
+                     gen INTEGER NOT NULL,
+                     attempt_id TEXT NOT NULL UNIQUE,
+                     custody_namespace TEXT NOT NULL,
+                     workspace_json TEXT CHECK (workspace_json IS NULL OR json_valid(workspace_json)),
+                     workspace_ready INTEGER NOT NULL DEFAULT 0 CHECK (workspace_ready IN (0, 1)),
+                     workspace_state TEXT NOT NULL DEFAULT 'not_reserved' CHECK
+                         (workspace_state IN ('not_reserved','reserved','ready','unknown','removed')),
+                     workspace_process_json TEXT CHECK (workspace_process_json IS NULL OR json_valid(workspace_process_json)),
+                     qualification_binding_json TEXT CHECK (qualification_binding_json IS NULL OR json_valid(qualification_binding_json)),
+                     qualified_executable_json TEXT CHECK (qualified_executable_json IS NULL OR json_valid(qualified_executable_json)),
+                     process_identity_json TEXT CHECK (process_identity_json IS NULL OR json_valid(process_identity_json)),
+                     native_scope TEXT,
+                     native_ref TEXT,
+                     turn_id TEXT,
+                     turn_start_op_id TEXT,
+                     turn_start_state TEXT CHECK (turn_start_state IS NULL OR turn_start_state IN
+                         ('planned','sending','unknown','applied','refused','confirmed_absent')),
+                     stop_proof_json TEXT CHECK (stop_proof_json IS NULL OR json_valid(stop_proof_json)),
+                     workspace_archive_oid TEXT,
+                     claim_deadline_rearmed INTEGER NOT NULL DEFAULT 0 CHECK (claim_deadline_rearmed IN (0, 1)),
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY(task_id, gen, attempt_id),
+                     FOREIGN KEY(task_id, gen, attempt_id) REFERENCES task_attempts(task_id, gen, attempt_id)
+                 ) WITHOUT ROWID;
+                 CREATE TABLE task_runtime_intents (
+                     op_id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL,
+                     rev INTEGER NOT NULL CHECK (rev > 0),
+                     gen INTEGER NOT NULL CHECK (gen > 0),
+                     attempt_id TEXT NOT NULL,
+                     kind TEXT NOT NULL CHECK (kind IN ('start','stop','readback')),
+                     reason TEXT,
+                     state TEXT NOT NULL CHECK (state IN
+                         ('planned','sending','unknown','applied','refused','confirmed_absent','superseded')),
+                     scope_json TEXT NOT NULL CHECK (json_valid(scope_json)),
+                     created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     FOREIGN KEY(task_id, gen, attempt_id) REFERENCES task_attempts(task_id, gen, attempt_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_runtime_intents_pending ON task_runtime_intents(state, task_id, gen)
+                   WHERE state IN ('planned','sending','unknown');
+                 CREATE INDEX task_admissions_claim_latest ON task_admissions(task_id,created_at DESC,id DESC)
+                   WHERE method='task.claim';",
+                Some(TASK_EXECUTION_VERSION),
             )?;
         }
         Ok(())

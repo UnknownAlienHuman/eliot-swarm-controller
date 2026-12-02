@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Weak, atomic::Ordering};
 use tokio::sync::{broadcast, oneshot, watch};
 
+mod task_execution;
+
 pub(super) enum ObserverAction {
     Attach,
     Detach,

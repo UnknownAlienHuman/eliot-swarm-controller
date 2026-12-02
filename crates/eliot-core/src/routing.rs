@@ -8,7 +8,7 @@ use serde_json::Value;
 use url::Url;
 
 /// Accepted route identity pinned to a specific effective process profile.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcceptedRouteBinding {
     pub route_id: String,

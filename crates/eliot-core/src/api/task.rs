@@ -44,6 +44,10 @@ pub enum TaskStatus {
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDefinition {
+    /// Immutable registered Project ID that owns this Task.
+    #[serde(default)]
+    #[schemars(required, length(min = 1, max = 256), pattern(r"\S"))]
+    pub project_id: String,
     pub source_request: String,
     pub goal: String,
     /// Each criterion starts with a unique identifier, followed by `: ` and its text.
@@ -66,6 +70,12 @@ pub struct TaskDefinition {
 
 impl TaskDefinition {
     pub fn validate(&self) -> Result<()> {
+        if !valid_text(&self.project_id) || self.project_id.len() > 256 {
+            return Err(Error::invalid_field(
+                "definition.project_id",
+                "nonblank registered Project ID up to 256 UTF-8 bytes",
+            ));
+        }
         for text in [&self.source_request, &self.goal] {
             if !valid_text(text) {
                 return Err(Error::invalid_field(
@@ -161,6 +171,21 @@ pub struct TaskEditRequest {
     pub definition: TaskDefinition,
 }
 
+/// Owner request to cancel one Task at the revision they reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCancelRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    /// Human-readable cancellation reason, bounded to keep mutation records small.
+    #[schemars(length(min = 1, max = MAX_TASK_REASON_BYTES), extend("x-maxBytes" = MAX_TASK_REASON_BYTES))]
+    pub reason: String,
+}
+
+pub const MAX_TASK_REASON_BYTES: usize = 4096;
+
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskMutationResponse {
@@ -225,6 +250,37 @@ impl TaskEditRequest {
     }
 }
 
+impl TaskCancelRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        validate_ulid(&self.task_id)?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive Task revision",
+            ));
+        }
+        if !valid_text(&self.reason) || self.reason.len() > MAX_TASK_REASON_BYTES {
+            return Err(Error::invalid_field(
+                "reason",
+                "nonblank cancellation reason up to 4096 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
+        if reply.id != self.id
+            || reply.task_id != self.task_id
+            || reply.rev < self.expected_rev
+            || validate_ulid(&reply.budget_root_id).is_err()
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskListRequest {
@@ -242,6 +298,7 @@ const fn default_list_limit() -> usize {
 #[serde(deny_unknown_fields)]
 pub struct TaskSummary {
     pub task_id: String,
+    pub project_id: String,
     pub rev: i64,
     pub r#gen: i64,
     pub status: TaskStatus,
@@ -266,6 +323,8 @@ pub struct TaskListResponse {
 impl TaskSummary {
     fn validate(&self) -> Result<()> {
         if validate_ulid(&self.task_id).is_err()
+            || (!self.project_id.is_empty()
+                && (!valid_text(&self.project_id) || self.project_id.len() > 256))
             || validate_ulid(&self.budget_root_id).is_err()
             || self.rev < 1
             || self.r#gen < 0
@@ -347,6 +406,10 @@ fn valid_digest(digest: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct TaskGetResponse {
     pub task: TaskSummary,
+    #[serde(default)]
+    pub attempt: Option<crate::TaskAttempt>,
+    #[serde(default)]
+    pub claim_blocker: Option<crate::ClaimBlocker>,
     pub section: String,
     pub content_digest: String,
     pub offset: usize,
@@ -390,6 +453,10 @@ impl TaskGetRequest {
     pub fn validate_response(&self, reply: &TaskGetResponse) -> Result<()> {
         reply.task.validate()?;
         if reply.task.task_id != self.task_id
+            || reply
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.task != self.task_id)
             || reply.section != self.section
             || self.rev.is_some_and(|rev| rev != reply.task.rev)
             || self
