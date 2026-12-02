@@ -384,7 +384,7 @@ pub use switch::{
 };
 mod swarm_usage;
 mod tasks;
-pub use tasks::{TaskCreationPolicy, TaskExport, TaskExportNotice};
+pub use tasks::{TaskExport, TaskExportNotice};
 mod work_truth;
 pub use work_truth::{
     CheckpointRestoreAdmission, CheckpointRestoreIntent, CheckpointRestoreWriterObservation,

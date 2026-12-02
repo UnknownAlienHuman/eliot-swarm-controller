@@ -15,8 +15,9 @@ impl Router {
         let request = params.decode()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
-        // The accepted workflow reader is wired once its Store owner lands.
-        let workflow = None;
+        // Keep the Store guard through admission so a workflow edit cannot
+        // move the head between the policy read and the Task commit.
+        let workflow = store.current_workflow_policy();
         let change = store.create_task(
             &principal_name(principal),
             &request,

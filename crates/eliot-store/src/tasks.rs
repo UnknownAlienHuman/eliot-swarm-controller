@@ -6,16 +6,6 @@ use eliot_core::api::{
     TaskMode, TaskMutationResponse, TaskStatus, TaskSummary, is_git_oid,
 };
 
-#[derive(Clone, Debug)]
-pub struct TaskCreationPolicy {
-    pub workflow_rev: i64,
-    pub attempts_left: i64,
-    pub wall_left_min: i64,
-    /// None means the accepted workflow has no known USD limit.
-    pub usd_left: Option<f64>,
-    pub review: bool,
-}
-
 pub struct TaskExport {
     pub task_id: String,
     pub rev: i64,
@@ -44,7 +34,7 @@ impl Store {
         &mut self,
         principal: &str,
         request: &TaskCreateRequest,
-        policy: Option<&TaskCreationPolicy>,
+        policy: Result<AcceptedWorkflowPolicy>,
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
@@ -57,24 +47,23 @@ impl Store {
             now,
             |tx| {
                 request.validate()?;
-                let policy = policy.ok_or_else(|| {
-                    Error::new(ErrorCode::BadState, "No accepted workflow revision exists")
-                })?;
-                if policy.workflow_rev < 1
-                    || policy.attempts_left < 0
-                    || policy.wall_left_min < 0
-                    || policy
-                        .usd_left
-                        .is_some_and(|usd| !usd.is_finite() || usd < 0.0)
-                {
-                    return Err(Error::new(
+                let policy = policy?;
+                let budget_error = || {
+                    Error::new(
                         ErrorCode::SourceIntegrity,
-                        "Accepted workflow Task policy is invalid",
-                    ));
-                }
+                        "Accepted workflow Task budget exceeds Store bounds",
+                    )
+                };
+                let attempts_left =
+                    i64::try_from(policy.budget.attempts).map_err(|_| budget_error())?;
+                let wall_left_min = i64::try_from(policy.budget.wall_hours)
+                    .ok()
+                    .and_then(|hours| hours.checked_mul(60))
+                    .ok_or_else(budget_error)?;
+                let usd_left = policy.budget.usd.as_f64();
                 check_dependencies(tx, &request.id, &request.definition.depends)?;
                 let mut definition = request.definition.clone();
-                let review = *definition.review.get_or_insert(policy.review);
+                let review = *definition.review.get_or_insert(policy.review.enabled);
                 let (status, held_reason) = match definition.mode {
                     TaskMode::Direct => (TaskStatus::Ready, None),
                     TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
@@ -93,8 +82,8 @@ impl Store {
                 params![request.id, enum_text(status)?, definition.source_request,
                     encode_json(&definition.scope)?, enum_text(definition.kind)?,
                     enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
-                    held_reason, policy.workflow_rev, policy.attempts_left, policy.wall_left_min,
-                    policy.usd_left, encode_json(&counters)?, now],
+                    held_reason, policy.workflow_rev, attempts_left, wall_left_min,
+                    usd_left, encode_json(&counters)?, now],
             ));
                 insert_revision(tx, &request.id, 1, None, &definition)?;
                 Ok(TaskMutationResponse {
