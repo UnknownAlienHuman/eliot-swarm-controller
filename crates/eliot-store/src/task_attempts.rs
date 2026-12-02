@@ -8,7 +8,7 @@ use eliot_core::{
     TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, WorkspacePreparationInput,
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
-        TaskCancelRequest, TaskDefinition, TaskMutationResponse, TaskStatus,
+        TaskCancelRequest, TaskDefinition, TaskMode, TaskMutationResponse, TaskStatus,
     },
     reduce_task_execution,
 };
@@ -701,12 +701,20 @@ mod runtime {
                 &["sending", "unknown"]
             };
             require_start_receipt_state(tx, scope, allowed_states)?;
-            if native_work == NativeWorkEvidence::ConfirmedAbsent {
+            let intent = load_task_runtime_intent_on(tx, scope)?.ok_or_else(|| {
+                Error::new(ErrorCode::NotFound, "Task start intent was not found")
+            })?;
+            let current_start_absent = native_work == NativeWorkEvidence::ConfirmedAbsent;
+            let mut native_work = native_work;
+            if current_start_absent {
                 let unresolved: bool = tx.query_row(
-                    "SELECT process_identity_json IS NOT NULL OR native_scope IS NOT NULL OR native_ref IS NOT NULL
-                       OR turn_start_op_id IS NOT NULL
-                       OR (workspace_process_json IS NOT NULL AND workspace_state NOT IN ('ready','removed'))
-                     FROM task_attempt_custody WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                    "SELECT c.process_identity_json IS NOT NULL
+                       OR (c.workspace_process_json IS NOT NULL AND c.workspace_state NOT IN ('ready','removed'))
+                       OR ((c.native_scope IS NOT NULL OR c.native_ref IS NOT NULL OR c.turn_start_op_id IS NOT NULL)
+                           AND NOT (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
+                             SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
+                             AND r.kind='readback' AND r.state='confirmed_absent')))
+                     FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
                     params![scope.task,scope.r#gen,scope.attempt_id],
                     |row| row.get(0),
                 ).optional().map_err(sql_error)?.ok_or_else(|| Error::new(
@@ -715,26 +723,44 @@ mod runtime {
                     return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
                         "Task launch refusal cannot claim absence after custody was recorded"));
                 }
+                if intent.native_ref.is_some() {
+                    // A known refusal of a resume leaves the previous session's
+                    // work evidence intact after the old process was reaped.
+                    native_work = match intent.attempt.native_work {
+                        NativeWorkEvidence::Observed => NativeWorkEvidence::Observed,
+                        _ => NativeWorkEvidence::Unknown,
+                    };
+                }
             }
-            let intent = load_task_runtime_intent_on(tx, scope)?.ok_or_else(|| {
-                Error::new(ErrorCode::NotFound, "Task start intent was not found")
-            })?;
             let state = load_task_execution_state_on(tx, &scope.task)?;
-            let transition = reduce_task_execution(
-                &state,
-                &TaskExecutionEvent::LaunchRefused {
-                    scope: scope.clone(),
-                    route_failure,
-                    native_work,
-                    stop_op_id: stop_op_id.to_owned(),
-                },
-            )?;
-            let events = persist_task_execution_transition_tx(
-                tx,
-                &transition,
-                intent.qualification_binding.as_ref(),
-                now,
-            )?;
+            let events = if current_start_absent && intent.attempt.status == AttemptStatus::Stopping {
+                // A committed Cancel or TTL already owns the stop path. Settle
+                // only this unspawned start so that stop can prove its absence.
+                Vec::new()
+            } else {
+                let transition = reduce_task_execution(
+                    &state,
+                    &TaskExecutionEvent::LaunchRefused {
+                        scope: scope.clone(),
+                        route_failure,
+                        native_work,
+                        stop_op_id: stop_op_id.to_owned(),
+                    },
+                )?;
+                let mut events = persist_task_execution_transition_tx(tx, &transition, intent.qualification_binding.as_ref(), now)?;
+                let message = if route_failure {
+                    "The selected route refused launch. Review its qualification and availability."
+                } else if transition.state.status == TaskStatus::Held {
+                    "Repeated launch failures held the Task. Review its Workspace and launch configuration."
+                } else {
+                    "The scheduler will retry when prior custody is closed and admission permits."
+                };
+                events.push(insert_daemon_event(tx, now, "x.user.notify", "daemon", None, None, json!({
+                    "title": "Task launch failed", "message": message, "task_id": scope.task,
+                    "attempt_id": scope.attempt_id, "operation_id": scope.op_id,
+                }))?);
+                events
+            };
             tx.execute(
                 "UPDATE task_runtime_intents SET state='refused',updated_at=?2
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
@@ -750,7 +776,7 @@ mod runtime {
             )
             .map_err(sql_error)?;
             Ok(Change {
-                value: native_work == NativeWorkEvidence::ConfirmedAbsent,
+                value: current_start_absent,
                 events,
             })
         })
@@ -771,15 +797,18 @@ mod runtime {
             if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
                 let absent: bool = tx.query_row(
                     "SELECT i.state IN ('planned','superseded','refused')
-                       AND a.native_work IN ('not_observed','confirmed_absent')
-                       AND c.process_identity_json IS NULL AND c.native_scope IS NULL AND c.native_ref IS NULL
-                       AND c.turn_start_op_id IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
+                       AND c.process_identity_json IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
+                       AND ((a.native_work IN ('not_observed','confirmed_absent')
+                             AND c.native_scope IS NULL AND c.native_ref IS NULL AND c.turn_start_op_id IS NULL)
+                            OR (c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND EXISTS (
+                              SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
+                              AND r.kind='readback' AND r.state='confirmed_absent')))
                      FROM task_runtime_intents i JOIN task_attempts a
                        ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
                      JOIN task_attempt_custody c
                        ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
                      WHERE i.task_id=?1 AND i.gen=?2 AND i.attempt_id=?3 AND i.kind='start'
-                     ORDER BY i.created_at,i.op_id LIMIT 1",
+                     ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
                     params![scope.task, scope.r#gen, scope.attempt_id],
                     |row| row.get(0),
                 ).map_err(sql_error)?;
@@ -2520,6 +2549,10 @@ impl Store {
             let definition: TaskDefinition = serde_json::from_str(&definition_json).map_err(|_| Error::new(
                 ErrorCode::SourceIntegrity,"stored Task definition is invalid"))?;
             let mut blockers = input.external_blockers.clone();
+            if definition.mode != TaskMode::Direct {
+                push_blocker(&mut blockers, ClaimBlockerReason::Definition, vec![input.task_id.clone()],
+                    "Automatic executor claim requires a direct Task", None);
+            }
             if definition.project_id.is_empty() || super::tasks::require_registered_task_project(tx,&definition.project_id).is_err() {
                 push_blocker(&mut blockers,ClaimBlockerReason::Definition,vec![input.task_id.clone()],
                     "Task Project is unbound or no longer registered",None);

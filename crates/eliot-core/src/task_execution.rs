@@ -8,7 +8,7 @@ use crate::{AcceptedRouteBinding, Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionScope {
     AgentGeneration {
@@ -264,14 +264,38 @@ pub enum TaskExecutionIntent {
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionFact {
-    Claimed { scope: CommandScope },
-    ClaimRefused { blockers: Vec<ClaimBlocker> },
-    LaunchApplied { scope: CommandScope },
-    Resumed { scope: CommandScope },
-    LaunchFailed { scope: CommandScope },
-    Cancelled { task_id: String },
-    StopConfirmed { scope: CommandScope },
-    StopUnknown { scope: CommandScope },
+    Claimed {
+        scope: CommandScope,
+    },
+    ClaimRefused {
+        blockers: Vec<ClaimBlocker>,
+    },
+    LaunchApplied {
+        scope: CommandScope,
+    },
+    Resumed {
+        scope: CommandScope,
+    },
+    LaunchFailed {
+        scope: CommandScope,
+        class: TaskLaunchFailureClass,
+    },
+    Cancelled {
+        task_id: String,
+    },
+    StopConfirmed {
+        scope: CommandScope,
+    },
+    StopUnknown {
+        scope: CommandScope,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskLaunchFailureClass {
+    Route,
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -506,6 +530,11 @@ pub fn reduce_task_execution(
             }
             facts.push(TaskExecutionFact::LaunchFailed {
                 scope: scope.clone(),
+                class: if *route_failure {
+                    TaskLaunchFailureClass::Route
+                } else {
+                    TaskLaunchFailureClass::Other
+                },
             });
         }
         TaskExecutionEvent::ClaimTtl { scope, stop_op_id } => {

@@ -151,10 +151,7 @@ impl PluginHost {
                         | ErrorCode::ProcessCustodyUnknown
                         | ErrorCode::ProcessCustodyUnproven
                 );
-                receipt.state = if receipt.process.is_some()
-                    || request.resume_session.is_some()
-                    || custody_or_effect_uncertain
-                {
+                receipt.state = if receipt.process.is_some() || custody_or_effect_uncertain {
                     TaskRuntimeState::Unknown
                 } else {
                     TaskRuntimeState::Refused
@@ -268,7 +265,7 @@ impl PluginHost {
             )
             .await?;
         self.state.task_plugins.lock_recover().insert(
-            scope_key.clone(),
+            request.scope.execution_scope(),
             TaskPluginRuntime {
                 child: command,
                 _client: client.clone(),
@@ -594,7 +591,7 @@ impl PluginHost {
             .state
             .task_plugins
             .lock_recover()
-            .remove(&task_scope_key(scope))
+            .remove(&scope.execution_scope())
         {
             runtime._stderr_drain.abort();
             drop(runtime.child);

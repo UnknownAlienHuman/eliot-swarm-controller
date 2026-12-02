@@ -385,7 +385,7 @@ struct HostState {
     late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     planned_restart_cutoff: Mutex<Option<String>>,
     running: Mutex<HashMap<AgentKey, RuntimeEntry>>,
-    task_plugins: Mutex<HashMap<String, task_runtime::TaskPluginRuntime>>,
+    task_plugins: Mutex<HashMap<eliot_core::ExecutionScope, task_runtime::TaskPluginRuntime>>,
     planned_stops: Mutex<HashMap<AgentKey, Arc<Mutex<Option<DeferredLoss>>>>>,
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
