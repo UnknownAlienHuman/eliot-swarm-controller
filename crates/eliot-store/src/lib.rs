@@ -46,6 +46,7 @@ mod result_page;
 mod rules;
 mod scripts;
 mod settings;
+pub use settings::SettingsRouteUpdate;
 mod status_views;
 
 pub use attribution::WhoWorkerRow;

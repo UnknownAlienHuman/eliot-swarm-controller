@@ -337,17 +337,23 @@ impl RoutesDefinition {
         model: Option<&str>,
         legacy_account: Option<&str>,
         max_live: Option<u64>,
-    ) {
+    ) -> &mut RouteDefinition {
         let account = if let Some(name) = legacy_account {
-            let id = default_legacy_account_id(harness, name);
-            if !self.account.contains_key(&id) {
+            if let Some(mapping) = self
+                .legacy_account
+                .iter()
+                .find(|mapping| mapping.harness == harness && mapping.legacy_account == name)
+            {
+                mapping.account.clone()
+            } else {
+                let id = default_legacy_account_id(harness, name);
                 self.legacy_account.push(LegacyAccountMapping {
                     harness: harness.to_owned(),
                     legacy_account: name.to_owned(),
                     account: id.clone(),
                 });
+                id
             }
-            id
         } else {
             default_legacy_profile_account_id(harness, profile)
         };
@@ -357,12 +363,12 @@ impl RoutesDefinition {
                 max_live: max_live.unwrap_or(i64::MAX as u64),
                 reserve: 0,
             });
-        if self.route.iter().any(|route| {
+        if let Some(index) = self.route.iter().position(|route| {
             route.legacy_profile.as_deref() == Some(profile)
                 && route.harness == harness
                 && route.account == account
         }) {
-            return;
+            return &mut self.route[index];
         }
         let digest =
             super::inference::sha256_hex(format!("{harness}\0{profile}\0{account}").as_bytes());
@@ -370,6 +376,7 @@ impl RoutesDefinition {
             .and_then(super::model_family)
             .unwrap_or_else(|| harness.to_owned());
         let model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned();
+        let index = self.route.len();
         self.route.push(RouteDefinition {
             id: format!("legacy-route-{digest}"),
             harness: harness.to_owned(),
@@ -383,6 +390,16 @@ impl RoutesDefinition {
             turn_max_min: None,
             legacy_profile: Some(profile.to_owned()),
         });
+        &mut self.route[index]
+    }
+}
+
+impl RouteDefinition {
+    pub fn set_legacy_model(&mut self, model: Option<&str>) {
+        self.model = model.unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL).to_owned();
+        self.family = model
+            .and_then(super::model_family)
+            .unwrap_or_else(|| self.harness.clone());
     }
 }
 

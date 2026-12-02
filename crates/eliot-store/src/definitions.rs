@@ -257,6 +257,21 @@ fn insert_definition(
     Ok(())
 }
 
+pub(super) fn accept_profile_routes_tx(
+    tx: &Transaction<'_>,
+    expected_rev: i64,
+    definition: &RoutesDefinition,
+) -> Result<()> {
+    let current = revision(tx, ROUTES)?;
+    if current != expected_rev {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "accepted routes changed during profile publication",
+        ));
+    }
+    insert_definition(tx, ROUTES, next_revision(current)?, definition)
+}
+
 fn revision(conn: &Connection, kind: &str) -> Result<i64> {
     conn.query_row(
         "SELECT COALESCE(MAX(revision), 0) FROM accepted_definitions WHERE kind = ?1",

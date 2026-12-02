@@ -9,7 +9,7 @@ use eliot_core::api::{
     SettingsReadIssue, SettingsReadResponse, SettingsReadWarning, SettingsSaveRequest,
     SettingsSaveResponse, SettingsSection, section_name, section_source, section_value,
 };
-use eliot_store::Store;
+use eliot_store::{SettingsRouteUpdate, Store};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::{
     borrow::Cow,
@@ -519,6 +519,12 @@ pub(crate) fn read_snapshot(
             );
             continue;
         }
+        if matches!(
+            section,
+            SettingsSection::Profiles | SettingsSection::Accounts
+        ) {
+            strip_retired_capacity(&mut value);
+        }
         if *section == SettingsSection::Daemon {
             // Explicit and default roots resolve through the same
             // launch-time validator, so a stored root inside the owner
@@ -817,6 +823,16 @@ fn save_internal_locked(
         })
         .collect::<Vec<_>>();
     let restart = restart_required_for_change(original, &candidate, &changed_sections);
+    if !dry_run && !changed_sections.is_empty() {
+        // Settle any earlier exact file publication before planning from the
+        // current accepted routes revision.
+        store.reconcile_settings_history(current_revision.as_deref())?;
+    }
+    let routes = if changed_sections.contains(&SettingsSection::Profiles) {
+        plan_profile_routes(store, original, &candidate, policy)?
+    } else {
+        None
+    };
     if dry_run || candidate == original || changed_sections.is_empty() {
         return Ok(SettingsSaveResponse {
             saved: false,
@@ -826,18 +842,66 @@ fn save_internal_locked(
             history_revision: None,
         });
     }
-    // Reconcile crash-left pending history only on the mutating path: a
-    // validation-only dry run must leave prior save outcomes untouched.
-    store.reconcile_settings_history(current_revision.as_deref())?;
     commit_candidate_locked(
         data_root,
         store,
         original_file.as_deref(),
-        &candidate,
+        SettingsPublication {
+            source: &candidate,
+            routes,
+        },
         changed_sections,
         restart,
         author,
     )
+}
+
+fn plan_profile_routes(
+    store: &Store,
+    original: &str,
+    candidate: &str,
+    policy: &SecretPolicy,
+) -> core::Result<Option<SettingsRouteUpdate>> {
+    let accepted = store.routes_definition()?;
+    let Some(mut definition) = accepted.definition else {
+        // Offline repair can precede the first boot of the migrated Store.
+        return Ok(None);
+    };
+    let mut previous = section_json(original, "profiles").unwrap_or(JsonValue::Null);
+    strip_retired_capacity(&mut previous);
+    let next = section_json(candidate, "profiles").unwrap_or(JsonValue::Null);
+    let config = parse_config(&project_source_sections(
+        candidate,
+        &["profiles", "accounts"],
+    ))?;
+    let mut changed: Vec<_> = config
+        .profiles
+        .iter()
+        .filter(|(name, _)| previous.get(name.as_str()) != next.get(name.as_str()))
+        .collect();
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    changed.sort_unstable_by_key(|(name, _)| name.as_str());
+    for (name, profile) in changed {
+        seed_configured_profile(&mut definition, &config, name, profile.get_ref());
+    }
+    definition.validate()?;
+    require_definition_safe(&definition, policy)?;
+    Ok(Some(SettingsRouteUpdate {
+        expected_rev: accepted.routes_rev,
+        definition,
+    }))
+}
+
+fn strip_retired_capacity(section: &mut JsonValue) {
+    if let Some(entries) = section.as_object_mut() {
+        for entry in entries.values_mut().filter_map(JsonValue::as_object_mut) {
+            for field in ["max_live", "quota_reserve_percent", "quota_unknown"] {
+                entry.remove(field);
+            }
+        }
+    }
 }
 
 /// Read-only preparation also used before asynchronous Git identity resolution.
@@ -1054,15 +1118,24 @@ pub(crate) fn owner_rules_for_delivery(
 }
 
 /// Shared file publication and history path. Caller holds `SETTINGS_SAVE_LOCK`.
-pub(super) fn commit_candidate_locked(
+struct SettingsPublication<'a> {
+    source: &'a str,
+    routes: Option<SettingsRouteUpdate>,
+}
+
+fn commit_candidate_locked(
     data_root: &Path,
     store: &mut Store,
     original: Option<&str>,
-    candidate: &str,
+    publication: SettingsPublication<'_>,
     changed_sections: Vec<SettingsSection>,
     restart_required: Vec<SettingsSection>,
     author: SettingsAuthor,
 ) -> core::Result<SettingsSaveResponse> {
+    let SettingsPublication {
+        source: candidate,
+        routes,
+    } = publication;
     let previous_revision = original.map(profiles_edit::revision_of);
     if read_config_source(data_root)?.as_deref() != original {
         return Err(core::Error::new(
@@ -1077,6 +1150,7 @@ pub(super) fn commit_candidate_locked(
         &changed_sections,
         author.as_str(),
         crate::common::now_ms(),
+        routes,
     )?;
     if let Err(error) = crate::platform::data_dir::replace_private_file(
         data_root,

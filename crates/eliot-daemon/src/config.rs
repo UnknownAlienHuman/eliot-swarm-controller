@@ -2347,27 +2347,7 @@ fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDef
         let mut profiles: Vec<_> = config.profiles.iter().collect();
         profiles.sort_unstable_by_key(|(name, _)| name.as_str());
         for (name, entry) in profiles {
-            let profile = entry.get_ref();
-            let harness = profile.harness.trim();
-            if !core::api::is_supported_harness(harness) || validate_profile_name(name).is_err() {
-                continue;
-            }
-            let account = profile.account.as_deref();
-            let max_live = match account {
-                Some(account) => {
-                    let Some(entry) = config.accounts.get(account) else {
-                        continue;
-                    };
-                    entry.get_ref().legacy_max_live
-                }
-                None => profile.legacy_max_live,
-            };
-            let model = profile
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|model| !model.is_empty());
-            routes.seed_legacy_profile(name, harness, model, account, max_live);
+            seed_configured_profile(&mut routes, &config, name, entry.get_ref());
         }
     }
     // Existing Owner ad-hoc entry points use these profile identities.
@@ -2377,6 +2357,34 @@ fn seed_configured_routes(data_root: &Path) -> core::Result<core::api::RoutesDef
         routes.seed_legacy_profile(&profile, harness, None, None, None);
     }
     Ok(routes)
+}
+
+fn seed_configured_profile(
+    routes: &mut core::api::RoutesDefinition,
+    config: &FileConfig,
+    name: &str,
+    profile: &ProfileEntry,
+) {
+    let harness = profile.harness.trim();
+    if !core::api::is_supported_harness(harness) || validate_profile_name(name).is_err() {
+        return;
+    }
+    let account = profile.account.as_deref();
+    let max_live = match account {
+        Some(account) => config
+            .accounts
+            .get(account)
+            .and_then(|entry| entry.get_ref().legacy_max_live),
+        None => profile.legacy_max_live,
+    };
+    let model = profile
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    routes
+        .seed_legacy_profile(name, harness, model, account, max_live)
+        .set_legacy_model(model);
 }
 
 pub(crate) fn load_routing_config(data_root: &Path) -> core::Result<RoutingConfig> {
