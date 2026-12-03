@@ -114,7 +114,20 @@ struct TaskSession {
     launch: TaskAttemptStartParams,
     event_turn: watch::Sender<TaskEventTurn>,
     completed_turn: watch::Receiver<Option<String>>,
+    deadline_dispatch_closed: watch::Receiver<bool>,
     event_actor: JoinHandle<Result<()>>,
+}
+
+impl TaskSession {
+    fn require_deadline_turn_authority(&self) -> Result<()> {
+        if *self.deadline_dispatch_closed.borrow() {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Task Runtime dispatch is closed while deadline or journal custody is resolved",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -140,6 +153,7 @@ struct TaskFactRuntime {
     journal: eliot_plugin::peer::journal::Journal,
     secrets: SecretPolicy,
     completed_turn: watch::Sender<Option<String>>,
+    deadline_dispatch_closed: watch::Sender<bool>,
 }
 
 struct TaskFactSink<'a> {
@@ -737,7 +751,10 @@ async fn observe_task_facts(
         let mut daemon_wait = lost_at
             .map(|at| task_deadline_left(at, now, source.runtime.limits.daemon_loss_ms))
             .transpose()?;
-        daemon_expired |= daemon_wait == Some(0);
+        if !daemon_expired && daemon_wait == Some(0) {
+            daemon_expired = true;
+            source.runtime.deadline_dispatch_closed.send_replace(true);
+        }
         if connected && !daemon_expired {
             lost_at = None;
             daemon_wait = None;
@@ -801,7 +818,7 @@ async fn observe_task_facts(
                             "Task deadline interrupt could not be encoded",
                         )
                     })?;
-                    tokio::time::timeout(
+                    let recorded = tokio::time::timeout(
                         RPC_TIMEOUT,
                         source.runtime.journal.begin(
                             op,
@@ -816,7 +833,10 @@ async fn observe_task_facts(
                             ErrorCode::PlatformIo,
                             "Task Runtime could not establish a durable deadline interrupt intent",
                         )
-                    })??;
+                    })?;
+                    if let Err(error) = recorded {
+                        return Err(source.report_journal_error(error).await);
+                    }
                     interrupted_at = Some(events::task_clock_now()?);
                     let client = native.clone();
                     tokio::spawn(async move {
@@ -1061,7 +1081,7 @@ impl TaskFactSink<'_> {
             cursor: Some(event.native_id.clone()),
             events: vec![event],
         };
-        tokio::time::timeout(
+        let retained = tokio::time::timeout(
             RPC_TIMEOUT,
             self.sink.retain_task(batch, &self.runtime.journal),
         )
@@ -1071,9 +1091,29 @@ impl TaskFactSink<'_> {
                 ErrorCode::PlatformIo,
                 "Task Runtime source journal did not confirm storage before the deadline",
             )
-        })??;
+        })?;
+        if let Err(error) = retained {
+            return Err(self.report_journal_error(error).await);
+        }
         self.retained.send_replace(false);
         Ok(())
+    }
+
+    async fn report_journal_error(&self, error: Error) -> Error {
+        self.runtime.deadline_dispatch_closed.send_replace(true);
+        let peer = self.runtime.daemon_peer.borrow().clone();
+        if error.failure_where.as_deref() == Some(eliot_plugin::peer::journal::CAPACITY_LOCATION)
+            && let Some(peer) = peer
+        {
+            let _ = peer
+                .call(
+                    eliot_plugin::peer::journal::CAPACITY_REPORT,
+                    json!({"credential": self.credential}),
+                    Instant::now() + RPC_TIMEOUT,
+                )
+                .await;
+        }
+        error
     }
 
     async fn publish(&self, mut retained: watch::Receiver<bool>) -> Result<()> {
@@ -1141,7 +1181,7 @@ impl TaskFactSink<'_> {
                     {
                         return Ok(false);
                     }
-                    return Err(error);
+                    return Err(self.report_journal_error(error).await);
                 }
                 if let Some(turn_id) = terminal {
                     self.runtime.completed_turn.send_replace(Some(turn_id));
@@ -2151,6 +2191,7 @@ impl CodexPlugin {
         })?;
         let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
         let (commit_boundary, completed_turn) = watch::channel(None);
+        let (close_deadline_dispatch, deadline_dispatch_closed) = watch::channel(false);
         let event_actor = tokio::spawn(serve_task_facts(
             frames,
             client.clone(),
@@ -2170,6 +2211,7 @@ impl CodexPlugin {
                 journal,
                 secrets: SecretPolicy::new(secrets.iter()),
                 completed_turn: commit_boundary,
+                deadline_dispatch_closed: close_deadline_dispatch,
             },
         ));
         Ok(TaskSession {
@@ -2189,6 +2231,7 @@ impl CodexPlugin {
             launch: params,
             event_turn,
             completed_turn,
+            deadline_dispatch_closed,
             event_actor,
         })
     }
@@ -2562,6 +2605,7 @@ impl CodexPlugin {
                 "Codex TaskAttempt initial-send scope does not match its authorized revision",
             ));
         }
+        session.require_deadline_turn_authority()?;
         let receipt = session.last_turn.insert(TaskInitialTurn {
             scope: params.scope.clone(),
             input_digest,
@@ -2749,6 +2793,7 @@ impl CodexPlugin {
                 "Task source closed before acknowledging completion",
             )
         })?;
+        session.require_deadline_turn_authority()?;
         let started_at = events::task_clock_now()?;
         session
             .event_turn

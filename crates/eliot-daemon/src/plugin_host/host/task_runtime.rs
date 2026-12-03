@@ -738,6 +738,7 @@ impl PluginHost {
                 state: Arc::downgrade(&self.state),
                 runtime: request.scope.clone(),
                 expected_credential: credential.clone(),
+                journal: endpoint.journal.clone(),
                 drained,
             },
         ));
@@ -1196,7 +1197,11 @@ impl PluginHost {
                 journal.ack(frame, digest, &change.value).await?;
             }
         }
-        Ok(())
+        self.state.store.lock().await.sync_runtime_journal_wait(
+            &runtime.execution_scope(),
+            false,
+            now_ms(),
+        )
     }
 
     async fn prove_task_plugin_exit(
