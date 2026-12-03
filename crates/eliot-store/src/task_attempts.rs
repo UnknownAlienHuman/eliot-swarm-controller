@@ -26,9 +26,10 @@ use eliot_core::{
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
         TaskBudgetApproveRequest, TaskBudgetView, TaskCancelRequest, TaskDefinition,
-        TaskEditRequest, TaskManagerStartRequest, TaskManagerStartResponse, TaskMode,
-        TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanStatus,
-        TaskStatus, WorkflowDefinition,
+        TaskEditRequest, TaskGateDecisionRequest, TaskGateSubject, TaskGateView,
+        TaskManagerStartRequest, TaskManagerStartResponse, TaskMode, TaskMutationResponse,
+        TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanStatus, TaskStatus,
+        WorkflowDefinition,
     },
     reduce_task_execution,
 };
@@ -4643,6 +4644,19 @@ fn persist_task_edit_tx(
     Ok(())
 }
 
+fn apply_task_edit_tx(
+    tx: &Transaction<'_>,
+    request: &TaskEditRequest,
+    now: i64,
+) -> Result<TaskMutationResponse> {
+    let (receipt, execution) =
+        super::tasks::edit_task_definition_tx(tx, request, now, |definition, unmet_dependency| {
+            edit_task_execution_tx(tx, request, definition, unmet_dependency)
+        })?;
+    persist_task_edit_tx(tx, &execution, request.expected_rev, now)?;
+    Ok(receipt)
+}
+
 fn authorize_edited_attempt_tx(
     tx: &Transaction<'_>,
     attempt: &TaskAttempt,
@@ -4660,6 +4674,191 @@ fn authorize_edited_attempt_tx(
         ],
     ));
     supersede_unsent_task_commands(tx, attempt, now)
+}
+
+pub(super) fn verdict_task_gate_on(conn: &Connection, task: &str) -> Result<Option<TaskGateView>> {
+    if let Some(gate) = super::tasks::review_task_gate_on(conn, task)? {
+        return Ok(Some(gate));
+    }
+    analysis::analysis_task_gate_on(conn, task)
+}
+
+pub(super) fn decide_verdict_gate_tx(
+    tx: &Transaction<'_>,
+    request: &TaskGateDecisionRequest,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<bool> {
+    let Some(gate) =
+        verdict_task_gate_on(tx, &request.task_id)?.filter(|gate| gate.id == request.gate_id)
+    else {
+        return Ok(false);
+    };
+    if gate.rev != request.expected_rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task Gate revision changed",
+        ));
+    }
+    events.extend(match gate.subject {
+        TaskGateSubject::AcceptReview { result, verdict_id } => {
+            analysis::apply_review_gate_tx(tx, request, &result, verdict_id.as_deref(), now)?
+        }
+        TaskGateSubject::AnalysisVerdict {
+            subject,
+            verdict_id,
+            analyst_attempt_id,
+        } => analysis::apply_analysis_gate_tx(
+            tx,
+            request,
+            &subject,
+            &verdict_id,
+            &analyst_attempt_id,
+            now,
+        )?,
+        _ => return Ok(false),
+    });
+    Ok(true)
+}
+
+pub(super) fn decide_dependency_gate_tx(
+    tx: &Transaction<'_>,
+    request: &TaskGateDecisionRequest,
+    now: i64,
+) -> Result<bool> {
+    let Some(gate) = super::tasks::dependency_task_gate_on(tx, &request.task_id)?
+        .filter(|gate| gate.id == request.gate_id)
+    else {
+        return Ok(false);
+    };
+    if gate.rev != request.expected_rev || task_summary(tx, &gate.task_id)?.rev != gate.rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Dependency Gate revision changed",
+        ));
+    }
+    let TaskGateSubject::Dependency {
+        edit_id,
+        definition_digest,
+        depends,
+    } = gate.subject
+    else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid persisted dependency Gate",
+        ));
+    };
+    apply_dependency_gate_tx(tx, request, &edit_id, &definition_digest, &depends, now)?;
+    Ok(true)
+}
+
+fn changes_task_dependencies_on(conn: &Connection, request: &TaskEditRequest) -> Result<bool> {
+    let mut current = super::tasks::task_dependencies_on(conn, &request.task_id)?;
+    let mut proposed = request.definition.depends.clone();
+    current.sort_unstable();
+    proposed.sort_unstable();
+    Ok(current != proposed)
+}
+
+fn dependency_definition_digest(request: &TaskEditRequest) -> Result<String> {
+    Ok(core::task_revision_digest(
+        encode_json(&request.definition)?.as_bytes(),
+    ))
+}
+
+fn pending_task_edit_response(task: &core::api::TaskSummary, id: &str) -> TaskMutationResponse {
+    TaskMutationResponse {
+        id: id.to_owned(),
+        task_id: task.task_id.clone(),
+        rev: task.rev,
+        status: task.status,
+        budget_root_id: task.budget_root_id.clone(),
+        held_reason: task.held_reason.clone(),
+        plan_ready: task.plan_ready,
+        edit_disposition: Some(core::api::TaskEditDisposition::AcceptedPending),
+    }
+}
+
+fn validate_deferred_task_edit_on(
+    conn: &Transaction<'_>,
+    request: &TaskEditRequest,
+    task: &core::api::TaskSummary,
+) -> Result<()> {
+    request.validate()?;
+    if task.rev != request.expected_rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task revision changed before edit",
+        ));
+    }
+    if request.definition.mode != task.mode {
+        return Err(Error::invalid_field(
+            "definition.mode",
+            "existing Task mode",
+        ));
+    }
+    if request.definition.project_id != task.project_id {
+        return Err(Error::invalid_field(
+            "definition.project_id",
+            "immutable registered Project ID",
+        ));
+    }
+    super::tasks::check_dependencies(conn, &task.task_id, &request.definition.depends)
+}
+
+pub(super) fn apply_dependency_gate_tx(
+    tx: &Transaction<'_>,
+    decision: &core::api::TaskGateDecisionRequest,
+    edit_id: &str,
+    digest: &str,
+    dependencies: &[String],
+    now: i64,
+) -> Result<()> {
+    let task = &decision.task_id;
+    let stale = || {
+        Error::new(
+            ErrorCode::StaleSubject,
+            "The pending dependency edit changed",
+        )
+    };
+    let edit = super::tasks::pending_dependency_edit_on(tx, task, edit_id)?.ok_or_else(stale)?;
+    if edit.task_id != *task
+        || edit.id != edit_id
+        || edit.expected_rev != decision.expected_rev
+        || edit.definition.depends != dependencies
+        || dependency_definition_digest(&edit)? != digest
+        || !changes_task_dependencies_on(tx, &edit)?
+    {
+        return Err(stale());
+    }
+    let receipt = if decision.reject.is_some() {
+        let summary = task_summary(tx, task)?;
+        if summary.rev != edit.expected_rev {
+            return Err(stale());
+        }
+        TaskMutationResponse {
+            id: edit.id,
+            task_id: summary.task_id,
+            rev: summary.rev,
+            status: summary.status,
+            budget_root_id: summary.budget_root_id,
+            held_reason: summary.held_reason,
+            plan_ready: summary.plan_ready,
+            edit_disposition: Some(core::api::TaskEditDisposition::Rejected),
+        }
+    } else {
+        if super::tasks::task_has_open_integration_tx(tx, task)? {
+            let summary = task_summary(tx, task)?;
+            validate_deferred_task_edit_on(tx, &edit, &summary)?;
+            super::tasks::approve_deferred_dependency_edit_tx(tx, task, edit_id, now)?;
+            return Ok(());
+        }
+        let mut receipt = apply_task_edit_tx(tx, &edit, now)?;
+        receipt.edit_disposition = Some(core::api::TaskEditDisposition::AppliedRevision);
+        receipt
+    };
+    super::tasks::finish_dependency_edit_tx(tx, task, &receipt)?;
+    super::tasks::sync_dependency_gate_closed_tx(tx, task, now)
 }
 
 pub(super) fn task_held_resume_on(
@@ -5161,81 +5360,112 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
-        self.admit_task(
+        self.edit_task_with_dependency_gate(
             principal,
-            &request.id,
-            "task.edit",
             request,
+            (scope_admission, None),
             secrets,
             now,
-            |tx| {
-                scope_admission?;
-                let task = super::tasks::task_summary(tx, &request.task_id)?;
-                if super::tasks::task_has_open_integration_tx(tx, &request.task_id)? {
-                    request.validate()?;
-                    if task.rev != request.expected_rev {
-                        return Err(Error::new(
-                            ErrorCode::StaleRevision,
-                            "Task revision changed before edit",
-                        ));
-                    }
-                    if let Some(existing) =
-                        super::tasks::task_pending_edit_id_tx(tx, &request.task_id)?
-                    {
-                        return Err(Error::new(
-                            ErrorCode::Conflict,
-                            format!("edit_pending: pending_edit_id={existing}, rev={}", task.rev),
-                        )
-                        .with_where("task.edit.edit_pending"));
-                    }
-                    if request.definition.mode != task.mode {
-                        return Err(Error::invalid_field(
-                            "definition.mode",
-                            "existing Task mode",
-                        ));
-                    }
-                    if request.definition.project_id != task.project_id {
-                        return Err(Error::invalid_field(
-                            "definition.project_id",
-                            "immutable registered Project ID",
-                        ));
-                    }
-                    super::tasks::check_dependencies(
-                        tx,
-                        &request.task_id,
-                        &request.definition.depends,
-                    )?;
-                    super::tasks::append_task_pending_tx(
-                        tx,
-                        &request.task_id,
-                        &json!({"kind":"edit","id":request.id}),
-                        now,
-                    )?;
-                    return Ok(TaskMutationResponse {
-                        id: request.id.clone(),
-                        task_id: request.task_id.clone(),
-                        rev: task.rev,
-                        status: task.status,
-                        budget_root_id: task.budget_root_id,
-                        held_reason: task.held_reason,
-                        plan_ready: task.plan_ready,
-                        edit_disposition: Some(
-                            eliot_core::api::TaskEditDisposition::AcceptedPending,
-                        ),
-                    });
-                }
-                let (receipt, execution) = super::tasks::edit_task_definition_tx(
-                    tx,
-                    request,
-                    now,
-                    |definition, unmet_dependency| {
-                        edit_task_execution_tx(tx, request, definition, unmet_dependency)
-                    },
-                )?;
-                persist_task_edit_tx(tx, &execution, request.expected_rev, now)?;
-                Ok(receipt)
-            },
         )
+    }
+
+    pub(super) fn edit_task_with_dependency_gate(
+        &mut self,
+        principal: &str,
+        request: &TaskEditRequest,
+        (scope_admission, replay_gate): (Result<()>, Option<bool>),
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        use super::tasks::{TaskAdmission, TaskAdmissionOutcome};
+        let admission =
+            TaskAdmission::prepare(principal, &request.id, "task.edit", request, secrets, now)?;
+        self.ensure_committed_reads()?;
+        if let Some(value) = admission.replay_on(&self.connection)? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        self.task_write(|tx| {
+            admission.commit_with(tx, |tx, payload| {
+                scope_admission?;
+                let task = task_summary(tx, &request.task_id)?;
+                let integrating = super::tasks::task_has_open_integration_tx(tx, &task.task_id)?;
+                let dependency_policy = if principal == "owner" && replay_gate != Some(false) {
+                    let (revision, workflow) = super::tasks::budget_workflow(tx)?;
+                    (workflow.gate.dependency == "owner"
+                        && changes_task_dependencies_on(tx, request)?)
+                    .then_some(revision)
+                } else {
+                    None
+                };
+                if (integrating || replay_gate != Some(false))
+                    && let Some(existing) =
+                        super::tasks::task_pending_edit_id_tx(tx, &task.task_id)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        format!("edit_pending: pending_edit_id={existing}, rev={}", task.rev),
+                    )
+                    .with_where("task.edit.edit_pending"));
+                }
+                let mut events = Vec::new();
+                let (response, receipt, event_kind) = if integrating || dependency_policy.is_some()
+                {
+                    if integrating {
+                        validate_deferred_task_edit_on(tx, request, &task)?;
+                    } else {
+                        super::tasks::validate_task_edit_on(tx, request)?;
+                    }
+                    let response = pending_task_edit_response(&task, &request.id);
+                    let mut receipt = json!({"response":response, "request":payload});
+                    if let Some(workflow_rev) = dependency_policy {
+                        let policy_rev = db!(tx.query_row(
+                            "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
+                            [&task.task_id],
+                            |row| row.get(0),
+                        ));
+                        let view = core::api::TaskGateView {
+                            id: request.id.clone(),
+                            task_id: task.task_id,
+                            rev: task.rev,
+                            r#gen: task.r#gen,
+                            workflow_rev,
+                            policy_rev,
+                            subject: core::api::TaskGateSubject::Dependency {
+                                edit_id: request.id.clone(),
+                                definition_digest: dependency_definition_digest(request)?,
+                                depends: request.definition.depends.clone(),
+                            },
+                            state: core::api::TaskGateState::Open,
+                        };
+                        events.push(super::tasks::bind_dependency_gate_tx(tx, &view, now)?);
+                        receipt["gate"] = json!(view);
+                    } else {
+                        super::tasks::append_task_pending_tx(
+                            tx,
+                            &task.task_id,
+                            &json!({"kind":"edit","id":request.id}),
+                            now,
+                        )?;
+                    }
+                    (response, receipt, "task.edit_pending")
+                } else {
+                    let response = apply_task_edit_tx(tx, request, now)?;
+                    let receipt = json!(response);
+                    (response, receipt, "task.edited")
+                };
+                Ok(TaskAdmissionOutcome {
+                    task_id: response.task_id.clone(),
+                    response,
+                    receipt,
+                    event_kind,
+                    events,
+                    requeue: false,
+                })
+            })
+        })
     }
 
     /// Commit source ownership before the runtime can dispatch a native turn.

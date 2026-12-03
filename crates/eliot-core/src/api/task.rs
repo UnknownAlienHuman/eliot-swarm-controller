@@ -360,6 +360,20 @@ pub enum TaskGateSubject {
         outgoing: String,
         registration_rev: i64,
     },
+    AcceptReview {
+        result: TaskVerdictSubject,
+        verdict_id: Option<String>,
+    },
+    AnalysisVerdict {
+        subject: TaskVerdictSubject,
+        verdict_id: String,
+        analyst_attempt_id: String,
+    },
+    Dependency {
+        edit_id: String,
+        definition_digest: String,
+        depends: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -380,31 +394,68 @@ impl TaskGateGetRequest {
     }
 
     pub fn validate_response(&self, reply: &TaskGateGetResponse) -> Result<()> {
-        if let Some(gate) = &reply.gate {
-            let TaskGateSubject::Merge {
+        if let Some(gate) = &reply.gate
+            && (gate.task_id != self.task_id
+                || validate_ulid(&gate.id).is_err()
+                || gate.rev < 1
+                || gate.r#gen < 0
+                || gate.workflow_rev < 0
+                || gate.policy_rev < 0
+                || !gate.valid_subject())
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+impl TaskGateView {
+    fn valid_subject(&self) -> bool {
+        let coordinates = (self.task_id.as_str(), self.rev, self.r#gen);
+        match &self.subject {
+            TaskGateSubject::Merge {
                 step_id,
                 base,
                 tree,
                 candidate,
                 outgoing,
                 registration_rev,
-            } = &gate.subject;
-            if gate.task_id != self.task_id
-                || validate_ulid(&gate.id).is_err()
-                || validate_ulid(step_id).is_err()
-                || gate.rev < 1
-                || gate.r#gen < 1
-                || gate.workflow_rev < 0
-                || gate.policy_rev < 0
-                || *registration_rev < 0
-                || [base, tree, candidate, outgoing]
-                    .into_iter()
-                    .any(|oid| !super::is_git_oid(oid))
-            {
-                return Err(invalid_reply());
+            } => {
+                self.r#gen > 0
+                    && validate_ulid(step_id).is_ok()
+                    && *registration_rev >= 0
+                    && [base, tree, candidate, outgoing]
+                        .into_iter()
+                        .all(|oid| super::is_git_oid(oid))
+            }
+            TaskGateSubject::AcceptReview { result, verdict_id } => {
+                result.coordinates() == coordinates
+                    && !matches!(result, TaskVerdictSubject::Analysis { .. })
+                    && verdict_id
+                        .as_ref()
+                        .is_none_or(|id| validate_ulid(id).is_ok())
+            }
+            TaskGateSubject::AnalysisVerdict {
+                subject,
+                verdict_id,
+                analyst_attempt_id,
+            } => {
+                self.r#gen > 0
+                    && subject.coordinates() == coordinates
+                    && matches!(subject, TaskVerdictSubject::Analysis { packet_digest, .. } if valid_digest(packet_digest))
+                    && validate_ulid(verdict_id).is_ok()
+                    && validate_ulid(analyst_attempt_id).is_ok()
+            }
+            TaskGateSubject::Dependency {
+                edit_id,
+                definition_digest,
+                depends,
+            } => {
+                edit_id == &self.id
+                    && valid_digest(definition_digest)
+                    && depends.iter().all(|id| validate_ulid(id).is_ok())
             }
         }
-        Ok(())
     }
 }
 
@@ -449,7 +500,8 @@ impl TaskGateDecisionRequest {
     pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
         if reply.id != self.id
             || reply.task_id != self.task_id
-            || reply.rev != self.expected_rev
+            || (reply.rev != self.expected_rev
+                && (self.reject.is_some() || self.expected_rev.checked_add(1) != Some(reply.rev)))
             || validate_ulid(&reply.budget_root_id).is_err()
         {
             return Err(invalid_reply());
@@ -921,6 +973,7 @@ impl TaskPlanRequest {
 pub enum TaskEditDisposition {
     AppliedRevision,
     AcceptedPending,
+    Rejected,
     FollowUpTaskId(String),
     SuppressedByCancel,
 }
@@ -1007,13 +1060,24 @@ impl TaskEditRequest {
             }
             Some(TaskEditDisposition::AcceptedPending) => {
                 if reply.rev != self.expected_rev
-                    || !matches!(reply.status, TaskStatus::Integrating | TaskStatus::Held)
-                    || reply.plan_ready
+                    || !matches!(
+                        reply.status,
+                        TaskStatus::Ready
+                            | TaskStatus::Claimed
+                            | TaskStatus::Running
+                            | TaskStatus::Integrating
+                            | TaskStatus::Held
+                    )
                     || reply
                         .held_reason
                         .as_deref()
                         .is_some_and(|reason| !valid_text(reason))
                 {
+                    return Err(invalid_reply());
+                }
+            }
+            Some(TaskEditDisposition::Rejected) => {
+                if reply.rev != self.expected_rev {
                     return Err(invalid_reply());
                 }
             }
