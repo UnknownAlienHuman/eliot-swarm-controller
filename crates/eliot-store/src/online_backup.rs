@@ -1,7 +1,7 @@
 //! A consistent SQLite snapshot while the daemon still owns the Store.
 use super::{Store, sql_error};
-use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
+use eliot_core::{ErrorCode, ExecutionScope};
 use rusqlite::{
     Connection, OpenFlags,
     backup::{Backup, StepResult},
@@ -10,7 +10,45 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSourceWatermark {
+    pub scope: ExecutionScope,
+    pub start_op_id: String,
+    pub start_rev: Option<i64>,
+    pub authorized_rev: Option<i64>,
+    pub runtime_id: Option<String>,
+    pub source: String,
+    pub source_cursor: Option<String>,
+    pub last_batch_id: Option<String>,
+    pub last_batch_digest: Option<Vec<u8>>,
+    pub last_batch_first_seq: Option<i64>,
+    pub last_batch_last_seq: Option<i64>,
+}
+
+pub struct BackupBoundary {
+    pub event_high_water: i64,
+    pub control_seq: i64,
+    pub control_hash: String,
+    pub runtime_sources: Option<Vec<RuntimeSourceWatermark>>,
+}
+
 impl Store {
+    pub fn runtime_source_watermarks(&self) -> Result<Vec<RuntimeSourceWatermark>> {
+        self.ensure_committed_reads()?;
+        runtime_source_watermarks(&self.connection)
+    }
+
+    pub fn sync_runtime_restore_wait(
+        &mut self,
+        wait: Option<&eliot_core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            super::coordination::sync_owner_wait_tx(tx, "runtime:restore", wait, now)
+        })
+    }
+
     pub fn online_backup_bytes(&self) -> Result<u64> {
         let page_count = page_count(&self.connection).map_err(sql_error)?;
         let page_size: i64 = self
@@ -95,17 +133,97 @@ impl Store {
         )
     }
 
-    /// Read both boundaries from the already verified standalone snapshot.
-    pub fn backup_control_boundary(destination: &Path) -> Result<(i64, i64, String)> {
+    /// Read every boundary from the already verified standalone snapshot.
+    /// The previous manifest format has no Runtime source section.
+    pub fn backup_boundary(destination: &Path, runtime_sources: bool) -> Result<BackupBoundary> {
         #[cfg(windows)]
         let owned_path = eliot_core::verbatim_path(destination);
         #[cfg(windows)]
         let destination = owned_path.as_path();
         let backup = Connection::open_with_flags(destination, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sql_error)?;
-        let (seq, hash) = super::tasks::control_position(&backup, true)?;
-        Ok((super::event_high_water(&backup)?, seq, hash))
+        let (control_seq, control_hash) = super::tasks::control_position(&backup, true)?;
+        Ok(BackupBoundary {
+            event_high_water: super::event_high_water(&backup)?,
+            control_seq,
+            control_hash,
+            runtime_sources: runtime_sources
+                .then(|| runtime_source_watermarks(&backup))
+                .transpose()?,
+        })
     }
+}
+
+fn runtime_source_watermarks(backup: &Connection) -> Result<Vec<RuntimeSourceWatermark>> {
+    let mut agents = backup
+        .prepare(
+            "SELECT s.agent, s.generation, c.id, s.source, s.cursor,
+                s.last_batch_id, s.last_batch_digest, s.last_batch_first_seq, s.last_batch_last_seq
+         FROM source_state s
+         JOIN commands c ON c.id = (
+             SELECT start.id FROM commands start WHERE start.target=s.agent
+               AND start.generation=s.generation AND start.verb IN ('launch','resume')
+             ORDER BY start.created_at DESC, start.id DESC LIMIT 1)
+         ORDER BY s.agent, s.generation, s.source",
+        )
+        .map_err(sql_error)?;
+    let mut sources = agents
+        .query_map([], |row| {
+            Ok(RuntimeSourceWatermark {
+                scope: ExecutionScope::AgentGeneration {
+                    agent_id: format!("a{}", row.get::<_, i64>(0)?),
+                    generation: row.get(1)?,
+                },
+                start_op_id: row.get(2)?,
+                start_rev: None,
+                authorized_rev: None,
+                runtime_id: None,
+                source: row.get(3)?,
+                source_cursor: row.get(4)?,
+                last_batch_id: row.get(5)?,
+                last_batch_digest: row.get(6)?,
+                last_batch_first_seq: row.get(7)?,
+                last_batch_last_seq: row.get(8)?,
+            })
+        })
+        .map_err(sql_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)?;
+    let mut tasks = backup.prepare(
+        "SELECT i.task_id, i.gen, i.attempt_id, i.op_id, i.rev, a.authorized_rev,
+                i.source_runtime_id, i.source_cursor, i.source_last_batch_id,
+                i.source_last_batch_digest, i.source_last_batch_first_seq, i.source_last_batch_last_seq
+         FROM task_runtime_intents i
+         JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
+         WHERE i.kind='start' AND (i.source_state='open' OR i.source_runtime_id IS NOT NULL
+                              OR i.source_last_batch_id IS NOT NULL)
+         ORDER BY i.task_id, i.gen, i.attempt_id, i.op_id",
+    ).map_err(sql_error)?;
+    for source in tasks
+        .query_map([], |row| {
+            Ok(RuntimeSourceWatermark {
+                scope: ExecutionScope::TaskAttempt {
+                    task_id: row.get(0)?,
+                    r#gen: row.get(1)?,
+                    attempt_id: row.get(2)?,
+                },
+                start_op_id: row.get(3)?,
+                start_rev: Some(row.get(4)?),
+                authorized_rev: Some(row.get(5)?),
+                runtime_id: row.get(6)?,
+                source: "runtime".to_owned(),
+                source_cursor: row.get(7)?,
+                last_batch_id: row.get(8)?,
+                last_batch_digest: row.get(9)?,
+                last_batch_first_seq: row.get(10)?,
+                last_batch_last_seq: row.get(11)?,
+            })
+        })
+        .map_err(sql_error)?
+    {
+        sources.push(source.map_err(sql_error)?);
+    }
+    Ok(sources)
 }
 
 fn page_count(connection: &Connection) -> rusqlite::Result<i64> {

@@ -33,6 +33,7 @@ mod launch_result;
 mod online_backup;
 use eliot_core::ErrorCode;
 pub use launch_queue::{ArbitratedTimer, LAUNCH_SOURCE_SNAPSHOT_ARG, PendingLaunch, TimerWait};
+pub use online_backup::{BackupBoundary, RuntimeSourceWatermark};
 mod cleanup;
 pub use cleanup::{CleanupInventoryPage, CleanupJobReceipt, cleanup_worktree_command_id};
 mod git_integration_custody;
