@@ -986,9 +986,9 @@ Store transactions; the task and its task card remain available after command
 retention. Agents sharing a branch can hold different task records. The daemon keeps
 these refs outside the project repository, including for mirror pushes.
 
-`task.list` pages retained Store bindings for one exact Agent generation in
+`binding.list` pages retained Store bindings for one exact Agent generation in
 command ID order. Its cursor is bound to the binding revision. Command
-retention leaves these bindings and their Git snapshots available. `task.get`
+retention leaves these bindings and their Git snapshots available. `binding.get`
 resolves the exact command through that binding and reads one allowlisted
 text section of the current pinned Git snapshot. Continue with the returned
 Git revision, redacted-section digest and next UTF-8 offset. A changed
