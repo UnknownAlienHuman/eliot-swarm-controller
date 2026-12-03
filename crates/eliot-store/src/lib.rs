@@ -403,8 +403,9 @@ pub use task_attempts::{
     TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
-    IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskForgeIntent,
-    TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
+    IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
+    TaskCleanupStep, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
+    TaskPrReceipt, TaskPublicationCandidate,
 };
 pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;

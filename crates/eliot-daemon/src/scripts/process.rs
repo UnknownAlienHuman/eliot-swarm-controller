@@ -394,9 +394,25 @@ pub(crate) async fn run_integration_process(
     cancellation: watch::Receiver<bool>,
     lease: IntegrationLease,
 ) -> ProcessOutcome {
+    run_integration_process_with_input(command, Vec::new(), timeout, policy, cancellation, lease)
+        .await
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "The integration runner transfers commands and exact ref transactions to durable custody."
+)]
+pub(crate) async fn run_integration_process_with_input(
+    command: Command,
+    stdin: Vec<u8>,
+    timeout: Duration,
+    policy: Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+    lease: IntegrationLease,
+) -> ProcessOutcome {
     run_supervised_process(
         command,
-        Vec::new(),
+        stdin,
         timeout,
         policy,
         cancellation,

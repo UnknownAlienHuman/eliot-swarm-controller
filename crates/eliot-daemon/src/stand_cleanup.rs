@@ -2737,7 +2737,11 @@ fn task_workspace_custody_closed(workspace: &StandWorkspaceRecord) -> bool {
     let Some(custody) = workspace.task_custody.as_ref() else {
         return true;
     };
-    workspace.task_attempt_status == Some(eliot_core::AttemptStatus::Stopped)
+    !workspace.task_cleanup_pending
+        && matches!(
+            workspace.task_attempt_status,
+            Some(eliot_core::AttemptStatus::Stopped | eliot_core::AttemptStatus::Parked)
+        )
         && custody.stop_proof.is_some()
         && match custody.state.as_str() {
             "ready" => custody.ready,
@@ -2753,7 +2757,7 @@ fn require_task_workspace_custody_closed(workspaces: &[StandWorkspaceRecord]) ->
     {
         return Err(Error::new(
             ErrorCode::StandCustodyUnsettled,
-            "stand has live or unknown Task Attempt workspace custody",
+            "stand has unsettled Task Workspace custody",
         ));
     }
     Ok(())

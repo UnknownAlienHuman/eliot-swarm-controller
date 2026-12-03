@@ -24,6 +24,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-daemon/src/workspaces/task/cleanup.rs"
+fate = "keep"
+stage = 5
+target = "integrator.md"
+take = "Verify and archive the exact Workspace, remove its linked checkout and branch, and reconcile Git effects."
+why = "The Workspace port owns filesystem and Git custody for terminal Task cleanup."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/router/task_publication.rs"
 fate = "keep"
 stage = 4
