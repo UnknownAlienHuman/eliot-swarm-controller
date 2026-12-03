@@ -5,7 +5,7 @@ use crate::platform::runtime_protocol::Bootstrap;
 use crate::platform::unix::runtime as runtime_platform;
 #[cfg(windows)]
 use crate::platform::windows::runtime as runtime_platform;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use eliot_core::AgentState;
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;

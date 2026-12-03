@@ -29,18 +29,18 @@ fn identity_error(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::ProcessIdentity, message.into())
 }
 
-fn supervisor_binding() -> Result<(u32, u64, u64, u64, String)> {
-    let value = std::env::var("ELIOT_CONTAINER_SUPERVISOR")
-        .map_err(|_| identity_error("Linux detached Runtime lacks its supervisor epoch"))?;
-    let (pid, ticks) = value
-        .split_once(':')
-        .and_then(|(pid, ticks)| Some((pid.parse::<u32>().ok()?, ticks.parse::<u64>().ok()?)))
-        .filter(|(pid, ticks)| *pid > 0 && *ticks > 0)
-        .ok_or_else(|| identity_error("Linux supervisor epoch is malformed"))?;
+struct SupervisorIdentity {
+    pid: u32,
+    namespace: u64,
+    marker: String,
+}
+
+fn supervisor_binding() -> Result<SupervisorIdentity> {
+    let (pid, ticks) = supervisor_env()?;
     verify_supervisor(pid, ticks)
 }
 
-fn verify_supervisor(pid: u32, ticks: u64) -> Result<(u32, u64, u64, u64, String)> {
+fn verify_supervisor(pid: u32, ticks: u64) -> Result<SupervisorIdentity> {
     let host_boot = super::host_boot_id()?;
     let namespace = namespace_inode(pid)?;
     let supervisor = eliot_client::platform::linux_process::read_linux_process_stat(pid)
@@ -48,6 +48,7 @@ fn verify_supervisor(pid: u32, ticks: u64) -> Result<(u32, u64, u64, u64, String
     let pid1 = eliot_client::platform::linux_process::read_linux_process_stat(1)
         .map_err(|error| io_error("read Linux PID namespace init identity", error))?;
     if supervisor.start_ticks != ticks
+        || supervisor.state == eliot_core::ProcessState::Exited
         || namespace_inode(pid)? != namespace
         || namespace_inode(std::process::id())? != namespace
         || namespace_inode(1)? != namespace
@@ -56,7 +57,15 @@ fn verify_supervisor(pid: u32, ticks: u64) -> Result<(u32, u64, u64, u64, String
             "Linux Runtime supervisor birth or PID namespace changed",
         ));
     }
-    Ok((pid, ticks, namespace, pid1.start_ticks, host_boot))
+    let container = container_identity()?;
+    Ok(SupervisorIdentity {
+        pid,
+        namespace,
+        marker: format!(
+            "{IDENTITY_PREFIX}{host_boot}:{namespace}:{}:{pid}:{ticks}:{container}",
+            pid1.start_ticks
+        ),
+    })
 }
 
 fn namespace_inode(pid: u32) -> Result<u64> {
@@ -65,14 +74,33 @@ fn namespace_inode(pid: u32) -> Result<u64> {
         .map_err(|error| io_error("read Linux PID namespace identity", error))
 }
 
-fn runtime_host_marker(
-    supervisor_pid: u32,
-    supervisor_ticks: u64,
-    namespace: u64,
-    pid1_ticks: u64,
-    boot: &str,
-) -> String {
-    format!("{IDENTITY_PREFIX}{boot}:{namespace}:{pid1_ticks}:{supervisor_pid}:{supervisor_ticks}")
+fn container_identity() -> Result<String> {
+    // Docker bind mounts its per-container hostname file. Its identity persists
+    // across restart and distinguishes containers that share the same data path.
+    let mut file = std::fs::File::open("/etc/hostname")
+        .map_err(|error| io_error("open Docker container hostname", error))?;
+    let stat = file
+        .metadata()
+        .map_err(|error| io_error("read Docker container hostname identity", error))?;
+    let mut hostname = Vec::new();
+    use std::io::Read;
+    (&mut file)
+        .take(256)
+        .read_to_end(&mut hostname)
+        .map_err(|error| io_error("read Docker container hostname", error))?;
+    if hostname.is_empty() || hostname.len() == 256 || !stat.is_file() {
+        return Err(identity_error(
+            "Docker container hostname identity is unavailable",
+        ));
+    }
+    Ok(eliot_core::task_revision_digest(
+        &[
+            &stat.dev().to_le_bytes()[..],
+            &stat.ino().to_le_bytes()[..],
+            &hostname,
+        ]
+        .concat(),
+    ))
 }
 
 fn retained_identity(pid: u32) -> Result<ProcessIdentity> {
@@ -87,29 +115,16 @@ pub(super) fn supervised_child_identity(
     process_identity(pid, verify_supervisor(supervisor_pid, supervisor_ticks)?)
 }
 
-fn process_identity(
-    pid: u32,
-    (supervisor_pid, supervisor_ticks, namespace, pid1_ticks, boot): (u32, u64, u64, u64, String),
-) -> Result<ProcessIdentity> {
+fn process_identity(pid: u32, supervisor: SupervisorIdentity) -> Result<ProcessIdentity> {
     let stat = eliot_client::platform::linux_process::read_linux_process_stat(pid)
         .map_err(|error| io_error("read detached Runtime identity", error))?;
-    if stat.parent != supervisor_pid || namespace_inode(pid)? != namespace {
+    if stat.parent != supervisor.pid || namespace_inode(pid)? != supervisor.namespace {
         return Err(identity_error(
             "Detached Runtime is not a child of this supervisor epoch",
         ));
     }
-    // PID 1 owns this namespace and starts both the daemon and Runtime. Keep
-    // its birth identity in the boot marker so a replacement supervisor in
-    // the same namespace cannot claim custody of the old process.
-    let marker = runtime_host_marker(
-        supervisor_pid,
-        supervisor_ticks,
-        namespace,
-        pid1_ticks,
-        &boot,
-    );
     Ok(ProcessIdentity {
-        host_boot_id: marker,
+        host_boot_id: supervisor.marker,
         pid,
         start_time: stat.start_ticks,
     })
@@ -296,33 +311,16 @@ pub(crate) fn namespace_ended(identity: &ProcessIdentity) -> Result<bool> {
     let parts: Vec<_> = identity.host_boot_id[IDENTITY_PREFIX.len()..]
         .split(':')
         .collect();
-    if parts.len() != 5 {
+    if parts.len() != 6 {
         return Err(identity_error(
             "Retained Linux Runtime boot identity is malformed",
         ));
     }
-    let (pid, ticks) = supervisor_env()?;
-    let current_namespace = namespace_inode(pid)?;
-    let current_boot = super::host_boot_id()?;
-    let supervisor = eliot_client::platform::linux_process::read_linux_process_stat(pid)
-        .map_err(|error| io_error("verify current container supervisor", error))?;
-    let current =
-        eliot_client::platform::linux_process::read_linux_process_stat(std::process::id())
-            .map_err(|error| io_error("verify current daemon parent", error))?;
-    if supervisor.start_ticks != ticks
-        || current.parent != pid
-        || namespace_inode(std::process::id())? != current_namespace
-        || namespace_inode(1)? != current_namespace
-    {
-        return Err(identity_error(
-            "Current container supervisor could not be verified",
-        ));
-    }
-    let retained_boot = parts[0];
-    let retained_namespace = parts[1]
-        .parse::<u64>()
-        .map_err(|_| identity_error("Retained Linux PID namespace identity is malformed"))?;
-    Ok(current_boot != retained_boot || current_namespace != retained_namespace)
+    let current = retained_identity(std::process::id())?;
+    let current: Vec<_> = current.host_boot_id[IDENTITY_PREFIX.len()..]
+        .split(':')
+        .collect();
+    Ok(current[5] == parts[5] && current[..3] != parts[..3])
 }
 
 fn supervisor_env() -> Result<(u32, u64)> {
@@ -341,7 +339,7 @@ pub(crate) async fn attach(
     launched: bool,
 ) -> Result<TokioUnixStream> {
     let process = DetachedProcess::open(identity.clone())?;
-    let address = endpoint(bootstrap)?;
+    let address = endpoint(bootstrap)?.into();
     let started = tokio::time::Instant::now();
     let mut stream = loop {
         match TokioUnixStream::connect_addr(&address).await {
@@ -395,10 +393,7 @@ where
     F: std::future::Future<Output = Result<()>>,
     R: FnOnce(
         Binding,
-        mpsc::Receiver<(
-            eliot_plugin::peer::RpcRequest,
-            eliot_plugin::peer::PeerClient,
-        )>,
+        mpsc::Receiver<(eliot_plugin::RpcRequest, eliot_plugin::peer::PeerClient)>,
         watch::Receiver<Option<eliot_plugin::peer::PeerClient>>,
     ) -> F,
 {
@@ -415,7 +410,7 @@ where
     let listener = TokioUnixListener::from_std(bind_listener(&address)?)
         .map_err(|error| io_error("adopt Runtime listener", error))?;
     let hello = Hello {
-        binding: bootstrap.binding,
+        binding: bootstrap.binding.clone(),
         process,
     };
     let (requests, receive) = mpsc::channel(16);
@@ -432,10 +427,7 @@ async fn serve_attachments(
     listener: TokioUnixListener,
     bootstrap: &Bootstrap,
     hello: &Hello,
-    requests: &mpsc::Sender<(
-        eliot_plugin::peer::RpcRequest,
-        eliot_plugin::peer::PeerClient,
-    )>,
+    requests: &mpsc::Sender<(eliot_plugin::RpcRequest, eliot_plugin::peer::PeerClient)>,
     connection: &watch::Sender<Option<eliot_plugin::peer::PeerClient>>,
 ) -> Result<()> {
     let mut awaiting_first = true;

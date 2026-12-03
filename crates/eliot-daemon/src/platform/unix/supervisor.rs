@@ -346,7 +346,7 @@ pub(crate) async fn start_runtime(
             "container supervisor identity changed",
         ));
     }
-    let mut stream = UnixStream::connect_addr(&socket_address(&root)?)
+    let mut stream = UnixStream::connect_addr(&socket_address(&root)?.into())
         .await
         .map_err(|error| io_error("connect to container supervisor", error))?;
     let peer_pid = stream
@@ -522,7 +522,7 @@ async fn owner_request(
 async fn connect(root: &Path) -> Result<Option<UnixStream>> {
     let root = fs::canonicalize(root)
         .map_err(|error| io_error("canonicalize supervisor socket data root", error))?;
-    match UnixStream::connect_addr(&socket_address(&root)?).await {
+    match UnixStream::connect_addr(&socket_address(&root)?.into()).await {
         Ok(stream) => Ok(Some(stream)),
         Err(error)
             if matches!(
@@ -634,7 +634,7 @@ async fn launch_runtime(
     let identity =
         super::runtime::supervised_child_identity(pid, supervisor_pid, supervisor_birth)?;
     write_record(&mut stream, &identity).await?;
-    let nonce: String = match read_record(&mut stream).await {
+    let nonce = match read_record::<String>(&mut stream).await {
         Ok(nonce) if !nonce.is_empty() && nonce.len() <= 256 => nonce,
         _ => {
             let _ = child.start_kill();

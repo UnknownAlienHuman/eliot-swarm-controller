@@ -281,7 +281,7 @@ impl OwnedChild {
     ) -> Result<Self> {
         let process = super::unix::runtime::DetachedProcess::open(identity.clone())?;
         let group = super::unix::capture_process_group_identity(identity.pid)?;
-        if group.start_ticks != identity.start_time || group.pgid != identity.pid {
+        if group.start_ticks != identity.start_time {
             return Err(Error::new(
                 ErrorCode::ProcessIdentity,
                 "detached Runtime birth identity or process-group leadership changed while opening custody",
