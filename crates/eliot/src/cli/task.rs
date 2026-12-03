@@ -1,10 +1,11 @@
 use super::{
     args::{TaskArgs, TaskCommand, TaskDoneArgs, TaskFactArgs},
-    support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
+    support::{load_text, mutate_and_print, mutation_id, print_value, read_and_print, Failure},
 };
 use eliot_core::api::{
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest, TaskGetResponse,
+    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
     TaskInfraFixedRequest, TaskListRequest, TaskListResponse, TaskMutationResponse,
 };
 use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
@@ -287,6 +288,37 @@ async fn run_command(
                 &data_dir,
                 json_output,
                 "task.budget.approve",
+                request,
+                TaskMutationResponse
+            )
+        }
+        TaskCommand::Gate { task_id } => {
+            let request = TaskGateGetRequest { task_id };
+            read_and_print!(
+                &data_dir,
+                json_output,
+                "task.gate.get",
+                request,
+                TaskGateGetResponse
+            )
+        }
+        TaskCommand::GateDecide {
+            task_id,
+            expected_rev,
+            gate_id,
+            reject,
+        } => {
+            let request = TaskGateDecisionRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+                gate_id,
+                reject,
+            };
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.gate.decide",
                 request,
                 TaskMutationResponse
             )
