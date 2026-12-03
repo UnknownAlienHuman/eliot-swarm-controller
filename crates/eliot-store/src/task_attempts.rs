@@ -1,16 +1,20 @@
 //! Durable Task Attempt execution, runtime outbox and recovery custody.
 
-use super::tasks::enum_text;
+use super::tasks::{
+    BudgetGate, apply_budget_credit_tx, budget_balance, current_budget_gate, enum_text,
+    insert_task_admission_tx, open_budget_gate_tx, read_task_budget, record_task_control_tx,
+    refresh_budget_gate_tx, replay, task_budget_previous, task_control_context, task_summary,
+};
 use super::*;
 use eliot_core::{
-    AcceptedRouteBinding, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
-    CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskEditRuntime,
+    AcceptedRouteBinding, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason,
+    ClaimFacts, CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskEditRuntime,
     TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskFactKind,
     TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
-        TaskCancelRequest, TaskDefinition, TaskEditRequest, TaskMode, TaskMutationResponse,
-        TaskStatus,
+        TaskBudgetApproveRequest, TaskBudgetView, TaskCancelRequest, TaskDefinition,
+        TaskEditRequest, TaskMode, TaskMutationResponse, TaskStatus,
     },
     reduce_task_execution,
 };
@@ -58,6 +62,341 @@ pub(super) fn record_task_source_cursor_tx(
         ));
     }
     Ok(())
+}
+
+/// Settle a terminal fact against the intent that originally admitted its
+/// turn. The source transaction owns deduplication and the immutable event.
+pub(super) fn settle_task_budget_receipt_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    event: &Event,
+    now: i64,
+) -> Result<Option<Event>> {
+    if event.kind != "turn.completed" {
+        return Ok(None);
+    }
+    let reservation: Option<(i64, Option<f64>, String)> = db!(tx
+        .query_row(
+            "SELECT i.budget_wall_ms,t.usd_left,a.route_binding_json
+         FROM task_runtime_intents i JOIN task_attempts a ON a.attempt_id=i.attempt_id
+         JOIN tasks t ON t.id=i.task_id
+         WHERE i.op_id=?1 AND i.scope_json=?2 AND i.budget_wall_ms IS NOT NULL
+           AND i.budget_terminal_seq IS NULL",
+            params![scope.op_id, encode_json(scope)?],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional());
+    let Some((reserved, usd_left, route)) = reservation else {
+        return Ok(None);
+    };
+    let elapsed = event
+        .data
+        .get("active_elapsed_ms")
+        .and_then(Value::as_i64)
+        .filter(|elapsed| *elapsed >= 0);
+    let usage = event
+        .data
+        .get("usage")
+        .and_then(|usage| serde_json::from_value::<core::TurnUsage>(usage.clone()).ok());
+    let route: AcceptedRouteBinding = serde_json::from_str(&route).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task budget receipt has an invalid route binding",
+        )
+    })?;
+    let cost = task_turn_cost(tx, &route, usage.as_ref())?;
+    let unresolved = elapsed.is_none() || (usd_left.is_some() && cost.is_none());
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET budget_wall_ms=?2,budget_terminal_seq=?3,budget_unknown_usd=?4
+         WHERE op_id=?1",
+        params![scope.op_id,elapsed.is_none().then_some(reserved),event.seq,unresolved],
+    ));
+    super::tasks::debit_task_turn_tx(tx, &scope.task, elapsed, cost)?;
+    insert_daemon_event(
+        tx,
+        now,
+        "task.budget_charged",
+        "task",
+        None,
+        None,
+        json!({"task_id":scope.task,"scope":scope,"receipt_seq":event.seq,
+            "active_elapsed_ms":elapsed,"usd":cost,"reservation_unresolved":unresolved}),
+    )
+    .map(Some)
+}
+
+fn task_turn_cost(
+    conn: &Connection,
+    route: &AcceptedRouteBinding,
+    usage: Option<&core::TurnUsage>,
+) -> Result<Option<f64>> {
+    let Some(usage) = usage else {
+        return Ok(None);
+    };
+    let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) else {
+        return Ok(None);
+    };
+    if input < 0 || output < 0 {
+        return Ok(None);
+    }
+    let price: Option<String> = db!(conn.query_row(
+        "SELECT json_extract(entry.value,'$.price') FROM accepted_definitions d,json_each(d.definition,'$.route') entry
+         WHERE d.kind='routes' AND d.revision=?1 AND json_extract(entry.value,'$.id')=?2",
+        params![route.routes_rev,route.route_id], |row| row.get(0),
+    ).optional());
+    let Some(price) = price.and_then(|price| serde_json::from_str::<[f64; 2]>(&price).ok()) else {
+        return Ok(None);
+    };
+    let cost = (input as f64 / 1_000_000.0) * price[0] + (output as f64 / 1_000_000.0) * price[1];
+    Ok((cost.is_finite() && cost >= 0.0).then_some(cost))
+}
+
+impl Store {
+    pub fn advance_task_budget(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        let budget_work: bool = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND (held_reason='budget'
+              OR ((status IN ('running','review') OR held_reason IN ('analysis','children')) AND
+                (wall_left_ms=0 OR usd_left<=0 OR EXISTS(SELECT 1 FROM task_runtime_intents i
+                    WHERE i.task_id=t.id AND i.budget_unknown_usd=1)))))",
+            [task_id],
+            |row| row.get(0),
+        ));
+        if !budget_work {
+            return Ok(Vec::new());
+        }
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, task_id)?;
+            if state.held_reason.as_deref() != Some("budget") {
+                return hold_task_budget_tx(tx, task_id, &ulid::Ulid::new().to_string(), now);
+            }
+            let Some((gate, workflow, mut events)) = refresh_budget_gate_tx(tx, task_id, now)?
+            else {
+                return Ok(Vec::new());
+            };
+            let view = read_task_budget(tx, task_id)?;
+            if workflow.gate.budget_extend == "auto"
+                && !gate.hard()
+                && !budget_balance(tx, task_id)?.3
+                && budget_need(tx, task_id, &view)?
+                && !view.usd_left.is_some_and(|left| left <= 0.0)
+                && budget_stop_settled(tx, task_id)?
+            {
+                let root = gate.root()?;
+                let root_view = read_task_budget(tx, root)?;
+                if gate.has_parent_funding()
+                    || (root_view.auto_extends as u64) < workflow.budget.max_auto_extends
+                {
+                    let operation = gate.id.clone();
+                    events.extend(
+                        extend_budget_tx(tx, task_id, &gate, &operation, true, now)?.events,
+                    );
+                }
+            }
+            Ok(events)
+        })
+    }
+
+    pub fn approve_task_budget(
+        &mut self,
+        principal: &str,
+        request: &TaskBudgetApproveRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        const METHOD: &str = "task.budget.approve";
+        request.validate()?;
+        if principal != "owner" {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "Budget approval requires Owner authority",
+            ));
+        }
+        let payload = json!(request);
+        let digest = crate::canonical::digest_serializable(request)?;
+        self.ensure_committed_reads()?;
+        self.task_write(|tx| {
+            if let Some(value) = replay(tx, &request.id, principal, METHOD, &digest)? {
+                return Ok(Change {
+                    value,
+                    events: Vec::new(),
+                });
+            }
+            validate_id_age(&request.id, now)?;
+            let (gate, _, _) = current_budget_gate(tx, &request.task_id)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Conflict,
+                    "Task has no current budget extension Gate",
+                )
+            })?;
+            let view = read_task_budget(tx, &request.task_id)?;
+            if view.rev != request.expected_rev
+                || gate.id != request.gate_id
+                || view.gate_id.as_deref() != Some(request.gate_id.as_str())
+            {
+                return Err(Error::new(
+                    ErrorCode::StaleRevision,
+                    "Budget Gate changed. Read the current Task budget.",
+                ));
+            }
+            if !budget_stop_settled(tx, &request.task_id)? {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "The previous Task Runtime is still draining",
+                ));
+            }
+            if view.usd_left.is_some_and(|left| left <= 0.0) {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "This Gate adds attempts and wall time. The finite USD limit is exhausted.",
+                ));
+            }
+            let context = task_control_context(tx, principal, METHOD, &payload)?;
+            let change = extend_budget_tx(tx, &request.task_id, &gate, &request.id, false, now)?;
+            insert_task_admission_tx(
+                tx,
+                &request.id,
+                principal,
+                METHOD,
+                &digest,
+                &request.task_id,
+                &change.value,
+                now,
+            )?;
+            record_task_control_tx(
+                tx,
+                context,
+                principal,
+                METHOD,
+                &digest,
+                payload,
+                secrets,
+                &change.value,
+                &change.events,
+                now,
+            )?;
+            Ok(change)
+        })
+    }
+}
+
+pub(super) fn hold_task_budget_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    operation: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, task_id)?;
+    if matches!(
+        state.status,
+        TaskStatus::Done | TaskStatus::Cancelled | TaskStatus::Integrating
+    ) || (state.status == TaskStatus::Held
+        && !matches!(state.held_reason.as_deref(), Some("analysis" | "children")))
+    {
+        return Ok(Vec::new());
+    }
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::BudgetExhausted {
+            stop_op_id: format!("budget-stop-{operation}"),
+        },
+    )?;
+    let mut events = vec![open_budget_gate_tx(tx, &state, now)?];
+    for intent in &transition.intents {
+        if let core::TaskExecutionIntent::Stop { scope, .. } = intent {
+            db!(tx.execute(
+                "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
+                WHERE attempt_id=?1 AND kind IN ('start','revision_changed') AND state='planned'",
+                params![scope.attempt_id, now]
+            ));
+        }
+    }
+    events.extend(persist_task_execution_transition_tx(
+        tx,
+        &transition,
+        None,
+        now,
+    )?);
+    Ok(events)
+}
+
+fn budget_stop_settled(conn: &Connection, task_id: &str) -> Result<bool> {
+    Ok(db!(conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM tasks t JOIN task_attempts a
+        ON a.attempt_id=t.current_attempt_id WHERE t.id=?1 AND (a.status IN ('starting','running','stopping')
+           OR (a.status='lost' AND a.native_work<>'confirmed_absent')))",
+        [task_id], |row| row.get(0))))
+}
+
+fn budget_need(conn: &Connection, task_id: &str, view: &TaskBudgetView) -> Result<bool> {
+    let (previous, spent): (Option<String>, bool) = db!(conn.query_row(
+        "SELECT t.prev_status, COALESCE(a.budget_charge='spent',0) FROM tasks t
+         LEFT JOIN task_attempts a ON a.attempt_id=t.current_attempt_id WHERE t.id=?1",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    Ok(view.wall_left_ms <= view.wall_reserved_ms
+        || (view.attempts_left == 0 && !(previous.as_deref() == Some("running") && spent)))
+}
+
+fn extend_budget_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    gate: &BudgetGate,
+    operation: &str,
+    auto: bool,
+    now: i64,
+) -> Result<Change<TaskMutationResponse>> {
+    if !auto {
+        db!(tx.execute(
+            "UPDATE task_runtime_intents SET budget_unknown_usd=2
+            WHERE task_id=?1 AND budget_unknown_usd=1",
+            [task_id]
+        ));
+    }
+    let (previous, previous_hold) = task_budget_previous(tx, task_id)?;
+    let mut events = vec![apply_budget_credit_tx(
+        tx, task_id, gate, operation, auto, now,
+    )?];
+    let state = load_task_execution_state_on(tx, task_id)?;
+    let resume = previous == TaskStatus::Running
+        && state.current_attempt.as_ref().is_some_and(|attempt| {
+            attempt.status == AttemptStatus::Parked && attempt.budget_charge == BudgetCharge::Spent
+        });
+    if resume {
+        db!(tx.execute(
+            "UPDATE task_attempt_custody SET process_identity_json=NULL,stop_proof_json=NULL,
+             turn_id=NULL,turn_start_state=NULL,turn_start_op_id=NULL,updated_at=?2
+             WHERE attempt_id=(SELECT current_attempt_id FROM tasks WHERE id=?1)",
+            params![task_id, now]
+        ));
+    }
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::BudgetExtended {
+            previous,
+            previous_hold,
+            resume_op_id: resume.then(|| format!("budget-resume-{operation}")),
+        },
+    )?;
+    events.extend(persist_task_execution_transition_tx(
+        tx,
+        &transition,
+        None,
+        now,
+    )?);
+    let task = task_summary(tx, task_id)?;
+    Ok(Change {
+        value: TaskMutationResponse {
+            id: operation.to_owned(),
+            task_id: task.task_id,
+            rev: task.rev,
+            status: task.status,
+            budget_root_id: task.budget_root_id,
+            held_reason: task.held_reason,
+            plan_ready: task.plan_ready,
+        },
+        events,
+    })
 }
 
 pub(super) fn task_source_runtime_on(
@@ -1110,12 +1449,12 @@ mod runtime {
             scope: &CommandScope,
             turn_op_id: &str,
             now: i64,
-        ) -> Result<bool> {
+        ) -> Result<Option<u64>> {
             scope.validate()?;
             require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
                 let Some(intent) = load_task_runtime_intent_on(tx, scope)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let state = load_task_execution_state_on(tx, &scope.task)?;
                 if scope.rev != state.rev
@@ -1126,7 +1465,7 @@ mod runtime {
                         .is_none_or(|attempt| attempt.id != scope.attempt_id)
                     || (state.status == TaskStatus::Claimed && now >= intent.attempt.deadline_ms)
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let command_allowed = match intent.intent_kind {
                     TaskIntentKind::Start => {
@@ -1146,7 +1485,7 @@ mod runtime {
                     _ => false,
                 };
                 if !command_allowed {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if provider_holds::task_route_hold_on(
                     tx,
@@ -1160,6 +1499,16 @@ mod runtime {
                         "Task route entered a provider Hold",
                     ));
                 }
+                let (left, reserved, usd_left, unresolved) =
+                    super::tasks::budget_balance(tx, &scope.task)?;
+                let wall = left.saturating_sub(reserved);
+                if wall <= 0 || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
+                    return Ok(None);
+                }
+                let (_, workflow) = super::tasks::budget_workflow(tx)?;
+                let limit = wall
+                    .unsigned_abs()
+                    .min(workflow.limits.turn_max_min.saturating_mul(60_000));
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
                          turn_id=NULL,updated_at=?5
@@ -1170,7 +1519,14 @@ mod runtime {
                         intent.intent_kind == TaskIntentKind::RevisionChanged],
                 )
                 .map_err(sql_error)?;
-                Ok(changed == 1)
+                if changed != 1 {
+                    return Ok(None);
+                }
+                db!(tx.execute(
+                    "UPDATE task_runtime_intents SET budget_wall_ms=?2 WHERE op_id=?1",
+                    params![scope.op_id, wall]
+                ));
+                Ok(Some(limit))
             })
         }
 
@@ -1547,12 +1903,17 @@ mod runtime {
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |row| row.get(0),
             ).map_err(sql_error)?;
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::StopConfirmed {
+            let park = native_session && state.held_reason.as_deref() == Some("budget")
+                && state.current_attempt.as_ref().is_some_and(|attempt|
+                    attempt.budget_charge == core::BudgetCharge::Spent && attempt.status == AttemptStatus::Stopping);
+            let event = if park { TaskExecutionEvent::BudgetParked { scope: scope.clone() } }
+                else { TaskExecutionEvent::StopConfirmed {
                 scope: scope.clone(),
                 native_work: if native_session { NativeWorkEvidence::Observed } else { NativeWorkEvidence::Unknown },
                 now_ms: now,
                 retry_start_op_id: None,
-            })?;
+            }};
+            let transition = reduce_task_execution(&state, &event)?;
             let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             tx.execute(
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2
@@ -1930,6 +2291,10 @@ mod runtime {
                      UNION SELECT task_id FROM ({TASK_CLAIM_EXPIRATIONS})
                      UNION SELECT task_id FROM dispatch
                      UNION SELECT task_id FROM ({TASK_WORKSPACE_ARCHIVES})
+                     UNION SELECT t.id FROM tasks t WHERE t.held_reason='budget'
+                        OR ((t.status IN ('running','review') OR t.held_reason IN ('analysis','children'))
+                          AND (t.wall_left_ms=0 OR t.usd_left<=0
+                          OR EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=t.id AND i.budget_unknown_usd=1)))
                      ORDER BY task_id"
                 )
             };
@@ -3176,6 +3541,8 @@ pub(crate) fn persist_task_execution_transition_tx(
                 TaskExecutionFact::Cancelled { .. } => "task.cancelled",
                 TaskExecutionFact::StopConfirmed { .. } => "task.stop_confirmed",
                 TaskExecutionFact::StopUnknown { .. } => "task.stop_unknown",
+                TaskExecutionFact::BudgetExhausted { .. } => "task.budget_exhausted",
+                TaskExecutionFact::BudgetExtended { .. } => "task.budget_extended",
             };
             insert_daemon_event(tx, now, kind, "task", None, None, json!(fact))
         })
@@ -3643,7 +4010,7 @@ pub(super) fn continue_task_provider_tx(
             (scope IN (?1,?2) OR mapped_scope IN (?1,?2)) AND scope IS NOT ?3)
           OR NOT EXISTS(SELECT 1 FROM task_attempt_custody
             WHERE task_id=?4 AND attempt_id=?5 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL)
-          OR EXISTS(SELECT 1 FROM tasks t WHERE id=?4 AND (wall_left_min=0 OR usd_left=0
+          OR EXISTS(SELECT 1 FROM tasks t WHERE id=?4 AND (wall_left_ms=0 OR usd_left<=0
             OR EXISTS(SELECT 1 FROM json_each(t.depends) dep
               WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))))",
         params![route, account, probe_hold, task, attempt.id],
@@ -4228,10 +4595,10 @@ impl Store {
                 push_blocker(&mut blockers,ClaimBlockerReason::Budget,vec![input.task_id.clone()],
                     "Task has no attempts remaining",None);
             }
-            let (wall_left_min,usd_left):(i64,Option<f64>)=tx.query_row(
-                "SELECT wall_left_min,usd_left FROM tasks WHERE id=?1",[&input.task_id],
-                |row|Ok((row.get(0)?,row.get(1)?))).map_err(sql_error)?;
-            if wall_left_min<=0 || usd_left.is_some_and(|left|left<=0.0) {
+            let (wall_left,wall_reserved,usd_left,unresolved) = super::tasks::budget_balance(tx,&input.task_id)?;
+            let budget_blocked = state.attempts_left <= 0 || wall_left <= wall_reserved
+                || unresolved || usd_left.is_some_and(|left|left<=0.0);
+            if wall_left<=wall_reserved || unresolved || usd_left.is_some_and(|left|left<=0.0) {
                 push_blocker(&mut blockers,ClaimBlockerReason::Budget,vec![input.task_id.clone()],
                     "Task wall-time or cost budget is exhausted",None);
             }
@@ -4361,7 +4728,12 @@ impl Store {
                 next_gen:state.r#gen.saturating_add(1),attempt_id:input.attempt_id.clone(),op_id:input.op_id.clone(),
                 now_ms:now,claim_deadline_ms,attempts_left:state.attempts_left,
                 route_binding:input.route_binding.clone(),blockers:blockers.clone() };
-            let transition = reduce_task_execution(&state,&TaskExecutionEvent::Claim(facts))?;
+            let mut transition = reduce_task_execution(&state,&TaskExecutionEvent::Claim(facts))?;
+            let budget_events = if budget_blocked {
+                let events = hold_task_budget_tx(tx,&input.task_id,&input.op_id,now)?;
+                transition.state = load_task_execution_state_on(tx,&input.task_id)?;
+                events
+            } else { Vec::new() };
             let primary = transition.facts.iter().find_map(|fact| match fact {
                 TaskExecutionFact::ClaimRefused { blockers } => blockers.first().cloned(), _=>None,
             });
@@ -4383,7 +4755,9 @@ impl Store {
                 new_blocker_notice:changed_blocker.then(||blocker_transition.clone()).flatten(),blocker_transition,
                 facts:transition.facts.clone(),
             };
-            let mut events=if transition.state != state {
+            let mut events=if budget_blocked {
+                budget_events
+            } else if transition.state != state {
                 if let Some(workflow_rev)=workflow_rev {
                     super::tasks::pin_task_workflow_tx(tx,&input.task_id,workflow_rev)?;
                 }
@@ -4391,7 +4765,7 @@ impl Store {
             } else {Vec::new()};
             super::tasks::insert_task_admission_tx(tx,&input.op_id,"task-scheduler","task.claim",&digest,
                 &input.task_id,&value,now)?;
-            if let Some(blocker)=value.claim_blocker.as_ref() {
+            if let Some(blocker)=value.claim_blocker.as_ref() && !budget_blocked {
                 events.clear();
                 let key = format!("task-claim:{}", input.task_id);
                 if changed_blocker {
@@ -4615,4 +4989,194 @@ fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String> {
         ClaimBlockerReason::Budget => Some("Review the Task budget.".into()),
         _ => None,
     }
+}
+
+impl Store {
+    /// Consume the original proposal once, after both custody and accounting settle.
+    pub fn apply_drained_task_plan(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
+        use core::api::TaskPlanStatus;
+
+        self.ensure_task_control_durable()?;
+        if pending_task_plan_on(&self.connection, task_id)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.task_write(|tx| {
+            let Some((parent, mut admission)) = pending_task_plan_on(tx, task_id)? else {
+                return Ok(Vec::new());
+            };
+            let request = &admission.request;
+            let mut events = Vec::new();
+            if parent.rev != request.rev
+                || parent.r#gen != request.r#gen
+                || parent.status == TaskStatus::Cancelled
+            {
+                admission.receipt.status = TaskPlanStatus::Superseded;
+                admission.receipt.reason = Some("The Task revision or lifecycle changed.".into());
+            } else {
+                if parent.status != TaskStatus::Held
+                    || parent.held_reason.as_deref() != Some("children")
+                    || !task_plan_manager_drained_on(tx, request)?
+                {
+                    return Ok(Vec::new());
+                }
+                match require_task_manager_authority(tx, task_id, &request.attempt_id) {
+                    Err(error) if error.code == ErrorCode::NotAllowed => {
+                        admission.receipt.status = TaskPlanStatus::Superseded;
+                        admission.receipt.reason = Some(*error.message);
+                    }
+                    Err(error) => return Err(error),
+                    Ok(()) => {
+                        db!(tx.execute_batch("SAVEPOINT task_plan_apply"));
+                        match super::tasks::commit_task_plan_tx(
+                            tx,
+                            &parent,
+                            request,
+                            now,
+                            validate_task_plan_children,
+                            |tx, child| cancel_quiescent_plan_child_tx(tx, child, &request.id, now),
+                        ) {
+                            Ok((revision, child_ids, applied_events)) => {
+                                db!(tx.execute_batch("RELEASE task_plan_apply"));
+                                admission.receipt.status = TaskPlanStatus::AppliedRevision;
+                                admission.receipt.rev = Some(revision);
+                                admission.receipt.child_ids = child_ids;
+                                events = applied_events;
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::Conflict
+                                        | ErrorCode::Invalid
+                                        | ErrorCode::ScopeConflict
+                                        | ErrorCode::StaleRevision
+                                        | ErrorCode::TransitionNotAllowed
+                                ) =>
+                            {
+                                db!(tx.execute_batch(
+                                    "ROLLBACK TO task_plan_apply; RELEASE task_plan_apply"
+                                ));
+                                admission.receipt.status = TaskPlanStatus::Rejected;
+                                admission.receipt.reason = Some(*error.message);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+            events.push(super::tasks::settle_task_plan_admission_tx(
+                tx,
+                &parent,
+                &request.id,
+                &admission,
+                &admission.receipt,
+                now,
+            )?);
+            Ok(events)
+        })
+    }
+}
+
+fn pending_task_plan_on(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Option<(core::api::TaskSummary, TaskPlanAdmission)>> {
+    let pending: Option<(String, Option<String>)> = db!(conn
+        .query_row(
+            "SELECT t.plan_pending_id,a.receipt FROM tasks t
+             LEFT JOIN task_admissions a ON a.id=t.plan_pending_id AND a.task_id=t.id
+               AND a.method='task.plan'
+             WHERE t.id=?1 AND t.plan_pending_id IS NOT NULL",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
+    let Some((id, raw)) = pending else {
+        return Ok(None);
+    };
+    let raw = raw.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Pending Task plan has no admission",
+        )
+    })?;
+    let admission: TaskPlanAdmission = serde_json::from_str(&raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored Task plan admission is invalid",
+        )
+    })?;
+    let parent = super::tasks::task_summary(conn, task_id)?;
+    if admission.request.id != id
+        || admission.request.task_id != task_id
+        || admission.receipt.plan_pending_id != id
+        || admission.receipt.status != core::api::TaskPlanStatus::AcceptedPending
+        || parent.mode != TaskMode::Aggregate
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Pending Task plan fence changed",
+        ));
+    }
+    Ok(Some((parent, admission)))
+}
+
+fn task_plan_manager_drained_on(
+    conn: &Connection,
+    request: &core::api::TaskPlanRequest,
+) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM task_runtime_intents stop
+            JOIN task_attempts a ON a.task_id=stop.task_id AND a.gen=stop.gen
+               AND a.attempt_id=stop.attempt_id
+            JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen
+               AND c.attempt_id=a.attempt_id
+            WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
+              AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
+              AND stop.state='confirmed_absent' AND a.role='manager'
+              AND a.status='stopped' AND a.budget_charge<>'reserved'
+              AND a.native_work IN ('observed','confirmed_absent')
+              AND (a.native_work='confirmed_absent' OR EXISTS (
+                SELECT 1 FROM task_runtime_intents settled
+                WHERE settled.task_id=stop.task_id AND settled.attempt_id=stop.attempt_id
+                  AND settled.gen=stop.gen AND settled.kind IN ('start','resume')
+                  AND settled.budget_terminal_seq IS NOT NULL
+              ))
+              AND c.stop_proof_json IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM task_runtime_intents turn
+                WHERE turn.task_id=stop.task_id AND turn.attempt_id=stop.attempt_id
+                  AND turn.gen=stop.gen AND turn.kind IN ('start','resume')
+                  AND (turn.state IN ('sending','unknown')
+                       OR turn.budget_wall_ms IS NOT NULL OR turn.budget_unknown_usd<>0)
+              )
+        )",
+        params![
+            request.id,
+            request.task_id,
+            request.rev,
+            request.r#gen,
+            request.attempt_id
+        ],
+        |row| row.get(0),
+    )))
+}
+
+fn cancel_quiescent_plan_child_tx(
+    tx: &Transaction<'_>,
+    child: &str,
+    plan_id: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, child)?;
+    if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        return Ok(Vec::new());
+    }
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::Cancel {
+            expected_rev: state.rev,
+            stop_op_id: plan_id.to_owned(),
+        },
+    )?;
+    persist_task_execution_transition_tx(tx, &transition, None, now)
 }

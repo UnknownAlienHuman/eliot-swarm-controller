@@ -175,7 +175,7 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 | `edit` | task.edit владельца или менеджера | НЕФИНАЛЬНЫЕ |
 | `cancel` | swarm cancel владельца | НЕФИНАЛЬНЫЕ |
 | `blocked` | агент: swarm blocked \<тип> | running |
-| `budget_exhausted` | task controller: исчерпан wall/USD либо неизвестен обязательный расход; ноль свободных attempts после резервирования не прерывает оплаченную попытку | РАБОЧИЕ, held |
+| `budget_exhausted` | Task controller: attempts are unavailable for a new assignment, wall or USD is exhausted, or a required charge is unknown. A reserved or spent Attempt can continue with no free attempt units. | ready, РАБОЧИЕ, held |
 | `dep_cancelled` | task controller: зависимость cancelled | ready, held |
 | `provider_hold` | supervisor: применимый Hold route/Account, разрешённой замены нет | claimed, running |
 | `runtime_died` | supervisor: runtime текущего executor Attempt умер, процессы вышли | claimed, running, checking |
@@ -336,10 +336,10 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 | integrating | `cancel` | — | = | — | pending += cancel; применяется после исхода шага |
 | running | `blocked` | blocked reason != cant либо cant < 2 после этого | held(blocked:\<тип>) | — | Stop blocked:\<тип>; сессия сохраняется для resume, Attempt parked |
 | running | `blocked` | blocked reason = cant; cant >= 2 после этого без новой причины | held(analysis) | — | Stop blocked:cant, action = analysis; Attempt parked; если attempts\_left = 0 — held(budget), analyst не назначать |
-| claimed, running, checking, review, queued | `budget_exhausted` | — | held(budget) | — | Stop budget; сохранить prev/subject; отозвать незапущенные start intents; исполняющийся executor доходит до подтверждённой safe boundary в пределах выданного wall-резерва и паркуется, reviewer отзывается и останавливается; новый платный ход не разрешён |
-| held | `budget_exhausted` | held\_reason = analysis | held(budget) | — | held\_reason\_before=analysis; сохранить AnalysisSubject; analyst отозвать и остановить; учесть фактический elapsed/usage, новый analyst не назначать |
-| held | `budget_exhausted` | held\_reason = children | held(budget) | — | held\_reason\_before=children; сохранить plan pending/назначение, отозвать manager и записать stop intent; новый платный ход запрещён; child бюджеты не отбирать |
-| held | `budget_exhausted` | held\_reason != analysis и children | = | — | записать расход и Stop budget; существующий hold, особенно owner\_stop, не снимать; следующая попытка/возврат заново проверит wall/USD и бюджет новой роли |
+| ready, claimed, running, checking, review, queued | `budget_exhausted` | Paid work requires additional allowance <!-- reducer: paid_work --> | held(budget) | — | Stop budget; сохранить prev/subject; отозвать незапущенные start intents; исполняющийся executor доходит до подтверждённой safe boundary в пределах выданного wall-резерва и паркуется, reviewer отзывается и останавливается; новый платный ход не разрешён |
+| held | `budget_exhausted` | held\_reason = analysis <!-- reducer: analysis --> | held(budget) | — | held\_reason\_before=analysis; сохранить AnalysisSubject; analyst отозвать и остановить; учесть фактический elapsed/usage, новый analyst не назначать |
+| held | `budget_exhausted` | held\_reason = children <!-- reducer: children --> | held(budget) | — | held\_reason\_before=children; сохранить plan pending/назначение, отозвать manager и записать stop intent; новый платный ход запрещён; child бюджеты не отбирать |
+| held | `budget_exhausted` | held\_reason != analysis и children <!-- reducer: other_hold --> | = | — | записать расход и Stop budget; существующий hold, особенно owner\_stop, не снимать; следующая попытка/возврат заново проверит wall/USD и бюджет новой роли |
 | integrating | `budget_exhausted` | — | = | — | pending += budget; после исхода шага — held(budget), если продолжение требует новой/возобновляемой работы; сохранить её target/subject для budget\_extended; queued/done не требуют нового Attempt, для них pending budget снимается |
 | ready | `dep_cancelled` | — | held(dependency) | dependency | Gate dependency: при dependency = "auto" — decided\_by = auto, задача ждёт dep\_resolved без запроса владельца; при owner — Gate владельцу |
 | held | `dep_cancelled` | — | = | — | записать изменившийся dependency fact; сохранить нынешний hold/prev; после его снятия общий допуск снова проверит depends; owner stop/provider/budget не затираются |
@@ -388,9 +388,9 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 | held | `gate_rejected` | вид analysis\_verdict | held(analysis) | — | вердикт отклонён, нужен другой разборщик |
 | held | `unblocked` | held\_reason = blocked:secret\_scan; owner cleanup/policy decision завершены и повторный SecretScan passed; нет других holds | ready | — | сохранить безопасное evidence очистки; старый Candidate не создавать; следующий claim повторно проверяет текущую route/capacity/budget |
 | held | `unblocked` | held\_reason = blocked:\<тип>; тип != owner\_stop и secret\_scan | prev | — | ответ владельца доставляется агенту; не обходит другие Hold и проверяет остаток budget до resume |
-| held | `budget_extended` | held\_reason = budget; held\_reason\_before = analysis; событие прошло Gate | held(analysis) | — | Атомарный credit по правилам бюджета дерева; очистить underlying budget; если attempts\_left > 0, назначить analyst на сохранённый AnalysisSubject |
-| held | `budget_extended` | held\_reason = budget; held\_reason\_before = children; событие прошло Gate | held(children) | — | Атомарный credit по правилам бюджета дерева; снять только budget overlay; перепроверить принятый plan либо сохранённое назначение manager, иначе назначение по правилу плана |
-| held | `budget_extended` | held\_reason = budget; held\_reason\_before пуст; событие прошло Gate | prev | — | Атомарный credit по правилам бюджета дерева, без второго увеличения auto\_extends у ребёнка; prev = running — Attempt parked → starting (resume\_requested); остальные ограничения возврата сохраняются |
+| held | `budget_extended` | held\_reason = budget; held\_reason\_before = analysis; событие прошло Gate <!-- reducer: analysis --> | held(analysis) | — | Атомарный credit по правилам бюджета дерева; очистить underlying budget; если attempts\_left > 0, назначить analyst на сохранённый AnalysisSubject |
+| held | `budget_extended` | held\_reason = budget; held\_reason\_before = children; событие прошло Gate <!-- reducer: children --> | held(children) | — | Атомарный credit по правилам бюджета дерева; снять только budget overlay; перепроверить принятый plan либо сохранённое назначение manager, иначе назначение по правилу плана |
+| held | `budget_extended` | held\_reason = budget; held\_reason\_before пуст; событие прошло Gate <!-- reducer: previous --> | prev | — | Атомарный credit по правилам бюджета дерева, без второго увеличения auto\_extends у ребёнка; prev = running — Attempt parked → starting (resume\_requested); остальные ограничения возврата сохраняются |
 | held | `dep_resolved` | held\_reason = dependency | ready | — | depends исправлены; если была правка — rev+1 |
 | held | `hold_lifted` | Provider wait with a resumable, spent Attempt <!-- reducer: provider_parked_attempt --> | running | — | Recheck all applicable Holds and resume the same Attempt on the frozen route. |
 | held | `infra_fixed` | held\_reason = infra; prev\_status = ready | ready | — | launch\_failures = 0; aux\_restarts = 0; повторный claim проходит свежую проверку |
@@ -496,7 +496,7 @@ done ставят два пути, и других нет: интегратор 
 
 Зависимости. depends проверяются на циклы при task.create и task.edit. Зависимость в held — просто ожидание. Правка задачи в done не допускается: продолжение — новая Task с parent.
 
-Этапы настройки Gate. Начиная с этапа 3 workflow/config edits проходят через Store и `export_pending` до side effect; до этапа 7 доступен только auto decision. Полный owner inbox/UI и ручное budget extension входят в этап 7; до этого held(budget) после max\_auto\_extends выходит только по cancel.
+Gate rollout. Starting in Stage 3, workflow/config edits pass through Store and `export_pending` before any side effect. Stage 3 also exposes the owner-only `task.budget.get` read and `task.budget.approve` mutation for an open budget-extension Gate; approval remains revision- and Gate-bound. The full owner inbox/UI is still a later stage, while automatic extensions continue to use the existing controller path.
 
 ### Условия Gate
 
@@ -540,6 +540,7 @@ Attempt создаётся в состоянии starting; единственн�
 | running | `stop_requested` | — <!-- reducer: unconditional --> | stopping | — | отзыв разрешения записан до запроса |
 | running | `runtime_unreachable` | — | lost | — | local: runtime не отвечает; remote: опрос провайдера не удаётся N раз |
 | running | `park_confirmed` | Task ушла в checking, review, queued, integrating или held(budget, provider, analysis или blocked:\*); local: native work закончен/прерван и процессы вышли, либо remote: provider ответил waiting\_input (не terminal) | parked | — | id нативной сессии; local Runtime закрыт; remote session сохраняет occupancy до terminal; resume только с explicit scoped intent |
+| stopping | `park_confirmed` | Current spent executor is held on budget, its local process exit is proven, and its native session is retained <!-- reducer: budget_drained --> | parked | — | Persist the stop proof and keep the Attempt and its unresolved reservations. |
 | running, parked | `provider_terminal_result` | remote provider подтвердил terminal state текущей session | stopped | — | закрыть Attempt и освободить provider slot/quota независимо от fetch/scan результата; сохранить terminal id и ещё не обработанный outcome; никаких сообщений в этот Attempt; Task owner stop/иной hold сохраняется |
 | stopping | `stop_confirmed` | No authorized same-Attempt retry <!-- reducer: no_retry --> | stopped | — | Confirm process exit and settle work evidence. For a remote Runtime require a terminal provider state. |
 | stopping, lost | `park_confirmed` | Custody is closed for a spent Attempt held by its provider <!-- reducer: provider_and_spent --> | parked | — | Preserve the session and the frozen route. |
@@ -548,7 +549,7 @@ Attempt создаётся в состоянии starting; единственн�
 | parked | `cancel` | The parked Attempt has closed local custody <!-- reducer: parked_custody_is_closed --> | stopped | — | Archive after the committed cancellation using the retained stop proof. |
 | stopping, lost | `stop_confirmed` | Process exit is proven and the same Attempt has an authorized retry <!-- reducer: same_attempt_retry --> | starting | — | Record a new scoped start intent for the same Attempt. A claimed Task may retry only before its original deadline. |
 | stopping | `stop_timeout` | — <!-- reducer: unconditional --> | lost | — | Workspace → quarantine; remote без отмены — сессия помечена orphan |
-| parked | `resume_requested` | Task вернулась в running; gen и attempt_id не отозваны; session identity/readback подтверждены; бюджет/route/capacity повторно разрешают запуск | starting | — | новый Runtime, тот же n и attempt_id, запуск с resume-сессией и scoped intent; неудача даёт resume\_failed, не молчаливый stuck |
+| parked | `resume_requested` | Task вернулась в running; gen и attempt_id не отозваны; session identity/readback подтверждены; бюджет/route/capacity повторно разрешают запуск <!-- reducer: budget_extended --> | starting | — | новый Runtime, тот же n и attempt_id, запуск с resume-сессией и scoped intent; неудача даёт resume\_failed, не молчаливый stuck |
 | parked | `stop_requested` | — <!-- reducer: unconditional --> | stopping | — | отмена, замена исполнителя, вердикт разбора; local: процессов нет, сверка сразу даёт stop\_confirmed; remote: stop\_confirmed по терминальному состоянию провайдера, без отмены — stop\_timeout и orphan |
 | lost | `resume_requested` | старые процессы подтверждённо вышли, сессия та же, gen и attempt_id не отозваны; бюджет/route/capacity повторно разрешают запуск | starting | — | новый Runtime, тот же n и attempt_id; launch\_ok подтверждает running, resume\_failed возвращает lost |
 | lost | `resume_failed` | resume уже завершился ошибкой; Attempt всё ещё текущий | = | — | Task controller считает отказ по bounded launch\_failures; retry идёт только с новым resume intent после backoff |

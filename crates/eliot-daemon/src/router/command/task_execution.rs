@@ -136,7 +136,8 @@ impl Router {
                 },
                 change = configuration.changed() => {
                     change.map_err(|_| Error::new(ErrorCode::Unavailable, "Task configuration signal is closed"))?;
-                    self.queue_ready_tasks(&mut queue).await?;
+                    cursor = self.rebuild_task_queue(&mut queue).await?;
+                    deferred.clear();
                 }
                 () = std::future::ready(()), if !queue.order.is_empty() => {
                     let key = queue.pop().expect("a nonempty Task queue");
@@ -221,7 +222,8 @@ impl Router {
     ) -> Result<Option<CommandScope>> {
         {
             let mut store = self.inner.store.lock().await;
-            store.ensure_task_control_durable()?;
+            let events = store.advance_task_budget(task_id, now_ms())?;
+            self.publish_locked(&events);
             let events = store.apply_drained_task_plan(task_id, now_ms())?;
             self.publish_locked(&events);
             let events = store.replan_after_child_cancellation(task_id, now_ms())?;
@@ -905,18 +907,18 @@ impl Router {
 
     async fn send_task_revision_initial_turn(&self, scope: &CommandScope) -> Result<()> {
         let turn_op_id = format!("task-turn-{}", scope.op_id);
-        let sending = {
+        let budget_ms = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             store.begin_task_initial_turn(scope, &turn_op_id, now_ms())?
         };
-        if !sending {
+        let Some(budget_ms) = budget_ms else {
             return Ok(());
-        }
+        };
         let turn_id = match self
             .inner
             .plugin_host
-            .send_task_revision_turn(scope, TASK_INITIAL_INPUT)
+            .send_task_revision_turn(scope, TASK_INITIAL_INPUT, budget_ms)
             .await
         {
             Ok(turn_id) => turn_id,

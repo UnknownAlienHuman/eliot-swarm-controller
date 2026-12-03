@@ -1026,6 +1026,20 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
+    /// Read the current durable budget for one Task.
+    Budget {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+    },
+    /// Approve an open budget-extension Gate at the expected Task revision.
+    BudgetApprove {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long)]
+        gate_id: String,
+    },
     /// List durable Tasks after an opaque cursor.
     List {
         #[arg(long, default_value_t = 50)]

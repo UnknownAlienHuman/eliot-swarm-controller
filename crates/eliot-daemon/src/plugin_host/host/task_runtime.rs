@@ -260,10 +260,12 @@ impl PluginHost {
         &self,
         scope: &CommandScope,
         text: &str,
+        budget_ms: u64,
     ) -> Result<String> {
         let request = TaskAttemptInitialSendParams {
             scope: scope.clone(),
             text: text.to_owned(),
+            budget_ms,
         };
         request.validate()?;
         let client = self.retained_task_plugin(scope)?;
@@ -742,12 +744,12 @@ impl PluginHost {
             _ => {}
         }
 
-        let begin = self.state.store.lock().await.begin_task_initial_turn(
+        let budget_ms = self.state.store.lock().await.begin_task_initial_turn(
             &request.scope,
             &request.initial_turn_op_id,
             now_ms(),
         )?;
-        if !begin {
+        let Some(budget_ms) = budget_ms else {
             // A concurrent edit can supersede the old start after the native
             // session is opened but before its first turn fence is claimed.
             // Re-recording the exact native identity lets Store schedule the
@@ -762,10 +764,11 @@ impl PluginHost {
                 ErrorCode::NativeNotDispatched,
                 "Task initial turn was already dispatched or superseded",
             ));
-        }
+        };
         let send = TaskAttemptInitialSendParams {
             scope: request.scope.clone(),
             text: request.initial_input.clone(),
+            budget_ms,
         };
         let turn = client
             .call(

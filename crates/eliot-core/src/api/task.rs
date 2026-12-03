@@ -187,6 +187,37 @@ pub struct TaskCancelRequest {
 }
 
 pub const MAX_TASK_REASON_BYTES: usize = 4096;
+pub const MAX_TASK_GATE_ID_BYTES: usize = 256;
+
+/// Owner request to approve the currently open budget-extension Gate.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskBudgetApproveRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    #[schemars(length(min = 1, max = MAX_TASK_GATE_ID_BYTES), extend("x-maxBytes" = MAX_TASK_GATE_ID_BYTES))]
+    pub gate_id: String,
+}
+
+/// Current durable budget state for one Task.
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskBudgetView {
+    pub task_id: String,
+    pub rev: i64,
+    pub status: TaskStatus,
+    pub attempts_left: i64,
+    pub wall_left_ms: i64,
+    pub wall_reserved_ms: i64,
+    pub usd_left: Option<f64>,
+    pub unknown_charge: bool,
+    pub auto_extends: i64,
+    pub gate_id: Option<String>,
+    pub extend_attempts: i64,
+    pub extend_wall_hours: i64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -269,6 +300,37 @@ impl TaskCancelRequest {
             return Err(Error::invalid_field(
                 "reason",
                 "nonblank cancellation reason up to 4096 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
+        if reply.id != self.id
+            || reply.task_id != self.task_id
+            || reply.rev < self.expected_rev
+            || validate_ulid(&reply.budget_root_id).is_err()
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+impl TaskBudgetApproveRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        validate_ulid(&self.task_id)?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive Task revision",
+            ));
+        }
+        if !valid_text(&self.gate_id) || self.gate_id.len() > MAX_TASK_GATE_ID_BYTES {
+            return Err(Error::invalid_field(
+                "gate_id",
+                "nonblank Gate ID up to 256 UTF-8 bytes",
             ));
         }
         Ok(())
@@ -390,6 +452,12 @@ pub struct TaskGetRequest {
     pub offset: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskBudgetGetRequest {
+    pub task_id: String,
+}
+
 fn default_task_section() -> String {
     "task.md".to_owned()
 }
@@ -474,6 +542,32 @@ impl TaskGetRequest {
             || reply.next_offset.is_some_and(|next| {
                 reply.offset.checked_add(reply.text.len()) != Some(next) || next <= reply.offset
             })
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
+impl TaskBudgetGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.task_id)
+    }
+
+    pub fn validate_response(&self, reply: &TaskBudgetView) -> Result<()> {
+        if reply.task_id != self.task_id
+            || reply.rev < 1
+            || reply.attempts_left < 0
+            || reply.wall_left_ms < 0
+            || reply.wall_reserved_ms < 0
+            || reply.usd_left.is_some_and(|usd| !usd.is_finite())
+            || reply.auto_extends < 0
+            || reply
+                .gate_id
+                .as_deref()
+                .is_some_and(|gate| !valid_text(gate) || gate.len() > MAX_TASK_GATE_ID_BYTES)
+            || reply.extend_attempts < 0
+            || reply.extend_wall_hours < 0
         {
             return Err(invalid_reply());
         }
