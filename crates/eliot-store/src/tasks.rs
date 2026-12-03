@@ -134,6 +134,13 @@ impl Store {
                     events: Vec::new(),
                 });
             }
+            if command_binding(tx, id)?.is_some() || write_exists(tx, id)? {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task operation id is already bound to another mutation",
+                ));
+            }
+            ensure_no_digest_id(tx, id, "Task operation id is bound to a completion digest")?;
             validate_id_age(id, now)?;
             if secrets.contains_native_value(&payload) {
                 return Err(Error::new(
@@ -142,19 +149,19 @@ impl Store {
                 ));
             }
             let value = apply(tx)?;
-            db!(tx.execute(
-                "INSERT INTO task_admissions(id,principal,method,digest,task_id,receipt,created_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    id,
-                    principal,
-                    method,
-                    digest,
-                    value.task_id,
-                    encode_json(&value)?,
-                    now
-                ],
+            db!(insert_write_tx(
+                tx, id, principal, method, &digest, "null", now
             ));
+            insert_task_admission_tx(
+                tx,
+                id,
+                principal,
+                method,
+                &digest,
+                &value.task_id,
+                &value,
+                now,
+            )?;
             let kind = if method == "task.create" {
                 "task.created"
             } else {
@@ -422,10 +429,13 @@ pub(super) fn edit_task_definition_tx(
         ));
     }
     if request.definition.project_id != task.project_id {
-        return Err(Error::invalid_field(
-            "definition.project_id",
-            "immutable registered Project ID",
-        ));
+        if !task.project_id.is_empty() || task.status != TaskStatus::Ready {
+            return Err(Error::invalid_field(
+                "definition.project_id",
+                "immutable registered Project ID",
+            ));
+        }
+        require_registered_task_project(tx, &request.definition.project_id)?;
     }
     check_dependencies(tx, &task.task_id, &request.definition.depends)?;
     let mut definition = request.definition.clone();
@@ -464,7 +474,7 @@ pub(super) fn edit_task_definition_tx(
     let rev = apply_execution(&definition, unmet_dependency)?;
     db!(tx.execute(
         "UPDATE tasks SET rev=?2,request=?3,scope=?4,kind=?5,review=?6,depends=?7,
-        gate_wait=NULL,updated_at=?8 WHERE id=?1",
+        gate_wait=NULL,updated_at=?8,project_id=?9 WHERE id=?1",
         params![
             task.task_id,
             rev,
@@ -473,7 +483,8 @@ pub(super) fn edit_task_definition_tx(
             enum_text(definition.kind)?,
             review,
             encode_json(&definition.depends)?,
-            now
+            now,
+            definition.project_id,
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
