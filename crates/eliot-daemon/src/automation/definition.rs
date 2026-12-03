@@ -2142,6 +2142,13 @@ fn validate_rule(rule: &mut RuleDefinition) -> Result<(), Error> {
                 "event trigger must be a nonempty literal event kind",
             ));
         }
+        if event == "project.check.passed" {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "The legacy publication check event has retired. Use the Task workflow merge Gate for publication or task.step_merged for a follow-up rule.",
+            )
+            .with_where(super::LEGACY_PUBLICATION_RULE));
+        }
         if rule.guards_launch_worktree()
             && !matches!(
                 event.as_str(),

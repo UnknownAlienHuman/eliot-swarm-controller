@@ -534,9 +534,10 @@ impl Store {
             .connection
             .query_row(
                 "SELECT r.principal,r.rule FROM rule_state r
-             WHERE r.enabled=1 AND EXISTS(
+             WHERE r.enabled=1 AND (json_extract(r.current_definition,'$.on.event')='project.check.passed'
+               OR EXISTS(
                  SELECT 1 FROM json_each(r.current_definition,'$.do') action
-                 WHERE json_extract(action.value,'$.action')='git.publish')
+                 WHERE json_extract(action.value,'$.action')='git.publish'))
              ORDER BY r.principal,r.rule LIMIT 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
