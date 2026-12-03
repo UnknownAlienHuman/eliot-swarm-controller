@@ -236,7 +236,7 @@ target = "migration.md"
 take = "сохранить Agent-to-Agent queued SEND handoff и Switch только для обычного чата без Git Task; на этапе 1 перенести RPC через eliot-client и оставить source/destination generation binding, exact submitted request и same-ID readback"
 why = "migration.md:49 прямо сохраняет обычный чат с агентом без Git Task; этот модуль работает с retained chat SENDs, а не с Task child assignment"
 src = "checked"
-edits = [{ stage = 7, what = "сохранять handoff/switch UI в обычном чате; Task screens не используют эти Agent queue transfers", refs = ["apps/swarm-desktop/src/handoff.rs:130-174", "apps/swarm-desktop/src/ui/handoff_ui.rs:1-30", "apps/swarm-desktop/src/ui.rs:49"], symbols = ["Submitted::key", "reply_applies", "finish_target"] }]
+edits = [{ stage = 7, what = "сохранять handoff/switch UI в обычном чате; Task screens не используют эти Agent queue transfers", refs = ["apps/swarm-desktop/src/handoff.rs:130-174", "apps/swarm-desktop/src/ui/handoff_ui.rs:1-31", "apps/swarm-desktop/src/ui.rs:50"], symbols = ["Submitted::key", "reply_applies", "finish_target"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/monitor.rs"
@@ -367,7 +367,7 @@ stage = 7
 target = "cli-mcp.md"
 take = "чтение старой Material-темы убрать, когда Fluent покроет экраны; импорты eliot_daemon уходят на этапе 1 (клиент) и этапе 1 (настройки, профили, окно)"
 why = "экраны Material заморожены и удаляются на этапе 7 (migration.md)"
-src = "migration"
+src = "checked"
 edits = [{ stage = 1, what = "Validate saved desktop placement with the shared Core window bounds.", symbols = ["desktop_window_in_bounds"] }]
 
 [[entry]]
@@ -421,7 +421,7 @@ stage = 7
 target = "task-controller.md"
 take = "экран целей с аудитом и продолжением остаётся; источник данных переходит на Task"
 why = "цели с аудитом — требование владельца (vision.md:51-59); оставшиеся цели на Task (этап 7)"
-src = "migration"
+src = "checked"
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/inbox_ui.rs"
@@ -702,7 +702,7 @@ target = "routing.md"
 take = "Add bounded qualification for one selected local route before first claim. Keep the fleet diagnostic and other observation DTOs for their existing callers."
 why = "Router harness_doctor produces HarnessDoctorResponse for CLI run_doctor. Task qualification uses selected-route adapter evidence and accepted configuration."
 src = "checked"
-edits = [{ stage = 1, what = "Classify read-only or audit profiles using the adapter markers passed explicitly by the daemon.", symbols = ["is_read_only_or_audit_profile"] }, { stage = 7, what = "remove Agent HeavySummary/HeavyEpisode/SessionGrowth and legacy fleet doctor DTOs after the selected route preflight contract replaces the all-harness API", refs = ["crates/eliot-core/src/api/observe.rs:45-94", "crates/eliot-core/src/api/observe.rs:107-196", "crates/eliot-core/src/api/observe.rs:250-520"], symbols = ["HeavySummaryView", "SessionGrowthView", "HarnessDoctorRequest", "HarnessDoctorResponse"] }, { stage = 2, what = "Reuse bounded diagnostic outcome vocabulary for selected-route qualification. Record reason and checked identity for Codex minimum 0.172.0 without requiring a fleet doctor pass.", refs = ["crates/eliot-core/src/api/observe.rs:591", "crates/eliot-core/src/api/observe.rs:694", "crates/eliot-core/src/api/observe.rs:384", "crates/eliot-core/src/api/observe.rs:430"], symbols = ["HarnessDoctorRequest", "HarnessDoctorResponse", "DoctorHarnessEntry", "HarnessCheckStatus"] }]
+edits = [{ stage = 1, what = "Classify read-only or audit profiles using the adapter markers passed explicitly by the daemon.", symbols = ["is_read_only_or_audit_profile"] }, { stage = 7, what = "remove Agent HeavySummary/HeavyEpisode/SessionGrowth and legacy fleet doctor DTOs after the selected route preflight contract replaces the all-harness API", refs = ["crates/eliot-core/src/api/observe.rs:46-98", "crates/eliot-core/src/api/observe.rs:111-215", "crates/eliot-core/src/api/observe.rs:269-551"], symbols = ["HeavySummaryView", "SessionGrowthView", "HarnessDoctorRequest", "HarnessDoctorResponse"] }, { stage = 2, what = "Reuse bounded diagnostic outcome vocabulary for selected-route qualification. Record reason and checked identity for Codex minimum 0.172.0 without requiring a fleet doctor pass.", refs = ["crates/eliot-core/src/api/observe.rs:591", "crates/eliot-core/src/api/observe.rs:694", "crates/eliot-core/src/api/observe.rs:384", "crates/eliot-core/src/api/observe.rs:430"], symbols = ["HarnessDoctorRequest", "HarnessDoctorResponse", "DoctorHarnessEntry", "HarnessCheckStatus"] }]
 
 [[entry]]
 path = "crates/eliot-core/src/api/project_assignment.rs"
@@ -2630,7 +2630,7 @@ target = "security.md"
 take = "move random_256_bit_token to a neutral module for Memory API; remove RunCredentialRegistry and SavedRunPrincipal only with the legacy Run engine, retaining registry/principal while Run executor remains"
 why = "auth.rs contains both the reusable token generator and credentials required by the active Run executor; only the generator can move before Run removal"
 src = "checked"
-edits = [{ stage = 7, what = "move random_256_bit_token to neutral module for Memory API while retaining RunCredentialRegistry and SavedRunPrincipal with the live Run executor", refs = ["crates/eliot-daemon/src/scripts/auth.rs:37-140"], symbols = ["RunCredentialRegistry", "SavedRunPrincipal", "random_256_bit_token"] }]
+edits = [{ stage = 7, what = "move random_256_bit_token to neutral module for Memory API while retaining RunCredentialRegistry and SavedRunPrincipal with the live Run executor", refs = ["crates/eliot-daemon/src/scripts/auth.rs:38-141"], symbols = ["RunCredentialRegistry", "SavedRunPrincipal", "random_256_bit_token"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/edit.rs"
@@ -3129,7 +3129,7 @@ fate = "rewrite"
 stage = 7
 target = "integrator.md"
 why = "чистка с планом и предпросмотром (Gate, план до apply)"
-src = "inventory"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/cleanup.rs"
@@ -3137,7 +3137,7 @@ fate = "rewrite"
 stage = 7
 target = "integrator.md"
 why = "чистка с планом и предпросмотром (Gate, план до apply)"
-src = "inventory"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/command_children.rs"
@@ -3344,7 +3344,7 @@ fate = "rewrite"
 stage = 7
 target = "task-controller.md"
 why = "иерархия дочерних возвращена; legacy-селекторы и привязка к Goal уходят"
-src = "inventory"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/inference.rs"
@@ -3602,7 +3602,7 @@ fate = "rewrite"
 stage = 7
 target = "cli-mcp.md"
 why = "регистрация проекта и полномочия возвращаются как swarm project add"
-src = "inventory"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/provider_holds.rs"
@@ -3643,7 +3643,7 @@ fate = "rewrite"
 stage = 7
 target = "task-controller.md"
 why = "перенос в иерархии возвращён; переписать атомарную правку под Task"
-src = "inventory"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/repeat_failure_alerts.rs"
@@ -3662,7 +3662,7 @@ fate = "rewrite"
 stage = 7
 target = "automata.md"
 why = "ручное разрешение unknown владельцем заменяется held(integration_unknown) и Gate"
-src = "inventory"
+src = "checked"
 edits = [{ stage = 6, what = "extend current model-only ConfigureReadback to exact effort evidence bound to original command/Attempt/gen/native_ref; preserve unknown if adapter has no authoritative readback, do not fake effective overlay", refs = ["crates/eliot-store/src/resolution.rs:59-65", "crates/eliot-store/src/resolution.rs:1293-1323"], symbols = ["ConfigureReadback", "resolve_configure_overlay"] }]
 
 [[entry]]
@@ -3671,7 +3671,7 @@ fate = "rewrite"
 stage = 7
 target = "automata.md"
 why = "доказательства разрешения переписываются вместе с resolution.rs под Gate"
-src = "inventory"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/restart_queue.rs"
@@ -3708,7 +3708,7 @@ stage = 7
 target = "operations.md"
 take = "preview прогноза обрезки; на этапе 7 убрать строки для digests и mail"
 why = "прогноз обрезки остаётся; строки удаляемых подсистем уходят"
-src = "reuse-map"
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/rule_history.rs"
