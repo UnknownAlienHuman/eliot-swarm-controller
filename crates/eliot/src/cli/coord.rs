@@ -135,7 +135,7 @@ pub(crate) async fn run_cmd(
                     }
                 }
                 for command in &response.awaiting_proof {
-                    outln!("  Awaiting process or reader proof: {command}");
+                    outln!("  Awaiting generation custody or terminal turn proof: {command}");
                 }
                 for reply in &response.request_replies {
                     outln!(
