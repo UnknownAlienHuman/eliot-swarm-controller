@@ -19,6 +19,91 @@ impl Store {
     pub fn restart_send_parked(&self, id: &str) -> Result<bool> {
         is_parked(&self.connection, id)
     }
+
+    /// Page only Stops admitted by a cancelled preparation. Repeat the
+    /// generation and authority checks when admitting their continuations.
+    pub fn cancelled_update_stops(
+        &self,
+        restart_id: Option<&str>,
+        after: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<((i64, i64), Command)>> {
+        self.ensure_committed_reads()?;
+        validate_limit(limit)?;
+        let (depth, rowid) = after.unwrap_or((-1, 0));
+        let mut statement = self
+            .connection
+            .prepare_cached(
+                "SELECT a.depth, c.rowid, c.id FROM commands c
+             JOIN agents a ON a.id=c.target AND (a.generation=c.generation
+                         OR a.generation=c.expected_generation)
+             WHERE c.verb='stop' AND c.principal='owner' AND c.expected_turn_id IS NOT NULL
+               AND c.state IN ('accepted','queued','dispatched','unknown','applied','failed')
+               AND a.archived=0 AND (a.depth,c.rowid)>(?2,?3)
+               AND (?1 IS NULL OR json_extract(c.args,'$.update_stop_preparation')=?1)
+               AND EXISTS (SELECT 1 FROM events e WHERE e.kind='daemon.update_cancelled'
+                     AND json_extract(e.data,'$.restart_id')=
+                           json_extract(c.args,'$.update_stop_preparation'))
+             ORDER BY a.depth,c.rowid LIMIT ?4",
+            )
+            .map_err(sql_error)?;
+        let rows = statement
+            .query_map(params![restart_id, depth, rowid, limit as i64], |row| {
+                Ok((
+                    (row.get::<_, i64>(0)?, row.get::<_, i64>(1)?),
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(sql_error)?;
+        rows.map(|row| {
+            let (cursor, id) = row.map_err(sql_error)?;
+            let command = load_command(&self.connection, &id)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "cancelled update Stop disappeared",
+                )
+            })?;
+            Ok((cursor, command))
+        })
+        .collect()
+    }
+
+    pub fn sync_update_stop_wait(
+        &mut self,
+        stop: &str,
+        wait: Option<&core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let subject = format!("update-stop:{stop}");
+        if coordination::owner_wait_delivery_on(&self.connection, &subject)?.is_none()
+            && wait.is_none()
+        {
+            return Ok(());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        coordination::sync_owner_wait_tx(&tx, &subject, wait, now)?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+}
+
+pub(super) fn record_update_cancelled(
+    tx: &Transaction<'_>,
+    restart_id: &str,
+    now: i64,
+) -> Result<Event> {
+    insert_daemon_event(
+        tx,
+        now,
+        "daemon.update_cancelled",
+        "daemon",
+        None,
+        None,
+        json!({"restart_id": restart_id}),
+    )
 }
 
 fn parking_refusal() -> Error {
@@ -116,6 +201,7 @@ impl Store {
             // a durable terminal outcome even if the marker cannot be removed.
             settle_unsealed(&tx, Some(restart_id), now, &mut events)?;
         }
+        events.push(record_update_cancelled(&tx, restart_id, now)?);
         commit_transaction(tx, &self.write_faulted)?;
         Ok(Change {
             value: error,

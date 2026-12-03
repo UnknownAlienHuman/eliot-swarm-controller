@@ -2063,6 +2063,11 @@ impl PluginHost {
         })
     }
 
+    pub(crate) fn stop_reply_budget() -> Duration {
+        let now = Instant::now();
+        StopDeadlines::new(now).reply_until.duration_since(now)
+    }
+
     pub(crate) async fn stop(
         &self,
         agent: &Agent,

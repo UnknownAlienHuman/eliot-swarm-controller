@@ -7,6 +7,9 @@
 /// principal.
 pub const RESTART_PRINCIPAL: &str = "swarm_note:daemon_restart";
 pub const CONTINUE_FROM_STOP_ARG: &str = "continue_from_stop";
+pub const UPDATE_STOP_PREPARATION_ARG: &str = "update_stop_preparation";
+
+pub const UPDATE_STOP_RESUME_ARG: &str = "update_stop_resume";
 
 /// Format the body of the Swarm note delivered as the first input of a
 /// resume admitted for a restart-interrupted generation. `turn_id` names the

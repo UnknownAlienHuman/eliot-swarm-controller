@@ -167,7 +167,7 @@ const MODE_RESTART: u8 = 2;
 const MODE_DRAIN: u8 = 3;
 const MODE_FORCE: u8 = 4;
 const RESTART_LEASE: Duration = Duration::from_secs(120);
-const RESTART_DRAIN_GRACE: Duration = Duration::from_secs(60);
+const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
 const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
 
 struct RestartLease {
@@ -182,7 +182,9 @@ impl RestartLease {
         let now = tokio::time::Instant::now();
         let deadline = now
             + drain_seconds.map_or(RESTART_LEASE, |seconds| {
-                Duration::from_secs(seconds) + RESTART_DRAIN_GRACE
+                Duration::from_secs(seconds)
+                    + command_verbs::update_stop_settle_wait()
+                    + RESTART_SEAL_GRACE
             });
         Self {
             id,
@@ -1479,6 +1481,7 @@ impl Router {
                 store.recover_accepted_command_keys(after, STATUS_BLOCKER_MAX)?
             };
             if keys.is_empty() {
+                self.spawn_cancelled_update_recovery(None);
                 return Ok(());
             }
             let mut resumes = Vec::with_capacity(RESTART_RESUME_BATCH_SIZE);
@@ -2294,6 +2297,39 @@ impl Router {
             .flatten();
         if restart_id.is_none() {
             self.check_command_admission_mode(&request.verb)?;
+        }
+        if let Some(preparation) = request.args.get(eliot_core::UPDATE_STOP_PREPARATION_ARG)
+            && !(context.direct_command_rpc
+                && principal == "owner"
+                && context.remote.is_none()
+                && request.verb == "stop"
+                && request.args["force"] == false
+                && request.args[eliot_core::UPDATE_STOP_RESUME_ARG]
+                    .as_str()
+                    .is_some_and(|id| {
+                        id != request.id
+                            && ulid::Ulid::from_string(id)
+                                .is_ok_and(|parsed| parsed.to_string() == id)
+                    })
+                && request.target.is_some()
+                && request.expected_generation.is_some()
+                && request.expected_turn_id.is_some()
+                && self.inner.mode.load(Ordering::SeqCst) == MODE_QUIESCE
+                && self
+                    .inner
+                    .restart_lease
+                    .lock_recover()
+                    .as_ref()
+                    .is_some_and(|lease| {
+                        preparation.as_str() == Some(lease.id.as_str())
+                            && lease.lossless
+                            && lease.expires > Instant::now()
+                    }))
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "an update Stop requires the Owner's open preparation and an exact Agent and turn",
+            ));
         }
         if request.verb == "answer" {
             validate_answer_request(store, request)?;
@@ -7973,7 +8009,11 @@ impl Router {
         } else {
             Some("an admitted Store operation is still running".to_owned())
         };
-        Ok(eliot_core::api::DaemonRestartStatusResponse { blocker })
+        Ok(eliot_core::api::DaemonRestartStatusResponse {
+            blocker,
+            interrupt_settle_seconds: lossless
+                .then(|| command_verbs::update_stop_settle_wait().as_secs()),
+        })
     }
 
     fn restart_blocker(
@@ -8161,6 +8201,7 @@ impl Router {
                 ShutdownMode::CancelRestart => {
                     *lease = None;
                     self.inner.mode.store(MODE_OPEN, Ordering::SeqCst);
+                    self.spawn_cancelled_update_recovery(request.restart_id);
                 }
                 ShutdownMode::Restart => {
                     // A definite pre-seal failure leaves native intake live.
@@ -8221,8 +8262,217 @@ impl Router {
                     Some(&error),
                 );
             }
+            self.spawn_cancelled_update_recovery(Some(id.to_owned()));
             return;
         }
+    }
+
+    fn spawn_cancelled_update_recovery(&self, restart_id: Option<String>) {
+        let router = self.clone();
+        tokio::spawn(async move {
+            router
+                .recover_cancelled_update_stops(restart_id.as_deref())
+                .await;
+        });
+    }
+
+    /// A cancelled preparation owns the exact admitted Stops across a lost
+    /// updater reply or daemon boot. Normal Stops never enter this recovery.
+    async fn recover_cancelled_update_stops(&self, restart_id: Option<&str>) {
+        if let Err(error) = self.continue_cancelled_update_stops(restart_id).await {
+            crate::logging::record(
+                &self.secret_policy_snapshot(),
+                "daemon.cancelled_update_recovery_failed",
+                &[],
+                Some(&error),
+            );
+        }
+    }
+
+    async fn continue_cancelled_update_stops(&self, restart_id: Option<&str>) -> Result<()> {
+        if crate::config::load_daemon_config(&self.inner.data_root)?.on_restart == OnRestart::Hold {
+            return Ok(());
+        }
+        let mut cursor = None;
+        let mut held = HashSet::new();
+        loop {
+            let page = self.inner.store.lock().await.cancelled_update_stops(
+                restart_id,
+                cursor,
+                RESTART_RESUME_BATCH_SIZE,
+            )?;
+            let Some((last, _)) = page.last() else {
+                return Ok(());
+            };
+            cursor = Some(*last);
+            for layer in page.chunk_by(|(left, _), (right, _)| left.0 == right.0) {
+                let mut reads = Vec::with_capacity(layer.len());
+                for (_, stop) in layer {
+                    reads.push(self.continue_cancelled_update_stop(stop, &held));
+                }
+                let results = futures_util::future::join_all(reads).await;
+                for result in results {
+                    if let Some(agent) = result? {
+                        held.insert(agent);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn continue_cancelled_update_stop(
+        &self,
+        stop: &Command,
+        held_parents: &HashSet<String>,
+    ) -> Result<Option<String>> {
+        let (Some(agent), Some(generation)) = (stop.target.as_deref(), stop.expected_generation)
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "update Stop scope is missing",
+            ));
+        };
+        let resume_id = stop.args[eliot_core::UPDATE_STOP_RESUME_ARG]
+            .as_str()
+            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "update Resume id is missing"))?;
+        let mut changed = self.progress_receiver();
+        let readback_wait = Duration::from_secs(120);
+        let result = async {
+            if self
+                .inner
+                .store
+                .lock()
+                .await
+                .get_agent(agent)?
+                .and_then(|current| current.parent)
+                .is_some_and(|parent| held_parents.contains(&parent))
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "the interrupted parent still needs recovery",
+                ));
+            }
+            let should_resume = tokio::time::timeout(readback_wait, async {
+                loop {
+                    let (current, receipt) = {
+                        let store = self.inner.store.lock().await;
+                        (store.get_agent(agent)?, store.get_command(&stop.id)?)
+                    };
+                    if current
+                        .is_none_or(|current| current.generation != generation || current.archived)
+                    {
+                        return Ok(false);
+                    }
+                    let receipt = receipt.ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::NotFound,
+                            "original update Stop receipt is unavailable",
+                        )
+                    })?;
+                    match receipt.state {
+                        CommandState::Applied => return Ok(true),
+                        CommandState::Rejected | CommandState::Cancelled => return Ok(false),
+                        CommandState::Failed => {
+                            return Err(Error::new(
+                                ErrorCode::BadState,
+                                "original update Stop failed",
+                            ));
+                        }
+                        _ => changed.changed().await.map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "update Stop readback closed")
+                        })?,
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                Error::new(ErrorCode::Unknown, "the original update Stop is unresolved")
+            })??;
+            if !should_resume {
+                return Ok(());
+            }
+            tokio::time::timeout(readback_wait, async {
+                let mut receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                // An older daemon may have admitted this ID with a text continuation.
+                if receipt.is_none() {
+                    let mut resume = SubmitCommand::new(resume_id, "resume");
+                    resume.target = Some(agent.to_owned());
+                    resume.expected_generation = Some(generation);
+                    resume.args = json!({(eliot_core::CONTINUE_FROM_STOP_ARG): stop.id});
+                    let params = serde_json::to_value(resume).map_err(|_| {
+                        Error::new(ErrorCode::Internal, "cannot encode update Resume")
+                    })?;
+                    let submitted =
+                        Box::pin(self.submit(&params, &Principal::Owner, "daemon.update_recovery"))
+                            .await;
+                    receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                    if receipt.is_none() {
+                        submitted?;
+                    }
+                }
+                loop {
+                    let command = receipt.ok_or_else(|| {
+                        Error::new(ErrorCode::NotFound, "update Resume receipt is unavailable")
+                    })?;
+                    if command.verb != "resume"
+                        || command.principal != "owner"
+                        || command.target.as_deref() != Some(agent)
+                        || command.expected_generation != Some(generation)
+                    {
+                        return Err(Error::new(
+                            ErrorCode::SourceIntegrity,
+                            "update Resume receipt binding changed",
+                        ));
+                    }
+                    match command.state {
+                        CommandState::Applied => return Ok(()),
+                        state if state.is_terminal() => {
+                            return Err(Error::new(
+                                ErrorCode::ResumeRejected,
+                                "update Resume did not apply",
+                            ));
+                        }
+                        _ => changed.changed().await.map_err(|_| {
+                            Error::new(ErrorCode::Unavailable, "update Resume readback closed")
+                        })?,
+                    }
+                    receipt = self.inner.store.lock().await.get_command(resume_id)?;
+                }
+            })
+            .await
+            .map_err(|_| Error::new(ErrorCode::Unknown, "the update Resume is unresolved"))?
+        }
+        .await;
+        let error = match result {
+            Ok(()) => {
+                self.inner
+                    .store
+                    .lock()
+                    .await
+                    .sync_update_stop_wait(&stop.id, None, now_ms())?;
+                return Ok(None);
+            }
+            Err(error) => error,
+        };
+        let wait = eliot_core::api::OwnerWait {
+            reason: format!("Cancelled update could not restore {agent} generation {generation}"),
+            next_step: format!(
+                "Read the original Stop {} and its custody proof ({}) before continuing.",
+                stop.id,
+                error.code.as_str()
+            ),
+            next_at_ms: None,
+            owner_action: Some(format!(
+                "Run swarm cmd show {}. Preserve the original Runtime and its journal while the outcome is unknown. After Stop is proven, inspect Resume {resume_id} before resuming {agent}.",
+                stop.id
+            )),
+        };
+        self.inner
+            .store
+            .lock()
+            .await
+            .sync_update_stop_wait(&stop.id, Some(&wait), now_ms())?;
+        Ok(Some(agent.to_owned()))
     }
 
     async fn settle_run_worker_unknown(&self, run_id: &str, cause: &str) {
