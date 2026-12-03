@@ -6190,7 +6190,7 @@ impl Store {
         }))
     }
 
-    /// Snapshot the aggregate result and reserve the reviewer in the same write.
+    /// Freeze the report and reserve an eligible reviewer through role admission.
     pub fn admit_task_aggregate_reviewer(
         &mut self,
         candidate: &super::tasks::TaskAggregateReview,
@@ -6213,21 +6213,27 @@ impl Store {
             {
                 return Ok(Vec::new());
             }
-            let state = load_task_execution_state_on(tx, &current.task_id)?;
-            if state.current_attempt.as_ref().is_some_and(|attempt| {
-                !matches!(attempt.status, AttemptStatus::Stopped | AttemptStatus::Lost)
-                    || attempt.status == AttemptStatus::Lost
-                        && attempt.native_work != NativeWorkEvidence::ConfirmedAbsent
-            }) {
-                return Ok(Vec::new());
+            let mut state = load_task_execution_state_on(tx, &current.task_id)?;
+            let (workflow_rev, workflow) = super::tasks::budget_workflow(tx)?;
+            let mut events = Vec::new();
+            if state.status == TaskStatus::Held {
+                let review = reduce_task_execution(&state, &TaskExecutionEvent::AggregateChildrenDone)?;
+                super::tasks::store_task_aggregate_report_tx(tx, &current, &result)?;
+                super::tasks::pin_task_workflow_tx(tx, &current.task_id, workflow_rev)?;
+                events.extend(persist_task_execution_transition_tx(tx, &review, None, now)?);
+                events.push(insert_daemon_event(
+                    tx, now, "task.aggregate_report_ready", "task", None, None,
+                    json!({"task_id":current.task_id,"rev":current.rev,"gen":current.r#gen}),
+                )?);
+                state = review.state;
             }
             let (wall, reserved, usd, unresolved) = budget_balance(tx, &current.task_id)?;
             if state.attempts_left <= 0 || wall <= reserved || unresolved
                 || usd.is_some_and(|left| left <= 0.0)
             {
-                return hold_task_budget_tx(tx, &current.task_id, start_op_id, now);
+                events.extend(hold_task_budget_tx(tx, &current.task_id, start_op_id, now)?);
+                return Ok(events);
             }
-            let (workflow_rev, workflow) = super::tasks::budget_workflow(tx)?;
             let scope = CommandScope {
                 op_id: start_op_id.to_owned(),
                 task: current.task_id.clone(),
@@ -6278,7 +6284,7 @@ impl Store {
                     }),
                     now,
                 )?;
-                return Ok(Vec::new());
+                return Ok(events);
             };
             let ordinal: i64 = db!(tx.query_row(
                 "SELECT COALESCE(MAX(n),0)+1 FROM task_attempts WHERE task_id=?1 AND role='reviewer'",
@@ -6302,12 +6308,9 @@ impl Store {
                 native_work: NativeWorkEvidence::NotObserved,
                 independence: Some(choice.independence),
             };
-            let review = reduce_task_execution(&state, &TaskExecutionEvent::AggregateChildrenDone)?;
-            super::tasks::store_task_aggregate_report_tx(tx, &current, &result)?;
-            super::tasks::pin_task_workflow_tx(tx, &scope.task, workflow_rev)?;
-            let mut events = admit_auxiliary_attempt_tx(
-                tx, &review.state, attempt, start_op_id, &choice.qualification, now,
-            )?;
+            events.extend(admit_auxiliary_attempt_tx(
+                tx, &state, attempt, start_op_id, &choice.qualification, now,
+            )?);
             let core::api::TaskResult::Report { payload_digest, .. } = &result else {
                 return Err(Error::new(ErrorCode::SourceIntegrity, "Aggregate review requires a frozen report"));
             };

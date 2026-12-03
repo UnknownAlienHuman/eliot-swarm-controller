@@ -116,6 +116,9 @@ impl Store {
         let sql = format!(
             "SELECT parent.id FROM tasks parent WHERE parent.plan_pending_id IS NOT NULL
              OR ({WAITING_CHILDREN} AND EXISTS ({CANCELLED_PLAN_CHILD}))
+             OR (parent.mode='aggregate' AND parent.status='review'
+                 AND parent.plan_ready AND parent.result IS NOT NULL
+                 AND parent.current_attempt_id IS NULL)
              OR (parent.mode='aggregate' AND parent.kind='report'
                  AND parent.status='held' AND parent.held_reason='children'
                  AND parent.plan_ready AND parent.plan_pending_id IS NULL
@@ -190,9 +193,8 @@ impl Store {
         task_result_on(&self.connection, task)
     }
 
-    /// Return the current aggregate review candidate, if all of its planned
-    /// children and dependencies are durably done. The report itself is
-    /// rebuilt by the same fenced read used by reviewer admission.
+    /// Return the current reviewer admission candidate for a frozen report or
+    /// an aggregate whose planned children and dependencies are durably done.
     pub fn task_aggregate_review_candidate(
         &self,
         task_id: &str,
@@ -313,12 +315,6 @@ impl Store {
                     TaskMode::Direct => (TaskStatus::Ready, None),
                     TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
                 };
-                let counters = json!({
-                    "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
-                    "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
-                    "silence":0, "restarts_10min":0, "cant":0, "turn_deadlines":0,
-                    "tool_deadlines":0, "auto_extends":0,
-                });
                 db!(tx.execute(
                 "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,project_id,
                    budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,usd_left,
@@ -328,7 +324,7 @@ impl Store {
                     encode_json(&definition.scope)?, enum_text(definition.kind)?,
                     enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
                     held_reason, definition.project_id, policy.workflow_rev, attempts_left,
-                    wall_left_ms, usd_left, encode_json(&counters)?, now],
+                    wall_left_ms, usd_left, initial_task_counters()?, now],
             ));
                 insert_revision(tx, &request.id, 1, None, &definition)?;
                 sync_task_wait_tx(tx, &request.id, held_reason, now)?;
@@ -896,6 +892,7 @@ pub(super) fn commit_task_plan_tx(
     }
     let rows = db!(tx.execute(
         "UPDATE tasks SET rev=?2,children=?3,plan_ready=1,split_by_attempt_id=?4,
+           counters=json_set(counters,'$.aux_restarts',0),
            current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5
          WHERE id=?1 AND rev=?6 AND plan_pending_id=?7",
         params![
@@ -923,6 +920,15 @@ pub(super) fn commit_task_plan_tx(
     ))
 }
 
+fn initial_task_counters() -> Result<String> {
+    encode_json(&json!({
+        "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
+        "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
+        "silence":0, "restarts_10min":0, "cant":0, "turn_deadlines":0,
+        "tool_deadlines":0, "auto_extends":0,
+    }))
+}
+
 fn insert_task_plan_child_tx(
     tx: &Transaction<'_>,
     parent: &TaskSummary,
@@ -945,7 +951,7 @@ fn insert_task_plan_child_tx(
         "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,
            project_id,parent,budget_root_id,creation_workflow_rev,attempts_left,
            wall_left_ms,usd_left,counters,created_at,updated_at)
-         VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,?14,'{}',?15,?15)",
+         VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,?14,?15,?16,?16)",
         params![
             child_id,
             enum_text(status)?,
@@ -961,6 +967,7 @@ fn insert_task_plan_child_tx(
             parent.budget_root_id,
             workflow_rev,
             parent_usd.map(|_| 0.0),
+            initial_task_counters()?,
             now
         ],
     ));
@@ -2280,98 +2287,53 @@ pub(super) fn task_result_on(conn: &Connection, task: &str) -> Result<Option<Tas
     raw.as_deref().map(decode).transpose()
 }
 
-/// Recompute an aggregate review candidate from the committed parent plan.
-/// This intentionally reads every current child rather than trusting a wake
-/// key: a wake is only a hint and can race a child edit, cancellation or
-/// result settlement.
+struct AggregatePlanSnapshot {
+    rev: i64,
+    r#gen: i64,
+    children: String,
+    depends: String,
+    project_id: String,
+    author_attempt_id: String,
+    definition: String,
+    result: Option<String>,
+}
+
+/// Read the frozen result or build it from current committed child outcomes.
 pub(super) fn task_aggregate_review_on(
     conn: &Connection,
     task_id: &str,
 ) -> Result<Option<(TaskAggregateReview, TaskResult)>> {
-    type ParentRow = (
-        i64,
-        i64,
-        String,
-        Option<String>,
-        bool,
-        Option<String>,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-    );
-    let parent: Option<ParentRow> = db!(conn
+    let parent = db!(conn
         .query_row(
-            "SELECT t.rev,t.gen,t.status,t.held_reason,t.plan_ready,t.plan_pending_id,
-                    t.children,t.depends,t.project_id,t.split_by_attempt_id,
-                    t.current_attempt_id,t.result,e.definition
+            "SELECT t.rev,t.gen,t.children,t.depends,t.project_id,t.split_by_attempt_id,e.definition,t.result
              FROM tasks t JOIN export_pending e ON e.task_id=t.id AND e.rev=t.rev
-             WHERE t.id=?1",
+             WHERE t.id=?1 AND t.kind='report' AND t.mode='aggregate' AND t.plan_ready
+               AND t.plan_pending_id IS NULL AND t.split_by_attempt_id IS NOT NULL
+               AND t.current_attempt_id IS NULL AND (
+                 (t.status='held' AND t.held_reason='children' AND t.result IS NULL)
+                 OR (t.status='review' AND t.result IS NOT NULL)
+               )",
             [task_id],
             |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                    row.get(12)?,
-                ))
+                Ok(AggregatePlanSnapshot {
+                    rev: row.get(0)?, r#gen: row.get(1)?, children: row.get(2)?,
+                    depends: row.get(3)?, project_id: row.get(4)?, author_attempt_id: row.get(5)?,
+                    definition: row.get(6)?, result: row.get(7)?,
+                })
             },
         )
         .optional());
-    let Some((
+    let Some(AggregatePlanSnapshot {
         rev,
         r#gen,
-        status,
-        held_reason,
-        plan_ready,
-        plan_pending_id,
-        children_raw,
-        parent_depends_raw,
+        children: children_raw,
+        depends: parent_depends_raw,
         project_id,
-        split_by_attempt_id,
-        current_attempt_id,
-        existing_result,
-        definition_raw,
-    )) = parent
+        author_attempt_id: split_by_attempt_id,
+        definition: definition_raw,
+        result: frozen_result,
+    }) = parent
     else {
-        return Ok(None);
-    };
-    if status != "held"
-        || held_reason.as_deref() != Some("children")
-        || !plan_ready
-        || plan_pending_id.is_some()
-        || current_attempt_id.is_some()
-        || existing_result.is_some()
-    {
-        return Ok(None);
-    }
-    let definition: TaskDefinition = decode(&definition_raw)?;
-    if definition.kind != eliot_core::api::TaskKind::Report
-        || definition.mode != TaskMode::Aggregate
-    {
-        return Ok(None);
-    }
-    let members: Vec<TaskPlanMember> = decode(&children_raw)?;
-    if members.is_empty() {
-        return Ok(None);
-    }
-    let parent_dependencies = dependency_snapshot(conn, &parent_depends_raw, true)?;
-    let Some(parent_dependencies) = parent_dependencies else {
-        return Ok(None);
-    };
-    let Some(split_by_attempt_id) = split_by_attempt_id else {
         return Ok(None);
     };
     let author: Option<(String, String, String, String)> = db!(conn
@@ -2408,6 +2370,44 @@ pub(super) fn task_aggregate_review_on(
         )
         .optional())
     .flatten();
+    let candidate = TaskAggregateReview {
+        task_id: task_id.to_owned(),
+        rev,
+        r#gen,
+        project_id: project_id.clone(),
+        author_attempt_id: split_by_attempt_id.clone(),
+        author_route,
+        author_family,
+    };
+    if let Some(raw) = frozen_result {
+        let result = decode(&raw)?;
+        if !matches!(&result, TaskResult::Report {
+            scope: TaskReportScope::Aggregate { task, rev: report_rev, r#gen: report_gen },
+            artifact, payload_digest,
+        } if task == task_id && *report_rev == rev && *report_gen == r#gen
+            && *payload_digest == core::task_revision_digest(artifact.as_bytes()))
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Frozen aggregate report is invalid",
+            ));
+        }
+        return Ok(Some((candidate, result)));
+    }
+
+    let definition: TaskDefinition = decode(&definition_raw)?;
+    if definition.kind != eliot_core::api::TaskKind::Report
+        || definition.mode != TaskMode::Aggregate
+    {
+        return Ok(None);
+    }
+    let members: Vec<TaskPlanMember> = decode(&children_raw)?;
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let Some(parent_dependencies) = dependency_snapshot(conn, &parent_depends_raw, true)? else {
+        return Ok(None);
+    };
 
     let mut child_payloads = Vec::with_capacity(members.len());
     for member in members {
@@ -2476,15 +2476,6 @@ pub(super) fn task_aggregate_review_on(
     });
     let artifact = bound_aggregate_artifact(&mut artifact_value)?;
     let payload_digest = core::task_revision_digest(artifact.as_bytes());
-    let candidate = TaskAggregateReview {
-        task_id: task_id.to_owned(),
-        rev,
-        r#gen,
-        project_id,
-        author_attempt_id: split_by_attempt_id.clone(),
-        author_route,
-        author_family,
-    };
     let result = TaskResult::Report {
         scope: TaskReportScope::Aggregate {
             task: task_id.to_owned(),
@@ -2844,6 +2835,29 @@ pub(super) fn record_report_gate_tx(
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
     ));
     Ok(())
+}
+
+pub(super) fn record_aggregate_review_rejection_tx(
+    tx: &Transaction<'_>,
+    scope: &core::CommandScope,
+) -> Result<i64> {
+    tx.query_row(
+        "UPDATE tasks SET counters=json_set(counters,'$.review_rejects',
+            COALESCE(json_extract(counters,'$.review_rejects'),0)+1),plan_ready=0
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4
+           AND mode='aggregate' AND status='review' AND plan_ready
+         RETURNING CAST(json_extract(counters,'$.review_rejects') AS INTEGER)",
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_error)?
+    .ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleSubject,
+            "Aggregate review is no longer current",
+        )
+    })
 }
 
 pub(super) fn record_review_gate_tx(
