@@ -85,6 +85,9 @@ pub struct OwnerAction {
     pub choice: String,
     pub method: String,
     pub args: Value,
+    /// Prompt for an explicit individual confirmation before submitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
 }
 
 #[derive(JsonSchema, Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -289,13 +292,44 @@ const MAX_BULK_OWNER_DECISION_REFS_BYTES: usize = 16 * 1024;
 pub struct OwnerBulkDecideRequest {
     /// Stable batch identity. The daemon binds it to the exact ordered refs.
     pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<OwnerInboxItemRef>,
+    /// Exact choices and caller-retained IDs. Mutually exclusive with recommended item refs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<OwnerDecideRequest>,
+    /// Read retained decisions without admitting or dispatching any action.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readback: bool,
 }
 
 impl OwnerBulkDecideRequest {
     pub fn validate(&self) -> Result<()> {
         super::launch_queue::validate_id(&self.id)?;
-        if self.items.is_empty() || self.items.len() > MAX_BULK_OWNER_DECISIONS {
+        if !self.decisions.is_empty() {
+            if !self.items.is_empty() || self.decisions.len() > MAX_BULK_OWNER_DECISIONS {
+                return Err(Error::invalid_field(
+                    "decisions",
+                    "1 to 100 explicit choices without item refs",
+                ));
+            }
+            let mut ids = BTreeSet::new();
+            let mut refs = BTreeSet::new();
+            for decision in &self.decisions {
+                decision.validate()?;
+                if decision.id == self.id || !ids.insert(&decision.id) {
+                    return Err(Error::invalid_field("decisions", "distinct mutation IDs"));
+                }
+                let item = &decision.item;
+                if !refs.insert((item.kind, &item.subject, &item.revision)) {
+                    return Err(Error::invalid_field(
+                        "decisions",
+                        "distinct item references",
+                    ));
+                }
+            }
+            return validate_batch_size(&self.decisions);
+        }
+        if self.readback || self.items.is_empty() || self.items.len() > MAX_BULK_OWNER_DECISIONS {
             return Err(Error::new(
                 ErrorCode::Invalid,
                 "owner decision batch must contain 1 to 100 item refs",
@@ -313,20 +347,24 @@ impl OwnerBulkDecideRequest {
                 ));
             }
         }
-        let refs_bytes = serde_json::to_vec(&self.items).map_err(|_| {
-            Error::new(
-                ErrorCode::Invalid,
-                "owner decision refs could not be encoded",
-            )
-        })?;
-        if refs_bytes.len() > MAX_BULK_OWNER_DECISION_REFS_BYTES {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "owner decision refs exceed the 16 KiB batch bound",
-            ));
-        }
-        Ok(())
+        validate_batch_size(&self.items)
     }
+}
+
+fn validate_batch_size(items: &impl Serialize) -> Result<()> {
+    let refs_bytes = serde_json::to_vec(items).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "owner decision refs could not be encoded",
+        )
+    })?;
+    if refs_bytes.len() > MAX_BULK_OWNER_DECISION_REFS_BYTES {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "owner decision refs exceed the 16 KiB batch bound",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
@@ -335,6 +373,9 @@ pub struct OwnerBulkDecisionApplied {
     pub mutation_id: String,
     /// Preserves the admitted/completed state for actions which finish later.
     pub outcome: String,
+    /// Durable admission whose effect is still pending.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 #[derive(JsonSchema, Clone, Debug, Deserialize, Serialize)]
