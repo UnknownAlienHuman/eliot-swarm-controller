@@ -1350,10 +1350,15 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "integration_unexpected" => (
             "integration_unexpected",
-            "Publication preparation or a confirmed unsent retry stopped.",
+            "Publication preparation stopped.",
             Some(
                 "Check the Task integration events and restore any missing admission or Git inputs.",
             ),
+        ),
+        "integration_failed" => (
+            "integration_failed",
+            "Origin confirmed that both publication attempts left main unchanged.",
+            Some("Inspect the Git transport before re-admitting the change."),
         ),
         "gate" => (
             "gate",

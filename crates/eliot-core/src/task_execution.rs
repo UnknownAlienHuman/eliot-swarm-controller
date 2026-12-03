@@ -576,6 +576,7 @@ pub enum IntegrationTaskOutcome {
     Unknown,
     Unexpected,
     NotSent,
+    RetryExhausted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -790,6 +791,7 @@ lifecycle_rules! {
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
+        INTEGRATION_RETRY_EXHAUSTED: [Integrating] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "integration_failed";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
         FALSE_DONE_BUDGET: [Running] "continue_false_done" ["budget"] => Some(TaskStatus::Held), "budget";
@@ -903,6 +905,12 @@ pub fn reduce_task_execution(
                 }
                 (IntegrationTaskOutcome::Unexpected, true) => {
                     state.held_reason = Some("integration_unexpected".to_owned());
+                }
+                (IntegrationTaskOutcome::RetryExhausted, false) => {
+                    INTEGRATION_RETRY_EXHAUSTED.apply_task(&mut state)?
+                }
+                (IntegrationTaskOutcome::RetryExhausted, true) => {
+                    state.held_reason = Some("integration_failed".to_owned());
                 }
                 (IntegrationTaskOutcome::Unknown, true)
                 | (IntegrationTaskOutcome::NotSent, false) => {}

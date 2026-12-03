@@ -301,7 +301,7 @@ impl Store {
                         |row| row.get(0),
                     ));
                     let (event, result) = if prior {
-                        ("task.step_unexpected", IntegrationTaskOutcome::Unexpected)
+                        ("task.step_not_sent_exhausted", IntegrationTaskOutcome::RetryExhausted)
                     } else {
                         ("task.integration_not_sent", IntegrationTaskOutcome::NotSent)
                     };
