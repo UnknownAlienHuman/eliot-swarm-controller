@@ -1657,6 +1657,7 @@ why = "daemon.md 41: дедлайн на каждый обработчик — �
 src = "checked"
 edits = [
   { stage = 12, what = "Import daemon panic evidence before status and dispatch. Keep the service-manager restart failure import independent.", refs = ["crates/eliot-daemon/src/daemon.rs:568", "crates/eliot-daemon/src/daemon.rs:579", "crates/eliot-daemon/src/daemon.rs:589"] },
+  { stage = 12, what = "Resume an interrupted Store replacement before opening SQLite. Reuse Runtime and control-log verification and Git reconciliation before dispatch.", refs = ["crates/eliot-daemon/src/daemon.rs:357"], symbols = ["resume_store_replacement", "initialize_runtime"] },
   { stage = 1, what = "перенести семейство client_call*, wait_command/wait_terminal, target-scoped client_is_owner, bounded daemon_failure_since и startup-failure DTO/log reader в eliot-client; daemon startup/operator/CLI используют общий client API, серверный dispatch/listener остаётся демону", refs = ["crates/eliot-daemon/src/daemon.rs:2720-2725", "crates/eliot-daemon/src/daemon.rs:2871-2880", "crates/eliot-daemon/src/daemon.rs:2953-2960"], symbols = ["client_is_owner", "DaemonStartupFailure", "daemon_failure_since"] },
   { stage = 9, what = "Use the existing Store owner as the baseline. Change the writer handoff only if it drives measured wait. Restore the owner and Runtime journals before dispatch on either path.", refs = ["crates/eliot-daemon/src/daemon.rs:432", "crates/eliot-daemon/src/daemon.rs:445", "crates/eliot-daemon/src/daemon.rs:459", "crates/eliot-daemon/src/daemon.rs:541"], symbols = ["DaemonRuntime", "initialize_runtime", "serve_connection_with_write_timeout", "spawn_workers"] },
   { stage = 0, what = "после Store open/legacy attribution до workers вызвать Store cleanup прежних Antigravity quota holds без retry_after", refs = ["crates/eliot-daemon/src/daemon.rs:480-492"], symbols = ["initialize_runtime"] },
@@ -3368,7 +3369,7 @@ take = "без правок"
 why = "откат обновления и граница копии Store"
 src = "checked"
 edits = [
-  { stage = 12, what = "Reuse the compatible backup and retained control and Runtime evidence for rollback before Git reconciliation and dispatch.", refs = ["crates/eliot-daemon/src/update_backup.rs:359", "crates/eliot-daemon/src/update_backup.rs:543", "crates/eliot-daemon/src/update_backup.rs:1106"] },
+  { stage = 12, what = "Record the backup and admission witness before moving SQLite sidecars. Resume the original replacement from its filesystem evidence and retain Runtime and control proof until reconciliation.", refs = ["crates/eliot-daemon/src/update_backup.rs:544", "crates/eliot-daemon/src/update_backup.rs:1114", "crates/eliot-daemon/src/update_backup.rs:1177", "crates/eliot-daemon/src/update_backup.rs:1222", "crates/eliot-daemon/src/update_backup.rs:1338"], symbols = ["restore_update_backup", "resume_store_replacement"] },
   { stage = 9, what = "Measure owner-control durable ACK separately from SQLite COMMIT. Preserve the synced log and head, exact watermark and verified backup manifest before releasing recovery fences.", refs = ["crates/eliot-daemon/src/update_backup.rs:135", "crates/eliot-daemon/src/update_backup.rs:188", "crates/eliot-daemon/src/update_backup.rs:377", "crates/eliot-daemon/src/update_backup.rs:437", "crates/eliot-daemon/src/update_backup.rs:543", "crates/eliot-daemon/src/update_backup.rs:1053"], symbols = ["drain_task_controls", "recover_task_controls", "update_backup::create", "copy_database"] },
   { stage = 3, what = "Publish the owner journal boundary in update backup manifests. Drain committed records and replay only a witnessed, ordered tail at boot.", refs = ["crates/eliot-daemon/src/update_backup.rs:127", "crates/eliot-daemon/src/update_backup.rs:180"], symbols = ["drain_task_controls", "recover_task_controls", "BackupControlManifest"] },
   { stage = 6, what = "Publish journal compaction evidence after backup and manifest durability. Restore owner controls and verify original start, scope, cursor and terminal receipts before dispatch.", refs = ["crates/eliot-daemon/src/update_backup.rs:127", "crates/eliot-daemon/src/update_backup.rs:180", "crates/eliot-daemon/src/update_backup.rs:370", "crates/eliot-daemon/src/update_backup.rs:491"] },
@@ -5004,7 +5005,7 @@ take = "swarm upgrade с дренажом и откатом"
 why = "обновление с откатом возвращено (INVENTORY, этап 12)"
 src = "inventory"
 edits = [
-  { stage = 12, what = "Recover an interrupted binary replacement through the existing drain, compatibility check and health assessment.", refs = ["crates/eliot/src/cli/update.rs:215", "crates/eliot/src/cli/update.rs:772", "crates/eliot/src/cli/update.rs:973", "crates/eliot/src/cli/update.rs:1938"] },
+  { stage = 12, what = "Reuse the staged executable, drain and compatibility checks. Retain rollback decisions and bind Store replacement to the previous verified release.", refs = ["crates/eliot/src/cli/update.rs:215", "crates/eliot/src/cli/update.rs:1578", "crates/eliot/src/cli/update.rs:1633"], symbols = ["run_update"] },
 ]
 
 [[entry]]
