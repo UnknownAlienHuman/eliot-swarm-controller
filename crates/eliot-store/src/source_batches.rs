@@ -550,8 +550,11 @@ fn replay_task_batch(
     }))
 }
 
-fn is_late_task_fact(kind: &str) -> bool {
-    matches!(kind, "turn.completed" | "tool.completed" | "session.usage")
+fn is_late_task_fact(event: &NativeEvent) -> bool {
+    matches!(
+        event.kind.as_str(),
+        "turn.completed" | "tool.completed" | "session.usage"
+    ) || (event.kind == "turn.notice" && event.data["code"] == "runtime_deadline")
 }
 
 fn task_batch_ack(
@@ -907,7 +910,7 @@ impl Store {
         let mut committed = Vec::new();
         let mut observation_events = Vec::new();
         for (index, event) in events.iter().enumerate() {
-            if refused.binary_search(&index).is_err() && stale && !is_late_task_fact(&event.kind) {
+            if refused.binary_search(&index).is_err() && stale && !is_late_task_fact(event) {
                 continue;
             }
             let family = if refused.binary_search(&index).is_ok() {

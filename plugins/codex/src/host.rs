@@ -29,6 +29,7 @@ use eliot_core::{
     CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, Error, InjectArgs,
     InjectPoint, McpPolicy, NativeStoreBinding, Result, SecretPolicy, TaskAttemptInitialSendParams,
     TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
+    TaskRuntimeDeadlines,
 };
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
@@ -87,6 +88,7 @@ struct CodexPlugin {
     failed_attach: Option<FailedAttach>,
     observer: Option<ObserverSession>,
     task_session: Option<TaskSession>,
+    daemon_peer: Option<watch::Receiver<Option<PeerClient>>>,
 }
 
 /// A TaskAttempt native session retains its original start fence across a
@@ -112,19 +114,53 @@ struct TaskSession {
     launch: TaskAttemptStartParams,
     event_turn: watch::Sender<TaskEventTurn>,
     completed_turn: watch::Receiver<Option<String>>,
+    deadline_dispatch_closed: watch::Receiver<bool>,
     event_actor: JoinHandle<Result<()>>,
+}
+
+impl TaskSession {
+    fn require_deadline_turn_authority(&self) -> Result<()> {
+        if *self.deadline_dispatch_closed.borrow() {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Task Runtime dispatch is closed while deadline or journal custody is resolved",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 enum TaskEventTurn {
     Idle,
-    Pending,
+    Pending {
+        scope: CommandScope,
+        started_at: events::TaskClock,
+        budget_ms: u64,
+    },
     Bound {
         scope: CommandScope,
         turn_id: String,
         started_at: events::TaskClock,
         budget_ms: u64,
     },
+}
+
+struct TaskFactRuntime {
+    scope: CommandScope,
+    limits: TaskRuntimeDeadlines,
+    daemon_peer: watch::Receiver<Option<PeerClient>>,
+    journal: eliot_plugin::peer::journal::Journal,
+    secrets: SecretPolicy,
+    completed_turn: watch::Sender<Option<String>>,
+    deadline_dispatch_closed: watch::Sender<bool>,
+}
+
+struct TaskFactSink<'a> {
+    runtime: &'a TaskFactRuntime,
+    sink: eliot_plugin::CommitSink,
+    credential: String,
+    retained: watch::Sender<bool>,
 }
 
 struct TaskInitialTurn {
@@ -633,27 +669,46 @@ async fn wait_task_events(actor: Option<&mut JoinHandle<Result<()>>>) -> Result<
 }
 
 async fn serve_task_facts(
-    mut frames: mpsc::Receiver<NativeFrame>,
+    frames: mpsc::Receiver<NativeFrame>,
     native: NativeClient,
     peer: PeerClient,
     credential: String,
     thread_id: String,
-    mut turns: watch::Receiver<TaskEventTurn>,
-    publication: (
-        eliot_plugin::peer::journal::Journal,
-        SecretPolicy,
-        watch::Sender<Option<String>>,
-    ),
+    turns: watch::Receiver<TaskEventTurn>,
+    runtime: TaskFactRuntime,
 ) -> Result<()> {
-    let sink = eliot_plugin::CommitSink::new(peer, credential);
-    let (journal, secrets, completed_turn) = publication;
+    let (retained, available) = watch::channel(false);
+    let source = TaskFactSink {
+        runtime: &runtime,
+        sink: eliot_plugin::CommitSink::new(peer, credential.clone()),
+        credential,
+        retained,
+    };
+    let observe = async {
+        let result = observe_task_facts(frames, native, thread_id, turns, &source).await;
+        source.retained.send_replace(true);
+        result
+    };
+    tokio::try_join!(observe, source.publish(available)).map(|_| ())
+}
+
+async fn observe_task_facts(
+    mut frames: mpsc::Receiver<NativeFrame>,
+    native: NativeClient,
+    thread_id: String,
+    mut turns: watch::Receiver<TaskEventTurn>,
+    source: &TaskFactSink<'_>,
+) -> Result<()> {
+    let mut daemon = source.runtime.daemon_peer.clone();
+    let mut lost_at = None;
+    let mut daemon_expired = false;
     // A notification may precede the turn/start response. Hold it while the
     // exact turn ID is unknown and release it only after binding succeeds.
     let mut pending = VecDeque::new();
     let mut pending_bytes = 0;
     let mut fact_state = None;
-    let mut deadline = None;
     let mut bound_turn = None;
+    let mut interrupted_at = None;
     loop {
         let turn = turns.borrow_and_update().clone();
         if let TaskEventTurn::Bound {
@@ -669,27 +724,147 @@ async fn serve_task_facts(
             {
                 bound_turn = Some((scope.clone(), turn_id.clone()));
                 fact_state = Some(events::TaskFactState::new(*started_at));
-                deadline = Some(Instant::now());
+                interrupted_at = None;
             }
             while let Some(frame) = pending.pop_front() {
-                if commit_task_notification(
-                    &sink,
-                    (&journal, &secrets),
+                retain_task_notification(
+                    source,
                     scope,
                     (&thread_id, turn_id),
                     fact_state.as_mut().expect("task fact state initialized"),
                     frame,
                 )
-                .await?
-                {
-                    deadline = None;
-                    completed_turn.send_replace(Some(turn_id.clone()));
-                }
+                .await?;
             }
             pending_bytes = 0;
-        } else {
-            deadline = None;
         }
+        let now = events::task_clock_now()?;
+        let connected = daemon.borrow_and_update().is_some();
+        if !connected && lost_at.is_none() {
+            lost_at = Some(now);
+        }
+        let active = match &turn {
+            TaskEventTurn::Idle => false,
+            TaskEventTurn::Pending { .. } => true,
+            TaskEventTurn::Bound { .. } => fact_state.as_ref().is_some_and(|facts| !facts.terminal),
+        };
+        let mut daemon_wait = lost_at
+            .map(|at| task_deadline_left(at, now, source.runtime.limits.daemon_loss_ms))
+            .transpose()?;
+        if !daemon_expired && daemon_wait == Some(0) {
+            daemon_expired = true;
+            source.runtime.deadline_dispatch_closed.send_replace(true);
+        }
+        if connected && !daemon_expired {
+            lost_at = None;
+            daemon_wait = None;
+        }
+        let daemon_wait = daemon_wait.filter(|_| !active || !daemon_expired);
+        if daemon_wait == Some(0) {
+            let (scope, turn_id) = match &turn {
+                TaskEventTurn::Bound { scope, turn_id, .. } => (scope, Some(turn_id.as_str())),
+                _ => (&source.runtime.scope, None),
+            };
+            source
+                .retain_deadline(scope, turn_id, "daemon_loss", None)
+                .await?;
+            return Ok(());
+        }
+        let deadline = if active {
+            if let Some(at) = interrupted_at {
+                let remaining = task_deadline_left(at, now, RPC_TIMEOUT.as_millis() as u64)?;
+                if remaining == 0 {
+                    return Err(Error::new(
+                        ErrorCode::Timeout,
+                        "Task deadline interrupt did not produce an exact terminal turn. Read back the retained native session.",
+                    ));
+                }
+                Some(remaining)
+            } else {
+                let (scope, turn_id, started_at, budget_ms) = match &turn {
+                    TaskEventTurn::Bound {
+                        scope,
+                        turn_id,
+                        started_at,
+                        budget_ms,
+                    } => (scope, Some(turn_id.as_str()), *started_at, *budget_ms),
+                    TaskEventTurn::Pending {
+                        scope,
+                        started_at,
+                        budget_ms,
+                    } => (scope, None, *started_at, *budget_ms),
+                    TaskEventTurn::Idle => unreachable!("idle Task turn has no work deadline"),
+                };
+                let (remaining, reason, tool) = task_work_deadline(
+                    budget_ms,
+                    started_at,
+                    now,
+                    source.runtime.limits,
+                    turn_id.and(fact_state.as_ref()),
+                )?;
+                if remaining == 0 {
+                    let op = source.retain_deadline(scope, turn_id, reason, tool).await?;
+                    let turn_id = turn_id.ok_or_else(|| Error::new(
+                        ErrorCode::Timeout,
+                        "Task deadline elapsed before the native turn was bound. Read back the original command.",
+                    ))?;
+                    let encoded = serde_json::to_value(NativeTurnInterruptParams {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.to_owned(),
+                    })
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Task deadline interrupt could not be encoded",
+                        )
+                    })?;
+                    let recorded = tokio::time::timeout(
+                        RPC_TIMEOUT,
+                        source.runtime.journal.begin(
+                            op,
+                            Some(scope.rev),
+                            "turn/interrupt",
+                            &encoded,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        Error::new(
+                            ErrorCode::PlatformIo,
+                            "Task Runtime could not establish a durable deadline interrupt intent",
+                        )
+                    })?;
+                    if let Err(error) = recorded {
+                        return Err(source.report_journal_error(error).await);
+                    }
+                    interrupted_at = Some(events::task_clock_now()?);
+                    let client = native.clone();
+                    tokio::spawn(async move {
+                        // Only a native terminal fact closes the interrupt boundary.
+                        let _ = client
+                            .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
+                            .await;
+                    });
+                    continue;
+                }
+                Some(remaining)
+            }
+        } else {
+            daemon_wait
+        };
+        let deadline = deadline.into_iter().chain(daemon_wait).min();
+        let wake = deadline
+            .map(|remaining| {
+                Instant::now()
+                    .checked_add(Duration::from_millis(remaining))
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::Invalid,
+                            "Task deadline is outside the local timer range",
+                        )
+                    })
+            })
+            .transpose()?;
         let frame = tokio::select! {
             biased;
             result = turns.changed() => {
@@ -698,27 +873,12 @@ async fn serve_task_facts(
                 }
                 continue;
             }
-            frame = frames.recv() => frame,
-            () = eliot_plugin::retry::wait_until(deadline), if deadline.is_some() => {
-                if let TaskEventTurn::Bound { turn_id, started_at, budget_ms, .. } = &turn {
-                    let elapsed = events::task_active_elapsed_ms(*started_at, events::task_clock_now()?)
-                        .ok_or_else(|| Error::new(ErrorCode::Unknown, "Active Task clock regressed"))?;
-                    if elapsed < *budget_ms {
-                        deadline = Some(Instant::now() + Duration::from_millis(*budget_ms - elapsed));
-                    } else {
-                        deadline = None;
-                        let encoded = serde_json::to_value(NativeTurnInterruptParams {
-                            thread_id: thread_id.clone(), turn_id: turn_id.clone(),
-                        }).map_err(|_| Error::new(ErrorCode::Internal, "Task turn interrupt could not be encoded"))?;
-                        let client = native.clone();
-                        tokio::spawn(async move {
-                            // Keep reading notifications while this one exact interrupt is in flight.
-                            let _ = client.call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT).await;
-                        });
-                    }
-                }
+            changed = daemon.changed(), if !daemon_expired => {
+                changed.map_err(|_| Error::new(ErrorCode::TransportClosed, "Task daemon connection monitor closed"))?;
                 continue;
             }
+            () = eliot_plugin::retry::wait_until(wake) => continue,
+            frame = frames.recv() => frame,
         };
         let Some(frame) = frame else {
             return if pending.is_empty() {
@@ -778,12 +938,12 @@ async fn serve_task_facts(
                 "Task native fact stream has a gap",
             ));
         }
-        let observed_at = (method == "turn/completed")
-            .then(|| events::task_clock_now().ok())
-            .flatten();
+        let observed_at = matches!(method.as_str(), "turn/completed" | "item/started")
+            .then(events::task_clock_now)
+            .transpose()?;
         match turn {
             TaskEventTurn::Idle => {}
-            TaskEventTurn::Pending => {
+            TaskEventTurn::Pending { .. } => {
                 pending_bytes += serde_json::to_vec(&params)
                     .map_err(|_| {
                         Error::new(
@@ -806,68 +966,252 @@ async fn serve_task_facts(
                 ref turn_id,
                 ..
             } => {
-                if commit_task_notification(
-                    &sink,
-                    (&journal, &secrets),
+                retain_task_notification(
+                    source,
                     scope,
                     (&thread_id, turn_id),
                     fact_state.as_mut().expect("task fact state initialized"),
                     (method, params, observed_at),
                 )
-                .await?
-                {
-                    deadline = None;
-                    completed_turn.send_replace(Some(turn_id.clone()));
-                }
+                .await?;
             }
         }
     }
 }
 
-async fn commit_task_notification(
-    sink: &eliot_plugin::CommitSink,
-    publication: (&eliot_plugin::peer::journal::Journal, &SecretPolicy),
+fn task_deadline_left(
+    started: events::TaskClock,
+    now: events::TaskClock,
+    limit_ms: u64,
+) -> Result<u64> {
+    let elapsed = events::task_active_elapsed_ms(started, now)
+        .ok_or_else(|| Error::new(ErrorCode::Unknown, "Active Task clock regressed"))?;
+    Ok(limit_ms.saturating_sub(elapsed))
+}
+
+fn task_work_deadline(
+    budget_ms: u64,
+    started: events::TaskClock,
+    now: events::TaskClock,
+    limits: TaskRuntimeDeadlines,
+    facts: Option<&events::TaskFactState>,
+) -> Result<(u64, &'static str, Option<&str>)> {
+    let turn = task_deadline_left(started, now, budget_ms.min(limits.turn_ms))?;
+    if let Some((id, tool_started)) = facts.and_then(events::TaskFactState::earliest_tool) {
+        let tool = task_deadline_left(tool_started, now, limits.tool_ms)?;
+        if tool < turn {
+            return Ok((tool, "tool", Some(id)));
+        }
+    }
+    let reason = if budget_ms < limits.turn_ms {
+        "wall"
+    } else {
+        "turn"
+    };
+    Ok((turn, reason, None))
+}
+
+async fn retain_task_notification(
+    source: &TaskFactSink<'_>,
     scope: &CommandScope,
     binding: (&str, &str),
     fact_state: &mut events::TaskFactState,
     frame: (String, Value, Option<events::TaskClock>),
-) -> Result<bool> {
+) -> Result<()> {
     let (thread_id, turn_id) = binding;
     let (method, params, observed_at) = frame;
-    let Some(mut event) = events::task_native_fact(
+    if let Some(event) = events::task_native_fact(
         fact_state,
         &method,
         &params,
         thread_id,
         turn_id,
         observed_at,
-    )?
-    else {
-        return Ok(false);
-    };
-    let terminal = event.kind == "turn.completed";
-    let (journal, secrets) = publication;
-    secrets.redact_values(&mut event.data);
-    if secrets.contains_native_key(&event.data) || secrets.contains_native_secret(&event.native_id)
-    {
-        return Err(Error::new(
-            ErrorCode::SecretInPayload,
-            "Task native fact has a secret source binding",
-        ));
+    )? {
+        source.retain(scope, event).await?;
     }
-    let batch_id = eliot_core::api::inference::sha256_hex(
-        format!("{}\0{}", scope.op_id, event.native_id).as_bytes(),
-    );
-    let cursor = Some(event.native_id.clone());
-    let batch = TaskSourceBatch {
-        scope: scope.clone(),
-        batch_id,
-        events: vec![event],
-        cursor,
-    };
-    sink.commit_task(batch, journal, Instant::now() + RPC_TIMEOUT)
-        .await?;
-    Ok(terminal)
+    Ok(())
+}
+
+impl TaskFactSink<'_> {
+    async fn retain_deadline(
+        &self,
+        scope: &CommandScope,
+        turn: Option<&str>,
+        reason: &str,
+        tool: Option<&str>,
+    ) -> Result<String> {
+        let id = eliot_core::api::inference::sha256_hex(
+            format!(
+                "task-deadline\0{}\0{}\0{reason}\0{}",
+                scope.op_id,
+                turn.unwrap_or_default(),
+                tool.unwrap_or_default()
+            )
+            .as_bytes(),
+        );
+        self.retain(scope, eliot_core::NativeEvent {
+            kind: "turn.notice".to_owned(),
+            native_id: id.clone(),
+            data: json!({"code":"runtime_deadline", "deadline":reason, "turn_id":turn,"item_id":tool}),
+            ts: None,
+        }).await?;
+        Ok(id)
+    }
+
+    async fn retain(&self, scope: &CommandScope, mut event: eliot_core::NativeEvent) -> Result<()> {
+        self.runtime.secrets.redact_values(&mut event.data);
+        if self.runtime.secrets.contains_native_key(&event.data)
+            || self
+                .runtime
+                .secrets
+                .contains_native_secret(&event.native_id)
+        {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task native fact has a secret source binding",
+            ));
+        }
+        let batch_id = eliot_core::api::inference::sha256_hex(
+            format!("{}\0{}", scope.op_id, event.native_id).as_bytes(),
+        );
+        let batch = TaskSourceBatch {
+            scope: scope.clone(),
+            batch_id,
+            cursor: Some(event.native_id.clone()),
+            events: vec![event],
+        };
+        let retained = tokio::time::timeout(
+            RPC_TIMEOUT,
+            self.sink.retain_task(batch, &self.runtime.journal),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                "Task Runtime source journal did not confirm storage before the deadline",
+            )
+        })?;
+        if let Err(error) = retained {
+            return Err(self.report_journal_error(error).await);
+        }
+        self.retained.send_replace(false);
+        Ok(())
+    }
+
+    async fn report_journal_error(&self, error: Error) -> Error {
+        self.runtime.deadline_dispatch_closed.send_replace(true);
+        let peer = self.runtime.daemon_peer.borrow().clone();
+        if error.failure_where.as_deref() == Some(eliot_plugin::peer::journal::CAPACITY_LOCATION)
+            && let Some(peer) = peer
+        {
+            let _ = peer
+                .call(
+                    eliot_plugin::peer::journal::CAPACITY_REPORT,
+                    json!({"credential": self.credential}),
+                    Instant::now() + RPC_TIMEOUT,
+                )
+                .await;
+        }
+        error
+    }
+
+    async fn publish(&self, mut retained: watch::Receiver<bool>) -> Result<()> {
+        let mut connection = self.runtime.daemon_peer.clone();
+        loop {
+            let peer = connection.borrow_and_update().clone();
+            if let Some(peer) = peer {
+                let sink = eliot_plugin::CommitSink::new(peer, self.credential.clone());
+                let delivered = tokio::select! {
+                    biased;
+                    changed = connection.changed() => {
+                        changed.map_err(task_connection_closed)?;
+                        continue;
+                    }
+                    result = self.publish_connected(&sink, &mut retained) => result?,
+                };
+                if delivered {
+                    return Ok(());
+                }
+            }
+            // Reoffer the same frame only to the next authenticated attachment.
+            tokio::select! {
+                changed = connection.changed() => changed.map_err(task_connection_closed)?,
+                _ = retained.wait_for(|finished| *finished) => return Ok(()),
+            }
+        }
+    }
+
+    async fn publish_connected(
+        &self,
+        sink: &eliot_plugin::CommitSink,
+        retained: &mut watch::Receiver<bool>,
+    ) -> Result<bool> {
+        let journal = &self.runtime.journal;
+        loop {
+            let finished = *retained.borrow_and_update();
+            for (frame, digest, batch) in journal.pending().await? {
+                let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task journal contains a different source",
+                    ));
+                };
+                let terminal = batch
+                    .events
+                    .iter()
+                    .enumerate()
+                    .find(|(_, event)| event.kind == "turn.completed")
+                    .and_then(|(index, event)| {
+                        Some((index, event.data["turn_id"].as_str()?.to_owned()))
+                    });
+                let ack = match sink
+                    .publish_retained_task(
+                        batch,
+                        frame,
+                        digest,
+                        journal,
+                        Instant::now() + RPC_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(ack) => ack,
+                    Err(error)
+                        if (error.code == ErrorCode::Unknown && sink.peer_retired())
+                            || matches!(
+                                error.code,
+                                ErrorCode::TransportClosed | ErrorCode::TransportWrite
+                            ) =>
+                    {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(self.report_journal_error(error).await),
+                };
+                if let Some((index, turn_id)) = terminal
+                    && ack.first_seq > 0
+                    && !ack.refused_native_fields.contains(&index)
+                {
+                    self.runtime.completed_turn.send_replace(Some(turn_id));
+                }
+            }
+            if finished {
+                return Ok(true);
+            }
+            retained.changed().await.map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Task source journal notification closed",
+                )
+            })?;
+        }
+    }
+}
+
+fn task_connection_closed(_: watch::error::RecvError) -> Error {
+    Error::new(
+        ErrorCode::TransportClosed,
+        "Task daemon connection monitor closed",
+    )
 }
 
 fn toml_string(value: &str) -> Result<String> {
@@ -883,15 +1227,21 @@ pub(crate) async fn run() -> Result<()> {
     let mut peer = Peer::stdio();
     let client = peer.client();
     let (request_tx, mut requests) = mpsc::channel(16);
+    let (daemon_attachment, daemon_peer) = watch::channel(Some(client.clone()));
+    let reader_closed = daemon_attachment.clone();
     let reader = tokio::spawn(async move {
         while let Some(request) = peer.next_request().await {
             if request_tx.send(request).await.is_err() {
                 break;
             }
         }
+        reader_closed.send_replace(None);
     });
 
-    let mut plugin = CodexPlugin::default();
+    let mut plugin = CodexPlugin {
+        daemon_peer: Some(daemon_peer),
+        ..Default::default()
+    };
     let mut completed_shutdown = false;
     let mut native_endpoint_retired = false;
     let mut native_retirement = Ok(());
@@ -964,6 +1314,9 @@ pub(crate) async fn run() -> Result<()> {
             }
         };
         let Some(request) = request else { break };
+        if daemon_attachment.borrow().is_none() {
+            break;
+        }
         let is_shutdown = request.method == "shutdown";
         let result = if request.method == "agent.snapshot" {
             match eliot_plugin::preemptible_snapshot(
@@ -1008,7 +1361,24 @@ pub(crate) async fn run() -> Result<()> {
     }
 
     if !completed_shutdown && !native_endpoint_retired {
-        plugin.shutdown_owned().await;
+        if let Some(mut session) = plugin.task_session.take() {
+            daemon_attachment.send_replace(None);
+            native_retirement = tokio::select! {
+                result = wait_task_events(Some(&mut session.event_actor)) => {
+                    let stopped = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
+                    result.and(stopped.map(|_| ()))
+                }
+                () = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
+                    eliot_plugin::native_lifecycle::drain_native_exit(
+                        &mut session.native.transport,
+                        wait_task_events(Some(&mut session.event_actor)),
+                    ).await
+                }
+            };
+            native_endpoint_retired = true;
+        } else {
+            plugin.shutdown_owned().await;
+        }
     }
     reader.abort();
     let _ = reader.await;
@@ -1828,6 +2198,7 @@ impl CodexPlugin {
         })?;
         let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
         let (commit_boundary, completed_turn) = watch::channel(None);
+        let (close_deadline_dispatch, deadline_dispatch_closed) = watch::channel(false);
         let event_actor = tokio::spawn(serve_task_facts(
             frames,
             client.clone(),
@@ -1835,7 +2206,20 @@ impl CodexPlugin {
             initialized.credential.clone(),
             native_ref.clone(),
             turns,
-            (journal, SecretPolicy::new(secrets.iter()), commit_boundary),
+            TaskFactRuntime {
+                scope: params.scope.clone(),
+                limits: params.deadlines,
+                daemon_peer: self.daemon_peer.clone().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task daemon connection monitor is missing",
+                    )
+                })?,
+                journal,
+                secrets: SecretPolicy::new(secrets.iter()),
+                completed_turn: commit_boundary,
+                deadline_dispatch_closed: close_deadline_dispatch,
+            },
         ));
         Ok(TaskSession {
             start_scope: params.scope.clone(),
@@ -1854,6 +2238,7 @@ impl CodexPlugin {
             launch: params,
             event_turn,
             completed_turn,
+            deadline_dispatch_closed,
             event_actor,
         })
     }
@@ -1903,7 +2288,7 @@ impl CodexPlugin {
 
     async fn task_turn_is_terminal(session: &TaskSession) -> Result<Option<bool>> {
         let current = session.event_turn.borrow().clone();
-        if matches!(current, TaskEventTurn::Pending) {
+        if matches!(current, TaskEventTurn::Pending { .. }) {
             return Err(Error::new(
                 ErrorCode::Unknown,
                 "Codex Task turn outcome is unresolved",
@@ -2227,6 +2612,7 @@ impl CodexPlugin {
                 "Codex TaskAttempt initial-send scope does not match its authorized revision",
             ));
         }
+        session.require_deadline_turn_authority()?;
         let receipt = session.last_turn.insert(TaskInitialTurn {
             scope: params.scope.clone(),
             input_digest,
@@ -2256,7 +2642,11 @@ impl CodexPlugin {
         let started_at = events::task_clock_now()?;
         session
             .event_turn
-            .send(TaskEventTurn::Pending)
+            .send(TaskEventTurn::Pending {
+                scope: params.scope.clone(),
+                started_at,
+                budget_ms: params.budget_ms,
+            })
             .map_err(|_| {
                 Error::new(
                     ErrorCode::NativeNotDispatched,
@@ -2410,10 +2800,15 @@ impl CodexPlugin {
                 "Task source closed before acknowledging completion",
             )
         })?;
+        session.require_deadline_turn_authority()?;
         let started_at = events::task_clock_now()?;
         session
             .event_turn
-            .send(TaskEventTurn::Pending)
+            .send(TaskEventTurn::Pending {
+                scope: params.scope.clone(),
+                started_at,
+                budget_ms: params.budget_ms,
+            })
             .map_err(|_| {
                 Error::new(
                     ErrorCode::NativeNotDispatched,

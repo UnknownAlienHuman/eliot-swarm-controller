@@ -11,6 +11,7 @@ use crate::CommandScope;
 #[serde(deny_unknown_fields)]
 pub struct TaskAttemptStartParams {
     pub scope: CommandScope,
+    pub deadlines: TaskRuntimeDeadlines,
     pub profile: Value,
     pub workspace: String,
     pub target_environment: Value,
@@ -24,7 +25,10 @@ pub struct TaskAttemptStartParams {
 impl TaskAttemptStartParams {
     pub fn validate(&self) -> crate::Result<()> {
         self.scope.validate()?;
-        if self.workspace.trim().is_empty()
+        if self.deadlines.turn_ms == 0
+            || self.deadlines.tool_ms == 0
+            || self.deadlines.daemon_loss_ms == 0
+            || self.workspace.trim().is_empty()
             || !self.profile.is_object()
             || !self.target_environment.is_object()
             || self.task_credential.len() != 52
@@ -46,6 +50,15 @@ impl TaskAttemptStartParams {
         }
         Ok(())
     }
+}
+
+/// Accepted workflow deadlines carried to the native Task runtime at start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRuntimeDeadlines {
+    pub turn_ms: u64,
+    pub tool_ms: u64,
+    pub daemon_loss_ms: u64,
 }
 
 /// Exact native session binding retained before Task's first business turn.
