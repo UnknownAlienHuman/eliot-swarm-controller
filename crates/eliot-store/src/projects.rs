@@ -516,7 +516,7 @@ impl Store {
                AND json_extract(w.result,'$.holder')=m.holder
                AND CASE m.round_key_kind WHEN 'idle' THEN json_extract(w.result,'$.key.Idle')
                         ELSE json_extract(w.result,'$.key.Slot') END=m.round_key
-             WHERE a.branch IS NOT NULL AND a.parent IS NULL
+             WHERE a.parent IS NULL AND EXISTS(SELECT 1 FROM workspaces workspace WHERE workspace.agent=a.id)
                AND EXISTS(SELECT 1 FROM json_each(p.actions) approved WHERE approved.value='git.publish')
              ORDER BY m.updated_at LIMIT 1",
             [],
