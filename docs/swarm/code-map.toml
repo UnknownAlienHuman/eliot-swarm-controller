@@ -4498,6 +4498,15 @@ edits = [
 ]
 
 [[entry]]
+path = "crates/eliot-store/src/task_attempts/owner_control.rs"
+fate = "keep"
+stage = 7
+target = "task-controller.md"
+take = "Admit revision-bound Owner pause and resume in the Task journal."
+why = "The Task owner records the same control receipt for live calls and recovery."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/schema.rs"
 fate = "rewrite"
 stage = 7

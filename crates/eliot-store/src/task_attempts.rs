@@ -13,6 +13,7 @@ mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
 mod detector;
 mod infra;
+mod owner_control;
 pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
 pub(super) use detector::record_task_turn_observation_tx;
@@ -821,8 +822,11 @@ mod runtime {
                     (SELECT si.scope_json FROM task_runtime_intents si
                       WHERE si.task_id=i.task_id AND si.gen=i.gen AND si.attempt_id=i.attempt_id
                         AND si.kind='start' AND i.kind='stop'
-                        AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
-                                 ELSE i.reason END = 'revision_boundary_timeout'
+                        AND (CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
+                                  ELSE i.reason END = 'revision_boundary_timeout'
+                             OR (CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
+                                      ELSE i.reason END = 'owner_stop'
+                                 AND si.state IN ('sending','unknown')))
                       ORDER BY si.created_at DESC,si.rev DESC,si.op_id DESC LIMIT 1),
                     CASE WHEN i.kind='revision_changed' AND i.state='planned'
                          AND t.status='running' AND a.status='running' THEN i.created_at END,
@@ -4612,6 +4616,20 @@ fn supersede_unsent_task_commands(
             attempt.authorized_rev,
             now
         ],
+    ));
+    Ok(())
+}
+
+fn supersede_paused_task_commands_tx(
+    tx: &Transaction<'_>,
+    attempt: &TaskAttempt,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET state='superseded',updated_at=?4
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+           AND kind IN ('start','revision_changed') AND state='planned'",
+        params![attempt.task, attempt.r#gen, attempt.id, now],
     ));
     Ok(())
 }

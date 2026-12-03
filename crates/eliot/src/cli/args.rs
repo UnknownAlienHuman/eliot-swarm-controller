@@ -1029,6 +1029,22 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
+    /// Pause a Task at the expected revision. Requires --id.
+    Stop {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Remove the owner pause from a Task at the expected revision. Requires --id.
+    Resume {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+    },
     /// Retry an infrastructure-held Task after repairing the cause. Requires --id.
     InfraFixed {
         #[arg(long)]

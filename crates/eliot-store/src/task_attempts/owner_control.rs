@@ -1,0 +1,388 @@
+use super::super::check_runs::{retry_task_checks_tx, supersede_stale_task_checks_tx};
+use super::super::tasks::{
+    TaskAdmission, TaskAdmissionOutcome, admission_response, append_task_pending_tx, decode,
+    is_owner_stop, propose_budget_gate, task_has_open_integration_tx, task_infra_custody_open_on,
+    task_result_on, update_task_pending_tx, write_budget_gate_tx, write_previous_hold_tx,
+};
+use super::*;
+use eliot_core::api::{TaskControlResponse, TaskResumeRequest, TaskStopRequest};
+use eliot_core::{CommandScope, TaskExecutionEvent, TaskExecutionState, reduce_task_execution};
+
+const OWNER_PAUSE: &str = "blocked:owner_stop";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PauseEvidence {
+    rev: i64,
+    held_reason: Option<String>,
+    held_reason_before: Option<String>,
+    prev_status: Option<TaskStatus>,
+    source_stop_id: Option<String>,
+}
+
+impl Store {
+    pub fn stop_task(
+        &mut self,
+        principal: &str,
+        request: &TaskStopRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskControlResponse>> {
+        request.validate()?;
+        let admission =
+            owner_admission(principal, &request.id, "task.stop", request, secrets, now)?;
+        self.apply_owner_task_control(admission, |tx| stop_tx(tx, request, now))
+    }
+
+    pub fn resume_task(
+        &mut self,
+        principal: &str,
+        request: &TaskResumeRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskControlResponse>> {
+        request.validate()?;
+        let admission =
+            owner_admission(principal, &request.id, "task.resume", request, secrets, now)?;
+        self.apply_owner_task_control(admission, |tx| resume_tx(tx, request, now))
+    }
+
+    fn apply_owner_task_control(
+        &mut self,
+        admission: TaskAdmission<'_>,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<TaskAdmissionOutcome<TaskControlResponse>>,
+    ) -> Result<Change<TaskControlResponse>> {
+        self.ensure_committed_reads()?;
+        if let Some(value) = admission.replay_on(&self.connection)? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        self.task_write(|tx| admission.commit_with(tx, |tx, _| apply(tx)))
+    }
+}
+
+fn owner_admission<'a>(
+    principal: &'a str,
+    id: &'a str,
+    method: &'static str,
+    request: &impl serde::Serialize,
+    secrets: &'a core::SecretPolicy,
+    now: i64,
+) -> Result<TaskAdmission<'a>> {
+    if principal != "owner" {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "Only the Owner can pause or resume a Task",
+        ));
+    }
+    TaskAdmission::prepare(principal, id, method, request, secrets, now)
+}
+
+fn current_control_state(tx: &Transaction<'_>, task: &str, rev: i64) -> Result<TaskExecutionState> {
+    let state = load_task_execution_state_on(tx, task)?;
+    if state.rev != rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task revision changed. Read the current Task before issuing another control.",
+        ));
+    }
+    Ok(state)
+}
+
+fn stop_tx(
+    tx: &Transaction<'_>,
+    request: &TaskStopRequest,
+    now: i64,
+) -> Result<TaskAdmissionOutcome<TaskControlResponse>> {
+    let state = current_control_state(tx, &request.task_id, request.expected_rev)?;
+    let task = &request.task_id;
+    if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        return Err(Error::new(
+            ErrorCode::TransitionNotAllowed,
+            "A terminal Task cannot be paused",
+        ));
+    }
+    if state.held_reason.as_deref() == Some(OWNER_PAUSE) {
+        return outcome(state, &request.id, "task.pause_retained", false, Vec::new());
+    }
+    if state.status == TaskStatus::Integrating || task_has_open_integration_tx(tx, task)? {
+        if !pending_controls(tx, task)?.iter().any(is_owner_stop) {
+            append_task_pending_tx(
+                tx,
+                task,
+                &json!({"kind":"owner_stop", "id":request.id}),
+                now,
+            )?;
+        }
+        return outcome(state, &request.id, "task.pause_pending", true, Vec::new());
+    }
+
+    let (prev_status, held_reason_before) = previous_hold(tx, task)?;
+    let source_stop_id = if state.status == TaskStatus::Held {
+        match &state.current_attempt {
+            Some(attempt) => db!(tx.query_row(
+                "SELECT op_id FROM task_runtime_intents WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                 AND kind='stop' AND state IN ('planned','sending','unknown','confirmed_absent')
+                 ORDER BY created_at DESC,op_id DESC LIMIT 1",
+                params![task, attempt.r#gen, attempt.id], |row| row.get(0),
+            ).optional()),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let evidence = PauseEvidence {
+        rev: state.rev,
+        held_reason: state.held_reason.clone(),
+        held_reason_before,
+        prev_status,
+        source_stop_id,
+    };
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::OwnerStop {
+            expected_rev: request.expected_rev,
+            stop_op_id: format!("owner-stop-{}", request.id),
+        },
+    )?;
+    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    if let Some(attempt) = &state.current_attempt {
+        supersede_paused_task_commands_tx(tx, attempt, now)?;
+    }
+    let prior_stage = if state.status == TaskStatus::Held {
+        prev_status
+    } else {
+        Some(state.status)
+    };
+    write_previous_hold_tx(tx, task, prior_stage, state.held_reason.as_deref())?;
+    if state.status == TaskStatus::Checking {
+        supersede_stale_task_checks_tx(tx, task, now)?;
+    }
+    let mut applied = outcome(transition.state, &request.id, "task.paused", false, events)?;
+    applied.receipt = json!({"response":applied.response,"pause":evidence});
+    Ok(applied)
+}
+
+fn resume_tx(
+    tx: &Transaction<'_>,
+    request: &TaskResumeRequest,
+    now: i64,
+) -> Result<TaskAdmissionOutcome<TaskControlResponse>> {
+    let task = &request.task_id;
+    let state = current_control_state(tx, task, request.expected_rev)?;
+    let mut pending = pending_controls(tx, task)?;
+    let count = pending.len();
+    pending.retain(|item| !is_owner_stop(item));
+    if pending.len() != count {
+        update_task_pending_tx(tx, task, &pending, now)?;
+    }
+    if state.held_reason.as_deref() != Some(OWNER_PAUSE) {
+        return outcome(
+            state,
+            &request.id,
+            if pending.len() != count {
+                "task.pause_withdrawn"
+            } else {
+                "task.resume_unchanged"
+            },
+            false,
+            Vec::new(),
+        );
+    }
+    if task_infra_custody_open_on(tx, task)? {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "Task stop custody is unresolved. Swarm will keep checking it. Read the Task before retrying resume with the same id.",
+        ));
+    }
+
+    let (mut previous, mut hold) = previous_hold(tx, task)?;
+    let evidence = pause_evidence(tx, task)?.filter(|evidence| evidence.held_reason == hold);
+    let edited = evidence
+        .as_ref()
+        .is_some_and(|evidence| evidence.rev != state.rev);
+    let nested = evidence
+        .and_then(|evidence| evidence.held_reason_before)
+        .filter(|nested| !edited || nested == "children");
+    let gate_present: bool = db!(tx.query_row(
+        "SELECT gate_wait IS NOT NULL FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0)
+    ));
+    if let Some(reason) = hold.as_deref().filter(|reason| reason.starts_with("gate:"))
+        && !gate_present
+    {
+        if reason == "gate:budget_extend" {
+            hold = Some("budget".to_owned());
+        } else if edited {
+            // An edit invalidates its earlier Gate and subject while retaining the pause.
+            hold = None;
+            previous = Some(TaskStatus::Ready);
+        } else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "The paused Task's current Gate is missing. Inspect its Store evidence before resuming.",
+            ));
+        }
+    }
+    if edited && hold.as_deref() == Some("analysis") && task_result_on(tx, task)?.is_none() {
+        hold = None;
+        previous = Some(TaskStatus::Ready);
+    }
+    let mut resume = None;
+    let target = if hold.is_some() {
+        TaskStatus::Held
+    } else {
+        match previous.unwrap_or(TaskStatus::Ready) {
+            TaskStatus::Running => {
+                let definition = current_definition(tx, task, state.rev)?;
+                let operation = format!("owner-resume-{}", request.id);
+                let text = "The Owner resumed this Task. Continue the current Task revision.";
+                let continuation =
+                    task_check_continuation_on(tx, task, operation.clone(), text.to_owned())?;
+                if continuation.wait_for_budget {
+                    hold = Some("budget".to_owned());
+                    TaskStatus::Held
+                } else if let Some((attempt, continuation)) =
+                    task_held_resume_on(tx, &state, &definition, operation, text)?.filter(
+                        |(attempt, _)| {
+                            attempt.authorized_rev == state.rev
+                                && state
+                                    .current_attempt
+                                    .as_ref()
+                                    .is_some_and(|current| current.id == attempt.id)
+                        },
+                    )
+                {
+                    resume = Some((
+                        CommandScope {
+                            op_id: continuation.op_id.clone(),
+                            task: task.clone(),
+                            rev: state.rev,
+                            r#gen: attempt.r#gen,
+                            attempt_id: attempt.id,
+                        },
+                        continuation,
+                    ));
+                    TaskStatus::Running
+                } else {
+                    TaskStatus::Ready
+                }
+            }
+            stage @ (TaskStatus::Checking | TaskStatus::Review | TaskStatus::Queued)
+                if task_result_on(tx, task)?.is_some() =>
+            {
+                stage
+            }
+            _ => TaskStatus::Ready,
+        }
+    };
+    let open_budget = hold.as_deref() == Some("budget") && !gate_present;
+    if target == TaskStatus::Checking {
+        retry_task_checks_tx(tx, task, &request.id, now)?;
+    }
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::OwnerResume {
+            expected_rev: request.expected_rev,
+            target,
+            held_reason: hold,
+            resume,
+        },
+    )?;
+    let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    if open_budget {
+        let (gate, _) = propose_budget_gate(tx, task, request.id.clone())?;
+        events.push(write_budget_gate_tx(tx, task, &gate, now)?);
+    }
+    write_previous_hold_tx(
+        tx,
+        task,
+        previous
+            .filter(|_| target == TaskStatus::Held)
+            .map(|stage| match stage {
+                TaskStatus::Claimed => TaskStatus::Ready,
+                other => other,
+            }),
+        nested.as_deref().filter(|_| target == TaskStatus::Held),
+    )?;
+    outcome(
+        transition.state,
+        &request.id,
+        "task.owner_resumed",
+        false,
+        events,
+    )
+}
+
+fn outcome(
+    state: TaskExecutionState,
+    id: &str,
+    event_kind: &'static str,
+    pending: bool,
+    events: Vec<Event>,
+) -> Result<TaskAdmissionOutcome<TaskControlResponse>> {
+    let response = TaskControlResponse {
+        id: id.to_owned(),
+        task_id: state.task_id,
+        rev: state.rev,
+        status: state.status,
+        held_reason: state.held_reason,
+        pending,
+    };
+    Ok(TaskAdmissionOutcome {
+        receipt: admission_response(&response)?,
+        task_id: response.task_id.clone(),
+        requeue: event_kind == "task.owner_resumed" && state.status == TaskStatus::Queued,
+        response,
+        event_kind,
+        events,
+    })
+}
+
+fn pending_controls(tx: &Transaction<'_>, task: &str) -> Result<Vec<Value>> {
+    let raw: String = db!(
+        tx.query_row("SELECT pending FROM tasks WHERE id=?1", [task], |row| row
+            .get(0))
+    );
+    decode(&raw)
+}
+
+fn previous_hold(tx: &Transaction<'_>, task: &str) -> Result<(Option<TaskStatus>, Option<String>)> {
+    let (stage, reason): (Option<String>, _) = db!(tx.query_row(
+        "SELECT prev_status,held_reason_before FROM tasks WHERE id=?1",
+        [task],
+        |row| Ok((row.get(0)?, row.get(1)?))
+    ));
+    Ok((
+        stage
+            .map(|stage| decode(&format!("\"{stage}\"")))
+            .transpose()?,
+        reason,
+    ))
+}
+
+fn pause_evidence(tx: &Transaction<'_>, task: &str) -> Result<Option<PauseEvidence>> {
+    let raw: Option<String> = db!(tx
+        .query_row(
+            "SELECT json_extract(receipt,'$.pause') FROM task_admissions
+         WHERE task_id=?1 AND method='task.stop' AND json_type(receipt,'$.pause')='object'
+           AND control_seq > COALESCE((SELECT MAX(control_seq) FROM task_admissions
+             WHERE task_id=?1 AND method='task.resume'),0)
+         ORDER BY control_seq DESC LIMIT 1",
+            [task],
+            |row| row.get(0),
+        )
+        .optional());
+    raw.as_deref().map(decode).transpose()
+}
+
+fn current_definition(tx: &Transaction<'_>, task: &str, rev: i64) -> Result<TaskDefinition> {
+    let raw: String = db!(tx.query_row(
+        "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
+        params![task, rev],
+        |row| row.get(0)
+    ));
+    decode(&raw)
+}
