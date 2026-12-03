@@ -4499,7 +4499,7 @@ fn authorize_edited_attempt_tx(
     supersede_unsent_task_commands(tx, attempt, now)
 }
 
-fn task_held_resume_on(
+pub(super) fn task_held_resume_on(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
     definition: &TaskDefinition,

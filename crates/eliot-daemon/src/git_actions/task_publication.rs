@@ -628,6 +628,20 @@ impl PublicationGit {
         }
     }
 
+    pub(crate) async fn commit_tree_oid(&self, commit: &str) -> Result<String> {
+        if !is_git_oid(commit) {
+            return Err(not_allowed(
+                "Publication tree readback requires a full commit OID",
+            ));
+        }
+        let tree_spec = format!("{commit}^{{tree}}");
+        let tree = one_line(&self.require_success(&["rev-parse", &tree_spec]).await?)?;
+        if !is_git_oid(&tree) {
+            return Err(unavailable("Git returned an invalid publication tree"));
+        }
+        Ok(tree)
+    }
+
     pub(crate) async fn tip(&self) -> Result<Option<String>> {
         self.remote_tip(MAIN).await
     }

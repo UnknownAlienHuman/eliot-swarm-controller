@@ -235,6 +235,135 @@ pub struct TaskBudgetApproveRequest {
     pub gate_id: String,
 }
 
+/// Read the current owner Gate by its Task.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGateGetRequest {
+    pub task_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGateGetResponse {
+    pub gate: Option<TaskGateView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskGateState {
+    Open,
+    Approved,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskGateSubject {
+    Merge {
+        step_id: String,
+        base: String,
+        tree: String,
+        candidate: String,
+        outgoing: String,
+        registration_rev: i64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+pub struct TaskGateView {
+    pub id: String,
+    pub task_id: String,
+    pub rev: i64,
+    pub r#gen: i64,
+    pub workflow_rev: i64,
+    pub policy_rev: i64,
+    pub subject: TaskGateSubject,
+    pub state: TaskGateState,
+}
+
+impl TaskGateGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.task_id)
+    }
+
+    pub fn validate_response(&self, reply: &TaskGateGetResponse) -> Result<()> {
+        if let Some(gate) = &reply.gate {
+            let TaskGateSubject::Merge {
+                step_id,
+                base,
+                tree,
+                candidate,
+                outgoing,
+                registration_rev,
+            } = &gate.subject;
+            if gate.task_id != self.task_id
+                || validate_ulid(&gate.id).is_err()
+                || validate_ulid(step_id).is_err()
+                || gate.rev < 1
+                || gate.r#gen < 1
+                || gate.workflow_rev < 0
+                || gate.policy_rev < 0
+                || *registration_rev < 0
+                || [base, tree, candidate, outgoing]
+                    .into_iter()
+                    .any(|oid| !super::is_git_oid(oid))
+            {
+                return Err(invalid_reply());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Approve a current Gate, or reject it with a nonblank reason.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGateDecisionRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub gate_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_TASK_REASON_BYTES), extend("x-maxBytes" = MAX_TASK_REASON_BYTES))]
+    pub reject: Option<String>,
+}
+
+impl TaskGateDecisionRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        validate_ulid(&self.task_id)?;
+        validate_ulid(&self.gate_id)?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive Task revision",
+            ));
+        }
+        if self
+            .reject
+            .as_ref()
+            .is_some_and(|reason| !valid_text(reason) || reason.len() > MAX_TASK_REASON_BYTES)
+        {
+            return Err(Error::invalid_field(
+                "reject",
+                "nonblank rejection reason up to 4096 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
+        if reply.id != self.id
+            || reply.task_id != self.task_id
+            || reply.rev != self.expected_rev
+            || validate_ulid(&reply.budget_root_id).is_err()
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
 /// Current durable budget state for one Task.
 #[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
