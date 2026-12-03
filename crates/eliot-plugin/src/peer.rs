@@ -104,7 +104,7 @@ where
     R: AsyncRead + Unpin,
 {
     /// Connect the Eliot plugin peer to arbitrary reader and writer streams.
-    fn from_io<W>(reader: R, writer: W) -> Self
+    pub fn from_io<W>(reader: R, writer: W) -> Self
     where
         W: AsyncWrite + Unpin + Send + 'static,
     {
@@ -135,6 +135,21 @@ where
     /// Clone the handle used to send plugin requests and host responses.
     pub fn client(&self) -> PeerClient {
         self.client.clone()
+    }
+
+    /// Forward host requests to an attachment owner while retaining the exact
+    /// client for the connection that received each request.
+    pub async fn forward_requests(
+        mut self,
+        requests: mpsc::Sender<(RpcRequest, PeerClient)>,
+    ) {
+        while let Some(request) = self.next_request().await {
+            if requests.send((request, self.client.clone())).await.is_err() {
+                self.client.retire();
+                return;
+            }
+        }
+        self.client.retire();
     }
 
     /// Read until one host request arrives, routing response frames to pending calls.
@@ -321,7 +336,7 @@ impl PeerClient {
         true
     }
 
-    pub(crate) fn retire(&self) {
+    pub fn retire(&self) {
         self.retired.send_replace(true);
         self.pending_slots.close();
         self.fail_pending(Error::new(
