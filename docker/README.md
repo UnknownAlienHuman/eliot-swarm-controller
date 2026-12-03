@@ -4,11 +4,13 @@ The supported Linux distribution is this **linux/amd64 Debian bookworm image**.
 Build from the repository root (Docker Desktop must use its Linux engine):
 
 ```sh
-docker build --platform linux/amd64 -f docker/Dockerfile -t eliot:linux .
+docker build --build-arg ELIOT_GIT_SHA=$(git rev-parse HEAD) --platform linux/amd64 -f docker/Dockerfile -t eliot:linux .
 docker volume create eliot-data
 docker run -d --init --name eliot --mount source=eliot-data,target=/data eliot:linux
 docker exec eliot swarm status
 ```
+
+The build argument carries the commit SHA because `.git` is outside the Docker build context, so the image would otherwise report `git-unknown`.
 
 The Rust 1.99.1 build stage compiles locked all-targets `eliot`, `eliot-daemon` and
 `eliot-plugin-opencode` as UID/GID 10001. The runtime
