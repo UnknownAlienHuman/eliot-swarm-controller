@@ -558,6 +558,7 @@ mod runtime {
                  OR (a.role='reviewer' AND t.status='review'))))
             OR (i.kind='stop' AND i.state IN ('sending','unknown') AND
                 (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*' OR
+                 (a.role='manager' AND i.op_id=t.plan_pending_id) OR
                  CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
                       ELSE i.reason END = 'revision_boundary_timeout'))
             OR (
@@ -2065,7 +2066,8 @@ mod runtime {
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
                    AND kind='stop' AND scope_json=?7
                    AND (state='planned' OR (state IN ('sending','unknown') AND
-                       (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*')))",
+                       (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*'
+                        OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?2 AND t.plan_pending_id=?1))))",
                         params![
                             scope.op_id,
                             now,
@@ -6004,6 +6006,216 @@ fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String> {
 }
 
 impl Store {
+    /// Return the current plan's child outcomes and the exact prior review
+    /// findings as input to the next manager Attempt.
+    pub fn task_manager_plan_context(&self, scope: &CommandScope) -> Result<Value> {
+        self.ensure_committed_reads()?;
+        let (children, rejected): (String, Option<String>) = db!(self.connection.query_row(
+            "SELECT (SELECT json_group_array(json_object(
+                     'task_id', c.id, 'rev', c.rev, 'status', c.status,
+                     'criteria', json_extract(member.value,'$.criteria')))
+                 FROM json_each(t.children) member
+                 JOIN tasks c ON c.id=json_extract(member.value,'$.task_id') AND c.parent=t.id),
+               (SELECT json_extract(e.data,'$.verdict.request') FROM events e
+                 WHERE e.kind='task.verdict_recorded'
+                   AND json_extract(e.data,'$.scope.task')=t.id
+                   AND json_extract(e.data,'$.scope.rev')=t.rev
+                   AND json_extract(e.data,'$.verdict.request.kind')='review'
+                   AND json_extract(e.data,'$.verdict.request.verdict')='reject'
+                 ORDER BY e.seq DESC LIMIT 1)
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.held_reason='children'
+               AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
+               AND a.attempt_id=?4 AND a.role='manager' AND a.status='starting'",
+            params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ));
+        let decode = |raw: &str| {
+            serde_json::from_str::<Value>(raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored manager plan evidence is invalid",
+                )
+            })
+        };
+        Ok(json!({
+            "children": decode(&children)?,
+            "rejected_review": rejected.as_deref().map(decode).transpose()?,
+        }))
+    }
+
+    /// Snapshot the aggregate result and reserve the reviewer in the same write.
+    pub fn admit_task_aggregate_reviewer(
+        &mut self,
+        candidate: &super::tasks::TaskAggregateReview,
+        choices: &[TaskAnalysisRoute],
+        attempt_id: &str,
+        start_op_id: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some((current, result)) =
+                super::tasks::task_aggregate_review_on(tx, &candidate.task_id)?
+            else {
+                return Ok(Vec::new());
+            };
+            if current.rev != candidate.rev
+                || current.r#gen != candidate.r#gen
+                || current.author_attempt_id != candidate.author_attempt_id
+                || current.author_route != candidate.author_route
+            {
+                return Ok(Vec::new());
+            }
+            let state = load_task_execution_state_on(tx, &current.task_id)?;
+            if state.current_attempt.as_ref().is_some_and(|attempt| {
+                !matches!(attempt.status, AttemptStatus::Stopped | AttemptStatus::Lost)
+                    || attempt.status == AttemptStatus::Lost
+                        && attempt.native_work != NativeWorkEvidence::ConfirmedAbsent
+            }) {
+                return Ok(Vec::new());
+            }
+            let (wall, reserved, usd, unresolved) = budget_balance(tx, &current.task_id)?;
+            if state.attempts_left <= 0 || wall <= reserved || unresolved
+                || usd.is_some_and(|left| left <= 0.0)
+            {
+                return hold_task_budget_tx(tx, &current.task_id, start_op_id, now);
+            }
+            let (workflow_rev, workflow) = super::tasks::budget_workflow(tx)?;
+            let scope = CommandScope {
+                op_id: start_op_id.to_owned(),
+                task: current.task_id.clone(),
+                rev: current.rev,
+                r#gen: current.r#gen,
+                attempt_id: attempt_id.to_owned(),
+            };
+            scope.validate()?;
+            if scope.attempt_id == current.author_attempt_id {
+                return Err(Error::new(ErrorCode::NotAllowed, "The plan author cannot review its report"));
+            }
+            let routes = definitions::routes(tx)?;
+            let mut selected = None;
+            for choice in choices {
+                if workflow.review.independence == "require"
+                    && choice.independence == core::RouteIndependence::SameModel
+                {
+                    continue;
+                }
+                let Some(route) = routes.definition.as_ref().and_then(|definition| {
+                    definition.route.iter().find(|route| route.id == choice.binding.route_id)
+                }) else {
+                    continue;
+                };
+                let independence = core::RouteIndependence::compare(
+                    &current.author_route.model, current.author_family.as_deref(),
+                    &route.model, &route.family,
+                );
+                if choice.independence == independence
+                    && role_route_admission_blocker_on(
+                        tx, &current.project_id, &choice.binding, &choice.qualification,
+                        usd.is_some(), Some(&scope),
+                    )?.is_none()
+                {
+                    selected = Some(choice);
+                    break;
+                }
+            }
+            let Some(choice) = selected else {
+                super::coordination::sync_owner_wait_tx(
+                    tx,
+                    &format!("task:{}", current.task_id),
+                    Some(&core::api::OwnerWait {
+                        reason: "The aggregate report is waiting for an eligible reviewer.".into(),
+                        next_step: "Retry admission when route qualification or capacity changes.".into(),
+                        next_at_ms: None,
+                        owner_action: None,
+                    }),
+                    now,
+                )?;
+                return Ok(Vec::new());
+            };
+            let ordinal: i64 = db!(tx.query_row(
+                "SELECT COALESCE(MAX(n),0)+1 FROM task_attempts WHERE task_id=?1 AND role='reviewer'",
+                [&scope.task],
+                |row| row.get(0),
+            ));
+            let attempt = TaskAttempt {
+                id: scope.attempt_id.clone(),
+                task: scope.task.clone(),
+                role: AttemptRole::Reviewer,
+                n: ordinal,
+                r#gen: scope.r#gen,
+                authorized_rev: scope.rev,
+                budget_charge: BudgetCharge::Reserved,
+                route_binding: choice.binding.clone(),
+                deadline_ms: now.saturating_add(
+                    i64::try_from(workflow.limits.review_ttl_min)
+                        .unwrap_or(i64::MAX).saturating_mul(60_000),
+                ),
+                status: AttemptStatus::Starting,
+                native_work: NativeWorkEvidence::NotObserved,
+                independence: Some(choice.independence),
+            };
+            let review = reduce_task_execution(&state, &TaskExecutionEvent::AggregateChildrenDone)?;
+            super::tasks::store_task_aggregate_report_tx(tx, &current, &result)?;
+            super::tasks::pin_task_workflow_tx(tx, &scope.task, workflow_rev)?;
+            let mut events = admit_auxiliary_attempt_tx(
+                tx, &review.state, attempt, start_op_id, &choice.qualification, now,
+            )?;
+            if choice.independence == core::RouteIndependence::SameModel {
+                super::coordination::sync_owner_wait_tx(
+                    tx,
+                    &format!("task-review-route:{}", scope.task),
+                    Some(&core::api::OwnerWait {
+                        reason: "The same model is reviewing the report in a fresh session.".into(),
+                        next_step: "Wait for the aggregate review verdict.".into(),
+                        next_at_ms: None,
+                        owner_action: None,
+                    }),
+                    now,
+                )?;
+            }
+            events.push(insert_daemon_event(
+                tx, now, "task.aggregate_review_admitted", "task", None, None,
+                json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result":result}),
+            )?);
+            Ok(events)
+        })
+    }
+
+    pub fn task_aggregate_review_packet(&self, scope: &CommandScope) -> Result<Option<Value>> {
+        self.ensure_committed_reads()?;
+        if !db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_attempts a
+                 ON a.attempt_id=t.current_attempt_id AND a.task_id=t.id
+               WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.status='review'
+                 AND t.mode='aggregate' AND a.attempt_id=?4 AND a.role='reviewer'
+                 AND a.authorized_rev=t.rev AND a.gen=t.gen AND a.status='starting')",
+            params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+            |row| row.get::<_, bool>(0),
+        )) {
+            return Ok(None);
+        }
+        let Some(core::api::TaskResult::Report {
+            artifact,
+            payload_digest,
+            ..
+        }) = super::tasks::task_result_on(&self.connection, &scope.task)?
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Aggregate reviewer has no report",
+            ));
+        };
+        let subject = core::api::TaskVerdictSubject::Report {
+            task_id: scope.task.clone(),
+            rev: scope.rev,
+            r#gen: scope.r#gen,
+            payload_digest,
+        };
+        Ok(Some(json!({"subject":subject,"artifact":artifact})))
+    }
+
     /// Consume the original proposal once, after both custody and accounting settle.
     pub fn apply_drained_task_plan(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
         use eliot_core::api::TaskPlanStatus;

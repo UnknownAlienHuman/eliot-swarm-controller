@@ -368,10 +368,14 @@ impl TaskVerdictRequest {
             }
         };
         validate_ulid(task_id)?;
-        if rev < 1 || r#gen < 1 {
+        let allows_zero_generation = matches!(
+            &self.subject,
+            TaskVerdictSubject::Report { .. } | TaskVerdictSubject::Analysis { .. }
+        );
+        if rev < 1 || r#gen < 0 || (!allows_zero_generation && r#gen < 1) {
             return Err(Error::invalid_field(
                 "subject",
-                "positive Task revision and generation",
+                "positive Task revision and nonnegative or positive generation",
             ));
         }
         if self.kind != subject_kind {
@@ -894,6 +898,48 @@ pub struct TaskGetResponse {
     pub next_offset: Option<usize>,
 }
 
+/// Provenance for a report result.
+///
+/// Direct reports retain the complete command scope and therefore preserve
+/// the historical JSON shape. Aggregate reports have no executor Attempt;
+/// their immutable scope is the parent Task revision and generation only.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum TaskReportScope {
+    Attempt(crate::CommandScope),
+    Aggregate { task: String, rev: i64, r#gen: i64 },
+}
+
+impl TaskReportScope {
+    pub fn task(&self) -> &str {
+        match self {
+            Self::Attempt(scope) => &scope.task,
+            Self::Aggregate { task, .. } => task,
+        }
+    }
+
+    pub fn rev(&self) -> i64 {
+        match self {
+            Self::Attempt(scope) => scope.rev,
+            Self::Aggregate { rev, .. } => *rev,
+        }
+    }
+
+    pub fn r#gen(&self) -> i64 {
+        match self {
+            Self::Attempt(scope) => scope.r#gen,
+            Self::Aggregate { r#gen, .. } => *r#gen,
+        }
+    }
+
+    pub fn attempt(&self) -> Option<&crate::CommandScope> {
+        match self {
+            Self::Attempt(scope) => Some(scope),
+            Self::Aggregate { .. } => None,
+        }
+    }
+}
+
 /// The verified result and its original submission fence.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -907,7 +953,7 @@ pub enum TaskResult {
         check_run_id: Option<String>,
     },
     Report {
-        scope: crate::CommandScope,
+        scope: TaskReportScope,
         artifact: String,
         payload_digest: String,
     },

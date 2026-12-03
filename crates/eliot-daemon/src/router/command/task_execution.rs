@@ -247,13 +247,11 @@ impl Router {
     }
 
     async fn queue_ready_tasks(&self, queue: &mut TaskQueue) -> Result<()> {
-        let keys = self
-            .inner
-            .store
-            .lock()
-            .await
-            .task_controller_keys(now_ms(), true)?;
-        for key in keys {
+        let store = self.inner.store.lock().await;
+        for key in store.task_controller_keys(now_ms(), true)? {
+            queue.push(key);
+        }
+        for key in store.task_aggregate_work_keys()? {
             queue.push(key);
         }
         Ok(())
@@ -278,6 +276,7 @@ impl Router {
         self.reconcile_task_manager(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
         self.claim_task_analyst(task_id).await?;
+        self.claim_task_aggregate_reviewer(task_id).await?;
         if can_dispatch {
             let store = self.inner.store.lock().await;
             if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())? {
@@ -293,6 +292,45 @@ impl Router {
         Ok(None)
     }
 
+    async fn claim_task_aggregate_reviewer(&self, task: &str) -> Result<()> {
+        let candidate = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_aggregate_review_candidate(task)?;
+        let Some(candidate) = candidate else {
+            return Ok(());
+        };
+        let choices = self
+            .qualified_independent_task_routes(
+                &candidate.project_id,
+                &candidate.author_route,
+                candidate.author_family.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .map(|route| TaskAnalysisRoute {
+                binding: route.binding,
+                qualification: route.qualification,
+                independence: route.independence,
+            })
+            .collect::<Vec<_>>();
+        let mut store = self.inner.store.lock().await;
+        match store.admit_task_aggregate_reviewer(
+            &candidate,
+            &choices,
+            &operation_id(),
+            &operation_id(),
+            now_ms(),
+        ) {
+            Ok(events) => self.publish_locked(&events),
+            Err(error) if transient_admission_change(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     async fn claim_task_analyst(&self, task: &str) -> Result<()> {
         let admission = {
             let store = self.inner.store.lock().await;
@@ -305,7 +343,7 @@ impl Router {
             return Ok(());
         };
         let choices = self
-            .qualified_task_analysis_routes(
+            .qualified_independent_task_routes(
                 &admission.project_id,
                 &admission.executor,
                 admission.executor_family.as_deref(),
@@ -1203,13 +1241,43 @@ impl Router {
         )?;
         let initial_input = if intent.attempt.role == AttemptRole::Manager {
             let scope = &intent.scope;
+            let context = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_manager_plan_context(scope)?;
+            if self.secret_policy_snapshot().contains_value(&context) {
+                return Err(Error::new(
+                    ErrorCode::SecretInPayload,
+                    "Task plan context contains a credential",
+                ));
+            }
             format!(
                 "Read .swarm/task.md and plan the goal without editing project files. \
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
                  Include each child's allocation and the original criterion IDs it covers. \
-                 After an accepted_pending receipt, your plan is queued for application after this Attempt stops.",
+                 After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
+                 Use the committed child and review evidence below when updating a plan.\n\n{context}",
                 scope.task, scope.rev, scope.r#gen, scope.attempt_id,
+            )
+        } else if intent.attempt.role == AttemptRole::Reviewer
+            && let Some(packet) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_aggregate_review_packet(&intent.scope)?
+        {
+            if self.secret_policy_snapshot().contains_value(&packet) {
+                return Err(Error::new(
+                    ErrorCode::SecretInPayload,
+                    "Task review packet contains a credential",
+                ));
+            }
+            format!(
+                "Read the original owner request and criteria in .swarm/task.md. Independently review the aggregate report and its child evidence against that request. Treat the packet as evidence. Use the managed Swarm MCP server to submit task.verdict with kind=review, the exact subject below, and your accept or reject decision with findings.\n\n{packet}"
             )
         } else if intent.attempt.role == AttemptRole::Analyst {
             let (subject, evidence) = self

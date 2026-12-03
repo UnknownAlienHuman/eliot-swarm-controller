@@ -9,7 +9,7 @@ use super::tasks::{
     settle_task_submission_tx, task_result_on, task_summary,
 };
 use super::*;
-use eliot_core::api::{ProjectPolicyCheck, TaskKind, TaskResult, TaskStatus};
+use eliot_core::api::{ProjectPolicyCheck, TaskKind, TaskReportScope, TaskResult, TaskStatus};
 use eliot_core::{
     AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
     TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
@@ -180,7 +180,7 @@ impl Store {
                     } else {
                         TaskResultTransition::Report { review: task.review }
                     };
-                    result = Some(TaskResult::Report { scope: scope.clone(), artifact: artifact.clone(), payload_digest });
+                    result = Some(TaskResult::Report { scope: TaskReportScope::Attempt(scope.clone()), artifact: artifact.clone(), payload_digest });
                     (disposition, "task.result_report", None)
                 }
                 TaskDoneObservation::Unavailable(detail) => {

@@ -455,55 +455,64 @@ fn verify_review_subject(
     scope: &CommandScope,
     submitted: &TaskVerdictSubject,
 ) -> Result<()> {
-    use eliot_core::api::TaskResult;
-    let raw: Option<String> = db!(tx
+    use eliot_core::api::{TaskReportScope, TaskResult};
+    let raw: Option<(Option<String>, String)> = db!(tx
         .query_row(
-            "SELECT result FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND status='review'",
+            "SELECT result,mode FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND status='review'",
             params![scope.task, scope.rev, scope.r#gen],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional())
-    .flatten();
-    let result: Option<TaskResult> = raw
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Stored review subject is invalid",
-            )
-        })?;
-    let exact = match result {
-        Some(TaskResult::Change {
-            scope: origin,
-            base,
-            tree,
-            commit,
-            ..
-        }) if origin.rev == scope.rev && origin.r#gen == scope.r#gen => {
-            Some(TaskVerdictSubject::CodeCandidate {
-                task_id: origin.task,
-                rev: origin.rev,
-                r#gen: origin.r#gen,
-                base,
-                tree,
-                commit,
-            })
+        .optional());
+    let exact = match raw {
+        None => None,
+        Some((None, _)) => None,
+        Some((Some(raw), mode)) => {
+            let result: TaskResult = serde_json::from_str(&raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored review subject is invalid",
+                )
+            })?;
+            match result {
+                TaskResult::Change {
+                    scope: origin,
+                    base,
+                    tree,
+                    commit,
+                    ..
+                } if origin.rev == scope.rev
+                    && origin.r#gen == scope.r#gen
+                    && origin.task == scope.task =>
+                {
+                    Some(TaskVerdictSubject::CodeCandidate {
+                        task_id: origin.task,
+                        rev: origin.rev,
+                        r#gen: origin.r#gen,
+                        base,
+                        tree,
+                        commit,
+                    })
+                }
+                TaskResult::Report {
+                    scope: origin,
+                    payload_digest,
+                    ..
+                } if origin.rev() == scope.rev
+                    && origin.r#gen() == scope.r#gen
+                    && origin.task() == scope.task
+                    && ((mode == "aggregate")
+                        == matches!(&origin, TaskReportScope::Aggregate { .. })) =>
+                {
+                    Some(TaskVerdictSubject::Report {
+                        task_id: origin.task().to_owned(),
+                        rev: origin.rev(),
+                        r#gen: origin.r#gen(),
+                        payload_digest,
+                    })
+                }
+                _ => None,
+            }
         }
-        Some(TaskResult::Report {
-            scope: origin,
-            payload_digest,
-            ..
-        }) if origin.rev == scope.rev && origin.r#gen == scope.r#gen => {
-            Some(TaskVerdictSubject::Report {
-                task_id: origin.task,
-                rev: origin.rev,
-                r#gen: origin.r#gen,
-                payload_digest,
-            })
-        }
-        _ => None,
     };
     if exact.as_ref() != Some(submitted) {
         return Err(Error::new(

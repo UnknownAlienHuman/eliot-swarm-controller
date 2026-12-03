@@ -1,11 +1,12 @@
 //! Sole writer for durable Tasks, their admission receipts and Git export intents.
 
 use super::*;
+use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{
     TaskBudgetView, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskListRequest,
     TaskListResponse, TaskMode, TaskMutationResponse, TaskPlanAllocation, TaskPlanChild,
-    TaskPlanRequest, TaskPlanResponse, TaskResult, TaskStatus, TaskSummary, WorkflowDefinition,
-    is_git_oid,
+    TaskPlanRequest, TaskPlanResponse, TaskReportScope, TaskResult, TaskStatus, TaskSummary,
+    WorkflowDefinition, is_git_oid,
 };
 
 pub struct TaskExport {
@@ -22,6 +23,23 @@ pub struct TaskExportNotice {
     pub id: String,
     pub reason: String,
 }
+
+/// Immutable parent provenance used while admitting an aggregate reviewer.
+/// The plan author is retained separately from the parent report scope so a
+/// reviewer can be checked against the exact manager Attempt and route that
+/// produced the accepted split.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct TaskAggregateReview {
+    pub task_id: String,
+    pub rev: i64,
+    pub r#gen: i64,
+    pub project_id: String,
+    pub author_attempt_id: String,
+    pub author_route: AcceptedRouteBinding,
+    pub author_family: Option<String>,
+}
+
+const MAX_AGGREGATE_REPORT_BYTES: usize = core::limits::MAX_FRAME_BYTES / 2;
 
 const MAX_CONTROL_RECORD: usize = core::limits::MAX_FRAME_BYTES;
 const CONTROL_REPLAY_MISMATCH: &str = "Restored Task control differs from original admission";
@@ -97,7 +115,18 @@ impl Store {
         self.ensure_committed_reads()?;
         let sql = format!(
             "SELECT parent.id FROM tasks parent WHERE parent.plan_pending_id IS NOT NULL
-             OR ({WAITING_CHILDREN} AND EXISTS ({CANCELLED_PLAN_CHILD})) ORDER BY parent.id"
+             OR ({WAITING_CHILDREN} AND EXISTS ({CANCELLED_PLAN_CHILD}))
+             OR (parent.mode='aggregate' AND parent.kind='report'
+                 AND parent.status='held' AND parent.held_reason='children'
+                 AND parent.plan_ready AND parent.plan_pending_id IS NULL
+                 AND parent.result IS NULL AND parent.children <> '[]'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM json_each(parent.children) member
+                     LEFT JOIN tasks child ON child.id=json_extract(member.value,'$.task_id')
+                     WHERE child.id IS NULL OR child.parent<>parent.id
+                        OR child.rev<>json_extract(member.value,'$.rev')
+                        OR child.status<>'done'
+                 )) ORDER BY parent.id"
         );
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let rows = db!(statement.query_map([], |row| row.get(0)));
@@ -159,6 +188,17 @@ impl Store {
     pub fn task_result(&self, task: &str) -> Result<Option<TaskResult>> {
         self.ensure_committed_reads()?;
         task_result_on(&self.connection, task)
+    }
+
+    /// Return the current aggregate review candidate, if all of its planned
+    /// children and dependencies are durably done. The report itself is
+    /// rebuilt by the same fenced read used by reviewer admission.
+    pub fn task_aggregate_review_candidate(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<TaskAggregateReview>> {
+        self.ensure_committed_reads()?;
+        Ok(task_aggregate_review_on(&self.connection, task_id)?.map(|(candidate, _)| candidate))
     }
 
     /// Called by the accepted manager-plan transaction after it inserts the
@@ -852,7 +892,7 @@ pub(super) fn commit_task_plan_tx(
     }
     let rows = db!(tx.execute(
         "UPDATE tasks SET rev=?2,children=?3,plan_ready=1,split_by_attempt_id=?4,
-           current_attempt_id=NULL,updated_at=?5
+           current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5
          WHERE id=?1 AND rev=?6 AND plan_pending_id=?7",
         params![
             parent.task_id,
@@ -1932,6 +1972,378 @@ pub(super) fn task_result_on(conn: &Connection, task: &str) -> Result<Option<Tas
         )
         .optional());
     raw.as_deref().map(decode).transpose()
+}
+
+/// Recompute an aggregate review candidate from the committed parent plan.
+/// This intentionally reads every current child rather than trusting a wake
+/// key: a wake is only a hint and can race a child edit, cancellation or
+/// result settlement.
+pub(super) fn task_aggregate_review_on(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Option<(TaskAggregateReview, TaskResult)>> {
+    let parent: Option<(
+        i64,
+        i64,
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    )> = db!(conn
+        .query_row(
+            "SELECT t.rev,t.gen,t.status,t.held_reason,t.plan_ready,t.plan_pending_id,
+                    t.children,t.depends,t.project_id,t.split_by_attempt_id,
+                    t.current_attempt_id,t.result,e.definition
+             FROM tasks t JOIN export_pending e ON e.task_id=t.id AND e.rev=t.rev
+             WHERE t.id=?1",
+            [task_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                ))
+            },
+        )
+        .optional());
+    let Some((
+        rev,
+        r#gen,
+        status,
+        held_reason,
+        plan_ready,
+        plan_pending_id,
+        children_raw,
+        parent_depends_raw,
+        project_id,
+        split_by_attempt_id,
+        current_attempt_id,
+        existing_result,
+        definition_raw,
+    )) = parent
+    else {
+        return Ok(None);
+    };
+    if status != "held"
+        || held_reason.as_deref() != Some("children")
+        || !plan_ready
+        || plan_pending_id.is_some()
+        || current_attempt_id.is_some()
+        || existing_result.is_some()
+    {
+        return Ok(None);
+    }
+    let definition: TaskDefinition = decode(&definition_raw)?;
+    if definition.kind != eliot_core::api::TaskKind::Report
+        || definition.mode != TaskMode::Aggregate
+    {
+        return Ok(None);
+    }
+    let members: Vec<TaskPlanMember> = decode(&children_raw)?;
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let parent_dependencies = dependency_snapshot(conn, &parent_depends_raw, true)?;
+    let Some(parent_dependencies) = parent_dependencies else {
+        return Ok(None);
+    };
+    let Some(split_by_attempt_id) = split_by_attempt_id else {
+        return Ok(None);
+    };
+    let author: Option<(String, String, String, String)> = db!(conn
+        .query_row(
+            "SELECT a.role,a.status,a.native_work,a.route_binding_json FROM task_attempts a
+             WHERE a.task_id=?1 AND a.attempt_id=?2",
+            params![task_id, split_by_attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional());
+    let Some((author_role, author_status, author_work, author_route_raw)) = author else {
+        return Ok(None);
+    };
+    if author_role != "manager"
+        || (author_status != "stopped"
+            && !(author_status == "lost" && author_work == "confirmed_absent"))
+    {
+        return Ok(None);
+    }
+    let author_route: AcceptedRouteBinding =
+        serde_json::from_str(&author_route_raw).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Aggregate plan author route binding is invalid",
+            )
+        })?;
+    let author_family: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(r.value,'$.family')
+             FROM accepted_definitions d,json_each(d.definition,'$.route') r
+             WHERE d.kind='routes' AND d.revision=?1 AND json_extract(r.value,'$.id')=?2",
+            params![author_route.routes_rev, author_route.route_id],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+
+    let mut child_payloads = Vec::with_capacity(members.len());
+    for member in members {
+        let child: Option<(i64, i64, String, String, String)> = db!(conn
+            .query_row(
+                "SELECT c.rev,c.gen,c.status,c.parent,c.depends
+                 FROM tasks c WHERE c.id=?1",
+                [&member.task_id],
+                |row| Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?
+                )),
+            )
+            .optional());
+        let Some((child_rev, child_gen, child_status, child_parent, child_depends_raw)) = child
+        else {
+            return Ok(None);
+        };
+        if child_rev != member.rev || child_parent != task_id || child_status != "done" {
+            return Ok(None);
+        }
+        let child_dependencies = dependency_snapshot(conn, &child_depends_raw, true)?;
+        let Some(child_dependencies) = child_dependencies else {
+            return Ok(None);
+        };
+        let Some(child_result) = task_result_on(conn, &member.task_id)? else {
+            return Ok(None);
+        };
+        let (result_task, result_rev, result_gen) = task_result_scope(&child_result);
+        if result_task != member.task_id || result_rev != child_rev || result_gen != child_gen {
+            return Ok(None);
+        }
+        let check_runs = task_check_references(conn, &member.task_id, child_rev, child_gen)?;
+        let merge_evidence = task_merge_evidence(conn, &member.task_id)?;
+        child_payloads.push(json!({
+            "task_id": member.task_id,
+            "rev": member.rev,
+            "criteria": member.criteria,
+            "status": child_status,
+            "dependencies": child_dependencies,
+            "result": serde_json::to_value(&child_result).map_err(|_| Error::new(
+                ErrorCode::Internal, "Aggregate child result encoding failed"))?,
+            "check_runs": check_runs,
+            "merge_evidence": merge_evidence,
+        }));
+    }
+
+    let source_request = definition.source_request.clone();
+    let goal = definition.goal.clone();
+    let criteria = definition.criteria.clone();
+    let mut artifact_value = json!({
+        "task_id": task_id,
+        "rev": rev,
+        "gen": r#gen,
+        "project_id": project_id,
+        "source_request": source_request,
+        "goal": goal,
+        "criteria": criteria,
+        "request": definition,
+        "parent_dependencies": parent_dependencies,
+        "children": child_payloads,
+        "split_by_attempt_id": split_by_attempt_id,
+    });
+    let artifact = bound_aggregate_artifact(&mut artifact_value)?;
+    let payload_digest = core::task_revision_digest(artifact.as_bytes());
+    let candidate = TaskAggregateReview {
+        task_id: task_id.to_owned(),
+        rev,
+        r#gen,
+        project_id,
+        author_attempt_id: split_by_attempt_id.clone(),
+        author_route,
+        author_family,
+    };
+    let result = TaskResult::Report {
+        scope: TaskReportScope::Aggregate {
+            task: task_id.to_owned(),
+            rev,
+            r#gen,
+        },
+        artifact,
+        payload_digest,
+    };
+    Ok(Some((candidate, result)))
+}
+
+fn task_result_scope(result: &TaskResult) -> (&str, i64, i64) {
+    match result {
+        TaskResult::Change { scope, .. } => (&scope.task, scope.rev, scope.r#gen),
+        TaskResult::Report { scope, .. } => (scope.task(), scope.rev(), scope.r#gen()),
+    }
+}
+
+/// Persist only the immutable report result. The caller owns the state
+/// transition and reviewer assignment in the surrounding transaction.
+pub(super) fn store_task_aggregate_report_tx(
+    tx: &Transaction<'_>,
+    candidate: &TaskAggregateReview,
+    result: &TaskResult,
+) -> Result<()> {
+    let TaskResult::Report {
+        scope: TaskReportScope::Aggregate { task, rev, r#gen },
+        ..
+    } = result
+    else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Aggregate review result has non-aggregate provenance",
+        ));
+    };
+    if task != &candidate.task_id || *rev != candidate.rev || *r#gen != candidate.r#gen {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Aggregate review result scope changed",
+        ));
+    }
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET result=?2
+         WHERE id=?1 AND rev=?3 AND gen=?4 AND mode='aggregate' AND kind='report'
+           AND status='held' AND held_reason='children' AND plan_ready=1
+           AND result IS NULL",
+        params![
+            candidate.task_id,
+            encode_json(result)?,
+            candidate.rev,
+            candidate.r#gen
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Aggregate review candidate is no longer current",
+        ));
+    }
+    Ok(())
+}
+
+fn dependency_snapshot(
+    conn: &Connection,
+    raw: &str,
+    require_done: bool,
+) -> Result<Option<Vec<Value>>> {
+    let dependencies: Vec<String> = decode(raw)?;
+    let mut snapshot = Vec::with_capacity(dependencies.len());
+    for dependency in dependencies {
+        let row: Option<(i64, String)> = db!(conn
+            .query_row(
+                "SELECT rev,status FROM tasks WHERE id=?1",
+                [&dependency],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional());
+        let Some((rev, status)) = row else {
+            return Ok(None);
+        };
+        if require_done && status != "done" {
+            return Ok(None);
+        }
+        snapshot.push(json!({"task_id": dependency, "rev": rev, "status": status}));
+    }
+    Ok(Some(snapshot))
+}
+
+fn task_check_references(
+    conn: &Connection,
+    task_id: &str,
+    rev: i64,
+    r#gen: i64,
+) -> Result<Vec<Value>> {
+    let mut statement = db!(conn.prepare(
+        "SELECT id,attempt_id,subject_key,check_id,status,output_digest
+         FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 ORDER BY id"
+    ));
+    let rows = db!(statement.query_map(params![task_id, rev, r#gen], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "attempt_id": row.get::<_, String>(1)?,
+            "subject_key": row.get::<_, String>(2)?,
+            "check_id": row.get::<_, String>(3)?,
+            "status": row.get::<_, String>(4)?,
+            "output_digest": row.get::<_, Option<String>>(5)?,
+        }))
+    }));
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)
+}
+
+fn task_merge_evidence(conn: &Connection, task_id: &str) -> Result<Vec<Value>> {
+    let mut statement = db!(conn.prepare(
+        "SELECT rev,exported_oid,blocked_reason FROM export_pending
+         WHERE task_id=?1 AND exported_oid IS NOT NULL ORDER BY rev"
+    ));
+    let rows = db!(statement.query_map([task_id], |row| {
+        Ok(json!({
+            "rev": row.get::<_, i64>(0)?,
+            "exported_oid": row.get::<_, String>(1)?,
+            "blocked_reason": row.get::<_, Option<String>>(2)?,
+        }))
+    }));
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)
+}
+
+fn bound_aggregate_artifact(value: &mut Value) -> Result<String> {
+    let initial = serde_json::to_vec(value)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Aggregate report encoding failed"))?;
+    if initial.len() > MAX_AGGREGATE_REPORT_BYTES {
+        if let Some(children) = value.get_mut("children").and_then(Value::as_array_mut) {
+            for child in children {
+                let Some(result) = child.get_mut("result").and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                let Some(artifact) = result.get("artifact").and_then(Value::as_str) else {
+                    continue;
+                };
+                let bytes = artifact.len();
+                let digest = result.get("payload_digest").cloned().unwrap_or(Value::Null);
+                result.insert("artifact".into(), Value::Null);
+                result.insert(
+                    "artifact_ref".into(),
+                    json!({"payload_digest": digest, "bytes": bytes}),
+                );
+            }
+        }
+        value["artifact_evidence_only"] = Value::Bool(true);
+    }
+    let encoded = serde_json::to_vec(value)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Aggregate report encoding failed"))?;
+    if encoded.len() > MAX_AGGREGATE_REPORT_BYTES {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "Aggregate report exceeds the Store payload bound",
+        ));
+    }
+    String::from_utf8(encoded).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Aggregate report encoding is not UTF-8",
+        )
+    })
 }
 
 pub(super) fn settle_task_submission_tx(

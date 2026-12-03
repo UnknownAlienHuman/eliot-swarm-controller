@@ -482,6 +482,13 @@ pub enum TaskExecutionEvent {
         scope: CommandScope,
         stop_op_id: String,
     },
+    /// Mark an aggregate's non-empty child results ready for independent review.
+    ///
+    /// The Store proves the child evidence before applying this event.  The
+    /// reducer only performs the state transition: manager custody has already
+    /// been drained, so this event emits no stop/start intent and admits no
+    /// Attempt of its own.
+    AggregateChildrenDone,
     AnalysisResolved {
         scope: CommandScope,
         cancelled: bool,
@@ -1399,6 +1406,17 @@ pub fn reduce_task_execution(
             });
             state.status = TaskStatus::Held;
             state.held_reason = Some("gate:accept_review".to_owned());
+        }
+        TaskExecutionEvent::AggregateChildrenDone => {
+            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("children")
+            {
+                return Err(invalid_transition(
+                    "Task is not awaiting aggregate children",
+                ));
+            }
+            state.status = TaskStatus::Review;
+            state.held_reason = None;
+            state.current_attempt = None;
         }
         TaskExecutionEvent::LaunchRefused {
             scope,
