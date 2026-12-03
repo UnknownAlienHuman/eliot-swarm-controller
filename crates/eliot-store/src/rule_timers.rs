@@ -5,6 +5,26 @@
 
 use super::*;
 use eliot_core::ErrorCode;
+use eliot_core::api::TaskCreateRequest;
+
+pub struct FolderTaskInput {
+    pub assignment_key: String,
+    pub brief: String,
+    pub task: Option<TaskCreateRequest>,
+    pub project_id: String,
+    pub project_revision: i64,
+    pub workflow_revision: i64,
+}
+
+struct FolderTimerTask<'a> {
+    input: FolderTaskInput,
+    secrets: &'a core::SecretPolicy,
+}
+
+enum ManualTimerAction<'a> {
+    Command(SubmitCommand),
+    FolderTask(FolderTimerTask<'a>),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimerDefinitionInput {
@@ -184,11 +204,38 @@ impl Store {
     ) -> Result<Option<core::api::TimerStateView>> {
         validate_principal_rule(principal, id)?;
         validate_rule_principal_read(&self.connection, principal)?;
-        Ok(load_timer_state(&self.connection, principal, id)?.map(|timer| timer.view))
+        let mut view = load_timer_state(&self.connection, principal, id)?.map(|timer| timer.view);
+        if principal == "owner"
+            && let Some(state) = &mut view
+            && let Some(key) = id.strip_prefix("assignment-")
+        {
+            let current: Option<String> = self.connection.query_row(
+                "SELECT t.status FROM assignment_admissions a JOIN tasks t ON t.id=a.task_id
+                 WHERE a.assignment_key=?1
+                 ORDER BY t.status NOT IN ('done','cancelled') DESC,t.created_at DESC,t.id DESC LIMIT 1",
+                [key],
+                |row| row.get(0),
+            ).optional().map_err(sql_error)?;
+            if let Some(status) = current {
+                state.last_outcome = Some(format!("task_{status}"));
+            }
+        }
+        Ok(view)
     }
 
     pub fn rule_has_open_actions(&self, principal: &str, rule: &str) -> Result<bool> {
         has_open_rule_actions(&self.connection, principal, rule)
+    }
+
+    pub fn sync_folder_timer_wait(
+        &mut self,
+        rule: &str,
+        wait: Option<&core::api::OwnerWait>,
+        now: i64,
+    ) -> Result<()> {
+        self.task_write(|tx| {
+            crate::coordination::sync_owner_wait_tx(tx, &format!("folder-timer:{rule}"), wait, now)
+        })
     }
 
     /// Return a bounded page of persisted due timers. The caller computes the
@@ -330,7 +377,34 @@ impl Store {
         now: i64,
     ) -> Result<TimerSlotAdmission> {
         self.ensure_writer_healthy()?;
-        let result = self.commit_timer_slot_inner(principal, state, slot, arbitration, now);
+        let result = self.commit_timer_slot_inner(principal, state, slot, arbitration, None, now);
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    pub fn commit_folder_timer_slot(
+        &mut self,
+        state: &core::api::TimerStateView,
+        slot: TimerSlotCommit,
+        rule_revision: i64,
+        folder: FolderTaskInput,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<TimerSlotAdmission> {
+        self.ensure_task_control_durable()?;
+        self.ensure_writer_healthy()?;
+        let task = FolderTimerTask {
+            input: folder,
+            secrets,
+        };
+        let result = self.commit_timer_slot_inner(
+            "owner",
+            state,
+            slot,
+            None,
+            Some((rule_revision, task)),
+            now,
+        );
         self.fault_on_persistence_error(&result);
         result
     }
@@ -341,6 +415,7 @@ impl Store {
         state: &core::api::TimerStateView,
         slot: TimerSlotCommit,
         arbitration: Option<crate::ArbitratedTimer>,
+        folder: Option<(i64, FolderTimerTask<'_>)>,
         now: i64,
     ) -> Result<TimerSlotAdmission> {
         require_nonempty(principal, "principal")?;
@@ -460,6 +535,22 @@ impl Store {
             });
         }
 
+        if folder.is_none()
+            && principal == "owner"
+            && (arbitration.is_some()
+                || slot
+                    .action
+                    .as_ref()
+                    .is_some_and(|action| action.args.get("assignment").is_some()))
+            && let Some(key) = state.id.strip_prefix("assignment-")
+            && crate::assignment::assignment_task_cutover_on(&tx, key)?
+        {
+            return Err(Error::new(
+                ErrorCode::ArbitrationRetry,
+                "Folder timer has switched to Task admission",
+            ));
+        }
+
         if let Some(arbitration) = &arbitration
             && let Some(reason) = arbitration.wait.clone()
         {
@@ -490,7 +581,42 @@ impl Store {
         // What the owner reads back for this slot: the code that skipped or
         // rejected it, or nothing once the action is admitted.
         let mut outcome = None;
-        if let Some(mut action) = slot.action {
+        if let Some((revision, task)) = folder {
+            if rule.view.revision != revision || slot.action.is_some() {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Folder timer definition changed before admission",
+                ));
+            }
+            tx.execute_batch("SAVEPOINT folder_timer_admission")
+                .map_err(sql_error)?;
+            match admit_folder_timer_action_tx(&tx, &mut key, task, None, now) {
+                Ok((receipt, facts)) => {
+                    tx.execute_batch("RELEASE folder_timer_admission")
+                        .map_err(sql_error)?;
+                    parent = Some(receipt);
+                    events.extend(facts);
+                    outcome = Some("task_admitted".to_owned());
+                }
+                Err(error)
+                    if error.code != ErrorCode::BadState
+                        && core::is_deterministic_pre_admission_rejection(error.code.as_str()) =>
+                {
+                    tx.execute_batch(
+                        "ROLLBACK TO folder_timer_admission; RELEASE folder_timer_admission",
+                    )
+                    .map_err(sql_error)?;
+                    if let Some(args) = key.args.as_object_mut() {
+                        args.remove("task_create");
+                    }
+                    let (receipt, facts) = reject_timer_fire_tx(&tx, &key, &error, now)?;
+                    parent = Some(receipt);
+                    events.extend(facts);
+                    outcome = Some(error.code.as_str().to_owned());
+                }
+                Err(error) => return Err(error),
+            }
+        } else if let Some(mut action) = slot.action {
             let action_rejection = if action.verb == "run" {
                 let expected_context = expected_timer_script_context(
                     &rule.view,
@@ -703,7 +829,30 @@ impl Store {
             request,
             state,
             expected_rule_revision,
-            action,
+            ManualTimerAction::Command(action),
+            now,
+        );
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    pub fn admit_manual_folder_timer_run(
+        &mut self,
+        request: &core::api::TimerRunRequest,
+        state: &core::api::TimerStateView,
+        expected_rule_revision: i64,
+        input: FolderTaskInput,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<TimerSlotAdmission> {
+        self.ensure_task_control_durable()?;
+        self.ensure_writer_healthy()?;
+        let result = self.admit_manual_timer_run_inner(
+            "owner",
+            request,
+            state,
+            expected_rule_revision,
+            ManualTimerAction::FolderTask(FolderTimerTask { input, secrets }),
             now,
         );
         self.fault_on_persistence_error(&result);
@@ -716,7 +865,7 @@ impl Store {
         request: &core::api::TimerRunRequest,
         state: &core::api::TimerStateView,
         expected_rule_revision: i64,
-        action: SubmitCommand,
+        action: ManualTimerAction<'_>,
         now: i64,
     ) -> Result<TimerSlotAdmission> {
         require_nonempty(principal, "principal")?;
@@ -738,7 +887,6 @@ impl Store {
                 blocked: false,
             });
         }
-        validate_manual_assignment_include(principal, request, &action)?;
         let project = validate_rule_principal_tx(&tx, principal)?;
         if request.project.as_deref()
             != project
@@ -766,20 +914,29 @@ impl Store {
             ));
         }
         validate_id_age(&request.id, now)?;
-        if action.verb == "run" {
-            if !valid_targetless_rule_run_request(&action) {
+        let command = match &action {
+            ManualTimerAction::Command(command) => Some(command),
+            ManualTimerAction::FolderTask(_) => None,
+        };
+        if let Some(command) = command {
+            validate_manual_assignment_include(principal, request, command)?;
+            let valid = if command.verb == "run" {
+                valid_targetless_rule_run_request(command)
+            } else {
+                valid_timer_action_request(command)
+            };
+            if !valid {
                 return Err(Error::new(
                     ErrorCode::Invalid,
-                    "timer Run must be targetless and have no Agent bindings",
+                    if command.verb == "run" {
+                        "timer Run must be targetless and have no Agent bindings"
+                    } else {
+                        "timer action is not a valid rule action"
+                    },
                 ));
             }
-        } else if !valid_timer_action_request(&action) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "timer action is not a valid rule action",
-            ));
+            validate_project_rule_action_tx(&tx, principal, command)?;
         }
-        validate_project_rule_action_tx(&tx, principal, &action)?;
         if state.id != request.rule {
             return Err(Error::new(
                 ErrorCode::Invalid,
@@ -800,7 +957,7 @@ impl Store {
                 "timer is disabled or paused",
             ));
         }
-        let timer_context = if action.verb == "run" {
+        let timer_context = if let Some(command) = command.filter(|command| command.verb == "run") {
             let expected = expected_timer_script_context(
                 &rule.view,
                 &timer.view,
@@ -808,7 +965,7 @@ impl Store {
                     parent_command_id: request.id.clone(),
                 },
             )?;
-            validate_timer_script_run_request(&action, &expected)?;
+            validate_timer_script_run_request(command, &expected)?;
             Some(expected)
         } else {
             None
@@ -829,7 +986,10 @@ impl Store {
             &tx,
             principal,
             &request.rule,
-            action.target.as_deref().map(parse_agent_id).transpose()?,
+            command
+                .and_then(|command| command.target.as_deref())
+                .map(parse_agent_id)
+                .transpose()?,
             &limit,
             None,
             now,
@@ -851,6 +1011,27 @@ impl Store {
             digest,
             request.include.as_deref(),
         )?;
+        let action = match action {
+            ManualTimerAction::FolderTask(folder) => {
+                let (parent, events) = admit_folder_timer_action_tx(
+                    &tx,
+                    &mut key,
+                    folder,
+                    request.include.as_deref(),
+                    now,
+                )?;
+                commit_transaction(tx, &self.write_faulted)?;
+                return Ok(TimerSlotAdmission {
+                    state: timer.view,
+                    parent: Some(parent),
+                    child: None,
+                    events,
+                    is_new: true,
+                    blocked: false,
+                });
+            }
+            ManualTimerAction::Command(command) => command,
+        };
         key.script_context = timer_context;
         if action.verb == "run" {
             // Freeze the admission rate policy in the committed timer parent;
@@ -887,6 +1068,96 @@ impl Store {
             Err(error) => Err(error),
         }
     }
+}
+
+fn admit_folder_timer_action_tx(
+    tx: &Transaction<'_>,
+    key: &mut RuleFiringKey<'_>,
+    folder: FolderTimerTask<'_>,
+    include: Option<&str>,
+    now: i64,
+) -> Result<(Command, Vec<Event>)> {
+    use crate::{assignment, projects, tasks};
+    let FolderTimerTask { input, secrets } = folder;
+    if key.principal != "owner"
+        || key.state.project.is_some()
+        || key.state.id != format!("assignment-{}", input.assignment_key)
+        || include != key.args.get("include").and_then(Value::as_str)
+        || include.is_some_and(|name| name != input.brief)
+    {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "Folder Task requires its exact Owner timer",
+        ));
+    }
+    if command_binding(tx, &key.parent_id)?.is_some() || write_exists(tx, &key.parent_id)? {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Folder timer operation id is already used",
+        ));
+    }
+    let (task_receipt, mut events) =
+        match assignment::folder_admission_on(tx, &input.assignment_key, &input.brief)? {
+            Some(Some(task_id)) => (
+                tasks::folder_task_create_receipt_on(tx, &task_id)?,
+                Vec::new(),
+            ),
+            Some(None) => {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "A legacy Agent already owns this brief",
+                ));
+            }
+            None => {
+                assignment::validate_folder_source_on(
+                    tx,
+                    &input.assignment_key,
+                    &input.brief,
+                    include,
+                )?;
+                let request = input.task.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::StaleSubject,
+                        "The expected folder Task receipt is missing",
+                    )
+                })?;
+                let registration = projects::project_registration_tx(tx, &input.project_id)?;
+                if request.definition.project_id != input.project_id
+                    || registration.is_none_or(|project| project.revision != input.project_revision)
+                    || request.id == key.parent_id
+                {
+                    return Err(Error::new(
+                        ErrorCode::BadState,
+                        "Folder Task project or timer identity changed before admission",
+                    ));
+                }
+                let created = tasks::create_folder_task_tx(
+                    tx,
+                    &request,
+                    input.workflow_revision,
+                    secrets,
+                    now,
+                )?;
+                assignment::record_folder_source_tx(
+                    tx,
+                    &input.assignment_key,
+                    &input.brief,
+                    &created.value.task_id,
+                    now,
+                )?;
+                (created.value, created.events)
+            }
+        };
+    key.args["task_create"] = serde_json::to_value(&task_receipt)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Folder Task receipt cannot be encoded"))?;
+    let (parent, accepted) = insert_rule_parent(tx, key, RuleParentOutcome::FolderTask, now)?;
+    events.push(accepted);
+    tx.execute(
+        "DELETE FROM assignment_waits WHERE timer=?1",
+        [&key.state.id],
+    )
+    .map_err(sql_error)?;
+    Ok((parent, events))
 }
 
 pub(super) fn ensure_timer_state_tx(

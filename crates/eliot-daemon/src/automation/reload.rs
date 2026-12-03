@@ -1,7 +1,7 @@
 //! Bounded global-rule snapshots and coalesced filesystem wake hints.
 
 use super::definition::{self, FolderTaskChecks, RuleDefinition};
-use crate::config::AutomationConfig;
+use crate::config::{AutomationConfig, ProjectRegistrationConfig};
 use eliot_core::ErrorCode;
 use eliot_core::api::FolderCompatibility;
 use eliot_core::{Error, Result};
@@ -81,12 +81,7 @@ pub(crate) fn folder_compatibility(
     data_root: &Path,
     workflow: &Result<FolderTaskChecks>,
 ) -> Result<FolderCompatibility> {
-    let (snapshot, config, projects) = {
-        let _guard = rule_file_guard();
-        let (config, projects) = crate::config::load_folder_compatibility_config(data_root)?;
-        let files = load_rule_directory_with_override(&data_root.join("rules"), None)?;
-        (with_assignments(files, &config)?, config, projects)
-    };
+    let (snapshot, config, projects) = folder_compatibility_snapshot(data_root)?;
     Ok(FolderCompatibility::Available {
         definitions: definition::folder_compatibility(
             &snapshot.definitions,
@@ -95,6 +90,19 @@ pub(crate) fn folder_compatibility(
             workflow,
         ),
     })
+}
+
+pub(super) fn folder_compatibility_snapshot(
+    data_root: &Path,
+) -> Result<(
+    RuleSnapshot,
+    AutomationConfig,
+    Vec<ProjectRegistrationConfig>,
+)> {
+    let _guard = rule_file_guard();
+    let (config, projects) = crate::config::load_folder_compatibility_config(data_root)?;
+    let files = load_rule_directory_with_override(&data_root.join("rules"), None)?;
+    Ok((with_assignments(files, &config)?, config, projects))
 }
 
 fn with_assignments(mut snapshot: RuleSnapshot, config: &AutomationConfig) -> Result<RuleSnapshot> {

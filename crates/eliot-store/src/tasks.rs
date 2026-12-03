@@ -298,6 +298,46 @@ fn create_task_definition_tx(
     })
 }
 
+/// The folder timer owner commits the source, timer receipt and Task together.
+pub(super) fn create_folder_task_tx(
+    tx: &Transaction<'_>,
+    request: &TaskCreateRequest,
+    workflow_revision: i64,
+    secrets: &core::SecretPolicy,
+    now: i64,
+) -> Result<Change<TaskMutationResponse>> {
+    let admission =
+        TaskAdmission::prepare("folder", &request.id, "task.create", request, secrets, now)?;
+    admission.commit(tx, |tx| {
+        let (workflow_rev, workflow) = budget_workflow(tx)?;
+        if workflow_rev != workflow_revision {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Workflow changed before folder Task admission",
+            ));
+        }
+        let policy = AcceptedWorkflowPolicy {
+            workflow_rev,
+            budget: workflow.budget,
+            review: workflow.review,
+        };
+        create_task_definition_tx(tx, request, Ok(policy), Ok(()), now)
+    })
+}
+
+pub(super) fn folder_task_create_receipt_on(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<TaskMutationResponse> {
+    let receipt: String = db!(conn.query_row(
+        "SELECT receipt FROM task_admissions WHERE id=?1 AND task_id=?1
+         AND principal='folder' AND method='task.create'",
+        [task_id],
+        |row| row.get(0),
+    ));
+    decode(&receipt)
+}
+
 impl Store {
     pub fn release_expired_integration_review_reservations(
         &mut self,

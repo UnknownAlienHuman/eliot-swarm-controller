@@ -30,6 +30,107 @@ fn assignment_legacy_floor(connection: &Connection, key: &str) -> Result<Option<
         .map_err(sql_error)
 }
 
+pub(super) fn assignment_task_cutover_on(connection: &Connection, key: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM assignment_legacy_floors
+                  WHERE assignment_key=?1 AND task_cutover_at IS NOT NULL
+             )",
+            [key],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)
+}
+
+fn validate_brief(brief: &str) -> Result<()> {
+    if brief.is_empty()
+        || brief.len() > 255
+        || brief.contains(['/', '\\'])
+        || brief.chars().any(char::is_control)
+    {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid assignment brief or concurrency",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn folder_admission_on(
+    connection: &Connection,
+    key: &str,
+    brief: &str,
+) -> Result<Option<Option<String>>> {
+    connection
+        .query_row(
+            "SELECT task_id FROM assignment_admissions
+              WHERE assignment_key=?1 AND brief=?2",
+            params![key, brief],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)
+}
+
+pub(super) fn validate_folder_source_on(
+    connection: &Connection,
+    key: &str,
+    brief: &str,
+    include: Option<&str>,
+) -> Result<()> {
+    validate_key(key)?;
+    validate_brief(brief)?;
+    if include.is_some_and(|included| included != brief) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid assignment brief or concurrency",
+        ));
+    }
+    if folder_admission_on(connection, key, brief)?.is_some() {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "folder brief was already admitted",
+        ));
+    }
+    if assignment_legacy_floor(connection, key)?
+        .is_some_and(|floor| brief <= floor.as_str() && include != Some(brief))
+    {
+        return Err(Error::new(
+            ErrorCode::BriefRequiresInclude,
+            "an older brief requires explicit Owner inclusion",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn record_folder_source_tx(
+    tx: &Transaction<'_>,
+    key: &str,
+    brief: &str,
+    task_id: &str,
+    now: i64,
+) -> Result<()> {
+    validate_key(key)?;
+    validate_brief(brief)?;
+    validate_ulid(task_id)?;
+    tx.execute(
+        "INSERT INTO assignment_admissions(assignment_key,brief,task_id) VALUES (?1,?2,?3)",
+        params![key, brief, task_id],
+    )
+    .map_err(sql_error)?;
+    tx.execute(
+        "INSERT INTO assignment_legacy_floors(assignment_key,cursor,task_cutover_at)
+         VALUES (?1,'',?2)
+         ON CONFLICT(assignment_key) DO UPDATE SET
+           task_cutover_at=COALESCE(assignment_legacy_floors.task_cutover_at,
+                                    excluded.task_cutover_at)",
+        params![key, now],
+    )
+    .map_err(sql_error)?;
+    Ok(())
+}
+
 fn validate_key(key: &str) -> Result<()> {
     if key.is_empty()
         || key.len() > 128
@@ -143,6 +244,19 @@ fn assignment_generation_drained(
 }
 
 impl Store {
+    pub fn assignment_task_cutover(&self, key: &str) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        validate_key(key)?;
+        assignment_task_cutover_on(&self.connection, key)
+    }
+
+    pub fn folder_task_id(&self, key: &str, brief: &str) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        validate_key(key)?;
+        validate_brief(brief)?;
+        Ok(folder_admission_on(&self.connection, key, brief)?.flatten())
+    }
+
     /// Return the folder-assignment key whose Owner launch created this exact
     /// Agent generation, when exactly one launch claims it. Used by
     /// retirement cleanup after an applied stop; ambiguous or absent
@@ -382,10 +496,6 @@ pub(super) fn record_admission_tx(
     validate_key(&launch.key)?;
     if launch.max_busy == 0
         || launch.max_busy > 1_000
-        || launch.brief.is_empty()
-        || launch.brief.len() > 255
-        || launch.brief.contains(['/', '\\'])
-        || launch.brief.chars().any(char::is_control)
         || launch
             .include
             .as_deref()
@@ -399,6 +509,13 @@ pub(super) fn record_admission_tx(
         return Err(Error::new(
             ErrorCode::Invalid,
             "invalid assignment brief or concurrency",
+        ));
+    }
+    validate_brief(&launch.brief)?;
+    if assignment_task_cutover_on(tx, &launch.key)? {
+        return Err(Error::new(
+            ErrorCode::TransitionNotAllowed,
+            "folder assignment has switched to Task admission",
         ));
     }
     if assignment_legacy_floor(tx, &launch.key)?.is_some_and(|floor| launch.brief <= floor)

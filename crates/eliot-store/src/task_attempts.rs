@@ -76,7 +76,10 @@ const TASK_WORKSPACE_ARCHIVES: &str = "
     JOIN task_runtime_intents i ON i.op_id=(
         SELECT s.op_id FROM task_runtime_intents s WHERE s.task_id=c.task_id AND s.gen=c.gen
           AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)
-    WHERE t.status='cancelled' AND a.status='stopped' AND c.workspace_state='ready'
+    WHERE ((t.status='cancelled' AND a.status='stopped')
+         OR (t.status='done' AND a.status IN ('parked','stopped')
+             AND EXISTS(SELECT 1 FROM assignment_admissions WHERE task_id=t.id)))
+      AND c.workspace_state='ready'
       AND c.stop_proof_json IS NOT NULL AND c.workspace_archive_oid IS NULL";
 
 pub(super) fn record_task_source_cursor_tx(
@@ -3113,9 +3116,11 @@ mod workspaces {
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'
                    AND stop_proof_json IS NOT NULL
                    AND (workspace_archive_oid IS NULL OR workspace_archive_oid=?4)
-                   AND EXISTS(SELECT 1 FROM tasks t WHERE t.id=?1 AND t.status='cancelled')
-                   AND EXISTS(SELECT 1 FROM task_attempts a WHERE a.task_id=?1 AND a.gen=?2
-                              AND a.attempt_id=?3 AND a.status='stopped')
+                   AND EXISTS(SELECT 1 FROM tasks t
+                     JOIN task_attempts a ON a.task_id=t.id AND a.gen=?2 AND a.attempt_id=?3
+                     WHERE t.id=?1 AND ((t.status='cancelled' AND a.status='stopped')
+                       OR (t.status='done' AND a.status IN ('parked','stopped')
+                           AND EXISTS(SELECT 1 FROM assignment_admissions WHERE task_id=t.id))))
                    AND EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=?1 AND i.gen=?2
                               AND i.attempt_id=?3 AND i.kind='start' AND i.scope_json=?6)",
                     params![
