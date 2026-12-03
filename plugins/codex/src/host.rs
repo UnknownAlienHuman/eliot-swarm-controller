@@ -1582,6 +1582,7 @@ pub(crate) async fn run() -> Result<()> {
     live_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut pending_request = None;
     loop {
+        let had_task_session = plugin.task_session.is_some();
         let request = if let Some(request) = pending_request.take() {
             Some(request)
         } else {
@@ -1657,7 +1658,6 @@ pub(crate) async fn run() -> Result<()> {
             break;
         }
         let is_shutdown = request.method == "shutdown";
-        let is_task_shutdown = is_shutdown && plugin.task_session.is_some();
         let result = if request.method == "agent.snapshot" {
             match eliot_plugin::preemptible_snapshot(
                 &mut requests,
@@ -1688,7 +1688,7 @@ pub(crate) async fn run() -> Result<()> {
         } else {
             plugin.dispatch(&request, &client).await
         };
-        let task_shutdown_error = if is_task_shutdown {
+        let task_shutdown_error = if is_shutdown && had_task_session {
             result.as_ref().err().cloned()
         } else {
             None
@@ -1697,7 +1697,7 @@ pub(crate) async fn run() -> Result<()> {
             .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
             .await;
         if is_shutdown {
-            if is_task_shutdown {
+            if had_task_session {
                 native_retirement = task_shutdown_error.map_or(response, Err);
                 native_endpoint_retired = true;
             } else {
