@@ -261,6 +261,7 @@ impl Router {
             }
             if capabilities.launch_capabilities.is_some()
                 || capabilities.task_route_minimum.is_some()
+                || target.restrictions.require_shell_credential_protection
             {
                 target.executable = crate::adhoc::profile_executable_identity(
                     &route.harness,
@@ -2278,7 +2279,15 @@ async fn check_selected_route(
     if let Some(reason) = crate::config::unverified_process_restriction(target.restrictions) {
         return Err(reason);
     }
-    if capabilities.task_route_minimum.is_none() && capabilities.launch_capabilities.is_none() {
+    if let Some(reason) =
+        crate::config::shell_credential_protection_refusal(&target.harness, target.restrictions)
+    {
+        return Err(reason);
+    }
+    if capabilities.task_route_minimum.is_none()
+        && capabilities.launch_capabilities.is_none()
+        && !target.restrictions.require_shell_credential_protection
+    {
         return Err(Refusal::NoStageTwoMinimum);
     }
     target
@@ -2297,7 +2306,24 @@ async fn check_selected_route(
     let (version, number, prerelease) =
         crate::harness_capabilities::qualification_version(&target.harness, &raw)
             .ok_or(Refusal::VersionUnavailable)?;
-    *observed_version = Some(version);
+    if target.restrictions.require_shell_credential_protection {
+        let (qualified_version, probe) = capabilities
+            .shell_credential_protection
+            .ok_or(Refusal::ShellCredentialProtectionUnsupported)?;
+        let version_matches = version == qualified_version;
+        *observed_version = Some(version);
+        if !version_matches {
+            return Err(Refusal::ShellCredentialProtectionVersionUnverified);
+        }
+        probe(deadline)
+            .await
+            .map_err(|_| Refusal::ShellCredentialProtectionUnverified)?;
+        if capabilities.task_route_minimum.is_none() {
+            return Ok(());
+        }
+    } else {
+        *observed_version = Some(version);
+    }
     let [major, minor, patch] = capabilities
         .task_route_minimum
         .ok_or(Refusal::NoStageTwoMinimum)?;

@@ -512,6 +512,12 @@ pub enum LegacyPreWriteRefusal {
     SteerContextRendering,
 }
 
+/// Bounded check of host prerequisites for the adapter's shell protection.
+pub type ShellCredentialProbe =
+    fn(
+        std::time::Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
 /// Prelaunch capability declaration supplied by each built-in adapter.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HarnessCapabilities {
@@ -521,6 +527,8 @@ pub struct HarnessCapabilities {
     pub task_route_minimum: Option<[u64; 3]>,
     pub task_route_capabilities: &'static [super::TaskRouteCapability],
     pub launch_capabilities: Option<super::HarnessLaunchCapabilities>,
+    /// Exact version and bounded OS prerequisite probe for shell credential denial.
+    pub shell_credential_protection: Option<(&'static str, ShellCredentialProbe)>,
     pub task_hook_surface: Option<(&'static str, super::TaskHookSurface)>,
     pub native_auth: Option<NativeAuthCapability>,
     pub auth_inventory: Option<NativeAuthInventory>,

@@ -1835,6 +1835,23 @@ pub(crate) fn unverified_process_restriction(
     }
 }
 
+pub(crate) fn shell_credential_protection_refusal(
+    harness: &str,
+    restrictions: core::api::ProcessRestrictions,
+) -> Option<core::api::RouteQualificationRefusal> {
+    use core::api::RouteQualificationRefusal as Refusal;
+
+    if restrictions.require_shell_credential_protection && harness == "claude" && cfg!(windows) {
+        return Some(Refusal::ClaudeShellProtectionNativeWindows);
+    }
+    (restrictions.require_shell_credential_protection
+        && (!cfg!(target_os = "linux")
+            || core::api::HarnessCapabilities::of(harness)
+                .shell_credential_protection
+                .is_none()))
+    .then_some(Refusal::ShellCredentialProtectionUnsupported)
+}
+
 fn scope_managed_secret_refs(config: &FileConfig, snapshot: &mut Value) {
     let managed = configured_route_credential_env_names(&config.proxies);
     let native_refs = config

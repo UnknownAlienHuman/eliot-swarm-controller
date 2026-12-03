@@ -396,7 +396,7 @@ pub(crate) enum RoutesCommand {
     Definition(DefinitionsCommand),
     /// Read qualification and refusal reasons for accepted routes.
     Qualification,
-    /// Qualify one accepted route for Task launch.
+    /// Check an accepted route's launch prerequisites.
     Qualify { route_id: String },
 }
 

@@ -5006,8 +5006,10 @@ fn prepare_process_environment(
     profile: &Value,
     mut lookup: impl FnMut(&str) -> Option<OsString>,
 ) -> Result<(Map<String, Value>, Option<String>)> {
-    if let Some(reason) =
-        crate::config::unverified_process_restriction(crate::config::process_restrictions(profile)?)
+    let restrictions = crate::config::process_restrictions(profile)?;
+    let harness = profile["harness"].as_str().unwrap_or_default();
+    if let Some(reason) = crate::config::unverified_process_restriction(restrictions)
+        .or_else(|| crate::config::shell_credential_protection_refusal(harness, restrictions))
     {
         return Err(Error::new(ErrorCode::Unsupported, reason.description()));
     }
