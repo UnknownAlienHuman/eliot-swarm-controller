@@ -31,6 +31,7 @@ MIGRATION_HELPERS = {
 # are projections maintained by triggers installed during migration.
 WITHOUT_DIRECT_WRITER = {
     "assignment_legacy_floors": "src/assignment.rs",
+    "repeat_failure_alerts": "src/schema.rs",
     "schema_migrations": "src/schema.rs",
     "store_identity": "src/capacity.rs",
     "git_work_task_revisions": "src/work_truth/task_records.rs",

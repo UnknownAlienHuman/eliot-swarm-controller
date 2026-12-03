@@ -2,7 +2,7 @@
 
 use super::definitions::workflow_at_revision;
 use super::task_attempts::{
-    load_task_execution_state_on, persist_task_execution_transition_tx,
+    enter_task_analysis_tx, load_task_execution_state_on, persist_task_execution_transition_tx,
     persist_task_result_transition_tx, task_check_continuation_on,
 };
 use super::tasks::{
@@ -44,6 +44,7 @@ pub enum TaskDoneObservation {
         base: String,
         tree: String,
         commit: String,
+        detector_fingerprint: String,
     },
     MissingChange,
     Report,
@@ -71,8 +72,14 @@ pub struct TaskCheckWork {
 }
 
 pub enum TaskCheckOutcome {
-    Passed,
-    Failed { exit_code: i32, findings: String },
+    Passed {
+        output_digest: Option<String>,
+    },
+    Failed {
+        exit_code: i32,
+        findings: String,
+        output_digest: Option<String>,
+    },
     Error(String),
 }
 
@@ -151,7 +158,7 @@ impl Store {
             let task = task_summary(tx, &scope.task)?;
             let mut result = None;
             let (disposition, event_kind, detail) = match observation {
-                TaskDoneObservation::Change { base, tree, commit } if task.kind == TaskKind::Change => {
+                TaskDoneObservation::Change { base, tree, commit, detector_fingerprint } if task.kind == TaskKind::Change => {
                     let workflow_rev = db!(tx.query_row(
                         "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
                         [&scope.task], |row| row.get::<_, i64>(0),
@@ -165,7 +172,7 @@ impl Store {
                         Ok(checks) => {
                             let mut ids = Vec::with_capacity(checks.len());
                             for (check_id, command) in checks {
-                                ids.push(insert_check_run(tx, scope, &subject, &check_id, &command)?);
+                                ids.push(insert_check_run(tx, scope, &subject, &check_id, &command, &detector_fingerprint)?);
                             }
                             (Some(ids), (TaskResultTransition::Change, "task.result_change", None))
                         }
@@ -209,14 +216,19 @@ impl Store {
             })?;
             settle_task_submission_tx(tx, scope, submission.seq, result.as_ref())?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-            events.push(insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
+            let fact = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
                 "scope":scope,"submission_seq":submission.seq,"detail":detail,"false_done":transition.state.false_done,
-            }))?);
+            }))?;
+            if event_kind == "task.false_done" && transition.state.false_done >= 2 {
+                events.extend(enter_task_analysis_tx(tx,scope,&fact,now)?);
+            }
+            events.push(fact);
             if transition.state.status == TaskStatus::Done {
                 events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
                     "scope":scope,"submission_seq":submission.seq,"kind":"report",
                 }))?);
             }
+            events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
     }
@@ -283,28 +295,27 @@ impl Store {
                 (TaskCheckStep::Run(current), Some((run, outcome))) if same_check(&current, run) => {
                     (Some(current), outcome)
                 }
-                (TaskCheckStep::Empty, None) => (None, TaskCheckOutcome::Passed),
+                (TaskCheckStep::Empty, None) => (None, TaskCheckOutcome::Passed { output_digest: None }),
                 (TaskCheckStep::Missing(reason), None) => (None, TaskCheckOutcome::Error(reason)),
                 _ => return Ok(Vec::new()),
             };
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
-            let (status, exit_code, findings, reason, disposition, event_kind) = match outcome {
-                TaskCheckOutcome::Passed => (
-                    "passed", Some(0), None, None,
+            let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
+                TaskCheckOutcome::Passed { output_digest } => (
+                    "passed", Some(0), None, None, output_digest,
                     if run.is_some() && !task_summary.review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
                     "task.checks_green",
                 ),
-                TaskCheckOutcome::Failed { exit_code, findings } => (
-                    "failed", Some(exit_code), Some(findings), None,
+                TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
+                    "failed", Some(exit_code), Some(findings), None, output_digest,
                     TaskCheckTransition::Red, "task.checks_red",
                 ),
                 TaskCheckOutcome::Error(reason) => (
-                    "error", None, None, Some(reason), TaskCheckTransition::Error, "task.check_infra",
+                    "error", None, None, Some(reason), None, TaskCheckTransition::Error, "task.check_infra",
                 ),
             };
             if let Some(run) = &run {
-                let output_digest = findings.as_ref().map(|text| core::task_revision_digest(text.as_bytes()));
                 let changed = db!(tx.execute(
                     "UPDATE check_runs SET status=?3,exit_code=?4,output_digest=?5,findings=?6,reason=?7,finished_at=?8
                      WHERE id=?1 AND subject_key=?2 AND status='running'",
@@ -344,7 +355,11 @@ impl Store {
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
+            if event_kind == "task.checks_red" && transition.state.false_done >= 2 {
+                events.extend(enter_task_analysis_tx(tx,&scope,&event,now)?);
+            }
             events.push(event);
+            events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
     }
@@ -431,16 +446,17 @@ fn insert_check_run(
     subject: &serde_json::Value,
     check_id: &str,
     command: &ProjectPolicyCheck,
+    detector_fingerprint: &str,
 ) -> Result<String> {
     let id = format!("{}-{check_id}", scope.op_id);
     let subject_key = core::task_revision_digest(
         encode_json(&json!({"subject":subject,"check_id":check_id,"command":command}))?.as_bytes(),
     );
     db!(tx.execute(
-        "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command)
-         SELECT ?1,?2,?3,?4,?5,?6,?7,COALESCE(MAX(attempt_n),0)+1,'queued',?8
+        "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,detector_fingerprint)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,COALESCE(MAX(attempt_n),0)+1,'queued',?8,?9
          FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id=?7",
-        params![id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,check_id,encode_json(command)?],
+        params![id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,check_id,encode_json(command)?,detector_fingerprint],
     ));
     Ok(id)
 }

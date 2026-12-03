@@ -219,6 +219,195 @@ pub struct TaskBudgetView {
     pub extend_wall_hours: i64,
 }
 
+/// The role of a Task verdict author.  The daemon derives the author Attempt
+/// from the authenticated connection; it is deliberately not caller supplied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskVerdictKind {
+    Review,
+    Analysis,
+}
+
+/// Decisions accepted by the review and stagnation-analysis automata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskVerdictDecision {
+    Accept,
+    Reject,
+    Continue,
+    Edit,
+    MarkHard,
+    Replace,
+    RestartClean,
+    Split,
+    Cancel,
+}
+
+/// Immutable, typed identity of the result or analysis packet under review.
+/// These fields are compared by Store against the current subject; callers may
+/// not identify a subject by a lossy string or by the current Task revision.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskVerdictSubject {
+    CodeCandidate {
+        task_id: String,
+        rev: i64,
+        r#gen: i64,
+        base: String,
+        tree: String,
+        commit: String,
+    },
+    Report {
+        task_id: String,
+        rev: i64,
+        r#gen: i64,
+        payload_digest: String,
+    },
+    NoChange {
+        task_id: String,
+        rev: i64,
+        r#gen: i64,
+        base_oid: String,
+        tree: String,
+        payload_digest: String,
+        checkrun_refs: Vec<String>,
+        workflow_rev: i64,
+    },
+    Analysis {
+        task_id: String,
+        rev: i64,
+        r#gen: i64,
+        held_reason: String,
+        packet_digest: String,
+    },
+}
+
+/// Authenticated reviewer/analyst submission.  `author_attempt_id` is never
+/// accepted from the wire: the daemon obtains it from the Attempt principal.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskVerdictRequest {
+    pub id: String,
+    pub kind: TaskVerdictKind,
+    pub subject: TaskVerdictSubject,
+    pub verdict: TaskVerdictDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+impl TaskVerdictRequest {
+    pub fn validate(&self) -> Result<()> {
+        crate::validate_command_id(&self.id)?;
+        let (subject_kind, task_id, rev, r#gen) = match &self.subject {
+            TaskVerdictSubject::CodeCandidate {
+                task_id,
+                rev,
+                r#gen,
+                base,
+                tree,
+                commit,
+            } => {
+                if !valid_text(base) || !valid_text(tree) || !valid_text(commit) {
+                    return Err(Error::invalid_field(
+                        "subject",
+                        "nonblank candidate identity",
+                    ));
+                }
+                (TaskVerdictKind::Review, task_id, *rev, *r#gen)
+            }
+            TaskVerdictSubject::Report {
+                task_id,
+                rev,
+                r#gen,
+                payload_digest,
+            } => {
+                if !valid_digest(payload_digest) {
+                    return Err(Error::invalid_field(
+                        "subject.payload_digest",
+                        "lowercase SHA-256 digest",
+                    ));
+                }
+                (TaskVerdictKind::Review, task_id, *rev, *r#gen)
+            }
+            TaskVerdictSubject::NoChange {
+                task_id,
+                rev,
+                r#gen,
+                base_oid,
+                tree,
+                payload_digest,
+                checkrun_refs,
+                workflow_rev,
+            } => {
+                if !valid_text(base_oid)
+                    || !valid_text(tree)
+                    || !valid_digest(payload_digest)
+                    || *workflow_rev < 1
+                    || checkrun_refs.iter().any(|id| !valid_text(id))
+                {
+                    return Err(Error::invalid_field(
+                        "subject",
+                        "valid immutable no-change identity",
+                    ));
+                }
+                (TaskVerdictKind::Review, task_id, *rev, *r#gen)
+            }
+            TaskVerdictSubject::Analysis {
+                task_id,
+                rev,
+                r#gen,
+                held_reason,
+                packet_digest,
+            } => {
+                if !valid_text(held_reason) || !valid_digest(packet_digest) {
+                    return Err(Error::invalid_field("subject", "valid analysis identity"));
+                }
+                (TaskVerdictKind::Analysis, task_id, *rev, *r#gen)
+            }
+        };
+        validate_ulid(task_id)?;
+        if rev < 1 || r#gen < 1 {
+            return Err(Error::invalid_field(
+                "subject",
+                "positive Task revision and generation",
+            ));
+        }
+        if self.kind != subject_kind {
+            return Err(Error::invalid_field("kind", "matches the typed subject"));
+        }
+        let valid_decision = match self.kind {
+            TaskVerdictKind::Review => matches!(
+                self.verdict,
+                TaskVerdictDecision::Accept | TaskVerdictDecision::Reject
+            ),
+            TaskVerdictKind::Analysis => !matches!(
+                self.verdict,
+                TaskVerdictDecision::Accept | TaskVerdictDecision::Reject
+            ),
+        };
+        if !valid_decision {
+            return Err(Error::invalid_field(
+                "verdict",
+                "decision is valid for kind",
+            ));
+        }
+        for (field, value) in [
+            ("note", self.note.as_deref()),
+            ("evidence", self.evidence.as_deref()),
+        ] {
+            if value.is_some_and(|text| !valid_text(text) || text.len() > MAX_TASK_REASON_BYTES) {
+                return Err(Error::invalid_field(field, "bounded nonblank UTF-8 text"));
+            }
+        }
+        if self.note.is_none() && self.evidence.is_none() {
+            return Err(Error::invalid_field("note", "note or evidence is required"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskMutationResponse {
