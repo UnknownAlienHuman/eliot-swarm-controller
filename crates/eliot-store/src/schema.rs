@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_PROVIDER_RECOVERY_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_BUDGET_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -60,6 +60,7 @@ const TASK_RUNTIME_INTENT_KIND_VERSION: i64 = 166;
 const TASK_CONTROL_LOG_VERSION: i64 = 167;
 const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
 const TASK_PROVIDER_RECOVERY_VERSION: i64 = 169;
+const TASK_BUDGET_VERSION: i64 = 170;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3420,6 +3421,16 @@ impl Store {
                      failed_turns INTEGER NOT NULL CHECK(failed_turns>0)
                  ) WITHOUT ROWID;",
                 Some(TASK_PROVIDER_RECOVERY_VERSION),
+            )?;
+        }
+        if current < TASK_BUDGET_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE tasks RENAME COLUMN wall_left_min TO wall_left_ms;
+                 UPDATE tasks SET wall_left_ms=MIN(wall_left_ms,153722867280912)*60000;
+                 ALTER TABLE task_runtime_intents ADD COLUMN budget_wall_ms INTEGER;
+                 ALTER TABLE task_runtime_intents ADD COLUMN budget_terminal_seq INTEGER;
+                 ALTER TABLE task_runtime_intents ADD COLUMN budget_unknown_usd INTEGER NOT NULL DEFAULT 0;",
+                Some(TASK_BUDGET_VERSION),
             )?;
         }
         Ok(())

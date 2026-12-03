@@ -369,6 +369,17 @@ pub enum TaskExecutionEvent {
     StopTimeout {
         scope: CommandScope,
     },
+    BudgetExhausted {
+        stop_op_id: String,
+    },
+    BudgetParked {
+        scope: CommandScope,
+    },
+    BudgetExtended {
+        previous: TaskStatus,
+        previous_hold: Option<String>,
+        resume_op_id: Option<String>,
+    },
     Recover {
         scope: CommandScope,
         now_ms: i64,
@@ -436,6 +447,12 @@ pub enum TaskExecutionFact {
     },
     StopUnknown {
         scope: CommandScope,
+    },
+    BudgetExhausted {
+        task_id: String,
+    },
+    BudgetExtended {
+        task_id: String,
     },
 }
 
@@ -532,6 +549,13 @@ lifecycle_rules! {
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
         CANCEL_HELD: [Held] "cancel" ["outside_integration"] => Some(TaskStatus::Cancelled);
+        BUDGET_HOLD: [Ready,Claimed,Running,Checking,Review,Queued] "budget_exhausted" ["paid_work"] => Some(TaskStatus::Held), "budget";
+        BUDGET_HOLD_ANALYSIS: [Held] "budget_exhausted" ["analysis"] => None, "budget";
+        BUDGET_HOLD_CHILDREN: [Held] "budget_exhausted" ["children"] => None, "budget";
+        BUDGET_KEEP_HOLD: [Held] "budget_exhausted" ["other_hold"] => None;
+        BUDGET_RESTORE_ANALYSIS: [Held] "budget_extended" ["analysis"] => None, "analysis";
+        BUDGET_RESTORE_CHILDREN: [Held] "budget_extended" ["children"] => None, "children";
+        BUDGET_RESTORE_PREVIOUS: [Held] "budget_extended" ["previous"] => None;
     }
 }
 
@@ -552,6 +576,8 @@ lifecycle_rules! {
         ATTEMPT_GONE: [Lost] "confirmed_gone" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_TIMEOUT: [Stopping] "stop_timeout" ["unconditional"] => Some(AttemptStatus::Lost);
         ATTEMPT_RESUME_GONE: [Starting,Running] "start_readback_absent" ["running_task"] => Some(AttemptStatus::Lost);
+        ATTEMPT_BUDGET_PARK: [Stopping] "park_confirmed" ["budget_drained"] => Some(AttemptStatus::Parked);
+        ATTEMPT_BUDGET_RESUME: [Parked] "resume_requested" ["budget_extended"] => Some(AttemptStatus::Starting);
     }
 }
 
@@ -574,9 +600,10 @@ fn transition_rows<S: Copy + Serialize>(
             from,
             event: rule.event,
             guard: rule.guard,
-            to: match rule.hold {
-                Some(reason) => serde_json::json!(format!("held({reason})")),
-                None => serde_json::json!(rule.to.unwrap_or(from)),
+            to: match (rule.hold, rule.event, rule.guard) {
+                (Some(reason), _, _) => serde_json::json!(format!("held({reason})")),
+                (None, "budget_extended", "previous") => serde_json::json!("prev"),
+                (None, _, _) => serde_json::json!(rule.to.unwrap_or(from)),
             },
         })
     })
@@ -1199,6 +1226,81 @@ pub fn reduce_task_execution(
             attempt.native_work = NativeWorkEvidence::Unknown;
             facts.push(TaskExecutionFact::StopUnknown {
                 scope: scope.clone(),
+            });
+        }
+        TaskExecutionEvent::BudgetExhausted { stop_op_id } => {
+            let rule = match (state.status, state.held_reason.as_deref()) {
+                (TaskStatus::Held, Some("analysis")) => BUDGET_HOLD_ANALYSIS,
+                (TaskStatus::Held, Some("children")) => BUDGET_HOLD_CHILDREN,
+                (TaskStatus::Held, _) => BUDGET_KEEP_HOLD,
+                _ => BUDGET_HOLD,
+            };
+            rule.apply_task(&mut state)?;
+            if rule.guard != BUDGET_KEEP_HOLD.guard
+                && let Some(attempt) = state.current_attempt.as_mut()
+                && matches!(
+                    attempt.status,
+                    AttemptStatus::Starting | AttemptStatus::Running
+                )
+            {
+                ATTEMPT_STOP.apply(&mut attempt.status)?;
+                intents.push(TaskExecutionIntent::Stop {
+                    scope: stop_scope(attempt, stop_op_id.clone())?,
+                    reason: "budget".to_owned(),
+                });
+            }
+            facts.push(TaskExecutionFact::BudgetExhausted {
+                task_id: state.task_id.clone(),
+            });
+        }
+        TaskExecutionEvent::BudgetParked { scope } => {
+            if state.held_reason.as_deref() != Some("budget") {
+                return Err(invalid_transition(
+                    "budget park requires a current budget hold",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.budget_charge != BudgetCharge::Spent {
+                return Err(invalid_transition("budget park requires a spent Attempt"));
+            }
+            ATTEMPT_BUDGET_PARK.apply(&mut attempt.status)?;
+            facts.push(TaskExecutionFact::StopConfirmed {
+                scope: scope.clone(),
+            });
+        }
+        TaskExecutionEvent::BudgetExtended {
+            previous,
+            previous_hold,
+            resume_op_id,
+        } => {
+            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("budget") {
+                return Err(invalid_transition(
+                    "budget extension requires a current budget hold",
+                ));
+            }
+            match previous_hold.as_deref() {
+                Some("analysis") => BUDGET_RESTORE_ANALYSIS.apply_task(&mut state)?,
+                Some("children") => BUDGET_RESTORE_CHILDREN.apply_task(&mut state)?,
+                _ => {
+                    BUDGET_RESTORE_PREVIOUS.apply_task(&mut state)?;
+                    state.held_reason = None;
+                    state.status = match previous {
+                        TaskStatus::Running | TaskStatus::Claimed => TaskStatus::Ready,
+                        previous => *previous,
+                    };
+                    if let Some(op_id) = resume_op_id {
+                        let attempt = state.current_attempt.as_mut().ok_or_else(|| {
+                            invalid_transition("budget resume requires a parked Attempt")
+                        })?;
+                        ATTEMPT_BUDGET_RESUME.apply(&mut attempt.status)?;
+                        let scope = stop_scope(attempt, op_id.clone())?;
+                        intents.push(TaskExecutionIntent::Start { scope });
+                        state.status = TaskStatus::Running;
+                    }
+                }
+            }
+            facts.push(TaskExecutionFact::BudgetExtended {
+                task_id: state.task_id.clone(),
             });
         }
         TaskExecutionEvent::Recover {

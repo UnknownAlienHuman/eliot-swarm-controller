@@ -2,12 +2,44 @@ use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
-    TaskCancelRequest, TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse,
+    TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
+    TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse,
     TaskListRequest, TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse,
     TaskMutationResponse, TaskPlanRequest, TaskPlanResponse,
 };
 
 impl Router {
+    pub(super) async fn task_budget_get(
+        &self,
+        params: RpcParams<'_, TaskBudgetGetRequest>,
+    ) -> Result<RpcReply<TaskBudgetView>> {
+        let request = params.decode()?;
+        request.validate()?;
+        task_reply(
+            self.inner
+                .store
+                .lock()
+                .await
+                .task_budget(&request.task_id)?,
+        )
+    }
+
+    pub(super) async fn task_budget_approve(
+        &self,
+        params: RpcParams<'_, TaskBudgetApproveRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
+        let change =
+            store.approve_task_budget(&principal_name(principal), &request, &policy, now_ms())?;
+        self.flush_task_controls(&mut store)?;
+        self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
     pub(super) async fn task_create(
         &self,
         params: RpcParams<'_, TaskCreateRequest>,

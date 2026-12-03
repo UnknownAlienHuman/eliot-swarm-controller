@@ -425,6 +425,9 @@ macro_rules! swarm_methods {
             TaskCancel: "task.cancel", $crate::api::TaskCancelRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_cancel(request, principal),
                 "Cancel a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"No longer needed"};
+            TaskBudgetApprove: "task.budget.approve", $crate::api::TaskBudgetApproveRequest => $crate::api::TaskMutationResponse,
+                true, [Owner], false, 30, direct task_budget_approve(request, principal),
+                "Approve an open owner budget-extension Gate at its expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"gate_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"};
             TaskList: "task.list", $crate::api::TaskListRequest => $crate::api::TaskListResponse,
                 false, [Owner], false, 30, direct task_list(request),
                 "Page current durable Tasks and their Git export progress.", {"limit":10};
@@ -437,6 +440,9 @@ macro_rules! swarm_methods {
             TaskPlan: "task.plan", $crate::api::TaskPlanRequest => $crate::api::TaskPlanResponse,
                 true, [Attempt], false, 30, direct task_plan(request, principal),
                 "Submit the manager's complete next-child plan for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":0,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"full_next_child_set":[{"kind":"retained","task_id":"01ARZ3NDEKTSV4RRFFQ69G5GAV","expected_rev":1,"criteria":["C1"],"allocation":null}]};
+            TaskBudgetGet: "task.budget.get", $crate::api::TaskBudgetGetRequest => $crate::api::TaskBudgetView,
+                false, [Owner], false, 30, direct task_budget_get(request),
+                "Read the current durable budget state for one Task.", {"task_id":$crate::api::discovery::EXAMPLE_ID};
             TaskDone: "task.done", $crate::TaskFactRequest => $crate::TaskFactReceipt,
                 true, [Attempt], false, 30, direct task_fact(request, principal, name),
                 "Record a completion submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID};
@@ -997,10 +1003,12 @@ checked_requests! {
     super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
     super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
     super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
+    super::TaskBudgetApproveRequest => super::TaskMutationResponse, TaskBudgetApprove;
     super::TaskListRequest => super::TaskListResponse, TaskList;
     super::TaskGetRequest => super::TaskGetResponse, TaskGet;
     super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;
     super::TaskPlanRequest => super::TaskPlanResponse, TaskPlan;
+    super::TaskBudgetGetRequest => super::TaskBudgetView, TaskBudgetGet;
     super::CheckpointListRequest => super::CheckpointListResponse, CheckpointList;
     super::CheckpointGetRequest => super::CheckpointGetResponse, CheckpointGet;
     super::ClaimListRequest => super::ClaimListResponse, ClaimList;

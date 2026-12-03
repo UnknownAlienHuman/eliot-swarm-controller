@@ -18,9 +18,8 @@
   а у A нет удаления до N, whole_file замены до N или правки edits с refs/symbols, покрывающей именно эту ссылку;
 - этап закрыт в backlog.md (все пункты отмечены), а файл с fate delete или donor этого этапа ещё в дереве.
 
-Граница проверки: строковые пути и раскрытие макросов не учитываются. Методические вызовы распознаются по
-простому выводу типа параметров, типизированных локальных переменных и конструкторов; полный Rust type-checker
-этот скрипт не заменяет.
+The scanner resolves calls with lexical evidence. It does not expand macros, follow string paths or perform
+Rust type checking.
 """
 import bisect, pathlib, re, sys, tomllib
 from collections import Counter, defaultdict, deque
@@ -90,8 +89,26 @@ LET_CONSTRUCT_RE = re.compile(
     r"(?:\s*::\s*[A-Za-z_]\w*(?:\s*<[^;()]*>)?\s*\(|\s*\{)"
 )
 METHOD_CALL_RE = re.compile(r"(?<![\w.])(?P<receiver>self|[A-Za-z_]\w*)\s*\.\s*(?P<method>(?:r#)?[A-Za-z_]\w*)\s*\(")
-CALL_RE = re.compile(r"(?<![\w:.])(?P<name>(?:r#)?[A-Za-z_]\w*)\s*!?\s*\(")
+CALL_RE = re.compile(r"(?<![\w:.])(?P<name>(?:r#)?[A-Za-z_]\w*)\s*\(")
+MACRO_CALL_RE = re.compile(r"(?<![\w:.#])((?:r#)?[A-Za-z_]\w*(?:::(?:r#)?[A-Za-z_]\w*)*)\s*!\s*[({\[]")
+EXPORTED_MACRO_RE = re.compile(r"#\[macro_export(?:\([^]]*\))?\]\s*macro_rules!\s*(\w+)")
 CONTROL_CALLS = {"if", "while", "for", "match", "loop", "fn", "sizeof", "alignof"}
+STANDARD_MACROS = {
+    "assert", "assert_eq", "assert_ne", "cfg", "column", "compile_error", "concat", "dbg",
+    "debug_assert", "debug_assert_eq", "debug_assert_ne", "env", "eprint", "eprintln", "file", "format",
+    "format_args", "include", "include_bytes", "include_str", "line", "matches", "module_path",
+    "option_env", "panic", "print", "println", "stringify", "thread_local", "todo", "unimplemented",
+    "unreachable", "vec", "write", "writeln",
+}
+COMMON_METHODS = {
+    "append", "as_str", "clear", "clone", "contains", "entry", "extend", "get", "get_mut", "insert",
+    "is_empty", "iter", "iter_mut", "len", "mode", "pop", "push", "remove", "reserve", "resize",
+    "retain", "sort", "truncate",
+}
+STANDARD_RECEIVERS = {
+    "Arc", "BTreeMap", "BTreeSet", "Box", "DirBuilder", "HashMap", "HashSet", "Map", "Metadata",
+    "OpenOptions", "Option", "Path", "PathBuf", "Rc", "Result", "String", "Vec", "VecDeque",
+}
 REF_RE = re.compile(r"^(.+\.rs):([1-9][0-9]*)(?:-([1-9][0-9]*))?$")
 SYMBOL_RE = re.compile(r"^(?:r#)?[A-Za-z_]\w*(?:::(?:r#)?[A-Za-z_]\w*)*$")
 
@@ -241,7 +258,9 @@ def build_refs(all_files, roots, extern):
                 uses.append({"segs": segs, "alias": alias, "glob": glob, "pub": bool(m.group(1)),
                               "line": line_of(m.start())})
         t2 = USE_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), t)
-        defs = {x[1] for x in DEF_RE.findall(t2)} - {"fn", "mut"}
+        definitions = DEF_RE.findall(t2)
+        defs = {name for _, name in definitions} - {"fn", "mut"}
+        macros = {name for kind, name in definitions if kind == "macro_rules!"}
         methods = []
         for im in IMPL_RE.finditer(t2):
             end = brace_end(t2, im.end() - 1)
@@ -272,14 +291,19 @@ def build_refs(all_files, roots, extern):
             if name in CONTROL_CALLS or before.endswith(("fn", "struct", "enum", "trait", "type", "macro_rules")):
                 continue
             calls.append((name, line_of(m.start("name"))))
+        macro_calls = {m.start(): m.group(1) for m in MACRO_CALL_RE.finditer(t2)}
         info[f] = {
             "uses": uses,
             "defs": defs,
+            "macros": macros,
+            "exported_macros": EXPORTED_MACRO_RE.findall(t2),
             "methods": methods,
             "type_vars": type_vars,
             "method_calls": method_calls,
             "calls": calls,
-            "paths": [(mm.group(1), line_of(mm.start())) for mm in PATH_RE.finditer(t2)],
+            "macro_calls": [(name, line_of(pos)) for pos, name in macro_calls.items()],
+            "paths": [(mm.group(1), line_of(mm.start())) for mm in PATH_RE.finditer(t2)
+                      if mm.start() not in macro_calls],
             "mod_path": [(mm.group(2), mm.group(1), line_of(mm.start(2))) for mm in MOD_PATH_RE.finditer(raw)],
             "mod": [(mm.group(1), line_of(mm.start(1))) for mm in MOD_RE.finditer(t)],
             "inline": [mm.group(1) for mm in INLINE_MOD_RE.finditer(t)],
@@ -376,48 +400,64 @@ def build_refs(all_files, roots, extern):
         f = mod_file.get(mt)
         return [u for u in info[f]["uses"] if u["pub"]] if f in info else []
 
-    def item_files(mt, name, depth, seen):
+    macro_exports = defaultdict(set)
+    for f, mt in primary.items():
+        for name in info[f]["exported_macros"]:
+            macro_exports[(mt[0], name)].add(f)
+
+    def item_files(mt, name, depth, seen, macro=False):
         if depth > 12 or (mt, name) in seen:
             return set()
         seen = seen | {(mt, name)}
         f = mod_file.get(mt)
         if f is None:
             return set()
-        c = child(mt, name)
-        if c is not None:
-            return {mod_file[c]}
-        if name in info[f]["defs"]:
-            return {f}
+        matches = set()
+        if macro:
+            if name in info[f]["macros"]:
+                matches.add(f)
+            if len(mt) == 1:
+                matches.update(macro_exports.get((mt[0], name), ()))
+        else:
+            c = child(mt, name)
+            if c is not None:
+                return {mod_file[c]}
+            if name in info[f]["defs"]:
+                return {f}
         for u in pub_uses(mt):
             if not u["glob"] and u["alias"] == name:
-                r = resolve_segs(u["segs"], mt, depth + 1, seen)
-                if r:
+                r = resolve_segs(u["segs"], mt, depth + 1, seen, macro)
+                if r and not macro:
                     return r
+                matches.update(r)
         for u in pub_uses(mt):
             if u["glob"]:
                 T, i = walk(u["segs"], mt)
                 if T is not None and i == len(u["segs"]):
-                    r = item_files(T, name, depth + 1, seen)
-                    if r:
+                    r = item_files(T, name, depth + 1, seen, macro)
+                    if r and not macro:
                         return r
-        return set()
+                    matches.update(r)
+        return matches
 
-    def resolve_segs(segs, scope, depth=0, seen=frozenset()):
+    def resolve_segs(segs, scope, depth=0, seen=frozenset(), macro=False):
         if depth > 12 or not segs:
             return set()
         T, i = walk(segs, scope)
         if T is None:
             return set()
         if i == len(segs):
-            return {mod_file[T]} if T in mod_file else set()
-        return item_files(T, segs[i], depth, seen)
+            return {mod_file[T]} if not macro and T in mod_file else set()
+        if macro and i != len(segs) - 1:
+            return set()
+        return item_files(T, segs[i], depth, seen, macro)
 
-    methods_by_type = defaultdict(lambda: defaultdict(list))
-    methods_by_name = defaultdict(list)
+    methods_by_type = defaultdict(set)
+    methods_by_name = defaultdict(set)
     for source, fi in info.items():
-        for ty, name, line in fi["methods"]:
-            methods_by_type[ty][name].append((source, line))
-            methods_by_name[name].append((source, ty, line))
+        for ty, name, _ in fi["methods"]:
+            methods_by_type[ty, name].add(source)
+            methods_by_name[name].add(source)
 
     refs = {}
     for f in all_files:
@@ -460,18 +500,41 @@ def build_refs(all_files, roots, extern):
                     for g in item_files(T, name, 0, frozenset()):
                         if g != f:
                             out[g].append({"line": line, "kind": "glob-symbol", "symbol": name})
+            for path, line in fi["macro_calls"]:
+                segs = [part.removeprefix("r#") for part in path.split("::")]
+                name = segs[-1]
+                bare = len(segs) == 1
+                if bare and name in fi["macros"]:
+                    continue
+                if name in STANDARD_MACROS and (bare and name not in aliases or segs[0] in {"std", "core", "alloc"}):
+                    continue
+                if segs[0] in aliases:
+                    segs = aliases[segs[0]] + segs[1:]
+                    targets = resolve_segs(segs, mt, macro=True)
+                elif bare:
+                    targets = {g for T, _, _ in glob_modules
+                               for g in item_files(T, name, 0, frozenset(), macro=True)}
+                else:
+                    targets = resolve_segs(segs, mt, macro=True)
+                    for T, _, _ in glob_modules:
+                        targets.update(resolve_segs(segs, T, macro=True))
+                if len(targets) == 1:
+                    g = next(iter(targets))
+                    if g != f:
+                        out[g].append({"line": line, "kind": "macro", "symbol": "::".join(segs)})
             for ct, line in mods_of.get(f, []):
                 if mod_file.get(ct) and mod_file[ct] != f:
                     out[mod_file[ct]].append({"line": line, "kind": "mod", "symbol": ct[-1]})
             for receiver, name, line in fi["method_calls"]:
                 ty = fi["type_vars"].get(receiver)
-                candidates = methods_by_type.get(ty, {}).get(name, []) if ty else []
-                if not candidates:
-                    # A unique definition is safe to attribute without receiver inference.
-                    candidate_files = {x[0] for x in methods_by_name.get(name, [])}
-                    if len(candidate_files) == 1:
-                        candidates = [(next(iter(candidate_files)), 0)]
-                for g, _ in candidates:
+                # Generic inference erases the distinction between standard receivers and local trait impls for them.
+                if name in COMMON_METHODS and ty in STANDARD_RECEIVERS:
+                    continue
+                targets = methods_by_type.get((ty, name), ())
+                if not targets and name not in COMMON_METHODS:
+                    targets = methods_by_name.get(name, ())
+                if len(targets) == 1:
+                    g = next(iter(targets))
                     if g != f:
                         out[g].append({"line": line, "kind": "method", "symbol": f"{ty}::{name}" if ty else name})
         refs[f] = dict(out)
