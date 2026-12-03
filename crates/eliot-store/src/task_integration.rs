@@ -224,7 +224,7 @@ pub struct TaskPushTarget<'a> {
 }
 
 enum CiReadback {
-    Fresh(Option<i64>),
+    Fresh { observed_at: Option<i64>, now: i64 },
     Retained,
 }
 
@@ -746,7 +746,7 @@ impl Store {
             }
             let task = &step.candidate.author.task;
             let (_, owner_mode) = workflow_asks_owner(tx)?;
-            let mut admissions = push_evidence(tx, &step, scan, CiReadback::Fresh(ci_observed_at), owner_mode, now)?;
+            let mut admissions = push_evidence(tx, &step, scan, CiReadback::Fresh { observed_at: ci_observed_at, now }, owner_mode)?;
             let mut events = Vec::new();
             if owner_mode {
                 // The workflow can become owner-mode after the worker's mode read.
@@ -1137,7 +1137,6 @@ fn push_evidence(
     scan: &SecretScanKey,
     readback: CiReadback,
     owner_mode: bool,
-    now: i64,
 ) -> Result<Value> {
     let mut admissions = verify_admission(conn, &step.candidate, &step.transport)?;
     let predecessor = verify_forge_predecessor(conn, step)?;
@@ -1147,7 +1146,7 @@ fn push_evidence(
     if let Some(ci) = external_ci_policy_on(conn, step)? {
         let timestamp = match readback {
             CiReadback::Retained => None,
-            CiReadback::Fresh(observed_at) => Some(
+            CiReadback::Fresh { observed_at, now } => Some(
                 observed_at
                     .filter(|observed| {
                         now >= *observed
@@ -1176,6 +1175,21 @@ fn push_evidence(
     Ok(admissions)
 }
 
+fn reject_main_step_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
+    require_sender_write(db!(tx.execute(
+        "UPDATE integration_steps SET state='cancelled',outcome='gate_rejected',updated_at=?2
+         WHERE id=?1 AND kind='push_main' AND state='planned'",
+        params![id, now],
+    )))
+}
+
+fn postpone_main_gate_probe_tx(tx: &Transaction<'_>, id: &str, now: i64) -> Result<()> {
+    require_sender_write(db!(tx.execute(
+        "UPDATE integration_steps SET updated_at=?2 WHERE id=?1 AND kind='push_main' AND state='planned'",
+        params![id, now],
+    )))
+}
+
 fn settle_empty_squash_tx(
     tx: &Transaction<'_>,
     step: &TaskIntegrationStep,
@@ -1198,6 +1212,7 @@ fn settle_empty_squash_tx(
     )?;
     apply_task_execution_state_tx(tx, &transition.state, now)?;
     set_publication_result_tx(tx, task, 0, Some(observed))?;
+    sync_task_wait_tx(tx, task, None, now)?;
     let mut events = vec![integration_event(
         tx,
         task,

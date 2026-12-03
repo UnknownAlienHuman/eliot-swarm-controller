@@ -3390,6 +3390,26 @@ pub(super) fn record_task_queue_ticket_tx(
     Ok(())
 }
 
+pub(super) fn set_task_merge_gate_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    gate: Option<&str>,
+) -> Result<()> {
+    let updated = db!(tx.execute(
+        "UPDATE tasks SET gate_wait=?2,
+         prev_status=CASE WHEN json_extract(?2,'$.state')='open' THEN 'integrating' ELSE NULL END
+         WHERE id=?1 AND (gate_wait IS NULL OR json_extract(gate_wait,'$.subject.kind')='merge')",
+        params![task, gate],
+    ));
+    if updated == 0 && gate.is_some() {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Task is waiting on another Gate",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn set_publication_result_tx(
     tx: &Transaction<'_>,
     task: &str,
