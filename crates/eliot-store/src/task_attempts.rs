@@ -469,6 +469,7 @@ fn extend_budget_tx(
             budget_root_id: task.budget_root_id,
             held_reason: task.held_reason,
             plan_ready: task.plan_ready,
+            edit_disposition: None,
         },
         events,
     })
@@ -4546,6 +4547,60 @@ impl Store {
             now,
             |tx| {
                 scope_admission?;
+                let task = super::tasks::task_summary(tx, &request.task_id)?;
+                if super::tasks::task_has_open_integration_tx(tx, &request.task_id)? {
+                    request.validate()?;
+                    if task.rev != request.expected_rev {
+                        return Err(Error::new(
+                            ErrorCode::StaleRevision,
+                            "Task revision changed before edit",
+                        ));
+                    }
+                    if let Some(existing) =
+                        super::tasks::task_pending_edit_id_tx(tx, &request.task_id)?
+                    {
+                        return Err(Error::new(
+                            ErrorCode::Conflict,
+                            format!("edit_pending: pending_edit_id={existing}, rev={}", task.rev),
+                        )
+                        .with_where("task.edit.edit_pending"));
+                    }
+                    if request.definition.mode != task.mode {
+                        return Err(Error::invalid_field(
+                            "definition.mode",
+                            "existing Task mode",
+                        ));
+                    }
+                    if request.definition.project_id != task.project_id {
+                        return Err(Error::invalid_field(
+                            "definition.project_id",
+                            "immutable registered Project ID",
+                        ));
+                    }
+                    super::tasks::check_dependencies(
+                        tx,
+                        &request.task_id,
+                        &request.definition.depends,
+                    )?;
+                    super::tasks::append_task_pending_tx(
+                        tx,
+                        &request.task_id,
+                        &json!({"kind":"edit","id":request.id}),
+                        now,
+                    )?;
+                    return Ok(TaskMutationResponse {
+                        id: request.id.clone(),
+                        task_id: request.task_id.clone(),
+                        rev: task.rev,
+                        status: task.status,
+                        budget_root_id: task.budget_root_id,
+                        held_reason: task.held_reason,
+                        plan_ready: task.plan_ready,
+                        edit_disposition: Some(
+                            eliot_core::api::TaskEditDisposition::AcceptedPending,
+                        ),
+                    });
+                }
                 let (receipt, execution) = super::tasks::edit_task_definition_tx(
                     tx,
                     request,
@@ -5057,6 +5112,68 @@ impl Store {
                     "Task revision changed before cancellation",
                 ));
             }
+            if super::tasks::task_has_open_integration_tx(tx, &request.task_id)? {
+                if super::tasks::task_pending_kind_tx(tx, &request.task_id, "cancel")? {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        "Task cancellation is already pending",
+                    ));
+                }
+                let summary = super::tasks::task_summary(tx, &request.task_id)?;
+                super::tasks::append_task_pending_tx(
+                    tx,
+                    &request.task_id,
+                    &json!({"kind":"cancel","id":request.id,"reason":request.reason}),
+                    now,
+                )?;
+                let value = TaskMutationResponse {
+                    id: request.id.clone(),
+                    task_id: request.task_id.clone(),
+                    rev: summary.rev,
+                    status: summary.status,
+                    budget_root_id: summary.budget_root_id,
+                    held_reason: summary.held_reason,
+                    plan_ready: summary.plan_ready,
+                    edit_disposition: None,
+                };
+                super::tasks::insert_task_admission_tx(
+                    tx,
+                    &request.id,
+                    principal,
+                    "task.cancel",
+                    &digest,
+                    &request.task_id,
+                    &value,
+                    now,
+                )?;
+                let control =
+                    super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
+                let event = insert_daemon_event(
+                    tx,
+                    now,
+                    "task.cancel_pending",
+                    "task",
+                    None,
+                    None,
+                    json!({"task_id":request.task_id,"cancel_id":request.id}),
+                )?;
+                super::tasks::record_task_control_tx(
+                    tx,
+                    control,
+                    principal,
+                    "task.cancel",
+                    &digest,
+                    payload,
+                    policy,
+                    &value,
+                    std::slice::from_ref(&event),
+                    now,
+                )?;
+                return Ok(Change {
+                    value,
+                    events: vec![event],
+                });
+            }
             let control =
                 super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
             let transition = reduce_task_execution(
@@ -5080,6 +5197,7 @@ impl Store {
                 budget_root_id: summary.budget_root_id,
                 held_reason: transition.state.held_reason.clone(),
                 plan_ready: summary.plan_ready,
+                edit_disposition: None,
             };
             super::tasks::insert_task_admission_tx(
                 tx,
@@ -5487,7 +5605,7 @@ impl Store {
             let value = TaskClaimOutcome {
                 task:TaskMutationResponse { id:input.op_id.clone(),task_id:input.task_id.clone(),rev:transition.state.rev,
                     status:transition.state.status,budget_root_id:summary.budget_root_id.clone(),
-                    held_reason:transition.state.held_reason.clone(),plan_ready:summary.plan_ready },
+                    held_reason:transition.state.held_reason.clone(),plan_ready:summary.plan_ready,edit_disposition:None },
                 attempt:transition.state.current_attempt.clone(),claim_blocker:primary,claim_blockers:blockers,
                 new_blocker_notice:changed_blocker.then(||blocker_transition.clone()).flatten(),blocker_transition,
                 facts:transition.facts.clone(),

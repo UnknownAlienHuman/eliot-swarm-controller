@@ -30,10 +30,29 @@ const READY_CHECK: &str = "
 const STALE_CHECK: &str = "
     FROM check_runs r JOIN tasks t ON t.id=r.task_id
     WHERE r.status IN ('queued','running') AND
-       (t.rev<>r.rev OR t.gen<>r.gen OR t.current_attempt_id IS NOT r.attempt_id
+       (t.rev<>r.rev OR t.gen<>r.gen OR
+        (t.current_attempt_id IS NOT r.attempt_id AND NOT EXISTS (
+            SELECT 1 FROM integration_steps s
+            WHERE s.task_id=r.task_id AND s.rev=r.rev AND s.gen=r.gen
+              AND s.kind='merge_test' AND s.state IN ('planned','sending','unknown')
+              AND json_type(s.admissions,'$.check_runs')='array'
+              AND EXISTS (
+                  SELECT 1 FROM json_each(s.admissions,'$.check_runs') ids
+                  WHERE ids.value=r.id
+              )
+        ))
         OR t.status='cancelled'
         OR (r.id NOT GLOB 'secret-scan-*' AND NOT EXISTS (
             SELECT 1 FROM json_each(t.result,'$.check_run_ids') ids WHERE ids.value=r.id
+        ) AND NOT EXISTS (
+            SELECT 1 FROM integration_steps s
+            WHERE s.task_id=r.task_id AND s.rev=r.rev AND s.gen=r.gen
+              AND s.kind='merge_test' AND s.state IN ('planned','sending','unknown')
+              AND json_type(s.admissions,'$.check_runs')='array'
+              AND EXISTS (
+                  SELECT 1 FROM json_each(s.admissions,'$.check_runs') ids
+                  WHERE ids.value=r.id
+              )
         )))";
 
 pub struct TaskDoneSubmission {
@@ -310,18 +329,7 @@ impl Store {
             if !same_check(&current, run) {
                 return Ok(None);
             }
-            let key = core::task_revision_digest(
-                format!("{}:{environment_digest}", run.subject_key).as_bytes(),
-            );
-            let changed = db!(tx.execute(
-                "UPDATE check_runs AS run SET status='running',started_at=?3,subject_key=?4,
-                      attempt_n=(SELECT COALESCE(MAX(prior.attempt_n),0)+1 FROM check_runs prior
-                         WHERE prior.task_id=run.task_id AND prior.rev=run.rev AND prior.gen=run.gen
-                           AND prior.subject_key=?4 AND prior.check_id=run.check_id)
-                 WHERE id=?1 AND subject_key=?2 AND status='queued'",
-                params![run.id, run.subject_key, now, key],
-            ));
-            Ok((changed == 1).then_some(key))
+            begin_frozen_check_tx(tx, run, environment_digest, now)
         })?;
         if let Some(key) = binding {
             run.subject_key = key;
@@ -794,6 +802,96 @@ pub(crate) fn publication_check_receipts_on(
     Ok(receipts)
 }
 
+pub(super) fn enqueue_integration_checks(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    subject: &serde_json::Value,
+    workflow_rev: i64,
+) -> Result<Vec<String>> {
+    required_task_checks(tx, workflow_rev)?
+        .into_iter()
+        .map(|(check_id, command)| {
+            insert_check_run(tx, scope, subject, &check_id, &command, "integration")
+        })
+        .collect()
+}
+
+pub(super) fn integration_check_work_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    ids: &[String],
+) -> Result<TaskCheckStep> {
+    read_required_run(conn, scope, ids, true)
+}
+
+pub(super) fn begin_frozen_check_tx(
+    tx: &Transaction<'_>,
+    run: &TaskCheckRun,
+    environment_digest: &str,
+    now: i64,
+) -> Result<Option<String>> {
+    let key =
+        core::task_revision_digest(format!("{}:{environment_digest}", run.subject_key).as_bytes());
+    let changed = db!(tx.execute(
+        "UPDATE check_runs AS run SET status='running',started_at=?3,subject_key=?4,
+              attempt_n=(SELECT COALESCE(MAX(prior.attempt_n),0)+1 FROM check_runs prior
+                 WHERE prior.task_id=run.task_id AND prior.rev=run.rev AND prior.gen=run.gen
+                   AND prior.subject_key=?4 AND prior.check_id=run.check_id)
+         WHERE id=?1 AND subject_key=?2 AND status='queued'",
+        params![run.id, run.subject_key, now, key],
+    ));
+    Ok((changed == 1).then_some(key))
+}
+
+pub(super) fn settle_integration_check_tx(
+    tx: &Transaction<'_>,
+    run: &TaskCheckRun,
+    outcome: TaskCheckOutcome,
+    now: i64,
+) -> Result<bool> {
+    let (status, exit_code, findings, reason, output_digest) = match outcome {
+        TaskCheckOutcome::Passed { output_digest } => {
+            ("passed", Some(0), None, None, output_digest)
+        }
+        TaskCheckOutcome::Failed {
+            exit_code,
+            findings,
+            output_digest,
+        } => (
+            "failed",
+            Some(exit_code),
+            Some(findings),
+            None,
+            output_digest,
+        ),
+        TaskCheckOutcome::Rejected(findings) => ("failed", None, Some(findings), None, None),
+        TaskCheckOutcome::Error(reason) => ("error", None, None, Some(reason), None),
+    };
+    let changed = db!(tx.execute(
+        "UPDATE check_runs SET status=?3,exit_code=?4,output_digest=?5,findings=?6,reason=?7,finished_at=?8
+         WHERE id=?1 AND subject_key=?2 AND status='running'",
+        params![run.id, run.subject_key, status, exit_code, output_digest, findings, reason, now],
+    ));
+    Ok(changed == 1)
+}
+
+pub(super) fn supersede_integration_checks_tx(
+    tx: &Transaction<'_>,
+    ids: &[String],
+    now: i64,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    db!(tx.execute(
+        "UPDATE check_runs SET status='superseded',finished_at=?1
+         WHERE status IN ('queued','running')
+           AND id IN (SELECT value FROM json_each(?2))",
+        params![now, encode_json(&ids)?],
+    ));
+    Ok(())
+}
+
 fn insert_check_run(
     tx: &Transaction<'_>,
     scope: &CommandScope,
@@ -847,7 +945,7 @@ fn read_check_work(conn: &Connection, task: &str) -> Result<Option<TaskCheckWork
             ),
         },
         Some(ids) if ids.is_empty() => TaskCheckStep::Empty,
-        Some(ids) => read_required_run(conn, scope, ids)?,
+        Some(ids) => read_required_run(conn, scope, ids, false)?,
     };
     Ok(Some(TaskCheckWork { result, step }))
 }
@@ -883,6 +981,7 @@ fn read_required_run(
     conn: &Connection,
     scope: &CommandScope,
     ids: &[String],
+    integration: bool,
 ) -> Result<TaskCheckStep> {
     let mut statement = db!(conn.prepare_cached(
         "SELECT check_id,subject_key,command,status FROM check_runs
@@ -917,6 +1016,11 @@ fn read_required_run(
                     });
                 }
             }
+            "failed" if integration => {
+                return Ok(TaskCheckStep::Rejected(format!(
+                    "Required CheckRun {id} failed."
+                )));
+            }
             _ => {
                 return Ok(TaskCheckStep::Missing(format!(
                     "Required CheckRun {id} has no usable passing evidence."
@@ -929,6 +1033,7 @@ fn read_required_run(
             run.last = pending == 1;
             TaskCheckStep::Run(run)
         }
+        None if integration => TaskCheckStep::Empty,
         None => TaskCheckStep::Missing(
             "Required CheckRuns finished without a Task settlement.".to_owned(),
         ),

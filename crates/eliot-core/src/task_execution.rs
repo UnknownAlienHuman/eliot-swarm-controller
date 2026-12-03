@@ -603,11 +603,14 @@ pub enum TaskExecutionEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntegrationTaskOutcome {
+    Rebased { review: bool },
+    Rejected,
     Published,
     LeaseLost,
     Unknown,
     Unexpected,
     NotSent,
+    RetryExhausted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -842,6 +845,7 @@ lifecycle_rules! {
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
         INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
+        INTEGRATION_RETRY_EXHAUSTED: [Integrating] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "integration_failed";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
         FALSE_DONE_BUDGET: [Running] "continue_false_done" ["budget"] => Some(TaskStatus::Held), "budget";
@@ -938,6 +942,27 @@ pub fn reduce_task_execution(
                 ));
             }
             match (outcome, reconciling) {
+                (IntegrationTaskOutcome::Rebased { review }, false) => {
+                    state.status = if *review {
+                        TaskStatus::Review
+                    } else {
+                        TaskStatus::Queued
+                    };
+                    state.held_reason = None;
+                }
+                (IntegrationTaskOutcome::Rejected, false) => {
+                    state.status = TaskStatus::Ready;
+                    state.held_reason = None;
+                    state.current_attempt = None;
+                }
+                (
+                    IntegrationTaskOutcome::Rebased { .. } | IntegrationTaskOutcome::Rejected,
+                    true,
+                ) => {
+                    return Err(invalid_transition(
+                        "Local preparation requires the active integration",
+                    ));
+                }
                 (IntegrationTaskOutcome::Published, _) => {
                     state.status = TaskStatus::Done;
                     state.held_reason = None;
@@ -955,6 +980,12 @@ pub fn reduce_task_execution(
                 }
                 (IntegrationTaskOutcome::Unexpected, true) => {
                     state.held_reason = Some("integration_unexpected".to_owned());
+                }
+                (IntegrationTaskOutcome::RetryExhausted, false) => {
+                    INTEGRATION_RETRY_EXHAUSTED.apply_task(&mut state)?
+                }
+                (IntegrationTaskOutcome::RetryExhausted, true) => {
+                    state.held_reason = Some("integration_failed".to_owned());
                 }
                 (IntegrationTaskOutcome::Unknown, true)
                 | (IntegrationTaskOutcome::NotSent, false) => {}

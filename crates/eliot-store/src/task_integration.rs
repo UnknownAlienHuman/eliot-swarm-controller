@@ -1,9 +1,14 @@
 //! Durable preparation and publication of an exact Task candidate.
 
-use super::check_runs::{clean_secret_scan_receipt_on, publication_check_receipts_on};
+use super::check_runs::{
+    TaskCheckOutcome, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx,
+    clean_secret_scan_receipt_on, enqueue_integration_checks, integration_check_work_on,
+    publication_check_receipts_on, settle_integration_check_tx, supersede_integration_checks_tx,
+};
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
-    apply_task_execution_state_tx, budget_workflow, set_publication_result_tx, task_result_on,
+    apply_task_execution_state_tx, budget_workflow, set_integration_task_result_tx,
+    set_publication_result_tx, settle_deferred_integration_controls_tx, task_result_on,
     task_summary,
 };
 use super::*;
@@ -30,6 +35,8 @@ pub struct TaskIntegrationStep {
     pub candidate: TaskPublicationCandidate,
     pub transport: FrozenGitFetch,
     pub new_oid: Option<String>,
+    pub rebuild: Option<IntegrationRebuildInput>,
+    rebuild_checks: Vec<String>,
     pub sender_boot: Option<String>,
     pub sender_armed: bool,
     pub sender_started: bool,
@@ -38,6 +45,8 @@ pub struct TaskIntegrationStep {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntegrationPhase {
+    MergeTestPlanned,
+    MergeTestSending,
     SquashPlanned,
     SquashSending,
     PushPlanned,
@@ -47,6 +56,7 @@ pub enum IntegrationPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntegrationOutcome {
+    Rejected,
     Published,
     LeaseLost,
     NotSent,
@@ -54,24 +64,33 @@ pub enum IntegrationOutcome {
     Unexpected,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IntegrationRebuildInput {
+    pub base: String,
+    pub tree: String,
+    pub commit: String,
+    pub original_patch: Option<String>,
+    pub rebuilt_patch: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RebuildAdmission {
+    rebuild: IntegrationRebuildInput,
+    check_runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carried_review: Option<ReviewEvidence>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReviewEvidence {
+    subject: TaskVerdictSubject,
+    receipt: (String, String),
+}
+
 impl Store {
     pub fn integration_candidates(&self) -> Result<Vec<(String, String)>> {
         self.ensure_committed_reads()?;
-        let mut statement = db!(self.connection.prepare_cached(
-            "SELECT t.id,t.project_id FROM tasks t
-             JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
-             JOIN project_registrations p ON p.id=t.project_id
-             WHERE t.status='queued' AND t.queue_ticket>0 AND json_extract(t.result,'$.kind')='change'
-               AND a.status IN ('parked','stopped')
-               AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir
-                              AND s.state IN ('planned','sending','unknown'))
-               AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.task_id=t.id
-                              AND s.rev=t.rev AND s.gen=t.gen AND s.outcome='lease_lost'
-                              AND json_extract(s.input,'$.base')=json_extract(t.result,'$.base'))
-             ORDER BY t.queue_ticket LIMIT 32"
-        ));
-        let rows = db!(statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?))));
-        rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+        publication_queue_heads(&self.connection, None)
     }
 
     pub fn integration_candidate(&self, task: &str) -> Result<TaskPublicationCandidate> {
@@ -116,6 +135,7 @@ impl Store {
             let task = &candidate.author.task;
             let state = load_task_execution_state_on(tx, task)?;
             if current_candidate(tx, task)? != *candidate
+                || publication_queue_heads(tx, Some(task))?.is_empty()
                 || transport.advertised_oid != candidate.base
                 || transport.source_ref != "refs/heads/main"
             {
@@ -124,26 +144,212 @@ impl Store {
             verify_admission(tx, candidate, transport)?;
             let transition =
                 reduce_task_execution(&state, &TaskExecutionEvent::IntegrationStarted)?;
-            insert_step(tx, id, "squash", candidate, transport, None, now)?;
+            insert_step(tx, id, "merge_test", candidate, transport, None, now)?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             integration_event(tx, task, id, "task.integration_planned", now)
         })
     }
 
-    pub fn begin_integration_squash(&mut self, id: &str, now: i64) -> Result<()> {
+    pub fn begin_integration_preparation(&mut self, id: &str, now: i64) -> Result<()> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             verify_admission(tx, &step.candidate, &step.transport)?;
-            if step.phase == IntegrationPhase::SquashPlanned {
+            use IntegrationPhase::*;
+            if matches!(step.phase, MergeTestPlanned | SquashPlanned) {
                 db!(tx.execute(
                     "UPDATE integration_steps SET state='sending',updated_at=?2 WHERE id=?1",
                     params![id, now],
                 ));
-            } else if step.phase != IntegrationPhase::SquashSending {
-                return Err(stale("Task squash has already settled"));
+            } else if !matches!(step.phase, MergeTestSending | SquashSending) {
+                return Err(stale("Task preparation has already settled"));
             }
             Ok(())
+        })
+    }
+
+    pub fn cancel_unpublished_integration(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<Vec<Event>>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| cancel_preparation_tx(tx, &read_step(tx, id)?, now))
+    }
+
+    pub fn record_integration_current_base(
+        &mut self,
+        id: &str,
+        next: &str,
+        observed: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            if step.phase != IntegrationPhase::MergeTestSending || step.candidate.base != observed {
+                return Err(stale("Merge test has a different base or state"));
+            }
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+                return Ok(events);
+            }
+            db!(tx.execute(
+                "UPDATE integration_steps SET state='done',outcome='ok',observed_oid=?2,updated_at=?3 WHERE id=?1",
+                params![id, observed, now],
+            ));
+            insert_step(tx, next, "squash", &step.candidate, &step.transport, None, now)?;
+            Ok(Vec::new())
+        })
+    }
+
+    /// Bind the prepared tree and every required CheckRun before checking it.
+    pub fn record_integration_rebuild(
+        &mut self,
+        id: &str,
+        rebuild: IntegrationRebuildInput,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            if step.phase != IntegrationPhase::MergeTestSending
+                || step.rebuild.is_some()
+                || rebuild.base == step.candidate.base
+                || [&rebuild.base, &rebuild.tree, &rebuild.commit]
+                    .into_iter().any(|oid| !core::api::is_git_oid(oid))
+                || [&rebuild.original_patch, &rebuild.rebuilt_patch].into_iter()
+                    .flatten().any(|id| !core::api::is_git_oid(id))
+            {
+                return Err(stale("Merge test has no matching prepared tree"));
+            }
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+                return Ok(events);
+            }
+            verify_admission(tx, &step.candidate, &step.transport)?;
+            let scope = rebuild_scope(&step);
+            let workflow_rev = step.candidate.workflow_rev;
+            let subject = json!({
+                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+                "kind":"change","base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
+                "payload_digest":null,"workflow_rev":workflow_rev,
+            });
+            let check_runs = enqueue_integration_checks(tx, &scope, &subject, workflow_rev)?;
+            let admission = RebuildAdmission { rebuild, check_runs, carried_review: None };
+            db!(tx.execute(
+                "UPDATE integration_steps SET admissions=?2,new_oid=?3,observed_oid=?4,updated_at=?5 WHERE id=?1",
+                params![id, encode_json(&admission)?, admission.rebuild.commit, admission.rebuild.base, now],
+            ));
+            Ok(vec![integration_event(tx, &scope.task, id, "task.integration_rebuild_prepared", now)?])
+        })
+    }
+
+    pub fn integration_check_work(&self, id: &str) -> Result<TaskCheckStep> {
+        self.ensure_committed_reads()?;
+        let step = read_step(&self.connection, id)?;
+        require_rebuild(&step)?;
+        integration_check_work_on(
+            &self.connection,
+            &rebuild_scope(&step),
+            &step.rebuild_checks,
+        )
+    }
+
+    pub fn begin_integration_check(
+        &mut self,
+        id: &str,
+        run: &TaskCheckRun,
+        environment_digest: &str,
+        now: i64,
+    ) -> Result<Option<String>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            require_rebuild(&step)?;
+            if integration_control_pending(tx, &step.candidate.author.task)? {
+                return Ok(None);
+            }
+            verify_admission(tx, &step.candidate, &step.transport)?;
+            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks)?;
+            if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && !current.running) {
+                return Ok(None);
+            }
+            begin_frozen_check_tx(tx, run, environment_digest, now)
+        })
+    }
+
+    pub fn settle_integration_check(
+        &mut self,
+        id: &str,
+        run: &TaskCheckRun,
+        outcome: TaskCheckOutcome,
+        now: i64,
+    ) -> Result<bool> {
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            require_rebuild(&step)?;
+            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks)?;
+            if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && current.running) {
+                return Ok(false);
+            }
+            settle_integration_check_tx(tx, run, outcome, now)
+        })
+    }
+
+    pub fn finish_integration_rebuild(
+        &mut self,
+        id: &str,
+        scan: &SecretScanKey,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            let rebuild = require_rebuild(&step)?;
+            let scope = rebuild_scope(&step);
+            if scan.base != rebuild.base || scan.tree != rebuild.tree || scan.tip != rebuild.commit
+                || clean_secret_scan_receipt_on(tx, scan)?.is_none()
+            {
+                return Err(stale("Rebuilt candidate has no exact clean scan"));
+            }
+            let checked = publication_check_receipts_on(tx, &scope, step.candidate.workflow_rev, &step.rebuild_checks)?;
+            if integration_control_pending(tx, &scope.task)? {
+                db!(tx.execute(
+                    "UPDATE integration_steps SET state='done',outcome='rebased',updated_at=?2 WHERE id=?1",
+                    params![id, now],
+                ));
+                return finish_cancelled_preparation(tx, &step, now);
+            }
+            verify_admission(tx, &step.candidate, &step.transport)?;
+            let carried_review = if !checked.is_empty() && rebuild.original_patch.is_some()
+                && rebuild.original_patch == rebuild.rebuilt_patch
+            {
+                publication_review_on(tx, &step.candidate)?
+            } else {
+                None
+            };
+            let review = (task_summary(tx, &scope.task)?.review || checked.is_empty()) && carried_review.is_none();
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled {
+                outcome: IntegrationTaskOutcome::Rebased { review },
+            })?;
+            let admission = RebuildAdmission { rebuild: rebuild.clone(), check_runs: step.rebuild_checks.clone(), carried_review };
+            db!(tx.execute(
+                "UPDATE integration_steps SET state='done',outcome='rebased',admissions=?2,updated_at=?3 WHERE id=?1",
+                params![id, encode_json(&admission)?, now],
+            ));
+            set_integration_task_result_tx(tx, &scope.task, Some(&TaskResult::Change {
+                scope: scope.clone(), base: rebuild.base.clone(), tree: rebuild.tree.clone(),
+                commit: rebuild.commit.clone(), workflow_rev: step.candidate.workflow_rev,
+                check_run_ids: Some(admission.check_runs), check_run_id: None,
+                secret_scan: Some(Box::new(scan.clone())),
+            }))?;
+            apply_task_execution_state_tx(tx, &transition.state, now)?;
+            let event = insert_daemon_event(tx, now, "task.step_rebased", "task", None, None, json!({
+                "task_id":scope.task,"step_id":id,"base":rebuild.base,"tree":rebuild.tree,"commit":rebuild.commit,
+                "review_required":review,"carried_review":admission.carried_review.as_ref().map(|review| &review.receipt),
+                "original_patch":rebuild.original_patch,"rebuilt_patch":rebuild.rebuilt_patch,
+            }))?;
+            Ok(vec![event])
         })
     }
 
@@ -153,17 +359,22 @@ impl Store {
         push_id: &str,
         new_oid: &str,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if step.phase != IntegrationPhase::SquashSending || !core::api::is_git_oid(new_oid) {
                 return Err(stale("Task squash has no matching preparation intent"));
             }
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+                return Ok(events);
+            }
             db!(tx.execute(
                 "UPDATE integration_steps SET state='done',outcome='ok',new_oid=?2,updated_at=?3 WHERE id=?1",
                 params![id, new_oid, now],
             ));
-            insert_step(tx, push_id, "push_main", &step.candidate, &step.transport, Some(new_oid), now)
+            insert_step(tx, push_id, "push_main", &step.candidate, &step.transport, Some(new_oid), now)?;
+            Ok(Vec::new())
         })
     }
 
@@ -259,14 +470,16 @@ impl Store {
         outcome: IntegrationOutcome,
         observed_oid: Option<&str>,
         now: i64,
-    ) -> Result<Option<Event>> {
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             use IntegrationOutcome::*;
             let step = read_step(tx, id)?;
             match (outcome, step.phase) {
                 (Published | NotSent | Unknown, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
                 | (LeaseLost, IntegrationPhase::PushPlanned | IntegrationPhase::PushSending)
-                | (Unexpected, IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending | IntegrationPhase::PushPlanned) => {}
+                | (Unexpected | Rejected, IntegrationPhase::MergeTestPlanned | IntegrationPhase::MergeTestSending
+                    | IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending | IntegrationPhase::PushPlanned) => {}
                 _ => return Err(stale("Publication outcome does not match its journal state")),
             }
             if outcome == Unknown && step.phase == IntegrationPhase::PushUnknown {
@@ -274,7 +487,7 @@ impl Store {
                     "UPDATE integration_steps SET observed_oid=?2,updated_at=?3 WHERE id=?1",
                     params![id, observed_oid, now],
                 ));
-                return Ok(None);
+                return Ok(Vec::new());
             }
             let task = &step.candidate.author.task;
             let state = load_task_execution_state_on(tx, task)?;
@@ -292,6 +505,7 @@ impl Store {
                 LeaseLost => ("failed", "lease_lost", "task.step_lease_lost", IntegrationTaskOutcome::LeaseLost),
                 Unknown => ("unknown", "unknown", "task.step_unknown", IntegrationTaskOutcome::Unknown),
                 Unexpected => ("failed", "unexpected", "task.step_unexpected", IntegrationTaskOutcome::Unexpected),
+                Rejected => ("failed", "rejected", "task.step_rejected", IntegrationTaskOutcome::Rejected),
                 NotSent => {
                     let prior: bool = db!(tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM integration_steps
@@ -301,20 +515,24 @@ impl Store {
                         |row| row.get(0),
                     ));
                     let (event, result) = if prior {
-                        ("task.step_unexpected", IntegrationTaskOutcome::Unexpected)
+                        ("task.step_not_sent_exhausted", IntegrationTaskOutcome::RetryExhausted)
                     } else {
                         ("task.integration_not_sent", IntegrationTaskOutcome::NotSent)
                     };
                     ("failed", "not_sent", event, result)
                 }
             };
-            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
             db!(tx.execute(
                 "UPDATE integration_steps SET state=?2,outcome=?3,observed_oid=?4,updated_at=?5 WHERE id=?1",
                 params![id, phase, name, observed_oid, now],
             ));
+            if !matches!(outcome, Published | Unknown) && integration_control_pending(tx, task)? {
+                return finish_cancelled_preparation(tx, &step, now);
+            }
+            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
             let event = integration_event(tx, task, id, event_kind, now)?;
+            supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
             if result == IntegrationTaskOutcome::NotSent && transition.state.status == TaskStatus::Integrating {
                 insert_step(tx, &ulid::Ulid::new().to_string(), "push_main", &step.candidate, &step.transport, step.new_oid.as_deref(), now)?;
             } else {
@@ -322,9 +540,117 @@ impl Store {
                 let merged = if outcome == Published { step.new_oid.as_deref() } else { None };
                 set_publication_result_tx(tx, task, ticket, merged)?;
             }
-            Ok(Some(event))
+            if outcome == Rejected {
+                set_integration_task_result_tx(tx, task, None)?;
+            }
+            let mut events = vec![event];
+            if outcome == Published {
+                events.extend(settle_deferred_integration_controls_tx(tx, task, true, now)?);
+            }
+            Ok(events)
         })
     }
+}
+
+fn integration_control_pending(conn: &Connection, task: &str) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT pending_edit_id IS NOT NULL OR EXISTS(
+            SELECT 1 FROM json_each(t.pending)
+             WHERE CASE WHEN type='object' THEN json_extract(value,'$.kind') ELSE value END
+                 IN ('cancel','owner_stop'))
+         FROM tasks t WHERE id=?1",
+        [task],
+        |row| row.get(0),
+    )))
+}
+
+fn cancel_preparation_tx(
+    tx: &Transaction<'_>,
+    step: &TaskIntegrationStep,
+    now: i64,
+) -> Result<Option<Vec<Event>>> {
+    if matches!(
+        step.phase,
+        IntegrationPhase::PushSending | IntegrationPhase::PushUnknown
+    ) || !integration_control_pending(tx, &step.candidate.author.task)?
+    {
+        return Ok(None);
+    }
+    // A completed CheckRun remains the evidence for the local step even when
+    // a control wins the Task transition after a crash or before the next tick.
+    let checked = step.rebuild.is_some()
+        && !step.rebuild_checks.is_empty()
+        && matches!(
+            integration_check_work_on(tx, &rebuild_scope(step), &step.rebuild_checks)?,
+            TaskCheckStep::Empty
+        );
+    let (state, outcome) = if checked {
+        ("done", "rebased")
+    } else {
+        ("cancelled", "cancelled")
+    };
+    db!(tx.execute(
+        "UPDATE integration_steps SET state=?2,outcome=?3,updated_at=?4 WHERE id=?1",
+        params![step.id, state, outcome, now],
+    ));
+    finish_cancelled_preparation(tx, step, now).map(Some)
+}
+
+fn finish_cancelled_preparation(
+    tx: &Transaction<'_>,
+    step: &TaskIntegrationStep,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let task = &step.candidate.author.task;
+    supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
+    let mut events = vec![integration_event(
+        tx,
+        task,
+        &step.id,
+        "task.step_cancelled",
+        now,
+    )?];
+    events.extend(settle_deferred_integration_controls_tx(
+        tx, task, false, now,
+    )?);
+    Ok(events)
+}
+
+fn require_rebuild(step: &TaskIntegrationStep) -> Result<&IntegrationRebuildInput> {
+    step.rebuild
+        .as_ref()
+        .filter(|_| step.phase == IntegrationPhase::MergeTestSending)
+        .ok_or_else(|| stale("Merge test has no prepared check subject"))
+}
+
+fn rebuild_scope(step: &TaskIntegrationStep) -> CommandScope {
+    CommandScope {
+        op_id: step.id.clone(),
+        ..step.candidate.author.clone()
+    }
+}
+
+fn publication_queue_heads(conn: &Connection, task: Option<&str>) -> Result<Vec<(String, String)>> {
+    let mut statement = db!(conn.prepare_cached(
+        "WITH heads AS (
+             SELECT p.repo_common_dir,MIN(t.queue_ticket) AS ticket
+             FROM tasks t JOIN project_registrations p ON p.id=t.project_id
+             WHERE t.status IN ('queued','review') AND t.queue_ticket>0
+               AND json_extract(t.result,'$.kind')='change'
+             GROUP BY p.repo_common_dir
+         )
+         SELECT t.id,t.project_id FROM tasks t
+         JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
+         JOIN project_registrations p ON p.id=t.project_id
+         JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
+         WHERE t.status='queued' AND a.status IN ('parked','stopped')
+           AND (?1 IS NULL OR t.id=?1)
+           AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir
+                          AND s.state IN ('planned','sending','unknown'))
+         ORDER BY t.queue_ticket,t.id LIMIT 32"
+    ));
+    let rows = db!(statement.query_map([task], |r| Ok((r.get(0)?, r.get(1)?))));
+    rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
 }
 
 fn verify_admission(
@@ -379,15 +705,7 @@ fn verify_admission(
         workflow_rev,
         &candidate.check_runs,
     )?;
-    let subject = TaskVerdictSubject::CodeCandidate {
-        task_id: task.clone(),
-        rev: candidate.author.rev,
-        r#gen: candidate.author.r#gen,
-        base: candidate.base.clone(),
-        tree: candidate.tree.clone(),
-        commit: candidate.commit.clone(),
-    };
-    let review = accepted_code_review_on(conn, &subject)?;
+    let review = publication_review_on(conn, candidate)?.map(|review| review.receipt);
     let review_required = summary.review || checks.is_empty();
     if review_required && review.is_none() {
         return Err(stale(
@@ -395,6 +713,54 @@ fn verify_admission(
         ));
     }
     Ok(json!({"workflow_rev":workflow_rev,"merge_gate":"auto","checks":checks,"review":review}))
+}
+
+fn publication_review_on(
+    conn: &Connection,
+    candidate: &TaskPublicationCandidate,
+) -> Result<Option<ReviewEvidence>> {
+    let scope = &candidate.author;
+    let subject = TaskVerdictSubject::CodeCandidate {
+        task_id: scope.task.clone(),
+        rev: scope.rev,
+        r#gen: scope.r#gen,
+        base: candidate.base.clone(),
+        tree: candidate.tree.clone(),
+        commit: candidate.commit.clone(),
+    };
+    if let Some(receipt) = accepted_code_review_on(conn, &subject)? {
+        return Ok(Some(ReviewEvidence { subject, receipt }));
+    }
+    let raw: Option<String> = db!(conn.query_row(
+        "SELECT admissions FROM integration_steps WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4
+           AND kind='merge_test' AND state='done' AND outcome='rebased' AND new_oid=?5 AND admissions IS NOT NULL",
+        params![scope.op_id, scope.task, scope.rev, scope.r#gen, candidate.commit],
+        |row| row.get(0),
+    ).optional());
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let RebuildAdmission {
+        rebuild,
+        check_runs,
+        carried_review,
+    } = decode_step(&raw)?;
+    let Some(evidence) = carried_review else {
+        return Ok(None);
+    };
+    if rebuild.base != candidate.base
+        || rebuild.tree != candidate.tree
+        || rebuild.commit != candidate.commit
+        || check_runs != candidate.check_runs
+        || check_runs.is_empty()
+        || rebuild.original_patch.is_none()
+        || rebuild.original_patch != rebuild.rebuilt_patch
+        || evidence.subject.coordinates() != (scope.task.as_str(), scope.rev, scope.r#gen)
+        || accepted_code_review_on(conn, &evidence.subject)?.as_ref() != Some(&evidence.receipt)
+    {
+        return Ok(None);
+    }
+    Ok(Some(evidence))
 }
 
 fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCandidate> {
@@ -436,15 +802,17 @@ fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCan
 
 fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
     let row = db!(conn.query_row(
-        "SELECT kind,state,input,transport,new_oid,sender_boot,sender_armed,sender_process,sender_started
+        "SELECT kind,state,input,transport,new_oid,sender_boot,sender_armed,sender_process,sender_started,admissions
          FROM integration_steps WHERE id=?1",
         [id], |row| Ok((
             row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, String>(3)?, row.get(4)?, row.get(5)?, row.get(6)?,
-            row.get::<_, Option<String>>(7)?, row.get(8)?,
+            row.get::<_, Option<String>>(7)?, row.get(8)?, row.get::<_, Option<String>>(9)?,
         )),
     ));
     let phase = match (row.0.as_str(), row.1.as_str()) {
+        ("merge_test", "planned") => IntegrationPhase::MergeTestPlanned,
+        ("merge_test", "sending") => IntegrationPhase::MergeTestSending,
         ("squash", "planned") => IntegrationPhase::SquashPlanned,
         ("squash", "sending") => IntegrationPhase::SquashSending,
         ("push_main", "planned") => IntegrationPhase::PushPlanned,
@@ -452,12 +820,21 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
         ("push_main", "unknown") => IntegrationPhase::PushUnknown,
         _ => return Err(stale("Task IntegrationStep has already settled")),
     };
+    let (rebuild, rebuild_checks) = match (phase, row.9.as_deref()) {
+        (IntegrationPhase::MergeTestSending, Some(raw)) => {
+            let admission: RebuildAdmission = decode_step(raw)?;
+            (Some(admission.rebuild), admission.check_runs)
+        }
+        _ => (None, Vec::new()),
+    };
     Ok(TaskIntegrationStep {
         id: id.to_owned(),
         phase,
         candidate: decode_step(&row.2)?,
         transport: decode_step(&row.3)?,
         new_oid: row.4,
+        rebuild,
+        rebuild_checks,
         sender_boot: row.5,
         sender_armed: row.6,
         sender_process: row.7.as_deref().map(decode_step).transpose()?,
