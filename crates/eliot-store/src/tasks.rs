@@ -1975,6 +1975,21 @@ pub(super) fn apply_task_execution_state_tx(
             "Task execution state changed during transition",
         ));
     }
+    if state.current_attempt.as_ref().is_some_and(|attempt| {
+        attempt.role == eliot_core::AttemptRole::Reviewer
+            && (state.status != TaskStatus::Review
+                || !matches!(
+                    attempt.status,
+                    eliot_core::AttemptStatus::Starting | eliot_core::AttemptStatus::Running
+                ))
+    }) {
+        super::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("task-review-route:{}", state.task_id),
+            None,
+            now,
+        )?;
+    }
     if state.status != TaskStatus::Ready {
         super::coordination::sync_owner_wait_tx(
             tx,
