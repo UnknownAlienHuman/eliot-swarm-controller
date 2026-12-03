@@ -16,3 +16,6 @@
 !build/
 !build/git_identity.rs
 !build/windows_resources.rs
+!config/
+!config/recipes/
+!config/recipes/review-after-turn.toml
