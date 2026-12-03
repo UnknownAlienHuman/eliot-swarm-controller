@@ -21,8 +21,9 @@
 
 The ratchet passes `--reducer` to compare the Task and Attempt tables with
 `cargo run --locked -p eliot-core --example reducer_table`. The example needs
-only Cargo and the pinned Rust toolchain. The check builds it in a temporary
-directory and reads its JSON from stdout. It expands grouped source states
+only Cargo and the pinned Rust toolchain. The check builds it in Cargo's
+default target directory (or `$CARGO_TARGET_DIR` when set) and reads its JSON
+from stdout, so consecutive runs reuse compilation artifacts. It expands grouped source states
 and resolves `=` to the source state. Named hold destinations keep their
 reason. Refusal rows are outside the lifecycle comparison. A guard uses its
 literal label or the label in a `<!-- reducer: label -->` suffix. The suffix
@@ -88,7 +89,7 @@ On first registration, the checker derives the baseline from Git source. Existin
 - Вызов `receiver.method()` связывается по типу из параметра, типизированной локальной переменной или простого конструктора; если тип неизвестен, используется только уникальное одноимённое определение. Неоднозначные методы, сложное выведение типов, макросы и строковые пути не разбираются. Скрипт не заменяет Rust type-checker.
 - Верность судьбы по коду не проверяется: записи с src = inferred исполнитель сверяет при открытии этапа.
 - Правки, не занесённые в refs или symbols, машинно не подтверждаются. Статическая карта не доказывает, что поведение изменено так, как задумано.
-- Удаление явной записи файла не сравнивается с предыдущей версией: ratchet ловит только снижение количества через codemap.min_entries. Замена одной записи другой при том же количестве видна в diff манифеста.
+- Удаление явной записи сравнивается с базовой веткой: путь, бывший в базе и пропавший сейчас, — ошибка, если он остался в дереве или запись была delete/donor (такие записи остаются после удаления файла). Ratchet называет удалённые пути.
 
 Новые файлы: новый `.rs` внутри покрытого каталога регистрации не требует; вне покрытых каталогов — запись, иначе скрипт падает. Новый каталог получает одну запись, но путь должен существовать в дереве.
 
