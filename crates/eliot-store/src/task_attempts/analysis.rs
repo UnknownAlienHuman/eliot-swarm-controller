@@ -652,6 +652,20 @@ fn decode_analysis_subject(raw: &str) -> Result<AnalysisSubject> {
     })
 }
 
+pub(super) fn supersede_task_analysis_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    previous_rev: i64,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_analysis_subjects SET closed_at=?3
+         WHERE task_id=?1 AND rev<=?2 AND closed_at IS NULL",
+        params![task, previous_rev, now],
+    ));
+    Ok(())
+}
+
 pub(crate) fn enter_task_analysis_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,

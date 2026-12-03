@@ -909,6 +909,8 @@ pub enum TaskResult {
         check_run_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verification_rejection: Option<String>,
     },
     Report {
         scope: crate::CommandScope,

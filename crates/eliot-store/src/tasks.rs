@@ -152,6 +152,7 @@ impl Store {
         principal: &str,
         request: &TaskCreateRequest,
         policy: Result<AcceptedWorkflowPolicy>,
+        scope_admission: Result<()>,
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
@@ -165,6 +166,7 @@ impl Store {
             |tx| {
                 request.validate()?;
                 require_registered_task_project(tx, &request.definition.project_id)?;
+                scope_admission?;
                 let policy = policy?;
                 let budget_error = || {
                     Error::new(
@@ -559,12 +561,14 @@ impl Store {
                     "owner",
                     &decode_control_payload(&record)?,
                     policy,
+                    Ok(()),
                     secrets,
                     record.at,
                 ),
                 "task.edit" => self.edit_task(
                     "owner",
                     &decode_control_payload(&record)?,
+                    Ok(()),
                     secrets,
                     record.at,
                 ),
@@ -786,7 +790,9 @@ pub(super) fn sync_task_wait_tx(
     reason: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    let wait = reason.map(task_owner_wait);
+    let wait = reason
+        .map(|reason| task_owner_wait_on(tx, task, reason))
+        .transpose()?;
     super::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), wait.as_ref(), now)
 }
 
@@ -821,8 +827,8 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "infra" => (
             "infra",
-            "Recheck the failed infrastructure before dispatch.",
-            None,
+            "Inspect the Task and its latest runtime receipt before retrying.",
+            Some("Restore the unavailable resource or resolve the reported failure."),
         ),
         "children" => (
             "children",
@@ -845,7 +851,21 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Recheck the Task budget.",
             Some("Review the budget extension if automatic extensions are exhausted."),
         ),
-        _ => ("task_held", "Recheck when the Task blocker changes.", None),
+        "blocked:unclear" => (
+            reason,
+            "Wait for an updated Task definition.",
+            Some("Edit the Task to clarify the request or its constraints."),
+        ),
+        "blocked:owner_stop" => (
+            reason,
+            "The Task waits for the Owner to lift the stop.",
+            Some("Review the Task before lifting the stop."),
+        ),
+        _ => (
+            reason,
+            "Inspect the Task to see what work is blocked.",
+            None,
+        ),
     };
     eliot_core::api::OwnerWait {
         reason: reason.to_owned(),
@@ -853,6 +873,44 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         next_at_ms: None,
         owner_action: owner_action.map(str::to_owned),
     }
+}
+
+pub(super) fn task_owner_wait_on(
+    conn: &Connection,
+    task: &str,
+    reason: &str,
+) -> Result<eliot_core::api::OwnerWait> {
+    let mut wait = task_owner_wait(reason);
+    let (first, second) = match reason {
+        "infra" => ("task.result_unavailable", "task.check_infra"),
+        "analysis" | "budget" => ("task.checks_red", "task.false_done"),
+        _ => return Ok(wait),
+    };
+    let detail: Option<String> = db!(conn
+        .query_row(
+            "SELECT COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason'))
+             FROM tasks t JOIN events e ON e.seq>=t.done_seq
+             WHERE t.id=?1 AND t.done_seq>0 AND e.source='daemon' AND e.kind IN (?2,?3)
+               AND json_extract(e.data,'$.scope.task')=t.id
+               AND json_extract(e.data,'$.scope.rev')=t.rev
+               AND json_extract(e.data,'$.scope.gen')=t.gen
+             ORDER BY e.seq DESC LIMIT 1",
+            params![task, first, second],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional())
+    .flatten();
+    if let Some(detail) = detail {
+        wait.next_step = format!("{detail}\n\n{}", wait.next_step);
+        if detail.starts_with("Task result changes paths outside its write scope") {
+            let action = "Edit the Task if its write scope is incorrect.";
+            wait.owner_action = Some(match wait.owner_action {
+                Some(next) if reason == "budget" => format!("{action} {next}"),
+                _ => action.to_owned(),
+            });
+        }
+    }
+    Ok(wait)
 }
 
 pub(super) fn replay<T: serde::de::DeserializeOwned>(
@@ -932,7 +990,10 @@ pub(super) fn edit_task_definition_tx(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,
     now: i64,
-    apply_execution: impl FnOnce(&TaskDefinition, Option<String>) -> Result<i64>,
+    apply_execution: impl FnOnce(
+        &TaskDefinition,
+        Option<String>,
+    ) -> Result<core::TaskExecutionTransition>,
 ) -> Result<TaskMutationResponse> {
     request.validate()?;
     let task = task_summary(tx, &request.task_id)?;
@@ -947,11 +1008,11 @@ pub(super) fn edit_task_definition_tx(
     }
     if !matches!(
         task.status,
-        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running
+        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Held
     ) {
         return Err(Error::new(
             ErrorCode::TransitionNotAllowed,
-            "Only ready, claimed, or running Tasks can be edited",
+            "Only ready, claimed, running, or held Tasks can be edited here",
         ));
     }
     if request.definition.mode != task.mode {
@@ -1003,10 +1064,19 @@ pub(super) fn edit_task_definition_tx(
     } else {
         None
     };
-    let rev = apply_execution(&definition, unmet_dependency)?;
+    let execution = apply_execution(&definition, unmet_dependency)?;
+    let rev = execution.state.rev;
+    let reset_plan = task.mode == TaskMode::Aggregate && task.status == TaskStatus::Held;
     db!(tx.execute(
         "UPDATE tasks SET rev=?2,request=?3,scope=?4,kind=?5,review=?6,depends=?7,
-        gate_wait=NULL,updated_at=?8,project_id=?9 WHERE id=?1",
+          gate_wait=NULL,result=NULL,queue_ticket=0,updated_at=?8,project_id=?9,
+          prev_status=CASE WHEN ?10 THEN NULL ELSE prev_status END,
+          held_reason_before=CASE WHEN ?10 THEN NULL
+              WHEN ?11 AND held_reason IN ('budget','blocked:owner_stop') THEN 'children'
+              ELSE held_reason_before END,
+          plan_ready=CASE WHEN ?11 THEN 0 ELSE plan_ready END,
+          plan_pending_id=CASE WHEN ?11 THEN NULL ELSE plan_pending_id END
+         WHERE id=?1",
         params![
             task.task_id,
             rev,
@@ -1017,9 +1087,12 @@ pub(super) fn edit_task_definition_tx(
             encode_json(&definition.depends)?,
             now,
             definition.project_id,
+            task.status == TaskStatus::Held && execution.state.status != TaskStatus::Held,
+            reset_plan,
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
+    super::task_attempts::persist_task_edit_tx(tx, &execution, task.rev, now)?;
     super::coordination::sync_owner_wait_tx(
         tx,
         &format!("task-claim:{}", task.task_id),
@@ -1030,10 +1103,10 @@ pub(super) fn edit_task_definition_tx(
         id: request.id.clone(),
         task_id: task.task_id,
         rev,
-        status: task.status,
+        status: execution.state.status,
         budget_root_id: task.budget_root_id,
-        held_reason: task.held_reason,
-        plan_ready: task.plan_ready,
+        held_reason: execution.state.held_reason,
+        plan_ready: task.plan_ready && !reset_plan,
     })
 }
 

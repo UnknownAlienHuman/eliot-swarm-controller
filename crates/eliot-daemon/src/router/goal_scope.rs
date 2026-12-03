@@ -275,10 +275,22 @@ pub(super) fn task_result_finding(
         })
         .collect::<Vec<_>>();
     if !outside.is_empty() {
-        return Some(finding(
+        let paths = finding(
             "Task result changes paths outside its write scope",
             &outside,
-        ));
+        );
+        let scope = if scope.is_empty() {
+            "<unrestricted>".to_owned()
+        } else {
+            scope.join(", ")
+        };
+        let policy_scope = if project_scope.is_empty() {
+            "<unrestricted>".to_owned()
+        } else {
+            project_scope.join(", ")
+        };
+        let limits = format!("Task write scope: {scope}\nProject write scope: {policy_scope}");
+        return Some(with_finding(&paths, Some(&limits), FINDING_BYTES * 2));
     }
     let inputs = normalized(policy.map_or(&[][..], |policy| policy.check_inputs.as_slice()));
     let changed = paths
