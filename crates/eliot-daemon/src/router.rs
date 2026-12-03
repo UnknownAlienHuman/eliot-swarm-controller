@@ -167,7 +167,7 @@ const MODE_RESTART: u8 = 2;
 const MODE_DRAIN: u8 = 3;
 const MODE_FORCE: u8 = 4;
 const RESTART_LEASE: Duration = Duration::from_secs(120);
-const RESTART_DRAIN_GRACE: Duration = Duration::from_secs(60);
+const RESTART_SEAL_GRACE: Duration = Duration::from_secs(10);
 const RESTART_WRITES_BUSY: &str = "an admitted mutation is still running";
 
 struct RestartLease {
@@ -182,7 +182,9 @@ impl RestartLease {
         let now = tokio::time::Instant::now();
         let deadline = now
             + drain_seconds.map_or(RESTART_LEASE, |seconds| {
-                Duration::from_secs(seconds) + RESTART_DRAIN_GRACE
+                Duration::from_secs(seconds)
+                    + command_verbs::update_stop_settle_wait()
+                    + RESTART_SEAL_GRACE
             });
         Self {
             id,
@@ -8007,7 +8009,11 @@ impl Router {
         } else {
             Some("an admitted Store operation is still running".to_owned())
         };
-        Ok(eliot_core::api::DaemonRestartStatusResponse { blocker })
+        Ok(eliot_core::api::DaemonRestartStatusResponse {
+            blocker,
+            interrupt_settle_seconds: lossless
+                .then(|| command_verbs::update_stop_settle_wait().as_secs()),
+        })
     }
 
     fn restart_blocker(

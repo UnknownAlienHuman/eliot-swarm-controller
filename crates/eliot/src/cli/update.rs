@@ -40,7 +40,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 // Leave ten seconds inside the daemon's post-drain lease for the final
 // restart or cancellation. An ordinary Stop can spend ten seconds on the
 // interrupt, five on its turn, and thirty on the native stop RPC alone.
-const INTERRUPT_SETTLE_WAIT: Duration = Duration::from_secs(50);
+const LEGACY_INTERRUPT_SETTLE_WAIT: Duration = Duration::from_secs(50);
 const RESUME_WAIT: Duration = Duration::from_secs(120);
 const UPDATE_READBACK_CONCURRENCY: usize = 16;
 
@@ -943,28 +943,24 @@ async fn drain_prepared(
             .ok_or_else(|| Failure::new(4, "restart commit is missing its preparation id"))?,
     };
     let mut supports_progress = true;
+    let mut settle_wait = LEGACY_INTERRUPT_SETTLE_WAIT;
     loop {
         check_same_daemon(path, old)?;
         let blocker = if supports_progress {
-            let progress = timeout(
-                Duration::from_secs(5),
-                crate::cli::support::call_typed::<_, DaemonRestartStatusResponse>(
-                    path,
-                    "daemon.restart_status",
-                    &progress_request,
-                ),
-            )
-            .await
-            .map_err(|_| Failure::timeout())?;
-            match progress {
-                Ok(response) => response.blocker,
-                Err(error) if error.code == ErrorCode::Unsupported => {
+            match read_restart_status(path, &progress_request).await {
+                Ok(response) => {
+                    if let Some(seconds) = response.interrupt_settle_seconds {
+                        settle_wait = Duration::from_secs(seconds);
+                    }
+                    response.blocker
+                }
+                Err(error) if error.code.as_deref() == Some("unsupported") => {
                     // An older daemon still needs a bound Restart attempt
                     // to extend its lease, so pace the compatibility path.
                     supports_progress = false;
                     None
                 }
-                Err(error) => return Err(Failure::for_read(error)),
+                Err(error) => return Err(error),
             }
         } else {
             None
@@ -990,15 +986,17 @@ async fn drain_prepared(
                     format!("admitted work did not finish before the update deadline. {blocker}"),
                 ));
             }
-            deadline = Instant::now() + INTERRUPT_SETTLE_WAIT;
-            Box::pin(stop_active_turns(
-                path,
-                old,
-                &progress_request.restart_id,
-                deadline,
-                stopped,
-            ))
-            .await?;
+            deadline = Instant::now() + settle_wait;
+            tokio::select! {
+                result = Box::pin(stop_active_turns(
+                    path, old, &progress_request.restart_id, deadline, stopped,
+                )) => result?,
+                error = Box::pin(refresh_restart_lease(path, &progress_request)),
+                    if supports_progress =>
+                {
+                    return Err(error);
+                }
+            }
         }
         if Instant::now() >= next_report {
             diag!("Update drain: {blocker}");
@@ -1015,6 +1013,32 @@ async fn drain_prepared(
             reason = "The update command polls restart settlement and reports drain progress"
         )]
         sleep(interval.min(deadline.saturating_duration_since(Instant::now()))).await;
+    }
+}
+
+async fn read_restart_status(
+    path: &Path,
+    request: &DaemonRestartStatusRequest,
+) -> Result<DaemonRestartStatusResponse, Failure> {
+    timeout(
+        Duration::from_secs(5),
+        crate::cli::support::call_typed(path, "daemon.restart_status", request),
+    )
+    .await
+    .map_err(|_| Failure::timeout())?
+    .map_err(Failure::for_read)
+}
+
+async fn refresh_restart_lease(path: &Path, request: &DaemonRestartStatusRequest) -> Failure {
+    loop {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Keep the bound restart lease alive while reading interrupted Stops"
+        )]
+        sleep(Duration::from_secs(30)).await;
+        if let Err(error) = read_restart_status(path, request).await {
+            return error;
+        }
     }
 }
 

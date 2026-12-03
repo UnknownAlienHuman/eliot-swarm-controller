@@ -180,7 +180,7 @@ Launcher передаёт argv prefix и хвост после `--` отдель
 | send / note / done / blocked | Команда агента с id; done запускает проверку, не ставит Task done |
 | check / merge | Проверка кандидата либо постановка в очередь; не обходят gate |
 | console / bg | Сессия и фоновые процессы через свой runtime/custody |
-| inbox / approve | Inbox reads current Task waits, claim blockers, Holds and Gates with the reason, next automatic step and owner action. Approval or rejection binds the specific Gate and its current subject and revisions. Read the outcome by the original decision id. |
+| inbox / approve | CLI, MCP and Fluent read the same committed `owner.inbox` page with the reason, next automatic step and owner action. A Task has one primary wait row. Scoped Envelopes retain their own identity. `owner.decide` with choice `acknowledge` records that the Owner saw the exact Envelope and leaves the blocker visible. Budget decisions use the existing `task.budget.approve` transaction. Approval or rejection binds the specific Gate and its current subject and revisions. Read the outcome by the original decision id. |
 | stop / resume | Долговечный owner_stop и явное разрешение продолжить |
 | interrupt / steer | Interrupt targets the exact current turn. Steer targets that turn or queues for the next eligible turn under the same live Attempt scope when native steer is unavailable. |
 | configure effort | Owner override следующего хода того же Attempt по [routing.md](routing.md#параметры-следующего-хода); закреплённая model не меняется |
@@ -204,6 +204,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | task.manager.start | Явное назначение; по умолчанию менеджера цели назначает controller. Owner либо текущий ProjectAssignment manager для проекта; `{id, task_id, expected_rev}`. Только второй вариант требует действующую project lease | Один bounded manager Attempt на том же goal budget; сохраняет источник полномочия, не создаёт analyst split или отдельный child Task |
 | task.plan | текущий manager Attempt; `{id, task_id, rev, gen, attempt_id, full_next_child_set}`. Полный набор содержит retained child id/rev и новые definitions, allocations и criteria mapping | `accepted_pending` с `plan_pending_id`; manager останавливается и drain-ится, после чего controller атомарно применяет один edit `rev+1` и создаёт дочерние Task только после финального учёта usage. Повтор того же id сохраняет те же child ids |
 | task.edit | owner либо назначенный manager в пределах scope/бюджета; expected_rev, полная проверенная definition. Изменение parent доступно owner, требует expected_rev обоих родителей, quiescent subtree и того же budget_root_id | Применённая rev+1 либо accepted_pending с pending_edit_id; aggregate остаётся aggregate. Reparent и проверка scope/ролей существующих детей атомарны; при уже ожидающей иной правке — edit_pending, без перезаписи тела |
+| task.gate.get | Owner, Task id | Read the current Gate identity, subject, revisions and decision state. |
+| task.gate.decide | Owner, operation id, Task id, expected rev, Gate id, optional rejection reason | Admit the merge decision and retain its outcome by operation id. Approval authorizes the worker to recheck the exact Step. Rejection returns the Task to the scoped continuation or fresh claim. |
 | task.cancel | owner; expected_rev, reason | Принятый cancel либо pending cancel во время уже отправленного эффекта; done-публикация не откатывается |
 | task.stop | owner; expected_rev, reason | Owner-пауза или pending owner_stop; сохраняет исходную причину hold |
 | task.resume | owner; expected_rev | Снимает только owner_stop, затем перепроверяет исходный hold/этап; не обещает немедленный запуск |
@@ -212,6 +214,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | config.edit / routes.edit / workflow.edit | owner; expected_rev, проверенное целое определение | Новая ревизия и export_pending; старое определение остаётся при отказе |
 | routes.get | Owner, no arguments | Accepted routes definition and `routes_rev`. Revision is 0 before first acceptance. |
 | workflow.get | Owner, no arguments | Accepted workflow definition and `workflow_rev`. Revision is 0 before first acceptance. |
+
+Use `swarm task gate --task-id <ID>` to read the active Gate and `swarm task gate-decide --task-id <ID> --expected-rev <REV> --gate-id <GATE_ID> --id <ULID>` to approve it. Supply `--reject <REASON>` for rejection. Repeat the original decision and id to read its admitted outcome.
 
 `task.create` requires `definition.project_id` to name a registered Project. The Project binding is part of the definition digest and exported `task.md`, is visible in `task.get`, and stays immutable through `task.edit`. The CLI takes the registered Project ID from `swarm task create --project`.
 

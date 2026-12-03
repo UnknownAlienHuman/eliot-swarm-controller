@@ -517,7 +517,7 @@ done ставят два пути, и других нет: интегратор 
 
 Зависимости. depends проверяются на циклы при task.create и task.edit. Зависимость в held — просто ожидание. Правка задачи в done не допускается: продолжение — новая Task с parent.
 
-Gate rollout. Starting in Stage 3, workflow/config edits pass through Store and `export_pending` before any side effect. Stage 3 also exposes the owner-only `task.budget.get` read and `task.budget.approve` mutation for an open budget-extension Gate; approval remains revision- and Gate-bound. The full owner inbox/UI is still a later stage, while automatic extensions continue to use the existing controller path.
+Gate rollout. Starting in Stage 3, workflow/config edits pass through Store and `export_pending` before any side effect. Stage 3 also exposes the owner-only `task.budget.get` read and `task.budget.approve` mutation for an open budget-extension Gate; approval remains revision- and Gate-bound. Stage 7 adds the main publication decision on the prepared Step. Automatic extensions continue through the existing controller. The unified Inbox uses the committed Gate read.
 
 ### Условия Gate
 
