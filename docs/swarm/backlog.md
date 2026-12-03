@@ -355,25 +355,33 @@ Open alongside earlier stages.
 
 ## Этап 11. Облако и удалённый MCP
 
-Контекст: [plugins/cloud-agents.md](implementation/plugins/cloud-agents.md), [remote-mcp.md](implementation/remote-mcp.md), [plugins/github.md](implementation/plugins/github.md), [runtime.md](implementation/runtime.md), [plugins/README.md](implementation/plugins/README.md).
+Context — [Cloud agents](implementation/plugins/cloud-agents.md), [Remote MCP](implementation/remote-mcp.md), [GitHub](implementation/plugins/github.md), [Runtime](implementation/runtime.md), [Plugin contracts](implementation/plugins/README.md).
 
-**Цель.** Удалённый исполнитель работает по тем же Task/Attempt/Candidate и не получает права публикации main.
+**Цель.** Run a Task Attempt with one qualified cloud provider and accept its work through the ordinary Candidate path. Allow remote MCP clients to discover and invoke only the methods and projects their current Grant permits.
 
-**Что появляется.** Remote Runtime, external_ref/poll_cursor/last_seen, таблица состояний провайдера, маркер операции; Access/JWT/Grant и remote-флаг METHODS.
+**Что появляется.** A Store-backed remote Runtime binding for the selected adapter and an explicit Grant for the existing Access-protected MCP origin.
 
-- [ ] Выбрать и квалифицировать один облачный адаптер: создание, поиск по маркеру после потерянного ответа, состояния, финальный OID, отмена и ограничения. Jules может быть выбран первым; остальные провайдеры не prerequisite этого этапа.
-- [ ] Получать кандидат в выделенный ref, сканировать до локальных проверок. Неизвестное состояние провайдера не принимать за успех; orphan не освобождает слот и не допускается к merge.
-- [ ] Закрепить cloudflared >= 2026.11.0 и явно включить URL normalization; проверить encoded separators, dot segments и semicolon parameters на реальном ingress по [remote-mcp.md](implementation/remote-mcp.md).
-- [ ] Проверять JWT и Grant до вызова; список и выполнение фильтровать одинаково. Без ключей проверки JWT возвращать недоступность, а не доступ.
-- [ ] Claude Code web, Copilot, Cursor и Codex cloud квалифицировать отдельно до включения; отсутствие проверенного поиска/идемпотентности не обходить слепым повтором. Они не блокируют приёмку выбранного адаптера.
+Base — `de9d6d7a7428b0b8192fb8967d9d11c9de121aa3`, 2026-12-03.
+Open alongside earlier stages.
 
-**Что удаляется.** Неограниченный доступ remote к общему реестру; отдельные облачные модели задач и неаудируемые способы получения результата. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 11`.
+- [ ] **Qualify one cloud adapter.** Verify the selected API, credentials and repository scope on a disposable project. Exercise create, exact marker readback after a lost reply, bounded polling, terminal states, cancellation or its explicit refusal, and a result that can be pinned to a Git OID. Record which operations the provider can prove. An ambiguous or incomplete marker search leaves create unknown.
+  Needs: Stage 10's credential contract and one available provider account with a test repository.
+- [ ] **Run one remote Task Attempt through the existing lifecycle.** Commit the scoped start intent and operation marker before dispatch. Extend the Store's existing Runtime start intent with the provider session reference, polling position, last observation and provider state. Recover the same start after restart. Cancel the Task immediately when requested. Keep the original Attempt's account slot reserved while external execution is unproven. Mark the Attempt orphaned, notify the owner, and settle that reservation on exact terminal readback. Unknown provider states and orphan output cannot enter the Candidate path.
+  Needs: item 1 and the existing Stage 3 Attempt admission and Stage 6 Runtime and account custody paths.
+- [ ] **Import one verified cloud result as a Candidate.** Fetch the bound terminal result into a dedicated ref, pin the exact OID and scan it before admitting the ordinary Candidate. Retry an uncertain import from the known session and original operation. Run the existing local checks and review on the pinned OID. Qualify the cloud repository policy by proving that the provider cannot push to main and that the existing integrator can publish the approved Candidate.
+  Needs: item 2, the Stage 4 Candidate path, and the Stage 5 forge and repository policy checks.
+- [ ] **Qualify the Access-protected MCP ingress.** Reuse the supervised loopback origin and tunnel. Use the current supported `cloudflared` release, explicitly enable ingress URL normalization, and verify that alternate path forms pass the same Access and origin checks or are rejected. Qualify origin-side signature, issuer, audience, token times, human identity and session binding. Verify bounded JWKS refresh and return 503 when JWKS is unavailable and no usable cached key can verify the request.
+  Needs: an Access application and test tunnel controlled by the owner.
+- [ ] **Use the same Grant for remote discovery and invocation.** Give public Access-protected HTTP callers remote authority only. Apply the same default-deny registry and Grant decision to discovery and calls, including project-scoped Task reads. Recheck identity, Grant revision, expiry and the Store-resolved scope at mutation admission. Preserve existing project assignment and membership fences. Commit the mutation outcome and redacted audit event together, and prove same-ID recovery after a lost reply for an authorized caller. Qualify one explicit read and one permitted mutation with a real client, including revocation during an open session.
+  Needs: item 4 and the existing registry, project scope, and Store command admission paths.
 
-**Критерии приёмки.** Для одного явно выбранного и квалифицированного адаптера потерянный ответ создания не даёт вторую сессию; OID проверяется локально; remote-клиент не видит и не вызывает методы вне Grant; облачный push main запрещён. Остальные адаптеры не являются prerequisite. Сценарии 18–21. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+**Что удаляется.** Retire the wider HTTP authority and the remote allowlists that the shared Grant decision replaces. Keep the existing local command path. The [Stage 11 code map](code-map.toml) identifies the affected owners and callers.
 
-**Зависимости.** Этап 10, работающие ruleset/forge и контракт unknown.
+**Критерии приёмки.** One real provider runs a Task Attempt, survives a lost create reply without a duplicate session, and hands off one checked Candidate by OID. Unproven custody stays reserved and the provider cannot push to main on the qualified route. One real MCP client can discover and invoke only the methods allowed for its current project Grant. Verify [scenarios 18–21](implementation/scenarios.md).
 
-**На реальной машине.** Настоящий провайдер, Access/cloudflared, JWKS и expiry/revocation, path-варианты /mcp. Непроверенный продукт не входит в закрытые критерии.
+**Зависимости.** Cloud execution uses the existing Task, Runtime, Candidate and forge paths and Stage 10 credential handling. Remote MCP uses its own Access and Grant prerequisites and can proceed independently.
+
+**На реальной машине.** Record the actual provider API, tunnel and client versions and the observed outcomes. Additional providers, clients and hosting products stay outside this opening.
 
 ## Этап 12. Вторая волна и эксплуатация
 
