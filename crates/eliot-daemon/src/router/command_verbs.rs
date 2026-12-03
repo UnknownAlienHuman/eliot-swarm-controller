@@ -1024,12 +1024,16 @@ impl Router {
                     self.redact_native_value(&mut value);
                     self.normalize_configure_failure(&mut value, &agent.harness);
                     let _ = self.settle(id, CommandState::Unknown, Some(value)).await;
+                    self.try_native_configure_readback(id, agent).await;
                     return;
                 }
                 _ => None,
             },
             Err(error) => {
                 self.settle_plugin_error(id, &error).await;
+                if !native_no_write(error.code.as_str()) {
+                    self.try_native_configure_readback(id, agent).await;
+                }
                 return;
             }
         };
@@ -1047,6 +1051,7 @@ impl Router {
                 ),
             )
             .await;
+            self.try_native_configure_readback(id, agent).await;
             return;
         };
         let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
@@ -1127,6 +1132,38 @@ impl Router {
                     )
                     .await;
             }
+        }
+    }
+
+    async fn try_native_configure_readback(&self, id: &str, agent: &Agent) {
+        let capabilities = eliot_core::api::HarnessCapabilities::of(&agent.harness);
+        if !capabilities.configure_resolution_readback {
+            return;
+        }
+        let Some(proof) = self.configure_readback(agent, id).await else {
+            return;
+        };
+        let config = self
+            .inner
+            .store
+            .lock()
+            .await
+            .apply_unknown_native_configure(&proof, now_ms());
+        if let Ok(config) = config {
+            let mut outcome = json!({
+                "state": "applied",
+                "requested": {"model": config.requested_model, "effort": config.requested_effort},
+                "effective": {"model": config.model, "effort": config.effort},
+                "config_revision": config.revision,
+                "application": config.application,
+                "harness": agent.harness,
+                "resolution_source": "native_readback",
+            });
+            if capabilities.configure_reports_accepted_model {
+                outcome["accepted_model"] = json!(config.model);
+                outcome["effective"]["model"] = Value::Null;
+            }
+            let _ = self.settle(id, CommandState::Applied, Some(outcome)).await;
         }
     }
 

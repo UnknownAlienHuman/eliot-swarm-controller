@@ -403,7 +403,7 @@ impl Router {
             None
         };
         let readback = match live_agent {
-            Some(agent) => self.configure_readback(&agent).await,
+            Some(agent) => self.configure_readback(&agent, &request.command_id).await,
             None => None,
         };
         let change = {
@@ -427,26 +427,32 @@ impl Router {
         })
     }
 
-    async fn configure_readback(
+    pub(super) async fn configure_readback(
         &self,
         agent: &eliot_core::Agent,
+        operation_id: &str,
     ) -> Option<eliot_store::ConfigureReadback> {
         let snapshot = self
             .inner
             .plugin_host
-            .probe_snapshot(agent, None)
+            .probe_snapshot_for_command(agent, operation_id)
             .await
             .ok()?;
         if snapshot["agent_id"].as_str() != Some(agent.id.as_str())
+            || snapshot["command_id"].as_str() != Some(operation_id)
             || snapshot["generation"].as_i64() != Some(agent.generation)
             || snapshot["state"].as_str() != Some("idle")
             || !snapshot.get("active_turn").is_some_and(Value::is_null)
+            || snapshot["native_scope"].as_str() != agent.native_scope.as_deref()
+            || snapshot["native_ref"].as_str() != agent.native_ref.as_deref()
         {
             return None;
         }
         Some(eliot_store::ConfigureReadback {
             agent: agent.id.clone(),
+            operation_id: operation_id.to_owned(),
             generation: agent.generation,
+            native_scope: snapshot["native_scope"].as_str()?.to_owned(),
             native_ref: snapshot["native_ref"].as_str()?.to_owned(),
             model: snapshot["native_model"].as_str()?.to_owned(),
         })
