@@ -190,6 +190,7 @@ impl Store {
                     wall_left_ms, usd_left, encode_json(&counters)?, now],
             ));
                 insert_revision(tx, &request.id, 1, None, &definition)?;
+                sync_task_wait_tx(tx, &request.id, held_reason, now)?;
                 Ok(TaskMutationResponse {
                     id: request.id.clone(),
                     task_id: request.id.clone(),
@@ -765,6 +766,62 @@ pub(super) fn record_task_control_tx(
     Ok(())
 }
 
+pub(super) fn sync_task_wait_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    reason: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let wait = reason.map(task_owner_wait);
+    super::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), wait.as_ref(), now)
+}
+
+pub(super) fn set_provider_wait_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    scope: Option<&str>,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET provider_wait_scope=?2 WHERE id=?1",
+        params![task, scope],
+    ));
+    Ok(())
+}
+
+pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
+    let (reason, next_step, owner_action) = match reason {
+        "provider" => (
+            "provider",
+            "Recheck this Task when its provider Hold is lifted.",
+            None,
+        ),
+        "infra" => (
+            "infra",
+            "Recheck the failed infrastructure before dispatch.",
+            None,
+        ),
+        "children" => (
+            "children",
+            "Recheck after child planning or a child outcome.",
+            None,
+        ),
+        "dependency" => ("dependency", "Recheck when the dependency changes.", None),
+        "analysis" => ("analysis", "Recheck when analysis is available.", None),
+        "budget" => (
+            "budget",
+            "Recheck the Task budget.",
+            Some("Review the budget extension if automatic extensions are exhausted."),
+        ),
+        _ => ("task_held", "Recheck when the Task blocker changes.", None),
+    };
+    eliot_core::api::OwnerWait {
+        reason: reason.to_owned(),
+        next_step: next_step.to_owned(),
+        next_at_ms: None,
+        owner_action: owner_action.map(str::to_owned),
+    }
+}
+
 pub(super) fn replay<T: serde::de::DeserializeOwned>(
     conn: &Connection,
     id: &str,
@@ -930,6 +987,12 @@ pub(super) fn edit_task_definition_tx(
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
+    super::coordination::sync_owner_wait_tx(
+        tx,
+        &format!("task-claim:{}", task.task_id),
+        None,
+        now,
+    )?;
     Ok(TaskMutationResponse {
         id: request.id.clone(),
         task_id: task.task_id,
@@ -1310,7 +1373,33 @@ pub(super) fn apply_task_execution_state_tx(
             "Task execution state changed during transition",
         ));
     }
-    Ok(())
+    if state.status != TaskStatus::Ready {
+        super::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("task-claim:{}", state.task_id),
+            None,
+            now,
+        )?;
+    }
+    if state.status == TaskStatus::Running {
+        let trial: bool = db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks t JOIN provider_holds h ON h.scope=t.provider_wait_scope
+               WHERE t.id=?1)",
+            [&state.task_id], |row| row.get(0)
+        ));
+        if trial {
+            return Ok(());
+        }
+    }
+    sync_task_wait_tx(
+        tx,
+        &state.task_id,
+        state
+            .held_reason
+            .as_deref()
+            .filter(|_| state.status == TaskStatus::Held),
+        now,
+    )
 }
 
 pub(super) fn pin_task_workflow_tx(
