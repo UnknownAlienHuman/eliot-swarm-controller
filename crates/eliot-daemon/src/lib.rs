@@ -16,6 +16,9 @@ mod daemon_process;
 mod fs_invalidation;
 mod git_actions;
 mod git_integration;
+pub use git_actions::task_publication::hardened::{
+    HELPER as HARDENED_GITHUB_HELPER, helper_stdio as hardened_github_stdio,
+};
 mod git_monitor;
 mod harness_capabilities;
 pub(crate) mod logging;

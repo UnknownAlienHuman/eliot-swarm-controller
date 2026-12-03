@@ -191,6 +191,12 @@ pub(crate) async fn freeze(
         let publication = git.publication.as_ref().ok_or_else(|| {
             Error::new(ErrorCode::NotAllowed, "project has no publication approval")
         })?;
+        if publication.hardened.is_some() {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Hardened GitHub publication requires the journaled Task route",
+            ));
+        }
         let approved_endpoint = publication.remotes.get(remote).ok_or_else(|| {
             Error::new(ErrorCode::NotAllowed, "publication remote is not approved")
         })?;
@@ -1134,7 +1140,7 @@ fn reject_unmerged_paths(snapshot: &GitSnapshot) -> Result<()> {
     Ok(())
 }
 
-fn verify_github_integration(gh: &ProjectGitHubCliView, endpoint: &str) -> Result<()> {
+pub(crate) fn verify_github_integration(gh: &ProjectGitHubCliView, endpoint: &str) -> Result<()> {
     gh.validate()?;
     let program = Path::new(&gh.program);
     let config_dir = Path::new(&gh.config_dir);
@@ -1577,7 +1583,7 @@ async fn create_pull_request(
     .await)
 }
 
-async fn run_gh(
+pub(crate) async fn run_gh(
     gh: &ProjectGitHubCliView,
     args: &[&str],
     workspace: &str,

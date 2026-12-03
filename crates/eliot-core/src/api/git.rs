@@ -201,6 +201,35 @@ pub struct FrozenGitFetch {
     /// When present, this is the receipt for the explicitly approved manager helper.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_helper: Option<FrozenSetupFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardened: Option<HardenedGitHubBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HardenedGitHubBinding {
+    pub policy: super::agent_views::HardenedGitHubPublication,
+    pub cli: super::ProjectGitHubCliView,
+}
+
+impl HardenedGitHubBinding {
+    pub fn validate(&self) -> Result<()> {
+        self.policy.validate()?;
+        self.cli.validate()?;
+        if self.cli.host != "github.com"
+            || self.cli.base_ref != "main"
+            || self
+                .cli
+                .repository
+                .split('/')
+                .any(|part| matches!(part, "." | ".."))
+        {
+            return Err(invalid(
+                "Hardened publication requires github.com and refs/heads/main",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl FrozenGitFetch {
@@ -234,6 +263,20 @@ impl FrozenGitFetch {
         }
         if let Some(receipt) = &self.credential_helper {
             validate_setup_file(receipt)?;
+        }
+        if let Some(hardened) = &self.hardened {
+            hardened.validate()?;
+            if self.credential_helper.is_some()
+                || self.source_ref != "refs/heads/main"
+                || !self.endpoint.eq_ignore_ascii_case(&format!(
+                    "https://github.com/{}.git",
+                    hardened.cli.repository
+                ))
+            {
+                return Err(invalid(
+                    "Hardened Git transport requires its exact approved repository, ref and credential source",
+                ));
+            }
         }
         Ok(())
     }

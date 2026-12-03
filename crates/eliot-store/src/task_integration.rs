@@ -547,7 +547,7 @@ impl Store {
     pub fn begin_integration_push(
         &mut self,
         id: &str,
-        qualified: (&FrozenGitFetch, &str),
+        qualified: (&FrozenGitFetch, &str, Option<&str>),
         scan: &SecretScanKey,
         sender_boot: &str,
         now: i64,
@@ -558,6 +558,10 @@ impl Store {
             if step.phase != IntegrationPhase::PushPlanned
                 || &step.transport != qualified.0
                 || step.candidate.base != qualified.1
+                || step.transport.hardened.is_some() != qualified.2.is_some()
+                || qualified.2.is_some_and(|receipt| {
+                    receipt.len() != 64 || !receipt.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
                 || step.new_oid.as_deref() != Some(scan.tip.as_str())
                 || step.candidate.base != scan.base
                 || step.candidate.tree != scan.tree
@@ -571,6 +575,9 @@ impl Store {
                 "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
                 "old_oid":qualified.1,
             });
+            if let Some(receipt) = qualified.2 {
+                admissions["hardened_github"] = json!(receipt);
+            }
             admissions["secret_scan"] = json!({
                 "key":scan, "receipt":clean_secret_scan_receipt_on(tx, scan)?
                     .ok_or_else(|| stale("Outgoing range has no clean secret scan receipt"))?,
@@ -927,19 +934,25 @@ fn verify_publication_target(
             .with_where("publication.target.registration")
     })?;
     let git = project.git.as_ref();
+    let publication = git.and_then(|git| git.publication.as_ref());
+    let hardened = publication.and_then(|publication| publication.hardened.as_ref());
     if project.id != transport.repository
         || project.revision != transport.registration_revision
         || project.checkout != transport.canonical_checkout
         || project.repo_common_dir != transport.common_dir
         || transport.source_ref != "refs/heads/main"
-        || git.and_then(|git| git.credential_helper)
+        || hardened != transport.hardened.as_ref().map(|binding| &binding.policy)
+        || (hardened.is_some()
+            && publication.and_then(|publication| publication.github_cli.as_ref())
+                != transport.hardened.as_ref().map(|binding| &binding.cli))
+        || git
+            .and_then(|git| git.credential_helper)
+            .filter(|_| hardened.is_none())
             != transport
                 .credential_helper
                 .as_ref()
                 .map(|_| core::api::GitCredentialHelper::Manager)
-        || git
-            .and_then(|git| git.publication.as_ref())
-            .and_then(|publication| publication.remotes.get(&transport.remote))
+        || publication.and_then(|publication| publication.remotes.get(&transport.remote))
             != Some(&transport.endpoint)
     {
         return Err(
