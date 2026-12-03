@@ -698,6 +698,9 @@ impl Router {
                         .reconcile_revoked_task_workspace(&intent.scope, workspace)
                         .await
                 {
+                    if workspace.stop_proof.is_some() {
+                        return Err(error);
+                    }
                     crate::logging::record(
                         &self.secret_policy_snapshot(),
                         "task.workspace_stop_unconfirmed",
@@ -871,19 +874,26 @@ impl Router {
                     .await
             }
             Err(failure) => {
-                let change = self.inner.store.lock().await.mark_task_start_unknown(
-                    &scope,
-                    NativeWorkEvidence::Unknown,
-                    now_ms(),
-                )?;
-                self.publish_locked(&change.events);
-                self.defer_task_intent(
-                    &scope,
-                    TaskIntentWork::Readback,
-                    "task.launch_unconfirmed",
-                    &failure.error,
-                )
-                .await
+                let work = {
+                    let mut store = self.inner.store.lock().await;
+                    let change = store.mark_task_start_unknown(
+                        &scope,
+                        NativeWorkEvidence::Unknown,
+                        now_ms(),
+                    )?;
+                    self.publish_locked(&change.events);
+                    if scope.op_id.starts_with("edit-resume-")
+                        && store.task_runtime_intent(&scope)?.is_some_and(|start| {
+                            start.process_identity.is_some() && start.initial_turn_op_id.is_none()
+                        })
+                    {
+                        TaskIntentWork::RecoverStart
+                    } else {
+                        TaskIntentWork::Readback
+                    }
+                };
+                self.defer_task_intent(&scope, work, "task.launch_unconfirmed", &failure.error)
+                    .await
             }
         }
     }
