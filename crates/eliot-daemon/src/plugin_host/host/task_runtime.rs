@@ -12,9 +12,12 @@ use eliot_core::{
     CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines, SecretPolicy,
     TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
     TaskRevisionChangedParams, TaskSendConfig,
-    api::{RouteExecutableIdentity, RouteQualificationBinding},
+    api::{
+        RouteExecutableIdentity, RouteQualificationBinding, TaskTurnAction, TaskTurnControlReceipt,
+    },
 };
 use eliot_plugin::sync::LockExt;
+use eliot_store::TaskTurnAdmission;
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -134,6 +137,78 @@ impl PluginHost {
                 "Task runtime plugin is not retained for this ExecutionScope",
             )
         })
+    }
+
+    pub(crate) async fn dispatch_task_turn_control(
+        &self,
+        admission: &TaskTurnAdmission,
+        action: TaskTurnAction,
+    ) -> Result<()> {
+        let scope = &admission.receipt.scope;
+        let endpoint = self
+            .state
+            .running
+            .lock_recover()
+            .task(&scope.execution_scope())
+            .filter(|entry| entry.identity == admission.identity)
+            .map(|entry| entry.endpoint.clone())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "The original Task Runtime is no longer attached",
+                )
+            })?;
+        let command = admission.command(action);
+        command.validate()?;
+        let params = serde_json::to_value(command).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task turn control could not be encoded",
+            )
+        })?;
+        tokio::time::timeout(
+            super::RPC_DEADLINE + super::STOP_GRACE,
+            endpoint.call_task_effect(scope, &scope.op_id, "task.turn_control", params),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Task turn control reply expired. Read the original operation.",
+            )
+        })??;
+        Ok(())
+    }
+
+    pub(crate) async fn read_task_turn_journal(
+        &self,
+        admission: &TaskTurnAdmission,
+    ) -> Result<Option<TaskTurnControlReceipt>> {
+        let Some(journal) =
+            open_runtime_journal(&self.state.data_root, (&admission.runtime).into(), false).await?
+        else {
+            return Ok(None);
+        };
+        let native_id = admission.receipt.native_id();
+        let original = &admission.receipt.scope;
+        for (_, _, batch) in journal.pending().await? {
+            let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task Runtime journal contains an unrelated source",
+                ));
+            };
+            if batch.scope.execution_scope() == original.execution_scope()
+                && batch.scope.rev == original.rev
+                && let Some(event) = batch
+                    .events
+                    .iter()
+                    .find(|event| event.kind == "turn.notice" && event.native_id == native_id)
+            {
+                return admission.decode_source_receipt(&event.data).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) async fn check_task_effort(&self, scope: &CommandScope, effort: &str) -> Result<()> {
@@ -1183,18 +1258,14 @@ impl PluginHost {
         Ok(client)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) async fn adopt_task_runtime(
         &self,
         intent: &eliot_store::TaskRuntimeIntent,
         readback: &CommandScope,
     ) -> Result<Option<Vec<eliot_core::Event>>> {
         use eliot_plugin::peer::journal::Binding;
-        if !crate::harness_capabilities::HarnessCapabilities::of(
-            &intent.attempt.route_binding.harness,
-        )
-        .windows_detached_runtime
-        {
+        if !self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
             return Ok(None);
         }
         let identity = intent.process_identity.clone().ok_or_else(|| {
@@ -1238,10 +1309,13 @@ impl PluginHost {
             &key,
             scope.r#gen,
         )?;
-        if !platform::exact_process_alive(&identity)? {
+        if !super::runtime_platform::is_retained_runtime(&identity) {
             return Ok(None);
         }
+        #[cfg(windows)]
         let stream = bootstrap.attach(&identity, false).await?;
+        #[cfg(target_os = "linux")]
+        let stream = super::runtime_platform::attach(&bootstrap, &identity, false).await?;
         let (reader, writer) = tokio::io::split(stream);
         let connection = super::PluginConnection::new(reader, writer);
         let value = super::read_runtime_start(&connection.client(), &binding).await?;
@@ -1335,9 +1409,9 @@ impl PluginHost {
                 .await
         }
         .await;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Err(error) = &recovered
-            && crate::platform::windows::runtime::is_retained_runtime(identity)
+            && super::runtime_platform::is_retained_runtime(identity)
         {
             self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
                 .await?;
@@ -1440,11 +1514,11 @@ impl PluginHost {
         identity: &ProcessIdentity,
     ) -> Result<Option<i32>> {
         let owner = scope.execution_scope();
-        #[cfg(windows)]
-        let detached = crate::platform::windows::runtime::is_retained_runtime(identity);
-        #[cfg(not(windows))]
+        #[cfg(any(windows, target_os = "linux"))]
+        let detached = super::runtime_platform::is_retained_runtime(identity);
+        #[cfg(not(any(windows, target_os = "linux")))]
         let detached = false;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if detached {
             self.terminate_detached_runtime(
                 &owner,
@@ -1638,7 +1712,7 @@ pub(crate) fn task_scope_key(scope: &CommandScope) -> String {
     format!("task-{}-{}", scope.task, scope.attempt_id)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn task_session_readback(value: &Value) -> TaskNativeSession {
     TaskNativeSession {
         native_scope: value["native_scope"]

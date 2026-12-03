@@ -1200,10 +1200,8 @@ pub enum LaunchPlace {
 /// Command admission).
 pub type LaunchGoal = serde_json::Map<String, Value>;
 
-/// First prompt as one submission: nonblank text rides the launch admission
-/// and the linked `<id>/send` command must appear in the reply. Overrides
-/// exist only on the ad-hoc path, which the daemon validates; a profile
-/// launch freezes the profile as configured.
+/// Submit the first input with the selected launch. A compatible workspace
+/// Goal returns a Task receipt; an Agent launch returns its linked input.
 pub async fn submit_launch(
     data_dir: &Path,
     mutation_id: String,
@@ -1212,7 +1210,10 @@ pub async fn submit_launch(
     text: Option<String>,
     goal: Option<LaunchGoal>,
 ) -> Result<CommandSubmitResponse> {
-    let args = launch_args(target, place, text, goal)?;
+    let mut args = launch_args(target, place, text, goal)?;
+    if !matches!(place, LaunchPlace::Chat) {
+        args["task_intake"] = Value::Bool(true);
+    }
     submit(
         data_dir,
         &submit_request(mutation_id, None, "launch", args)?,

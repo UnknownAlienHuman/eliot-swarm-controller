@@ -1,5 +1,11 @@
 use super::{PluginClient, PluginConnection};
+#[cfg(any(windows, target_os = "linux"))]
+use crate::platform::runtime_protocol::Bootstrap;
+#[cfg(target_os = "linux")]
+use crate::platform::unix::runtime as runtime_platform;
 #[cfg(windows)]
+use crate::platform::windows::runtime as runtime_platform;
+#[cfg(any(windows, target_os = "linux"))]
 use eliot_core::AgentState;
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
@@ -323,7 +329,7 @@ struct PluginEndpoint {
     source_credentials: Arc<[String]>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct AdoptableAgent {
     agent: Agent,
     start: Command,
@@ -345,7 +351,13 @@ enum StartingPlugin {
     Detached {
         child: Box<tokio::process::Child>,
         identity: ProcessIdentity,
-        bootstrap: crate::platform::windows::runtime::Bootstrap,
+        bootstrap: Bootstrap,
+    },
+    #[cfg(target_os = "linux")]
+    Supervised {
+        registration: tokio::net::UnixStream,
+        identity: ProcessIdentity,
+        bootstrap: Bootstrap,
     },
 }
 
@@ -355,6 +367,8 @@ impl StartingPlugin {
             Self::Owned(_) => fallback,
             #[cfg(windows)]
             Self::Detached { bootstrap, .. } => bootstrap.source_credential(),
+            #[cfg(target_os = "linux")]
+            Self::Supervised { bootstrap, .. } => bootstrap.source_credential(),
         }
     }
 
@@ -363,6 +377,8 @@ impl StartingPlugin {
             Self::Owned(_) => false,
             #[cfg(windows)]
             Self::Detached { .. } => true,
+            #[cfg(target_os = "linux")]
+            Self::Supervised { .. } => true,
         }
     }
 
@@ -371,6 +387,8 @@ impl StartingPlugin {
             Self::Owned(child) => child.root_process_identity(),
             #[cfg(windows)]
             Self::Detached { identity, .. } => Ok(identity.clone()),
+            #[cfg(target_os = "linux")]
+            Self::Supervised { identity, .. } => Ok(identity.clone()),
         }
     }
 
@@ -379,14 +397,18 @@ impl StartingPlugin {
         custodies: &AgentCustodies,
         custody_key: &str,
         crash_nonce: &str,
-    ) -> Result<(OwnedChild, PluginConnection, tokio::process::ChildStderr)> {
+    ) -> Result<(
+        OwnedChild,
+        PluginConnection,
+        Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    )> {
         let missing_pipe = || {
             Error::new(
                 ErrorCode::ProcessPipes,
                 "Plugin did not expose its launch pipes",
             )
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = (custodies, custody_key);
         match self {
             Self::Owned(mut child) => {
@@ -394,7 +416,11 @@ impl StartingPlugin {
                 let stdout = child.take_stdout().ok_or_else(missing_pipe)?;
                 let stderr = child.take_stderr().ok_or_else(missing_pipe)?;
                 write_plugin_crash_nonce(&mut stdin, crash_nonce).await;
-                Ok((child, PluginConnection::new(stdout, stdin), stderr))
+                Ok((
+                    child,
+                    PluginConnection::new(stdout, stdin),
+                    Box::new(stderr),
+                ))
             }
             #[cfg(windows)]
             Self::Detached {
@@ -413,13 +439,41 @@ impl StartingPlugin {
                     .register(custody_key, owned)
                     .map_err(AgentSpawnError::into_error)?;
                 let (reader, writer) = tokio::io::split(stream);
-                Ok((owned, PluginConnection::new(reader, writer), stderr))
+                Ok((
+                    owned,
+                    PluginConnection::new(reader, writer),
+                    Box::new(stderr),
+                ))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Supervised {
+                mut registration,
+                identity,
+                bootstrap,
+            } => {
+                crate::platform::unix::supervisor::activate_runtime(
+                    &mut registration,
+                    crash_nonce,
+                    &bootstrap,
+                )
+                .await?;
+                let stream = runtime_platform::attach(&bootstrap, &identity, true).await?;
+                let owned = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
+                let owned = custodies
+                    .register(custody_key, owned)
+                    .map_err(AgentSpawnError::into_error)?;
+                let (reader, writer) = tokio::io::split(stream);
+                Ok((
+                    owned,
+                    PluginConnection::new(reader, writer),
+                    Box::new(tokio::io::empty()),
+                ))
             }
         }
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 async fn read_runtime_start(
     client: &PluginClient,
     binding: &eliot_plugin::peer::journal::Binding,
@@ -826,23 +880,33 @@ async fn replay_agent_source(
 }
 
 impl PluginHost {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn detached_runtime_enabled(&self, harness: &str) -> bool {
+        HarnessCapabilities::of(harness).detached_runtime
+            && (cfg!(windows) || std::env::var_os("ELIOT_CONTAINER_SUPERVISOR").is_some())
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     fn runtime_bootstrap(
         &self,
         binding: eliot_plugin::peer::journal::Binding,
         namespace: &str,
         key: &str,
         generation: i64,
-    ) -> Result<crate::platform::windows::runtime::Bootstrap> {
-        crate::platform::windows::runtime::Bootstrap::new(
+    ) -> Result<Bootstrap> {
+        #[cfg(windows)]
+        let name = crate::platform::custody::agent_custody_name(namespace, key, generation);
+        #[cfg(target_os = "linux")]
+        let name = format!("{namespace}/{key}/{generation}");
+        runtime_platform::new_bootstrap(
             binding,
-            crate::platform::custody::agent_custody_name(namespace, key, generation),
+            name,
             eliot_client::identity_data_scope(&self.state.data_root),
             &self.state.owner_token,
         )
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     async fn report_runtime_custody(
         &self,
         scope: &ExecutionScope,
@@ -871,7 +935,7 @@ impl PluginHost {
                 next_step: "Swarm keeps the old custody reserved and blocks replacement until it can prove exit and drain the retained source.".to_owned(),
                 next_at_ms: None,
                 owner_action: Some(match error.code {
-                    ErrorCode::ProcessIdentity => "Windows could not verify the recorded boot and process birth. Verify the original Runtime and preserve its journal.",
+                    ErrorCode::ProcessIdentity => "The recorded boot and process birth could not be verified. Verify the original Runtime and preserve its journal.",
                     ErrorCode::ProcessCustodyForeign => "This Runtime belongs to another data directory. Check it from the original data directory and preserve its journal.",
                     _ => "Verify whether the original Runtime and its harness have stopped, and preserve the source journal for readback.",
                 }.to_owned()),
@@ -880,7 +944,7 @@ impl PluginHost {
         )
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     async fn terminate_detached_runtime(
         &self,
         scope: &ExecutionScope,
@@ -896,13 +960,36 @@ impl PluginHost {
                 "Retained Runtime custody belongs to another data-directory binding",
             ))
         } else {
-            let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
-            crate::platform::windows::runtime::terminate_retained(
-                identity,
-                &job,
-                Instant::now() + STOP_GRACE + STOP_GRACE,
-            )
-            .await
+            #[cfg(windows)]
+            {
+                let job = crate::platform::custody::agent_custody_name(namespace, key, generation);
+                runtime_platform::terminate_retained(
+                    identity,
+                    &job,
+                    Instant::now() + STOP_GRACE + STOP_GRACE,
+                )
+                .await
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = (key, generation);
+                (|| {
+                    if runtime_platform::namespace_ended(identity)? {
+                        return Ok(());
+                    }
+                    // A live sibling can be signalled by pinned birth. Its
+                    // escaped descendants cannot be ruled out in this image.
+                    match runtime_platform::DetachedProcess::open(identity.clone()) {
+                        Ok(process) => process.terminate()?,
+                        Err(error) if error.code == ErrorCode::ProcessGone => {}
+                        Err(error) => return Err(error),
+                    }
+                    Err(Error::new(
+                        ErrorCode::ProcessCustodyUnproven,
+                        "Runtime custody stays reserved until its old PID namespace exits",
+                    ))
+                })()
+            }
         };
         if let Err(error) = &result {
             self.report_runtime_custody(scope, identity, error).await?;
@@ -924,7 +1011,7 @@ impl PluginHost {
         binding: eliot_plugin::peer::journal::Binding,
     ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         #[cfg(windows)]
-        if HarnessCapabilities::of(harness).windows_detached_runtime {
+        if self.detached_runtime_enabled(harness) {
             let bootstrap = self
                 .runtime_bootstrap(binding, namespace, custody_key, generation)
                 .map_err(AgentSpawnError::NotSpawned)?;
@@ -938,7 +1025,40 @@ impl PluginHost {
                 bootstrap,
             });
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if self.detached_runtime_enabled(harness) {
+            use std::os::unix::ffi::OsStrExt;
+            let bootstrap = self
+                .runtime_bootstrap(binding, namespace, custody_key, generation)
+                .map_err(AgentSpawnError::NotSpawned)?;
+            let process = command.as_std();
+            let workspace = process.get_current_dir().ok_or_else(|| {
+                AgentSpawnError::NotSpawned(Error::new(
+                    ErrorCode::Invalid,
+                    "Runtime workspace is missing",
+                ))
+            })?;
+            let environment = process
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    value.map(|value| (key.as_bytes().to_vec(), value.as_bytes().to_vec()))
+                })
+                .collect();
+            let (identity, registration) = crate::platform::unix::supervisor::start_runtime(
+                &self.state.data_root,
+                workspace,
+                environment,
+                harness,
+            )
+            .await
+            .map_err(AgentSpawnError::Uncertain)?;
+            return Ok(StartingPlugin::Supervised {
+                registration,
+                identity,
+                bootstrap,
+            });
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = binding;
         self.state
             .agent_custodies
@@ -959,11 +1079,11 @@ impl PluginHost {
     /// work before the Store closes the old generation's native sources.
     pub(crate) async fn recover_agent_journals(&self) -> Result<Vec<eliot_core::Event>> {
         let mut after = None;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut attachments = Vec::new();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut readbacks = Vec::new();
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let readbacks = [];
         loop {
             let (agents, _) = self
@@ -982,8 +1102,8 @@ impl PluginHost {
                 }
                 let source =
                     replay_agent_source(&self.state, &agent.id, agent.generation, false).await;
-                #[cfg(windows)]
-                if HarnessCapabilities::of(&agent.harness).windows_detached_runtime
+                #[cfg(any(windows, target_os = "linux"))]
+                if self.detached_runtime_enabled(&agent.harness)
                     && matches!(
                         agent.state,
                         AgentState::Idle
@@ -1048,7 +1168,7 @@ impl PluginHost {
             .lock()
             .await
             .recover_on_restart(&readbacks, now_ms())?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         for attachment in attachments {
             if events.iter().any(|event| {
                 event.kind == "agent.runtime_adopted"
@@ -1063,7 +1183,7 @@ impl PluginHost {
         Ok(events)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     async fn retire_refused_agent(&self, agent: &Agent) -> Result<()> {
         let identity = match self.stop_recorded_agent_runtime(agent).await {
             Ok(Some(identity)) => identity,
@@ -1092,12 +1212,12 @@ impl PluginHost {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     async fn stop_recorded_agent_runtime(&self, agent: &Agent) -> Result<Option<ProcessIdentity>> {
         let Some(identity) = self.agent_plugin_identity(agent).await? else {
             return Ok(None);
         };
-        if !crate::platform::windows::runtime::is_retained_runtime(&identity) {
+        if !runtime_platform::is_retained_runtime(&identity) {
             return Ok(None);
         }
         let key = AgentKey {
@@ -1122,7 +1242,7 @@ impl PluginHost {
         Ok(Some(identity))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     async fn agent_plugin_identity(&self, agent: &Agent) -> Result<Option<ProcessIdentity>> {
         let owner = format!("agent:{}#{}", agent.id, agent.generation);
         let mut cursor = None;
@@ -1145,7 +1265,7 @@ impl PluginHost {
                     );
                     if let Some(identity) = [&previous, &record.identity]
                         .into_iter()
-                        .find(|item| crate::platform::windows::runtime::is_retained_runtime(item))
+                        .find(|item| runtime_platform::is_retained_runtime(item))
                     {
                         let scope = ExecutionScope::AgentGeneration {
                             agent_id: agent.id.clone(),
@@ -1164,7 +1284,7 @@ impl PluginHost {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     async fn agent_adoption(&self, agent: &Agent) -> Result<AdoptableAgent> {
         use eliot_plugin::peer::journal::Binding;
         let missing = || {
@@ -1210,13 +1330,13 @@ impl PluginHost {
             })?;
         let bootstrap =
             self.runtime_bootstrap(binding.clone(), &namespace, &agent.id, generation)?;
-        if !crate::platform::exact_process_alive(&identity)? {
-            return Err(Error::new(
-                ErrorCode::ProcessGone,
-                "Retained Agent Runtime exited",
-            ));
+        if !runtime_platform::is_retained_runtime(&identity) {
+            return Err(missing());
         }
+        #[cfg(windows)]
         let stream = bootstrap.attach(&identity, false).await?;
+        #[cfg(target_os = "linux")]
+        let stream = runtime_platform::attach(&bootstrap, &identity, false).await?;
         let (reader, writer) = tokio::io::split(stream);
         let connection = PluginConnection::new(reader, writer);
         let readback = read_runtime_start(&connection.client(), &binding).await?;
@@ -1289,7 +1409,7 @@ impl PluginHost {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     async fn install_adopted_agent(&self, attachment: AdoptableAgent) -> Result<()> {
         let AdoptableAgent {
             agent,
@@ -2527,6 +2647,11 @@ impl PluginHost {
 
     pub(crate) fn set_planned_restart_cutoff(&self, cutoff: &str) {
         *self.state.planned_restart_cutoff.lock_recover() = Some(cutoff.to_owned());
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn planned_restart_attempt(&self) -> Option<String> {
+        self.state.planned_restart_cutoff.lock_recover().clone()
     }
 
     pub(crate) async fn resolve_failed_custody(
@@ -5423,7 +5548,9 @@ async fn linux_wait_child_family(
     match timeout_at(Instant::now() + family, child.wait()).await {
         Ok(Ok(status)) => (
             true,
-            Some(eliot_core::ProcessExit::from_code(status.code())),
+            Some(eliot_core::ProcessExit::from_code(
+                child.reported_exit_code(status),
+            )),
         ),
         _ => (false, None),
     }
@@ -5466,7 +5593,7 @@ async fn legacy_wait_child_family(
     let Ok(Ok(status)) = timeout_at(Instant::now() + leader, child.wait()).await else {
         return (false, None);
     };
-    let exit = eliot_core::ProcessExit::from_code(status.code());
+    let exit = eliot_core::ProcessExit::from_code(child.reported_exit_code(status));
     sample_plugin_exit(agent_sample).await;
     #[cfg(windows)]
     {
