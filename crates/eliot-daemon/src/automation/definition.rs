@@ -775,10 +775,7 @@ impl ActionDefinition {
             return Ok(Self::GitIntegrate { definition });
         }
         if action == "git.publish" {
-            return Err(Error::new(
-                ErrorCode::Unsupported,
-                "An Agent Goal check cannot authorize Task Candidate publication. Replace this git.publish rule with the Task workflow merge Gate.",
-            ).with_where(super::LEGACY_PUBLICATION_RULE));
+            return Err(retired_publication_action());
         }
         if action == "notify" {
             let mut fields = object.clone();
@@ -1952,10 +1949,29 @@ fn submit_launch_command(
 
 /// Inspect only known later-slice knobs before typed deserialization so they get an
 /// explicit `unsupported` result. Required fields and their types are decoded once.
+fn retired_publication_action() -> Error {
+    Error::new(
+        ErrorCode::Unsupported,
+        "An Agent Goal check cannot authorize Task Candidate publication. Replace this git.publish rule with the Task workflow merge Gate.",
+    )
+    .with_where(super::LEGACY_PUBLICATION_RULE)
+}
+
 fn reject_unimplemented_options(raw: &toml::Value) -> Result<(), Error> {
     let Some(rule) = raw.as_table() else {
         return Ok(());
     };
+    if rule
+        .get("do")
+        .and_then(toml::Value::as_array)
+        .is_some_and(|actions| {
+            actions.iter().any(|action| {
+                action.get("action").and_then(toml::Value::as_str) == Some("git.publish")
+            })
+        })
+    {
+        return Err(retired_publication_action());
+    }
     if rule
         .get("limit")
         .and_then(toml::Value::as_table)
