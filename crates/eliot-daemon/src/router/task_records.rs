@@ -87,10 +87,14 @@ impl Router {
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        // Owner cancellation must still reach Store when an earlier journal
+        // record is pending. Store sequences the new obligation after it.
         let change = store.cancel_task(&principal_name(principal), &request, &policy, now_ms())?;
-        self.flush_task_controls(&mut store)?;
+        let durability = self.flush_task_controls(&mut store);
+        // Wake the existing Stop dispatcher even if the RPC must return an
+        // unknown admission outcome.
         self.publish_locked(&change.events);
+        durability?;
         task_reply(change.value)
     }
 
