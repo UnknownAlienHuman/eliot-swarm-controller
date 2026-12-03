@@ -1136,46 +1136,7 @@ fn reject_unmerged_paths(snapshot: &GitSnapshot) -> Result<()> {
 
 fn verify_github_integration(gh: &ProjectGitHubCliView, endpoint: &str) -> Result<()> {
     gh.validate()?;
-    let program = Path::new(&gh.program);
-    let config_dir = Path::new(&gh.config_dir);
-    for (path, is_dir) in [(program, false), (config_dir, true)] {
-        let metadata = fs::symlink_metadata(path).map_err(|_| {
-            Error::new(
-                ErrorCode::Unavailable,
-                "configured GitHub CLI path is unavailable",
-            )
-        })?;
-        if metadata.file_type().is_symlink() || crate::platform::is_reparse_point(&metadata) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "configured GitHub CLI path is a link or reparse point",
-            ));
-        }
-        if metadata.is_dir() != is_dir || (!is_dir && !metadata.is_file()) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "configured GitHub CLI path has the wrong file type",
-            ));
-        }
-    }
-    let canonical_program = fs::canonicalize(program).map_err(|_| {
-        Error::new(
-            ErrorCode::Unavailable,
-            "configured GitHub CLI is unavailable",
-        )
-    })?;
-    let canonical_config = fs::canonicalize(config_dir).map_err(|_| {
-        Error::new(
-            ErrorCode::Unavailable,
-            "configured GitHub auth directory is unavailable",
-        )
-    })?;
-    if !canonical_program.is_absolute() || !canonical_config.is_absolute() {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "configured GitHub CLI paths are not canonical absolute paths",
-        ));
-    }
+    validate_github_paths(gh)?;
     if !endpoint_matches_github(endpoint, gh)? {
         return Err(Error::new(
             ErrorCode::NotAllowed,
@@ -1613,4 +1574,429 @@ fn build_gh_command(gh: &ProjectGitHubCliView, args: &[&str], workspace: &str) -
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(args);
     Ok(command)
+}
+
+const TASK_PR_TIMEOUT: Duration = Duration::from_secs(60);
+const TASK_PR_API_VERSION: &str = "X-GitHub-Api-Version: 2026-03-10";
+
+pub(crate) enum TaskPrRead {
+    Match(eliot_store::TaskPrReceipt),
+    Absent,
+    Prior,
+    Conflict,
+}
+
+/// Resolve the native repository id through the Owner-selected GitHub CLI.
+/// The endpoint check is deliberately performed before any forge effect.
+pub(crate) async fn task_pr_repository(
+    gh: &ProjectGitHubCliView,
+    endpoint: &str,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+) -> Result<u64> {
+    verify_github_integration(gh, endpoint)?;
+    let path = format!("repos/{}", gh.repository);
+    let args = [
+        "api",
+        "--hostname",
+        gh.host.as_str(),
+        "--method",
+        "GET",
+        "-H",
+        TASK_PR_API_VERSION,
+        path.as_str(),
+    ];
+    let value = task_gh_json(
+        gh,
+        &args,
+        Vec::new(),
+        workspace,
+        policy,
+        TASK_PR_TIMEOUT,
+        cancellation,
+    )
+    .await?;
+    value.get("id").and_then(Value::as_u64).ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "GitHub repository id is invalid",
+        )
+    })
+}
+
+pub(crate) async fn read_task_pr(
+    gh: &ProjectGitHubCliView,
+    intent: &eliot_store::TaskPrIntent,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+) -> Result<TaskPrRead> {
+    gh.validate()?;
+    validate_github_paths(gh)?;
+    let owner = gh.repository.split('/').next().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Invalid,
+            "GitHub repository must contain an owner",
+        )
+    })?;
+    let head = format!("{owner}:{}", intent.head_ref);
+    let head_query = format!("head={head}");
+    let base_query = format!("base={}", intent.base_ref);
+    let path = format!("repos/{}/pulls", gh.repository);
+    let args = [
+        "api",
+        "--hostname",
+        gh.host.as_str(),
+        "--method",
+        "GET",
+        "-H",
+        TASK_PR_API_VERSION,
+        "--paginate",
+        "--slurp",
+        "-f",
+        "state=all",
+        "-f",
+        "per_page=100",
+        "-f",
+        head_query.as_str(),
+        "-f",
+        base_query.as_str(),
+        path.as_str(),
+    ];
+    let value = task_gh_json(
+        gh,
+        &args,
+        Vec::new(),
+        workspace,
+        policy,
+        TASK_PR_TIMEOUT,
+        cancellation,
+    )
+    .await?;
+    let pages = value.as_array().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "GitHub PR readback is not paginated JSON",
+        )
+    })?;
+    let mut match_receipt = None;
+    let mut prior_receipt = None;
+    let mut conflict = false;
+    for page in pages {
+        let rows = page.as_array().ok_or_else(|| {
+            Error::new(ErrorCode::SourceIntegrity, "GitHub PR page is not an array")
+        })?;
+        for row in rows {
+            if !task_pr_row_has_refs(row, intent) {
+                continue;
+            }
+            let receipt = match task_pr_receipt(row, intent.repository_id) {
+                Ok(Some(receipt)) => receipt,
+                Err(_) => {
+                    conflict = true;
+                    continue;
+                }
+                Ok(None) => {
+                    conflict = true;
+                    continue;
+                }
+            };
+            if receipt.head_oid != intent.head_oid
+                || intent.previous.as_ref().is_some_and(|previous| {
+                    receipt.id != previous.id || receipt.number != previous.number
+                })
+            {
+                conflict = true;
+                continue;
+            }
+            let current = receipt.operation_marker == intent.operation_marker
+                && receipt.candidate_digest == intent.candidate_digest;
+            let prior = intent.previous.as_ref().is_some_and(|previous| {
+                receipt.operation_marker == previous.operation_marker
+                    && receipt.candidate_digest == previous.candidate_digest
+                    && row.get("body").and_then(Value::as_str)
+                        == Some(
+                            task_pr_body(&previous.operation_marker, &previous.candidate_digest)
+                                .as_str(),
+                        )
+            });
+            if current {
+                if match_receipt.is_some() {
+                    conflict = true;
+                } else {
+                    match_receipt = Some(receipt);
+                }
+                continue;
+            }
+            if prior && row.get("state").and_then(Value::as_str) == Some("open") {
+                if prior_receipt.is_some() {
+                    conflict = true;
+                } else {
+                    prior_receipt = Some(receipt);
+                }
+            } else {
+                conflict = true;
+            }
+        }
+    }
+    if conflict || (match_receipt.is_some() && prior_receipt.is_some()) {
+        return Ok(TaskPrRead::Conflict);
+    }
+    if let Some(receipt) = match_receipt {
+        return Ok(TaskPrRead::Match(receipt));
+    }
+    if prior_receipt.is_some() {
+        return Ok(TaskPrRead::Prior);
+    }
+    Ok(TaskPrRead::Absent)
+}
+
+fn task_pr_row_has_refs(row: &Value, intent: &eliot_store::TaskPrIntent) -> bool {
+    let Some(head) = row.get("head") else {
+        return false;
+    };
+    let Some(base) = row.get("base") else {
+        return false;
+    };
+    head.get("ref").and_then(Value::as_str) == Some(intent.head_ref.as_str())
+        && base.get("ref").and_then(Value::as_str) == Some(intent.base_ref.as_str())
+}
+
+pub(crate) async fn send_task_pr(
+    gh: &ProjectGitHubCliView,
+    intent: &eliot_store::TaskPrIntent,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+) -> Result<()> {
+    gh.validate()?;
+    validate_github_paths(gh)?;
+    let body = task_pr_body(&intent.operation_marker, &intent.candidate_digest);
+    let payload = if intent.previous.is_some() {
+        json!({"body": body})
+    } else {
+        json!({"title": "Swarm task publication", "body": body, "head": intent.head_ref, "base": intent.base_ref})
+    };
+    let path = match &intent.previous {
+        Some(previous) => format!("repos/{}/pulls/{}", gh.repository, previous.number),
+        None => format!("repos/{}/pulls", gh.repository),
+    };
+    let method = if intent.previous.is_some() {
+        "PATCH"
+    } else {
+        "POST"
+    };
+    let args = [
+        "api",
+        "--hostname",
+        gh.host.as_str(),
+        "--method",
+        method,
+        "-H",
+        TASK_PR_API_VERSION,
+        "--input",
+        "-",
+        path.as_str(),
+    ];
+    let outcome = task_gh_process(
+        gh,
+        &args,
+        serde_json::to_vec(&payload)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "PR payload cannot be encoded"))?,
+        workspace,
+        policy,
+        TASK_PR_TIMEOUT,
+        cancellation,
+    )
+    .await?;
+    match outcome {
+        ProcessOutcome::Completed(capture)
+            if capture.status.success() && capture.stdout_complete =>
+        {
+            Ok(())
+        }
+        _ => Err(Error::new(
+            ErrorCode::Unavailable,
+            "GitHub PR mutation failed",
+        )),
+    }
+}
+
+fn task_pr_body(marker: &str, digest: &str) -> String {
+    format!("<!-- swarm-pr:{marker}:{digest} -->\n\nManaged by Swarm.")
+}
+
+fn task_pr_receipt(row: &Value, repository_id: u64) -> Result<Option<eliot_store::TaskPrReceipt>> {
+    let Some(head) = row.get("head") else {
+        return Ok(None);
+    };
+    let Some(base) = row.get("base") else {
+        return Ok(None);
+    };
+    let Some(head_repo) = head.get("repo") else {
+        return Ok(None);
+    };
+    let Some(base_repo) = base.get("repo") else {
+        return Ok(None);
+    };
+    if head_repo.get("id").and_then(Value::as_u64) != Some(repository_id)
+        || base_repo.get("id").and_then(Value::as_u64) != Some(repository_id)
+    {
+        return Ok(None);
+    }
+    let (Some(id), Some(number), Some(head_ref), Some(head_oid), Some(base_ref)) = (
+        row.get("id").and_then(Value::as_u64),
+        row.get("number").and_then(Value::as_u64),
+        head.get("ref").and_then(Value::as_str),
+        head.get("sha").and_then(Value::as_str),
+        base.get("ref").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    if id == 0 || number == 0 {
+        return Ok(None);
+    }
+    let Some((operation_marker, candidate_digest)) = task_pr_marker(row)? else {
+        return Ok(None);
+    };
+    Ok(Some(eliot_store::TaskPrReceipt {
+        repository_id,
+        id,
+        number,
+        head_ref: head_ref.to_owned(),
+        head_oid: head_oid.to_owned(),
+        base_ref: base_ref.to_owned(),
+        operation_marker: operation_marker.to_owned(),
+        candidate_digest: candidate_digest.to_owned(),
+    }))
+}
+
+fn task_pr_marker(row: &Value) -> Result<Option<(&str, &str)>> {
+    let Some(body) = row.get("body").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let markers: Vec<_> = body
+        .lines()
+        .filter(|line| line.starts_with("<!-- swarm-pr:"))
+        .collect();
+    if markers.is_empty() {
+        return Ok(None);
+    }
+    if markers.len() != 1 || !markers[0].ends_with(" -->") {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "GitHub PR marker is duplicated or malformed",
+        ));
+    }
+    let marker = markers[0];
+    let inner = marker
+        .strip_prefix("<!-- swarm-pr:")
+        .and_then(|s| s.strip_suffix(" -->"))
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "GitHub PR marker is malformed"))?;
+    let (operation_marker, candidate_digest) = inner
+        .split_once(':')
+        .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "GitHub PR marker is malformed"))?;
+    if operation_marker.is_empty() || candidate_digest.is_empty() {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "GitHub PR marker is empty",
+        ));
+    }
+    Ok(Some((operation_marker, candidate_digest)))
+}
+
+fn validate_github_paths(gh: &ProjectGitHubCliView) -> Result<()> {
+    for (path, is_dir) in [
+        (Path::new(&gh.program), false),
+        (Path::new(&gh.config_dir), true),
+    ] {
+        let metadata = fs::symlink_metadata(path).map_err(|_| {
+            Error::new(
+                ErrorCode::Unavailable,
+                "configured GitHub CLI path is unavailable",
+            )
+        })?;
+        if metadata.file_type().is_symlink()
+            || crate::platform::is_reparse_point(&metadata)
+            || metadata.is_dir() != is_dir
+            || (!is_dir && !metadata.is_file())
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "configured GitHub CLI path is not an approved file or directory",
+            ));
+        }
+    }
+    let canonical_program = fs::canonicalize(&gh.program).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "configured GitHub CLI is unavailable",
+        )
+    })?;
+    let canonical_config = fs::canonicalize(&gh.config_dir).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "configured GitHub auth directory is unavailable",
+        )
+    })?;
+    if !canonical_program.is_absolute() || !canonical_config.is_absolute() {
+        return Err(Error::new(
+            ErrorCode::NotAllowed,
+            "configured GitHub CLI paths are not canonical absolute paths",
+        ));
+    }
+    Ok(())
+}
+
+async fn task_gh_json(
+    gh: &ProjectGitHubCliView,
+    args: &[&str],
+    stdin: Vec<u8>,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    timeout: Duration,
+    cancellation: watch::Receiver<bool>,
+) -> Result<Value> {
+    let outcome =
+        task_gh_process(gh, args, stdin, workspace, policy, timeout, cancellation).await?;
+    let ProcessOutcome::Completed(capture) = outcome else {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "GitHub API readback failed",
+        ));
+    };
+    if !capture.status.success() || !capture.stdout_complete {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "GitHub API readback failed",
+        ));
+    }
+    serde_json::from_slice(&capture.stdout).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "GitHub API response is malformed",
+        )
+    })
+}
+
+async fn task_gh_process(
+    gh: &ProjectGitHubCliView,
+    args: &[&str],
+    stdin: Vec<u8>,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    timeout: Duration,
+    cancellation: watch::Receiver<bool>,
+) -> Result<ProcessOutcome> {
+    let mut command = build_gh_command(gh, args, workspace)?;
+    for variable in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    ] {
+        command.env_remove(variable);
+    }
+    Ok(run_owned_process(command, stdin, timeout, Arc::clone(policy), cancellation).await)
 }

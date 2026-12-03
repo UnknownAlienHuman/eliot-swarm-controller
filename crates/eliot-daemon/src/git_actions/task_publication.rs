@@ -458,10 +458,19 @@ impl PublicationGit {
     }
 
     pub(crate) async fn tip(&self) -> Result<Option<String>> {
+        self.remote_tip(MAIN).await
+    }
+
+    pub(crate) async fn branch_tip(&self, full_ref: &str) -> Result<Option<String>> {
+        validate_publication_branch_ref(full_ref)?;
+        self.remote_tip(full_ref).await
+    }
+
+    async fn remote_tip(&self, full_ref: &str) -> Result<Option<String>> {
         let output = self
-            .require_success(&["ls-remote", "--heads", "--refs", PRIVATE_REMOTE, MAIN])
+            .require_success(&["ls-remote", "--heads", "--refs", PRIVATE_REMOTE, full_ref])
             .await?;
-        parse_remote_ref(&output, MAIN)
+        parse_remote_ref(&output, full_ref)
     }
 
     pub(crate) async fn qualify_target(&self) -> Result<String> {
@@ -483,8 +492,41 @@ impl PublicationGit {
         Ok((observed, reachable))
     }
 
+    pub(crate) async fn branch_reachability(
+        &self,
+        full_ref: &str,
+        new_oid: &str,
+        tip: &str,
+    ) -> Result<(String, bool)> {
+        validate_publication_branch_ref(full_ref)?;
+        if !is_git_oid(new_oid) || !is_git_oid(tip) {
+            return Err(not_allowed(
+                "Publication reachability needs full Git object IDs",
+            ));
+        }
+        if new_oid == tip {
+            return Ok((tip.to_owned(), true));
+        }
+        let observed = self.fetch_ref_tip(full_ref).await?;
+        let reachable = self.ancestor(new_oid, &observed).await?;
+        Ok((observed, reachable))
+    }
+
     pub(crate) async fn fetch_tip(&self) -> Result<String> {
-        let refspec = format!("+{MAIN}:{READBACK_REF}");
+        self.fetch_ref_tip_with_readback(MAIN, READBACK_REF).await
+    }
+
+    async fn fetch_ref_tip(&self, full_ref: &str) -> Result<String> {
+        let readback = branch_readback_ref(full_ref)?;
+        self.fetch_ref_tip_with_readback(full_ref, &readback).await
+    }
+
+    async fn fetch_ref_tip_with_readback(
+        &self,
+        full_ref: &str,
+        readback_ref: &str,
+    ) -> Result<String> {
+        let refspec = format!("+{full_ref}:{readback_ref}");
         self.require_success(&[
             "fetch",
             "--quiet",
@@ -495,7 +537,7 @@ impl PublicationGit {
             &refspec,
         ])
         .await?;
-        read_private_ref(&self.view, READBACK_REF)
+        read_private_ref(&self.view, readback_ref)
     }
 
     pub(crate) async fn push(
@@ -510,8 +552,47 @@ impl PublicationGit {
                 "Task publication requires distinct, full Git object IDs",
             ));
         }
-        let expected = format!("--force-with-lease={MAIN}:{old_oid}");
-        let refspec = format!("{new_oid}:{MAIN}");
+        self.push_ref(MAIN, Some(old_oid), new_oid, lease, policy)
+            .await
+    }
+
+    pub(crate) async fn push_branch(
+        &mut self,
+        id: &str,
+        full_ref: &str,
+        old_oid: Option<&str>,
+        new_oid: &str,
+        lease: IntegrationLease,
+        policy: Arc<SecretPolicy>,
+    ) -> Result<PushReply> {
+        validate_publication_branch_ref_for_task(id, full_ref)?;
+        if old_oid.is_some_and(|old| !is_git_oid(old)) || !is_git_oid(new_oid) {
+            return Err(not_allowed(
+                "Task branch publication requires full Git object IDs",
+            ));
+        }
+        if old_oid == Some(new_oid) {
+            return Err(not_allowed(
+                "Task branch publication requires a changed Git object ID",
+            ));
+        }
+        self.push_ref(full_ref, old_oid, new_oid, lease, policy)
+            .await
+    }
+
+    async fn push_ref(
+        &mut self,
+        full_ref: &str,
+        old_oid: Option<&str>,
+        new_oid: &str,
+        lease: IntegrationLease,
+        policy: Arc<SecretPolicy>,
+    ) -> Result<PushReply> {
+        let expected = format!(
+            "--force-with-lease={full_ref}:{}",
+            old_oid.unwrap_or_default()
+        );
+        let refspec = format!("{new_oid}:{full_ref}");
         self.process.integration_sender = Some((lease, policy));
         let result = self
             .run(&[
@@ -596,6 +677,31 @@ fn missing_target() -> Error {
         "Task project has no approved origin publication endpoint",
     )
     .with_where("publication.target.configuration")
+}
+
+fn validate_publication_branch_ref(full_ref: &str) -> Result<Ulid> {
+    let name = full_ref
+        .strip_prefix("refs/heads/swarm/")
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .ok_or_else(|| not_allowed("Task branch publication ref is not an owned branch"))?;
+    Ulid::from_string(name)
+        .map_err(|_| not_allowed("Task branch publication ref does not contain a valid Task ULID"))
+}
+
+fn validate_publication_branch_ref_for_task(id: &str, full_ref: &str) -> Result<()> {
+    let task = Ulid::from_string(id)
+        .map_err(|_| not_allowed("Task branch publication identity is invalid"))?;
+    if validate_publication_branch_ref(full_ref)? != task {
+        return Err(not_allowed(
+            "Task branch publication ref does not match its Task identity",
+        ));
+    }
+    Ok(())
+}
+
+fn branch_readback_ref(full_ref: &str) -> Result<String> {
+    let task = validate_publication_branch_ref(full_ref)?;
+    Ok(format!("refs/eliot/readback/swarm/{task}"))
 }
 
 #[expect(

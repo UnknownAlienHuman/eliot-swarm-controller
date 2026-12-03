@@ -1568,6 +1568,30 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will read the recorded origin ref to establish the outcome of this push.",
             None,
         ),
+        "integration_forge_readback" => (
+            reason,
+            "Swarm will read the recorded branch or pull request before sending another publication step.",
+            None,
+        ),
+        "integration_forge_conflict" => (
+            reason,
+            "Swarm will recheck GitHub for the exact recorded pull request identity and operation marker.",
+            Some(
+                "Inspect the pull request on the owned head and restore the expected publication binding.",
+            ),
+        ),
+        "integration_forge_unreadable" => (
+            reason,
+            "Swarm will retry a bounded read of the recorded branch or pull request.",
+            Some("Restore access for the approved Git or GitHub credential source."),
+        ),
+        "integration_forge_failed" => (
+            reason,
+            "This publication step stopped before main. Swarm will wait for the Task to be readmitted.",
+            Some(
+                "Check the recorded owned branch lease and publication events before readmitting the change.",
+            ),
+        ),
         "integration_origin_unreadable" => (
             reason,
             "Swarm will retry reading origin/main and hold the Task at its integration deadline if the read still fails. Only this repository's publication queue is waiting.",

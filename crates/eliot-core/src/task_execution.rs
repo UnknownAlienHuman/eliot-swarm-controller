@@ -604,6 +604,7 @@ pub enum TaskExecutionEvent {
 #[serde(rename_all = "snake_case")]
 pub enum IntegrationTaskOutcome {
     Rebased { review: bool },
+    ReconciledStep,
     Rejected,
     Published,
     LeaseLost,
@@ -844,6 +845,7 @@ lifecycle_rules! {
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
+        INTEGRATION_STEP_RECONCILED: [Held] "reconcile_step" ["forge_receipt"] => Some(TaskStatus::Integrating);
         INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
         INTEGRATION_RETRY_EXHAUSTED: [Integrating] "step_not_sent_exhausted" ["unconditional"] => Some(TaskStatus::Held), "integration_failed";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
@@ -942,6 +944,14 @@ pub fn reduce_task_execution(
                 ));
             }
             match (outcome, reconciling) {
+                (IntegrationTaskOutcome::ReconciledStep, true) => {
+                    INTEGRATION_STEP_RECONCILED.apply_task(&mut state)?;
+                }
+                (IntegrationTaskOutcome::ReconciledStep, false) => {
+                    return Err(invalid_transition(
+                        "The Task has no held forge step to reconcile",
+                    ));
+                }
                 (IntegrationTaskOutcome::Rebased { review }, false) => {
                     state.status = if *review {
                         TaskStatus::Review
