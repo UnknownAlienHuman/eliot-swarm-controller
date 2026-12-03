@@ -796,19 +796,37 @@ fn prove_runtime_command(
                 && intent.initial_turn_state.is_some_and(dispatched)
         }));
     }
+    // A deadline interrupt is proven against the notice fact retained just
+    // before it was journaled: the command revision must match the fact's
+    // retained task revision, and the payload digest must match the
+    // interrupt params rebuilt from the start intent's native thread ref
+    // and the notice's turn id. The outcome itself stays on the normal
+    // pending readback path.
     if command.method == "turn/interrupt" {
-        if command.rev != Some(start.rev) {
+        let Some(rev) = command.rev else {
+            return Ok(false);
+        };
+        let Some((kind, fact_rev, data)) = store.restore_task_source_fact(start, &command.op_id)?
+        else {
+            return Ok(false);
+        };
+        let Some(turn_id) = data["turn_id"].as_str().filter(|turn| !turn.is_empty()) else {
+            return Ok(false);
+        };
+        if rev != fact_rev || kind != "turn.notice" || data["code"] != "runtime_deadline" {
             return Ok(false);
         }
-        return Ok(store
-            .restore_task_source_fact(start, &command.op_id)?
-            .is_some_and(|(kind, data)| {
-                kind == "turn.notice"
-                    && data["code"] == "runtime_deadline"
-                    && data["turn_id"]
-                        .as_str()
-                        .is_some_and(|turn| !turn.is_empty())
-            }));
+        let Some(thread_id) = store
+            .task_runtime_intent(start)?
+            .and_then(|intent| intent.native_ref)
+        else {
+            return Ok(false);
+        };
+        let expected = journal::digest(&serde_json::json!({
+            "threadId": thread_id,
+            "turnId": turn_id,
+        }))?;
+        return Ok(expected == *command.digest());
     }
     let Some(rev) = command.rev else {
         return Ok(false);

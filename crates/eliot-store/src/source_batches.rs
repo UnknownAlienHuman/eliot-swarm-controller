@@ -740,16 +740,21 @@ impl Store {
     /// Read one retained Task source fact by its native id under the exact
     /// proven start scope, without admitting new facts. Restore proves a
     /// Runtime-owned `turn/interrupt` against the `turn.notice` fact the
-    /// deadline path retained just before journaling the interrupt.
+    /// deadline path retained just before journaling the interrupt: its kind,
+    /// retained task revision and payload.
     pub fn restore_task_source_fact(
         &self,
         runtime: &core::CommandScope,
         native_id: &str,
-    ) -> Result<Option<(String, Value)>> {
+    ) -> Result<Option<(String, i64, Value)>> {
         let Some(retained) = retained_task_event(&self.connection, runtime, native_id)? else {
             return Ok(None);
         };
-        Ok(Some((retained.kind, decode_json(&retained.data)?)))
+        Ok(Some((
+            retained.kind,
+            retained.rev,
+            decode_json(&retained.data)?,
+        )))
     }
 
     /// Commit native facts from an authenticated Task runtime. Only source
