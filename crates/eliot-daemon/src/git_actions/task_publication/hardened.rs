@@ -290,14 +290,14 @@ async fn credential(
 
 async fn cli_token(binding: &HardenedGitHubBinding) -> Result<String> {
     let endpoint = format!("https://github.com/{}.git", binding.cli.repository);
-    crate::publication::verify_github_integration(&binding.cli, &endpoint).map_err(|_| {
+    super::verify_github_integration(&binding.cli, &endpoint).map_err(|_| {
         refuse(
             "credential",
             "The selected GitHub CLI or its private configuration is unavailable",
         )
     })?;
     let (_session, cancellation) = watch::channel(false);
-    let result = crate::publication::run_gh(
+    let result = super::run_gh(
         &binding.cli,
         &["auth", "token", "--hostname", "github.com"],
         ".",

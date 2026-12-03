@@ -455,6 +455,13 @@ pub enum TaskExecutionEvent {
     MergeGateRejected {
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
+    ReviewGateApproved {
+        code_candidate: bool,
+    },
+    ReviewGateRejected {
+        aggregate: bool,
+        resume: Option<(TaskAttempt, TaskCheckContinuation)>,
+    },
     IntegrationSettled {
         outcome: IntegrationTaskOutcome,
     },
@@ -1006,6 +1013,24 @@ pub fn reduce_task_execution(
             } else {
                 state.status = TaskStatus::Ready;
                 state.current_attempt = None;
+            }
+        }
+        TaskExecutionEvent::ReviewGateApproved { code_candidate } => {
+            require_review_gate(&state)?;
+            state.status = accepted_review_target(*code_candidate);
+            state.held_reason = None;
+        }
+        TaskExecutionEvent::ReviewGateRejected { aggregate, resume } => {
+            require_review_gate(&state)?;
+            if *aggregate {
+                state.held_reason = Some("children".to_owned());
+            } else {
+                state.held_reason = None;
+                if let Some((executor, continuation)) = resume {
+                    resume_rejected_executor(&mut state, &mut intents, executor, continuation)?;
+                } else {
+                    state.status = TaskStatus::Ready;
+                }
             }
         }
         TaskExecutionEvent::IntegrationSettled { outcome } => {
@@ -1835,10 +1860,8 @@ pub fn reduce_task_execution(
                 state.status = if *owner_gate {
                     state.held_reason = Some("gate:accept_review".to_owned());
                     TaskStatus::Held
-                } else if *code_candidate {
-                    TaskStatus::Queued
                 } else {
-                    TaskStatus::Done
+                    accepted_review_target(*code_candidate)
                 };
             }
         }
@@ -2593,6 +2616,23 @@ fn stop_scope(attempt: &TaskAttempt, op_id: String) -> Result<CommandScope> {
     };
     scope.validate()?;
     Ok(scope)
+}
+
+fn require_review_gate(state: &TaskExecutionState) -> Result<()> {
+    if state.status != TaskStatus::Held
+        || state.held_reason.as_deref() != Some("gate:accept_review")
+    {
+        return Err(invalid_transition("Task has no pending review Gate"));
+    }
+    Ok(())
+}
+
+fn accepted_review_target(code_candidate: bool) -> TaskStatus {
+    if code_candidate {
+        TaskStatus::Queued
+    } else {
+        TaskStatus::Done
+    }
 }
 
 fn resume_rejected_executor(

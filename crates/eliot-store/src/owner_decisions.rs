@@ -11,7 +11,7 @@ use eliot_core::api::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
@@ -535,17 +535,13 @@ impl Store {
         now: i64,
         confirmed: &StuckStates,
     ) -> Result<OwnerDecisionAdmission> {
-        let digest = canonical::digest(&serde_json::json!(request))?;
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        if let Some((principal, method, stored_digest, result)) = write_binding(&tx, &request.id)? {
-            if principal != "owner" || method != METHOD || stored_digest != digest {
-                return Err(decision_id_conflict());
-            }
-            return serde_json::from_value(decode_json(&result)?)
-                .map_err(|_| Error::new(ErrorCode::Internal, "stored owner decision is invalid"));
+        let digest = canonical::digest_serializable(request)?;
+        if let Some(admission) = retained_decision(&tx, request, &digest)? {
+            return Ok(admission);
         }
         if command_binding(&tx, &request.id)?.is_some() || digest_id_bound(&tx, &request.id)? {
             return Err(decision_id_conflict());
@@ -630,6 +626,10 @@ impl Store {
     ) -> Result<()> {
         if command_binding(&self.connection, action_id)?.is_some()
             || write_binding(&self.connection, action_id)?.is_some()
+            || self.connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_admissions WHERE id=?1 AND principal='owner')",
+                [action_id], |row| row.get(0),
+            ).map_err(sql_error)?
         {
             // The original mutation validates the retained ID's method and
             // payload before replaying the result.
@@ -637,6 +637,82 @@ impl Store {
         }
         current_item(&self.connection, item, now).map(|_| ())
     }
+
+    pub fn owner_task_action_receipt(
+        &self,
+        id: &str,
+        action: &OwnerAction,
+    ) -> Result<Option<Value>> {
+        self.ensure_committed_reads()?;
+        super::tasks::owner_task_receipt(&self.connection, id, action)
+    }
+
+    /// Verify the ordered payload against the original batch reservation.
+    pub fn owner_decision_batch_bound(&self, id: &str, payload: &Value) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        let Some((principal, method, digest, _)) = write_binding(&self.connection, id)? else {
+            return Ok(false);
+        };
+        if principal != "owner"
+            || method != "owner.decide.bulk"
+            || digest != canonical::digest(payload)?
+        {
+            return Err(decision_id_conflict());
+        }
+        Ok(true)
+    }
+
+    /// Follow the original admission to its receipt. This path cannot run an action.
+    pub fn read_owner_decision(&self, request: &OwnerDecideRequest) -> Result<Option<Value>> {
+        self.ensure_committed_reads()?;
+        let digest = canonical::digest_serializable(request)?;
+        let Some(admission) = retained_decision(&self.connection, request, &digest)? else {
+            return Ok(None);
+        };
+        match admission {
+            OwnerDecisionAdmission::Snoozed => Ok(Some(json!({"snoozed":true,"result":null}))),
+            OwnerDecisionAdmission::Acknowledged { delivery_id } => Ok(Some(json!({
+                "snoozed":false, "result":{"acknowledged":delivery_id},
+            }))),
+            OwnerDecisionAdmission::Action { id, action } => {
+                let receipt =
+                    if action.method.starts_with("task.") {
+                        super::tasks::owner_task_receipt(&self.connection, &id, &action)?
+                    } else if action.method == "command.submit" {
+                        self.get_command(&id)?.map(|command| json!({
+                        "command_id":id, "state":command.state, "agent":null,
+                        "generation":command.generation, "outcome":null, "linked_command":null,
+                    }))
+                    } else if let Some((principal, method, _, raw)) =
+                        write_binding(&self.connection, &id)?
+                        && principal == "owner"
+                        && method == action.method
+                    {
+                        Some(decode_json(&raw)?)
+                    } else {
+                        None
+                    };
+                Ok(receipt.map(|result| json!({"snoozed":false,"result":result})))
+            }
+        }
+    }
+}
+
+fn retained_decision(
+    connection: &Connection,
+    request: &OwnerDecideRequest,
+    digest: &[u8],
+) -> Result<Option<OwnerDecisionAdmission>> {
+    let Some((principal, method, stored_digest, result)) = write_binding(connection, &request.id)?
+    else {
+        return Ok(None);
+    };
+    if principal != "owner" || method != METHOD || stored_digest != digest {
+        return Err(decision_id_conflict());
+    }
+    serde_json::from_value(decode_json(&result)?)
+        .map(Some)
+        .map_err(|_| Error::new(ErrorCode::Internal, "stored owner decision is invalid"))
 }
 
 fn current_item(
@@ -682,6 +758,9 @@ fn complete_action(action: &mut OwnerAction, supplied: Option<&Map<String, Value
     let (target, supplied, permitted): (&mut Value, Option<&Map<String, Value>>, &[&str]) =
         match action.method.as_str() {
             "command.resolve" | "turn.resolve" => (&mut action.args, supplied, &["reason"]),
+            "task.gate.decide" => (&mut action.args, supplied, &["reject"]),
+            "task.cancel" => (&mut action.args, supplied, &["reason"]),
+            "task.edit" => (&mut action.args, supplied, &["goal"]),
             "checkpoint.restore.abandon" => (&mut action.args, supplied, &["confirm", "reason"]),
             "workspace.verify_work_commit" => {
                 (&mut action.args, supplied, &["retained_ref", "commit"])

@@ -4,7 +4,8 @@ use super::*;
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, AttemptStatus, NativeWorkEvidence,
     api::{
-        TaskGateState, TaskGateSubject, TaskGateView, TaskGetResponse, TaskStatus, TaskStopStatus,
+        OwnerAction, OwnerDecideRequest, OwnerInboxItemRef, TaskGateState, TaskGateSubject,
+        TaskGateView, TaskGetResponse, TaskStatus, TaskStopStatus,
     },
 };
 
@@ -13,6 +14,17 @@ pub(super) enum TaskMsg {
     Open(String),
     Loaded(u64, Box<Fallible<TaskGetResponse>>),
     Refresh,
+    Choose(OwnerInboxItemRef, OwnerAction),
+    Input(String),
+    Apply,
+    CloseDecision,
+}
+
+struct TaskDraft {
+    item: OwnerInboxItemRef,
+    action: OwnerAction,
+    field: String,
+    text: String,
 }
 
 #[derive(Default)]
@@ -22,6 +34,8 @@ pub(super) struct TaskState {
     pub(super) reading: bool,
     snapshot: Option<TaskGetResponse>,
     error: Option<String>,
+    draft: Option<TaskDraft>,
+    pub(super) decision_open: bool,
 }
 
 impl DesktopApp {
@@ -74,19 +88,200 @@ impl DesktopApp {
     pub(super) fn task_update(&mut self, message: TaskMsg, context: &ComponentContext<Self>) {
         match message {
             TaskMsg::Open(id) => self.visit_task(id, context),
-            TaskMsg::Refresh => self.read_task_detail(context),
+            TaskMsg::Refresh => {
+                self.read_task_detail(context);
+                self.read_pending_decisions(context);
+            }
+            TaskMsg::Choose(item, action) => {
+                if !self.task_has_choice(&item, &action)
+                    || self.decision_waiting(&item, &action.choice)
+                {
+                    return;
+                }
+                let field = decision_input(&action);
+                if field.is_some() || action.confirmation.is_some() {
+                    let field = field.unwrap_or_default();
+                    let text = self
+                        .task
+                        .draft
+                        .as_ref()
+                        .filter(|draft| {
+                            draft.action.choice == action.choice && draft.field == field
+                        })
+                        .map(|draft| draft.text.clone())
+                        .or_else(|| {
+                            (field == "goal")
+                                .then(|| {
+                                    self.task
+                                        .snapshot
+                                        .as_ref()?
+                                        .detail
+                                        .as_ref()?
+                                        .edit_goal
+                                        .clone()
+                                })
+                                .flatten()
+                        })
+                        .unwrap_or_default();
+                    self.task.draft = Some(TaskDraft {
+                        item,
+                        action,
+                        field,
+                        text,
+                    });
+                    self.task.decision_open = true;
+                } else {
+                    self.submit_task_choice(item, action.choice, None, context);
+                }
+            }
+            TaskMsg::Input(text) => {
+                if let Some(draft) = &mut self.task.draft {
+                    draft.text = text;
+                }
+            }
+            TaskMsg::Apply => {
+                let Some(draft) = self
+                    .task
+                    .draft
+                    .as_ref()
+                    .filter(|draft| self.valid_task_draft(draft))
+                else {
+                    return;
+                };
+                let args = (!draft.field.is_empty())
+                    .then(|| serde_json::json!({&draft.field: &draft.text}));
+                let (item, choice) = (draft.item.clone(), draft.action.choice.clone());
+                self.task.decision_open = false;
+                self.submit_task_choice(item, choice, args, context);
+            }
+            TaskMsg::CloseDecision => self.task.decision_open = false,
+
             TaskMsg::Loaded(seq, result) if seq == self.task.seq => {
                 self.task.reading = false;
                 match *result {
                     Ok(snapshot) => {
                         self.task.snapshot = Some(snapshot);
                         self.task.error = None;
+                        self.read_decisions_after_connection(context);
                     }
                     Err(error) => self.task.error = Some(error),
                 }
             }
             TaskMsg::Loaded(..) => {}
         }
+    }
+
+    fn task_has_choice(&self, item: &OwnerInboxItemRef, action: &OwnerAction) -> bool {
+        !self.task.reading
+            && self.task.error.is_none()
+            && self
+                .task
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.detail.as_ref())
+                .is_some_and(|detail| {
+                    detail
+                        .decisions
+                        .iter()
+                        .any(|group| group.item == *item && group.choices.contains(action))
+                })
+    }
+
+    fn valid_task_draft(&self, draft: &TaskDraft) -> bool {
+        self.task_has_choice(&draft.item, &draft.action)
+            && (draft.field.is_empty()
+                || (!draft.text.trim().is_empty()
+                    && draft.text.len()
+                        <= if draft.field == "goal" {
+                            12 * 1024
+                        } else {
+                            eliot_core::api::MAX_TASK_REASON_BYTES
+                        }))
+            && !self.decision_waiting(&draft.item, &draft.action.choice)
+    }
+
+    fn submit_task_choice(
+        &mut self,
+        item: OwnerInboxItemRef,
+        choice: String,
+        args: Option<serde_json::Value>,
+        context: &ComponentContext<Self>,
+    ) {
+        self.begin_decisions(
+            vec![OwnerDecideRequest {
+                id: client::new_mutation_id(),
+                item,
+                choice,
+                args,
+            }],
+            Some(self.task.id.clone()),
+            context,
+        );
+    }
+
+    pub(super) fn task_decision_dialog(
+        &self,
+        context: &mut ViewContext<Self>,
+    ) -> Option<ContentDialog> {
+        let draft = self
+            .task
+            .draft
+            .as_ref()
+            .filter(|_| self.task.decision_open)?;
+        let title = crate::ui::inbox_ui::choice_words(&draft.action.choice);
+        let field = if draft.field == "goal" {
+            "Goal"
+        } else {
+            "Reason"
+        };
+        let note = if !self.task_has_choice(&draft.item, &draft.action) {
+            "This action changed. Close this dialog and choose from the current Task to use your draft."
+        } else if let Some(confirmation) = &draft.action.confirmation {
+            confirmation
+        } else if draft.field == "goal" {
+            "Save a new Task revision with this goal."
+        } else {
+            "Enter the reason for this decision."
+        };
+        let input = (!draft.field.is_empty()).then(|| {
+            controls::field()
+                .element_ref(&self.dialog.field)
+                .header(controls::secondary(field))
+                .automation_name(field)
+                .accepts_return(true)
+                .text_wrapping(TextWrapping::Wrap)
+                .min_height(tokens::layout::GOAL_TEXT_MIN_HEIGHT)
+                .max_height(tokens::layout::GOAL_TEXT_MAX_HEIGHT)
+                .text(draft.text.clone())
+                .on_text_changed(crate::views::text_edits(
+                    context.callback(|text| Message::Shell(ShellMsg::Task(TaskMsg::Input(text)))),
+                ))
+                .into()
+        });
+        let body = StackPanel::new()
+            .spacing(tokens::spacing::MD)
+            .keyed_children(crate::views::slots([Some(wrapped(note)), input]));
+        let close = controls::outlined()
+            .element_ref(&self.dialog.close)
+            .on_click(context.message(Message::Shell(ShellMsg::Task(TaskMsg::CloseDecision))))
+            .content(controls::label("Close"));
+        let apply = controls::filled()
+            .element_ref(&self.dialog.primary)
+            .is_enabled(self.valid_task_draft(draft))
+            .on_click(context.message(Message::Shell(ShellMsg::Task(TaskMsg::Apply))))
+            .content(controls::label(if draft.field == "goal" {
+                "Save goal"
+            } else {
+                &title
+            }));
+        Some(dialog_ui::surface(
+            context,
+            self.dialog.epoch,
+            title,
+            body.into(),
+            dialog_ui::actions(close.into(), Some(apply.into())),
+            tokens::page::WIDTH,
+        ))
     }
 
     pub(super) fn task_view(&self, context: &mut ViewContext<Self>) -> View {
@@ -117,6 +312,60 @@ impl DesktopApp {
             ));
         }
         if let Some(snapshot) = &state.snapshot {
+            if let Some(enabled) = self.pending_task_read_enabled(&state.id) {
+                items.push(KeyedView::new(
+                    "pending-decision",
+                    controls::outlined()
+                        .is_enabled(enabled)
+                        .on_click(context.message(Message::Inbox(inbox_ui::InboxMsg::ReadPending)))
+                        .content(controls::label("Read pending decisions")),
+                ));
+            }
+            if let Some((task, result)) = &self.inbox.task_outcome
+                && task == &state.id
+            {
+                items.push(KeyedView::new("decision-result", wrapped(result)));
+            }
+            if let Some(detail) = &snapshot.detail {
+                let mut controls = Vec::new();
+                for group in &detail.decisions {
+                    if let Some(evidence) = &group.detail {
+                        controls.push(KeyedView::new(
+                            format!("{}:evidence", group.item.subject),
+                            wrapped(evidence),
+                        ));
+                    }
+                    for action in &group.choices {
+                        let key = group.item.clone();
+                        let chosen = action.clone();
+                        let mut label = crate::ui::inbox_ui::choice_words(&action.choice);
+                        if decision_input(action).is_some() || action.confirmation.is_some() {
+                            label.push('…');
+                        }
+                        if let Some(gate) = action.args["gate_id"].as_str() {
+                            label.push_str(&format!(" ({gate})"));
+                        }
+                        controls.push(KeyedView::new(
+                            format!("{}:{}", group.item.subject, action.choice),
+                            controls::outlined()
+                                .is_enabled(
+                                    self.task_has_choice(&key, action)
+                                        && !self.decision_waiting(&key, &action.choice),
+                                )
+                                .on_click(context.message(Message::Shell(ShellMsg::Task(
+                                    TaskMsg::Choose(key, chosen),
+                                ))))
+                                .content(controls::label(&label)),
+                        ));
+                    }
+                }
+                if !controls.is_empty() {
+                    items.push(KeyedView::new(
+                        "actions",
+                        page_ui::panel(tokens::spacing::SM, controls),
+                    ));
+                }
+            }
             items.extend(task_sections(snapshot));
         } else if state.reading {
             items.push(KeyedView::new("loading", page_ui::quiet("Reading Task…")));
@@ -325,7 +574,18 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
     items
 }
 
+fn decision_input(action: &OwnerAction) -> Option<String> {
+    action
+        .args
+        .as_object()?
+        .iter()
+        .find(|(_, value)| value.is_null())
+        .map(|(key, _)| key.clone())
+}
+
 fn gate_panel(gate: &TaskGateView) -> View {
+    use eliot_core::api::{TaskVerdictDecision, TaskVerdictSubject};
+
     let status = match gate.state {
         TaskGateState::Open => "Awaiting decision",
         TaskGateState::Approved => "Approved",
@@ -384,6 +644,86 @@ fn gate_panel(gate: &TaskGateView) -> View {
                 kv("archive_oid", "Archived commit", archive_oid),
             ],
         ),
+        TaskGateSubject::AcceptReview { result, verdict_id } => {
+            let result = match result {
+                TaskVerdictSubject::CodeCandidate { commit, .. } => {
+                    kv("result", "Candidate", commit)
+                }
+                TaskVerdictSubject::Report { payload_digest, .. } => {
+                    kv("result", "Report digest", payload_digest)
+                }
+                TaskVerdictSubject::NoChange { payload_digest, .. } => {
+                    kv("result", "No-change result digest", payload_digest)
+                }
+                TaskVerdictSubject::Analysis { packet_digest, .. } => {
+                    kv("result", "Packet digest", packet_digest)
+                }
+            };
+            let mut rows = vec![result];
+            if let Some(id) = verdict_id {
+                rows.push(kv("verdict_id", "Verdict ID", id));
+            }
+            ("Review acceptance Gate", rows)
+        }
+        TaskGateSubject::AnalysisVerdict {
+            subject,
+            verdict_id,
+            verdict,
+            plan_pending_id,
+            split_plan,
+            ..
+        } => {
+            let decision = match verdict {
+                TaskVerdictDecision::Accept => "Accept",
+                TaskVerdictDecision::Reject => "Reject",
+                TaskVerdictDecision::Continue => "Continue",
+                TaskVerdictDecision::Edit => "Continue with findings",
+                TaskVerdictDecision::MarkHard => "Mark as hard",
+                TaskVerdictDecision::Replace => "Replace executor",
+                TaskVerdictDecision::RestartClean => "Restart clean",
+                TaskVerdictDecision::Split => "Split into child Tasks",
+                TaskVerdictDecision::Cancel => "Cancel Task",
+            };
+            let mut rows = vec![
+                kv("verdict", "Proposed decision", decision),
+                kv("verdict_id", "Verdict ID", verdict_id),
+            ];
+            if let TaskVerdictSubject::Analysis { packet_digest, .. } = subject {
+                rows.push(kv("packet", "Analysis packet digest", packet_digest));
+            }
+            if let (Some(id), Some(plan)) = (plan_pending_id, split_plan) {
+                rows.push(kv("plan", "Pending plan ID", id));
+                rows.push(kv(
+                    "children",
+                    "Proposed children",
+                    &plan.0.len().to_string(),
+                ));
+            }
+            ("Analysis verdict Gate", rows)
+        }
+        TaskGateSubject::Dependency {
+            edit_id,
+            definition_digest,
+            depends,
+        } => {
+            let dependencies = if depends.is_empty() {
+                "None".to_owned()
+            } else {
+                depends.join(", ")
+            };
+            (
+                "Dependency edit Gate",
+                vec![
+                    kv("edit", "Edit ID", edit_id),
+                    kv(
+                        "definition",
+                        "Proposed definition digest",
+                        definition_digest,
+                    ),
+                    kv("dependencies", "Proposed dependencies", &dependencies),
+                ],
+            )
+        }
     };
     let mut rows = vec![
         KeyedView::new("head", page_ui::heading(title)),
@@ -410,7 +750,6 @@ fn gate_route_rows(route: &AcceptedRouteBinding) -> Vec<KeyedView> {
         kv("account", "Account", &route.account_id),
     ]
 }
-
 fn kv(key: &str, label: &str, value: &str) -> KeyedView {
     KeyedView::new(key, page_ui::kv_text(label, value))
 }

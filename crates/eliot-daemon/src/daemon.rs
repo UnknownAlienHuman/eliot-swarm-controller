@@ -472,6 +472,8 @@ async fn initialize_runtime(
         }
         return Err(Error::new(error.code, message));
     }
+    store.require_legacy_publication_drained()?;
+    crate::automation::check_legacy_publication_rules(data_dir.path()).await?;
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;

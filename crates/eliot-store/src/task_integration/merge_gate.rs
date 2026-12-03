@@ -159,7 +159,7 @@ fn gate_scope_current(conn: &Connection, gate: &MergeGate) -> Result<bool> {
     let proposal = &gate.view;
     let state = task_summary(conn, task)?;
     let TaskGateSubject::Merge { step_id, .. } = &proposal.subject else {
-        return Err(stale("Retained merge Gate has a different subject"));
+        return Ok(false);
     };
     if !owner
         || workflow != proposal.workflow_rev

@@ -249,6 +249,44 @@ impl Journal {
         .await
     }
 
+    /// Reserve the native interrupt for one exact thread and turn. Every Task
+    /// interrupt caller uses this boundary, including a racing shutdown.
+    pub async fn begin_task_interrupt(
+        &self,
+        op_id: String,
+        rev: i64,
+        params: &serde_json::Value,
+    ) -> Result<bool> {
+        let command = Sending {
+            op_id,
+            rev: Some(rev),
+            method: "turn/interrupt".to_owned(),
+            digest: digest(params)?,
+        };
+        self.access(move |state| {
+            if !matches!(state.binding.scope, ExecutionScope::TaskAttempt { .. }) {
+                return Err(integrity("Task interrupt requires a Task Runtime journal"));
+            }
+            if let Some(existing) = state
+                .commands
+                .get(&(command.op_id.clone(), command.method.clone()))
+                && *existing != command
+            {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task interrupt operation ID was reused with different input or scope",
+                ));
+            }
+            if state.commands.values().any(|existing| {
+                existing.method == command.method && existing.digest == command.digest
+            }) {
+                return Ok(false);
+            }
+            state.append(Record::Sending { command }).map(|_| true)
+        })
+        .await
+    }
+
     /// Retain batch bytes before crossing the Store commit boundary. The
     /// digest binds the exact transport request even when Store redacts data.
     pub async fn source(&self, batch: Batch, digest: [u8; 32]) -> Result<u64> {

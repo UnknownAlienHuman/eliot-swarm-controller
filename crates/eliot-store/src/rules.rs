@@ -1038,7 +1038,7 @@ impl Store {
             (!bound || validated_rule_inject_point(&request).is_none())
                 .then_some(ErrorCode::RuleActionBindingInvalid)
         } else {
-            rule_action_binding_error(&trigger, event_seq, &request)
+            rule_action_binding_error(&trigger, &request)
         };
         if let Some(code) = binding_error {
             request.id = key.child_id.clone();
@@ -1564,22 +1564,6 @@ fn validate_project_rule_action_tx(
             ));
         }
         return super::projects::validate_git_integrate_intent_tx(tx, principal, &frozen).map(Some);
-    }
-    if request.verb == "git.publish" {
-        let Some(project_id) = rule_project_id(principal)? else {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish requires an approved project rule",
-            ));
-        };
-        let frozen = super::projects::decode_frozen_git_publish(&request.args)?;
-        if frozen.repository != project_id {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Project git.publish repository must match its saved principal",
-            ));
-        }
-        return super::projects::validate_git_publish_intent_tx(tx, principal, &frozen).map(Some);
     }
     if request.verb == "resume" {
         let target = request.target.as_deref().ok_or_else(|| {
@@ -2353,9 +2337,6 @@ fn valid_event_rule_action_request(request: &SubmitCommand) -> bool {
     if request.verb == "git.integrate" {
         return valid_targetless_git_integrate_request(request);
     }
-    if request.verb == "git.publish" {
-        return valid_targetless_git_publish_request(request);
-    }
     if is_user_event_verb(request.verb.as_str()) {
         return valid_targetless_user_event_request(request);
     }
@@ -2469,14 +2450,6 @@ fn valid_targetless_git_integrate_request(request: &SubmitCommand) -> bool {
         && !request.has_agent_bindings()
         && super::projects::decode_frozen_git_integrate(&request.args).is_ok()
 }
-fn valid_targetless_git_publish_request(request: &SubmitCommand) -> bool {
-    request.validate().is_ok()
-        && request.verb == "git.publish"
-        && !request.has_agent_bindings()
-        && serde_json::from_value::<core::api::FrozenGitPublish>(request.args.clone())
-            .is_ok_and(|frozen| frozen.validate().is_ok())
-}
-
 /// The managed worktree the daemon froze for an Owner rule launch into a
 /// worktree-mode project; it travels in the prepared args exactly as an
 /// interactive launch's does, and Store prepares it the same way.
@@ -2988,7 +2961,6 @@ fn valid_switch_rule_action_request(request: &SubmitCommand) -> bool {
 
 fn rule_action_binding_error(
     event: &StoredRuleTrigger,
-    event_seq: i64,
     request: &SubmitCommand,
 ) -> Option<ErrorCode> {
     let needs_turn = if request.verb == "inject" {
@@ -3006,28 +2978,9 @@ fn rule_action_binding_error(
             "interrupt" | "steer" | "approve" | "deny" | "answer" | "switch"
         )
     };
-    if request.verb == "git.publish" {
-        let Ok(frozen) =
-            serde_json::from_value::<core::api::FrozenGitPublish>(request.args.clone())
-        else {
-            return Some(ErrorCode::RuleActionBindingInvalid);
-        };
-        return (event.kind != "project.check.passed"
-            || frozen.source_event_seq != event_seq
-            || event.agent.map(format_agent_id).as_deref() != Some(frozen.agent.as_str())
-            || event.generation != Some(frozen.generation))
-        .then_some(ErrorCode::RuleActionBindingInvalid);
-    }
     if matches!(
         request.verb.as_str(),
-        "launch"
-            | "git.fetch"
-            | "git.integrate"
-            | "git.publish"
-            | "notify"
-            | "emit"
-            | "mail.send"
-            | "var.set"
+        "launch" | "git.fetch" | "git.integrate" | "notify" | "emit" | "mail.send" | "var.set"
     ) {
         return None;
     }
