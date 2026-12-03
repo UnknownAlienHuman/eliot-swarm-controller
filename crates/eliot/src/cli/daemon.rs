@@ -751,6 +751,10 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
     }
     if let Some(crash) = response.previous_crash.as_ref() {
         outln!("Previous crash: {}", crash.summary());
+        outln!(
+            "Recovery action: {}",
+            eliot_core::api::CrashMarker::DAEMON_RECOVERY_ACTION
+        );
     }
     if !response.plugin_crashes.is_empty() {
         let suffix = if response.plugin_crashes_truncated {

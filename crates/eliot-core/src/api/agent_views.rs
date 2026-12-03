@@ -2651,9 +2651,9 @@ pub struct DaemonStatusResponse {
     pub plugin_crashes: Vec<CrashMarker>,
     #[serde(default)]
     pub plugin_crashes_truncated: bool,
-    /// The previous daemon run's crash, loaded once at startup from the
-    /// private crash marker and consumed. Absent when the previous run did
-    /// not panic. `swarm daemon` startup output reports the same marker.
+    /// The latest panic marker imported during this startup. The same marker
+    /// can appear on replay until removal succeeds. `swarm daemon` startup
+    /// output reports this marker and the Owner Envelope remains in Store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_crash: Option<CrashMarker>,
 }
@@ -2678,12 +2678,11 @@ impl DaemonStatusResponse {
 }
 
 /// One captured process panic. Written by the panic hook (daemon and every
-/// plugin binary) to the private crash directory as `daemon.panicked` or
-/// `plugin.panicked`, with the thread, `file:line`, the redacted panic
-/// message and a bounded backtrace. The daemon reports the previous run's
-/// marker once: in `daemon.status`, in `swarm daemon` startup output, and in
-/// `swarm why` when relevant. Bounded; the message is control-stripped at
-/// capture and redacted with the daemon secrets at load.
+/// plugin binary), with the thread, `file:line` and a bounded backtrace. The
+/// daemon imports its private marker as a durable Owner Envelope before
+/// consuming it. The previous crash is also available in `daemon.status`,
+/// startup output and `swarm why` when relevant. Plugin reports travel over
+/// their owned stderr pipe. Arbitrary panic payloads are omitted at capture.
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CrashMarker {
@@ -2697,6 +2696,8 @@ pub struct CrashMarker {
 }
 
 impl CrashMarker {
+    pub const DAEMON_RECOVERY_ACTION: &str =
+        "Review the previous crash and the daemon log if the failure recurs.";
     pub const MAX_THREAD_CHARS: usize = 128;
     pub const MAX_LOCATION_CHARS: usize = 256;
     pub const MAX_MESSAGE_CHARS: usize = 1024;
