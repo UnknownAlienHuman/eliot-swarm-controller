@@ -5,9 +5,10 @@ use crate::platform::data_dir::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
-use eliot_plugin::peer::journal::{self, Batch, Binding, Journal};
+use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord};
 use eliot_store::{RuntimeSourceWatermark, Store};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -537,13 +538,26 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
         return Ok(id);
     }
     let plugins = crate::platform::data_dir::ensure_private_data_dir(&plugins)?;
-    let mut journals = Vec::new();
+    let mut journals = BTreeMap::new();
     for entry in fs::read_dir(&plugins).map_err(|error| io_error("list Runtime journals", error))? {
         let entry = entry.map_err(|error| io_error("enumerate Runtime journals", error))?;
         let file = entry.file_name();
         let Some(name) = file.to_str() else { continue };
         if runtime_journal_name(name) || legacy_task_source_name(name) {
-            journals.push(entry.path());
+            journals.entry(name.to_owned()).or_insert(Some(0));
+        } else if let Some((base, suffix)) = name.rsplit_once('.')
+            && runtime_journal_name(base)
+            && !suffix.is_empty()
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            let part = suffix
+                .parse::<u64>()
+                .ok()
+                .filter(|_| !suffix.starts_with('0'));
+            let last = journals.entry(base.to_owned()).or_insert(Some(0));
+            *last = last
+                .zip(part)
+                .map(|(previous, number)| previous.max(number));
         }
         if let Some(original) = name.strip_suffix(".quarantine")
             && (runtime_journal_name(original) || legacy_task_source_name(original))
@@ -554,18 +568,21 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
             )));
         }
     }
-    journals.sort_unstable();
-    for path in journals {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("journal name was checked");
-        let recovered = if legacy_task_source_name(name) {
+    for (name, last_part) in journals {
+        let recovered = if legacy_task_source_name(&name) {
             Err(restore_gap(
                 "Legacy Task source has no ordered restore receipt",
             ))
+        } else if let Some(last_part) = last_part {
+            recover_runtime_journal(
+                &plugins.join(&name),
+                last_part,
+                &sources,
+                manifest.event_high_water,
+                store,
+            )
         } else {
-            recover_runtime_journal(&path, &sources, manifest.event_high_water, store)
+            Err(restore_gap("Runtime journal segment number is invalid"))
         };
         if let Err(error) = recovered {
             // Quarantine in place. Retaining the original bytes and pathname
@@ -594,82 +611,91 @@ fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> R
 
 fn recover_runtime_journal(
     path: &Path,
+    last_part: u64,
     sources: &[RuntimeSourceWatermark],
     high_water: i64,
     store: &Store,
 ) -> Result<()> {
+    let mut start = None;
+    let mut identity = String::new();
+    Journal::reconcile_restore(
+        path,
+        last_part,
+        validate_runtime_journal,
+        |binding, record| match record {
+            RestoreRecord::Start => {
+                identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
+                if binding.path(path.parent().expect("journal has a parent"))? != path {
+                    return Err(restore_gap(format!(
+                        "journal filename differs from its binding ({identity})"
+                    )));
+                }
+                start = prove_runtime_start(store, binding, &identity)?;
+                Ok(None)
+            }
+            RestoreRecord::Command(command) => {
+                if !prove_runtime_command(store, binding, start.as_ref(), command)? {
+                    return Err(restore_gap(format!(
+                        "backup cannot prove original dispatch of {} ({identity}, operation {})",
+                        command.method, command.op_id,
+                    )));
+                }
+                Ok(None)
+            }
+            RestoreRecord::Source { batch, range } => {
+                let (source, batch_id) = match batch {
+                    Batch::Agent { batch, .. } => (batch.source.as_str(), batch.batch_id.as_str()),
+                    Batch::Task(batch) => ("runtime", batch.batch_id.as_str()),
+                };
+                let missing_receipt = || {
+                    restore_gap(format!(
+                        "backup cannot prove source {source} batch {batch_id} at its original Store position ({identity})"
+                    ))
+                };
+                let bound = sources.iter().any(|entry| {
+                    entry.scope == binding.scope
+                        && entry.start_op_id == binding.start_op_id
+                        && entry.start_rev == binding.start_rev
+                        && entry.source == source
+                });
+                if !bound || range.is_some_and(|(_, last)| last > high_water) {
+                    return Err(missing_receipt());
+                }
+                let ack = match batch {
+                    Batch::Agent { batch, refused } => store.restore_agent_source_ack(
+                        &eliot_store::PreparedSourceBatch::from_source_journal(
+                            batch.clone(),
+                            refused.clone(),
+                        )?,
+                    )?,
+                    Batch::Task(batch) => store.restore_task_source_ack(
+                        start
+                            .as_ref()
+                            .ok_or_else(|| restore_gap("Task journal lacks a Task start"))?,
+                        batch.clone(),
+                    )?,
+                }
+                .filter(|ack| {
+                    ack.last_seq <= high_water
+                        && range.is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
+                })
+                .ok_or_else(missing_receipt)?;
+                Ok(Some(ack))
+            }
+        },
+    )
+}
+
+fn validate_runtime_journal(path: &Path) -> Result<()> {
+    if !existing_store_file(path)? {
+        return Err(restore_gap("Runtime journal is missing its base file"));
+    }
     // Runtime journals are created inside the already verified private
     // plugins directory and have its inherited owner-only DACL on Windows.
     #[cfg(windows)]
-    crate::platform::windows::validate_store_file(path)?;
+    return crate::platform::windows::validate_store_file(path);
     #[cfg(not(windows))]
-    validate_private_file(path)?;
-    let journal::RestoreEvidence {
-        binding,
-        commands,
-        sources: batches,
-    } = Journal::inspect_restore(path)?;
-    let identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
-    if binding.path(path.parent().expect("journal has a parent"))? != path {
-        return Err(restore_gap(format!(
-            "journal filename differs from its binding ({identity})"
-        )));
-    }
-    let runtime = prove_runtime_start(store, &binding, &identity)?;
-    let mut commands = commands;
-    commands.sort_unstable_by(|a, b| (&a.op_id, &a.method).cmp(&(&b.op_id, &b.method)));
-    for command in commands {
-        if !prove_runtime_command(store, &binding, runtime.as_ref(), &command)? {
-            return Err(restore_gap(format!(
-                "backup cannot prove original dispatch of {} ({identity}, operation {})",
-                command.method, command.op_id,
-            )));
-        }
-    }
-    let mut recovered = Vec::new();
-    for evidence in batches {
-        let (source, batch_id) = match &evidence.batch {
-            Batch::Agent { batch, .. } => (batch.source.as_str(), batch.batch_id.as_str()),
-            Batch::Task(batch) => ("runtime", batch.batch_id.as_str()),
-        };
-        let missing_receipt = restore_gap(format!(
-            "backup cannot prove source {source} batch {batch_id} at its original Store position ({identity})"
-        ));
-        let bound = sources.iter().any(|entry| {
-            entry.scope == binding.scope
-                && entry.start_op_id == binding.start_op_id
-                && entry.start_rev == binding.start_rev
-                && entry.source == source
-        });
-        if !bound || evidence.range.is_some_and(|(_, last)| last > high_water) {
-            return Err(missing_receipt);
-        }
-        let ack = match evidence.batch {
-            Batch::Agent { batch, refused } => store.restore_agent_source_ack(
-                &eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?,
-            )?,
-            Batch::Task(batch) => store.restore_task_source_ack(
-                runtime
-                    .as_ref()
-                    .ok_or_else(|| restore_gap("Task journal lacks a Task start"))?,
-                batch,
-            )?,
-        }
-        .filter(|ack| {
-            ack.last_seq <= high_water
-                && evidence
-                    .range
-                    .is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
-        })
-        .ok_or(missing_receipt)?;
-        if evidence.range.is_none() {
-            recovered.push((evidence.frame, evidence.digest, ack));
-        }
-    }
-    if !recovered.is_empty() {
-        Journal::restore_acks(path, binding, recovered)?;
-    }
-    Ok(())
+    return validate_private_file(path);
 }
 
 fn prove_runtime_start(

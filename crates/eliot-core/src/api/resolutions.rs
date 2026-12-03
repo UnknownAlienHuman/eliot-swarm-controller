@@ -181,7 +181,7 @@ pub struct SettleStoppedResponse {
     /// Older stored responses predate this field.
     #[serde(default)]
     pub request_replies: Vec<RequestReplySettlement>,
-    /// Reviewed candidates still missing process or reader proof.
+    /// Reviewed candidates still missing custody or terminal turn proof.
     #[serde(default)]
     pub awaiting_proof: Vec<String>,
     pub next: Option<String>,

@@ -424,9 +424,22 @@ impl CommitSink {
         self.check_batch_events(&mut batch.events)?;
         let cursor = batch.cursor.clone();
         let digest = journal::digest(&batch_params(&batch)?)?;
-        let frame = journal
+        let frame = match journal
             .source(journal::Batch::Task(batch.clone()), digest)
-            .await?;
+            .await
+        {
+            Err(error) if error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION) => {
+                self.client
+                    .call(
+                        journal::CAPACITY_REPORT,
+                        serde_json::json!({"credential": self.credential}),
+                        deadline,
+                    )
+                    .await?;
+                return Err(error);
+            }
+            result => result?,
+        };
         let ack = self.put_batch(batch, deadline).await?;
         if ack.cursor != cursor
             || ack.first_seq < 0

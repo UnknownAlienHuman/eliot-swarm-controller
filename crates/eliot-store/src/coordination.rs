@@ -39,6 +39,8 @@ use serde_json::{Value, json};
 const MAIL_SEND_METHOD: &str = "mail.send";
 const MAIL_ACK_METHOD: &str = "mail.ack";
 const VAR_SET_METHOD: &str = "var.set";
+pub(super) const RUNTIME_JOURNAL_WAIT_REASON: &str =
+    "The Runtime journal is full of unacknowledged source batches";
 
 pub(super) fn owner_wait_delivery_on(
     connection: &rusqlite::Connection,
@@ -361,6 +363,46 @@ const DELIVERY_COLUMNS: &str = "m.delivery_id,
     m.admitted_at, m.presented_at, m.presentation_command, m.read_at";
 
 impl Store {
+    pub fn sync_runtime_journal_wait(
+        &mut self,
+        scope: &eliot_core::ExecutionScope,
+        blocked: bool,
+        now: i64,
+    ) -> Result<()> {
+        use eliot_core::{ExecutionScope, api::OwnerWait};
+        scope.validate()?;
+        let subject = match scope {
+            ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            } => {
+                format!("runtime-journal:agent:{agent_id}:{generation}")
+            }
+            ExecutionScope::TaskAttempt {
+                task_id,
+                r#gen: generation,
+                attempt_id,
+            } => {
+                format!("runtime-journal:task:{task_id}:{generation}:{attempt_id}")
+            }
+        };
+        if !blocked && owner_wait_delivery_on(&self.connection, &subject)?.is_none() {
+            return Ok(());
+        }
+        let wait = blocked.then(|| OwnerWait {
+            reason: RUNTIME_JOURNAL_WAIT_REASON.to_owned(),
+            next_step: "Swarm will reconcile the retained batches by their original cursor and digest during Runtime recovery.".to_owned(),
+            next_at_ms: None,
+            owner_action: Some("If recovery stays blocked, preserve the journal and inspect Store availability and the original Runtime. Do not repeat an uncertain command.".to_owned()),
+        });
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        sync_owner_wait_tx(&tx, &subject, wait.as_ref(), now)?;
+        commit_transaction(tx, &self.write_faulted)
+    }
+
     fn prepare_mail_send(
         &self,
         sender: Sender,
