@@ -156,7 +156,7 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 | `result_no_change` | агент: swarm done --no-change с обоснованием | running |
 | `result_report` | агент: swarm done для kind = report | running |
 | `report_acceptance_wait` | task controller evaluates an owner-configured report acceptance gate | running |
-| `result_unavailable` | task controller could not freeze and verify the submitted result | running |
+| `result_unavailable` | task controller could not verify an immutable submitted result | running |
 | `continue_false_done` | task controller receives custody proof after a false done | running |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
 | `cloud_result` | cloud plugin: terminal status всегда закрывает Attempt; immutable result import/SecretScan может быть retried из held(infra) по тому же provider terminal id | running, held |

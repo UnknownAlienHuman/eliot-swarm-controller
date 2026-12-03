@@ -410,6 +410,8 @@ pub enum TaskCheckTransition {
 pub struct TaskCheckContinuation {
     pub op_id: String,
     pub text: String,
+    #[serde(default)]
+    pub wait_for_budget: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -730,8 +732,14 @@ pub fn reduce_task_execution(
         } => {
             validate_current_attempt(&state, scope)?;
             let rule = match outcome {
-                TaskCheckTransition::GreenQueue => CHECK_GREEN_QUEUE,
-                TaskCheckTransition::GreenReview => CHECK_GREEN_REVIEW,
+                TaskCheckTransition::GreenQueue | TaskCheckTransition::GreenReview => {
+                    state.false_done = 0;
+                    if *outcome == TaskCheckTransition::GreenQueue {
+                        CHECK_GREEN_QUEUE
+                    } else {
+                        CHECK_GREEN_REVIEW
+                    }
+                }
                 TaskCheckTransition::Error => CHECK_ERROR,
                 TaskCheckTransition::Red => {
                     state.false_done = state.false_done.saturating_add(1);
@@ -826,6 +834,7 @@ pub fn reduce_task_execution(
                 };
                 CLAIM.apply_task(&mut state)?;
                 state.r#gen = claim.next_gen;
+                state.false_done = 0;
                 state.attempts_left -= 1;
                 state.current_attempt = Some(attempt);
                 facts.push(TaskExecutionFact::Claimed {
@@ -1557,7 +1566,14 @@ fn check_continuation(
             "result continuation requires a spent Attempt",
         ));
     }
-    ATTEMPT_RESULT_RESUME.apply(&mut attempt.status)?;
+    if !ATTEMPT_RESULT_RESUME.applies(attempt.status) {
+        return Err(invalid_transition(
+            "result continuation requires a parked Attempt",
+        ));
+    }
+    if !continuation.wait_for_budget {
+        ATTEMPT_RESULT_RESUME.apply(&mut attempt.status)?;
+    }
     Ok(TaskExecutionIntent::Continue {
         scope: stop_scope(attempt, continuation.op_id.clone())?,
         text: continuation.text.clone(),

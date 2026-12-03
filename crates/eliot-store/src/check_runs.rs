@@ -1,6 +1,9 @@
 //! Durable Task check intents and their fenced settlement.
 
-use super::task_attempts::{load_task_execution_state_on, persist_task_execution_transition_tx};
+use super::task_attempts::{
+    load_task_execution_state_on, persist_task_execution_transition_tx,
+    persist_task_result_transition_tx, task_check_continuation_on,
+};
 use super::tasks::{
     PENDING_TASK_DONE, budget_workflow, record_report_gate_tx, record_task_queue_ticket_tx,
     settle_task_submission_tx, task_result_on, task_summary,
@@ -8,8 +11,8 @@ use super::tasks::{
 use super::*;
 use eliot_core::api::{ProjectPolicyCheck, TaskKind, TaskResult, TaskStatus};
 use eliot_core::{
-    AttemptStatus, CommandScope, TaskCheckContinuation, TaskCheckTransition, TaskExecutionEvent,
-    TaskFactRequest, TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
+    AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
+    TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
 };
 
 const CURRENT_DONE: &str = "AND t.status='running' AND a.status='running'";
@@ -278,14 +281,16 @@ impl Store {
             }
             let continuation = findings.as_ref().filter(|_| state.current_attempt.as_ref().is_some_and(
                 |attempt| attempt.status == AttemptStatus::Parked
-            )).map(|findings| TaskCheckContinuation {
-                op_id: format!("result-resume-{}",scope.op_id),
-                text: format!("Swarm's project check failed with exit code {}. Address the findings in this workspace, then submit done again.\n\n{findings}", exit_code.unwrap_or_default()),
-            });
+            )).map(|findings| task_check_continuation_on(
+                tx,
+                task,
+                format!("result-resume-{}",scope.op_id),
+                format!("Swarm's project check failed with exit code {}. Address the findings in this workspace, then submit done again.\n\n{findings}", exit_code.unwrap_or_default()),
+            )).transpose()?;
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::ChecksSettled {
                 scope: scope.clone(), outcome: disposition, continuation,
             })?;
-            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
             let event = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
                 "scope":scope,"check_run_id":run.map(|run| &run.id),"exit_code":exit_code,"reason":reason,"false_done":transition.state.false_done,
             }))?;
