@@ -8,6 +8,25 @@ use crate::{CommandState, Error, Result, is_start_verb};
 
 impl CommandSubmitRequest {
     pub fn validate_response(&self, response: &CommandSubmitResponse) -> Result<()> {
+        if self.verb == "launch"
+            && let Some(task) = response
+                .outcome
+                .as_ref()
+                .and_then(|value| value.get("task"))
+        {
+            if self.args["task_intake"] != true
+                || response.command_id != self.id
+                || response.state != CommandState::Applied
+                || response.agent.is_some()
+                || response.generation.is_some()
+                || response.linked_command.is_some()
+                || task["id"].as_str() != Some(self.id.as_str())
+                || task["task_id"].as_str() != Some(self.id.as_str())
+            {
+                return Err(binding_mismatch());
+            }
+            return Ok(());
+        }
         if self.task_configure_scope()?.is_some() {
             if response.command_id != self.id
                 || response.agent.is_some()

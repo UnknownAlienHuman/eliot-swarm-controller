@@ -121,6 +121,151 @@ impl Router {
         task_reply(change.value)
     }
 
+    /// Move a compatible registered-project launch onto the existing Task admission.
+    pub(super) async fn admit_managed_goal_launch(
+        &self,
+        launch: &SubmitCommand,
+    ) -> Result<Option<TaskMutationResponse>> {
+        use eliot_core::api::{GoalDefinition, TaskDefinition, TaskMode};
+
+        if let Some(receipt) = self.inner.store.lock().await.launch_task_receipt(launch)? {
+            return Ok(Some(receipt));
+        }
+        let Some(workspace) = launch.args["workspace"].as_str() else {
+            return Ok(None);
+        };
+        if launch.args.get("parent").is_some()
+            || launch.args.get("assignment").is_some()
+            || launch.args["chat"] == true
+        {
+            return Ok(None);
+        }
+        let Some(project) = crate::bootstrap::resolve_registered_project(
+            &self.inner.data_root,
+            std::path::Path::new(workspace),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        reject_launch_derived_keys(&launch.args)?;
+        let mut prepared = launch.clone();
+        prepared.args["registered_project"] = json!(&project);
+        super::goals::launch::freeze_launch_goal(self, &mut prepared, &Principal::Owner).await?;
+        let Some(goal) = prepared.args.get(eliot_core::PROJECT_CHECK_GOAL_ARG) else {
+            return Ok(None);
+        };
+        launch.validate_no_agent_bindings("Task launch omits Agent, turn and request bindings")?;
+        let goal: GoalDefinition = serde_json::from_value(goal.clone())
+            .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Frozen launch Goal is invalid"))?;
+        let unsupported = |detail: &str| {
+            Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Managed Git Goal cannot launch as a Task: {detail}. Use swarm task create with an approved definition."
+                ),
+            )
+        };
+        if [
+            "profile",
+            "role",
+            "harness",
+            "model",
+            "effort",
+            "auth",
+            "access",
+            "cmd",
+            "base",
+            "owner_override",
+        ]
+        .iter()
+        .any(|key| launch.args.get(key).is_some())
+            || launch.args["worktree"]
+                .as_str()
+                .is_some_and(|name| !name.is_empty())
+        {
+            return Err(unsupported("the launch selects a native route or checkout"));
+        }
+        if goal.check_cwd.is_some()
+            || goal.check_timeout_retry_safe
+            || goal.cadence_ms.is_some()
+            || goal.max_cost.is_some()
+            || goal.escalation.is_some()
+            || !goal.check_inputs.is_empty()
+            || !goal.policy_scope.is_empty()
+        {
+            return Err(unsupported(
+                "a legacy Goal override has no exact Task mapping",
+            ));
+        }
+        let registration = self.verify_folder_task_project(&project).await?;
+        let (policy, check) = {
+            let store = self.inner.store.lock().await;
+            let policy = store.current_workflow_policy()?;
+            let checks = store.required_task_checks_for_workflow(policy.workflow_rev)?;
+            let mut matching = checks
+                .into_iter()
+                .filter(|(_, check)| check.argv == goal.check);
+            let check = match (matching.next(), matching.next()) {
+                (Some((name, check)), None)
+                    if goal
+                        .check_timeout_ms
+                        .is_none_or(|timeout| timeout == check.fixed_deadline_ms()) =>
+                {
+                    name
+                }
+                _ => {
+                    return Err(unsupported(
+                        "the Goal must match one required workflow check",
+                    ));
+                }
+            };
+            (policy, check)
+        };
+        let definition = TaskDefinition {
+            project_id: project.clone(),
+            source_request: launch.args["text"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or(&goal.text)
+                .to_owned(),
+            goal: goal.text,
+            criteria: vec![format!("check: {check}")],
+            scope: goal.scope,
+            constraints: Vec::new(),
+            required_sources: eliot_core::api::LaunchCommandArgs::read(&launch.args)?.sources,
+            checks: vec![check],
+            kind: TaskKind::Change,
+            mode: TaskMode::Direct,
+            review: None,
+            depends: Vec::new(),
+        };
+        definition.validate()?;
+        self.task_scope_admission(&definition).await?;
+        let secrets = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        if let Some(receipt) = store.launch_task_receipt(launch)? {
+            return Ok(Some(receipt));
+        }
+        self.check_command_admission_mode("launch")?;
+        self.flush_task_controls(&mut store)?;
+        if store.current_workflow_policy()?.workflow_rev != policy.workflow_rev
+            || store
+                .get_project_registration("owner", &project)?
+                .is_none_or(|current| current.revision != registration.revision)
+        {
+            return Err(Error::new(
+                ErrorCode::StaleSubject,
+                "Goal launch policy changed before admission",
+            ));
+        }
+        let change =
+            store.create_task_from_launch(launch, definition, policy, &secrets, now_ms())?;
+        self.flush_task_controls(&mut store)?;
+        self.publish_locked(&change.events);
+        Ok(Some(change.value))
+    }
+
     async fn task_scope_admission(
         &self,
         definition: &eliot_core::api::TaskDefinition,

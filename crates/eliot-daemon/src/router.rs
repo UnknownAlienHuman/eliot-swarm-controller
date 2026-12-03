@@ -2121,12 +2121,36 @@ impl Router {
         authorize_command(principal, &mut request)?;
         self.authorize_submission_scope(&mut request, principal)
             .await?;
-        let replay_request = request.clone();
-        if let Some(result) = self
-            .replay_command_submission(&mut request, principal, remote)
-            .await?
+        let task_intake = request.verb == "launch"
+            && matches!(principal, Principal::Owner)
+            && request.args["task_intake"] == true;
+        if request.verb == "launch"
+            && let Some(args) = request.args.as_object_mut()
         {
-            return Ok(result);
+            args.remove("task_intake");
+        }
+        let replay_request = request.clone();
+        match self
+            .replay_command_submission(&mut request, principal, remote)
+            .await
+        {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            Err(error) if task_intake && error.code == ErrorCode::IdConflict => {
+                let receipt = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .launch_task_receipt(&replay_request)?;
+                return receipt.map(task_launch_submit_result).ok_or(error);
+            }
+            Err(error) => return Err(error),
+        }
+        if task_intake
+            && let Some(receipt) = self.admit_managed_goal_launch(&replay_request).await?
+        {
+            return Ok(task_launch_submit_result(receipt));
         }
         let (submission, workspace) = match async {
             if is_user_event_verb(&request.verb) {
@@ -10722,6 +10746,17 @@ fn rule_principal(project: Option<&str>) -> String {
         || "owner".to_owned(),
         |project| format!("project:{project}"),
     )
+}
+
+fn task_launch_submit_result(receipt: eliot_core::api::TaskMutationResponse) -> Value {
+    json!(CommandSubmitResponse {
+        command_id: receipt.id.clone(),
+        agent: None,
+        generation: None,
+        state: CommandState::Applied,
+        outcome: Some(json!({ "task": receipt })),
+        linked_command: None,
+    })
 }
 
 fn submit_result(command: &Command, linked: Option<&Command>) -> CommandSubmitResponse {
