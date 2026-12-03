@@ -515,6 +515,16 @@ impl LocalPeer {
         Ok(self)
     }
 
+    pub(crate) fn outside_all_jobs(&self) -> bool {
+        self.process.as_ref().is_some_and(|process| {
+            let mut contained = 0;
+            // SAFETY: the pinned process has query access. A null Job handle
+            // asks the kernel about membership in any Job.
+            let queried = unsafe { IsProcessInJob(process.0, null_mut(), &mut contained) };
+            queried != 0 && contained == 0
+        })
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         let Some(process) = &self.process else {
             // With a denied process handle, every Job must resolve the
@@ -568,6 +578,7 @@ impl JobMembership {
                     ErrorCode::ProcessCustodyUnknown,
                     "owned Job query handle is closed",
                 )
+                .with_where("owner.peer.job_closed")
             })?;
             let Some(process) = &peer.process else {
                 let (pids, complete) = job_members(job)?;

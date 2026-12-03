@@ -209,14 +209,24 @@ impl AgentCustodies {
         if agents.is_empty() {
             return Ok(peer);
         }
-        let peer = peer.ok_or_else(owner_peer_unknown)?;
+        let peer = peer.ok_or_else(|| owner_peer_unknown("owner.peer.capture"))?;
 
         #[cfg(any(windows, target_os = "linux"))]
         {
             let process = peer
                 .inspect(!agents.is_empty())
-                .map_err(|_| owner_peer_unknown())?;
-            let mut unknown = false;
+                .map_err(|_| owner_peer_unknown("owner.peer.inspect"))?;
+            #[cfg(windows)]
+            if process.outside_all_jobs() {
+                // A detached Runtime can close its Job before its registration
+                // drains. The kernel's negative result already excludes every
+                // Agent Job for this pinned client, even during that teardown.
+                process
+                    .verify()
+                    .map_err(|_| owner_peer_unknown("owner.peer.inspect"))?;
+                return Ok(Some(process));
+            }
+            let mut unknown = None;
             for agent in agents {
                 match agent.membership.contains(&process) {
                     Ok(true) => {
@@ -229,12 +239,22 @@ impl AgentCustodies {
                         ));
                     }
                     Ok(false) => {}
-                    Err(_) => unknown = true,
+                    Err(error) => {
+                        unknown.get_or_insert(error);
+                    }
                 }
             }
-            if unknown || process.verify().is_err() {
-                return Err(owner_peer_unknown());
+            if let Some(error) = unknown {
+                return Err(owner_peer_unknown(
+                    error
+                        .failure_where
+                        .as_deref()
+                        .unwrap_or("owner.peer.membership"),
+                ));
             }
+            process
+                .verify()
+                .map_err(|_| owner_peer_unknown("owner.peer.inspect"))?;
             #[cfg(target_os = "linux")]
             let process = process.into_peer();
             Ok(Some(process))
@@ -242,16 +262,17 @@ impl AgentCustodies {
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (agents, peer);
-            Err(owner_peer_unknown())
+            Err(owner_peer_unknown("owner.peer.membership"))
         }
     }
 }
 
-fn owner_peer_unknown() -> Error {
+fn owner_peer_unknown(location: &str) -> Error {
     Error::new(
         ErrorCode::NotAllowed,
         "The daemon could not verify this local client process; Owner access was refused.",
     )
+    .with_where(location)
 }
 
 /// Whether an unsuccessful spawn ever returned an OS child. A suspended

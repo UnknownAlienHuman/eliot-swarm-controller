@@ -37,7 +37,9 @@ pub(crate) use restore::{
 };
 mod task_inputs;
 pub(crate) mod task_record_reads;
-pub(crate) use task_inputs::{read_handoff_task, record_task_inputs, render_task_definition};
+pub(crate) use task_inputs::{
+    read_handoff_task, record_task_inputs, render_task_definition, render_task_input_context,
+};
 
 const GIT_TIME: Duration = Duration::from_secs(30);
 const CHECKPOINT_CAPTURE_TIME: Duration = Duration::from_secs(90);

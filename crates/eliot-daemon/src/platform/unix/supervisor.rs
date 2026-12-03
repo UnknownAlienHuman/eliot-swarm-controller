@@ -6,6 +6,7 @@
 )]
 
 use super::super::runtime_protocol::{Bootstrap, read_record, write_record};
+use crate::crash::{DaemonRestartBudget, RestartManager, record_restart_failure};
 use eliot_client::data_dir::{DaemonInfo, OWNER_STOP_FILE, read_existing_owner_token};
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result, task_revision_digest};
 use serde::{Deserialize, Serialize};
@@ -124,6 +125,7 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
     let mut cwd = std::env::current_dir()
         .map_err(|error| io_error("locate supervisor working directory", error))?;
     let mut handoff: Option<Handoff> = None;
+    let mut restart_budget = DaemonRestartBudget::default();
     let mut daemon: Option<Child> = None;
     let mut runtimes: Vec<Child> = Vec::new();
     let mut retry_at = tokio::time::Instant::now();
@@ -152,6 +154,10 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
             let candidate = handoff
                 .as_ref()
                 .filter(|plan| plan.phase == UpdatePhase::Committed);
+            let candidate_start = candidate.is_some();
+            if !candidate_start {
+                restart_budget.record_start();
+            }
             let result = if let Some(plan) = candidate {
                 let update = &plan.update;
                 verify_candidate(update).and_then(|()| {
@@ -183,13 +189,20 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                     daemon = Some(child);
                 }
                 Err(error) => {
-                    eprintln!("Swarm supervisor could not start daemon: {error}");
                     if let Some(plan) = handoff
                         .as_mut()
                         .filter(|plan| plan.phase == UpdatePhase::Committed)
                     {
                         plan.phase = UpdatePhase::Held;
                     }
+                    if !candidate_start
+                        && !owner_stop_pending
+                        && signal_stop_at.is_none()
+                        && restart_budget.exhausted()
+                    {
+                        return daemon_restart_exhausted(&root);
+                    }
+                    eprintln!("Swarm supervisor could not start daemon: {error}");
                     retry_at = tokio::time::Instant::now() + restart_delay;
                     restart_delay = (restart_delay * 2).min(MAX_RESTART_DELAY);
                 }
@@ -218,6 +231,10 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                     match child.try_wait() {
                         Ok(Some(_)) => {
                             daemon = None;
+                            let candidate_exit = matches!(
+                                handoff.as_ref().map(|plan| plan.phase),
+                                Some(UpdatePhase::Candidate(_))
+                            );
                             match handoff.as_ref().map(|plan| plan.phase) {
                                 Some(UpdatePhase::Staged) => handoff = None,
                                 Some(UpdatePhase::Candidate(_)) => {
@@ -229,6 +246,8 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                             }
                             if owner_stop_pending || signal_stop_at.is_some() {
                                 stopping = true;
+                            } else if !candidate_exit && restart_budget.exhausted() {
+                                return daemon_restart_exhausted(&root);
                             } else {
                                 retry_at = tokio::time::Instant::now() + restart_delay;
                                 restart_delay = (restart_delay * 2).min(MAX_RESTART_DELAY);
@@ -297,18 +316,24 @@ pub async fn run(root: PathBuf, mcp_url: String) -> Result<()> {
                                 executable = update.binary;
                                 cwd = update.cwd;
                                 restart_delay = Duration::from_millis(250);
+                                restart_budget = DaemonRestartBudget::default();
                                 Ok(daemon_pid)
                             }
                             UpdateAction::Rollback { attempt } if daemon.is_none() && handoff.as_ref().is_some_and(|plan|
                                 plan.update.attempt == attempt && plan.phase == UpdatePhase::Held) =>
                             {
-                                spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth, None).map(|child| {
-                                    let pid = child.id();
-                                    daemon = Some(child);
-                                    handoff = None;
-                                    restart_delay = Duration::from_millis(250);
-                                    pid
-                                })
+                                match spawn_daemon(&executable, &cwd, &root, &mcp_url, self_birth, None) {
+                                    Ok(child) => {
+                                        let pid = child.id();
+                                        daemon = Some(child);
+                                        handoff = None;
+                                        restart_delay = Duration::from_millis(250);
+                                        restart_budget = DaemonRestartBudget::default();
+                                        restart_budget.record_start();
+                                        Ok(pid)
+                                    }
+                                    Err(error) => Err(error),
+                                }
                             }
                             _ => Err(update_unconfirmed()),
                         };
@@ -590,6 +615,12 @@ fn verify_candidate(update: &ContainerUpdate) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn daemon_restart_exhausted(root: &Path) -> Result<()> {
+    let manager = RestartManager::ContainerSupervisor;
+    record_restart_failure(root, ulid::Ulid::generate(), manager)?;
+    Err(Error::new(ErrorCode::Internal, manager.reason()))
 }
 
 fn update_unconfirmed() -> Error {

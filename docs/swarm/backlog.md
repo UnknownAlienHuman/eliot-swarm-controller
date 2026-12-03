@@ -213,7 +213,7 @@ Open alongside earlier stages.
   Needs: items 1 and 2 and the existing configure and dispatch owners.
 - [x] **Qualify OpenCode on the common Runtime.** Port the existing [OpenCode](implementation/plugins/opencode.md) start, delivery, interrupt and retained-session evidence onto the shared path. Prove both ExecutionScopes on an installed version and expose unsupported capabilities explicitly. Keep the bounded native history and transport readers. General ACP extraction belongs with its first qualified ACP route.
   Needs: items 3–8.
-- [ ] **Report exhausted daemon restarts outside the daemon.** Keep the per-user service managers and their existing retry limits. Make the native failure evidence visible with the reason and recovery action even when the daemon is down. On recovery, import the stable crash identity into one redacted owner Envelope. Prove the Windows and Linux paths without a running daemon.
+- [x] **Report exhausted daemon restarts outside the daemon.** Use one limit of four starts in four minutes. Keep the systemd user unit limits and report `start-limit-hit`. Supervise daemon exits inside the per-user Windows scheduled action. On exhaustion the image supervisor records the failure in the data volume and exits nonzero so Docker applies its restart policy. Show the reason and recovery action in `swarm status` while the daemon is down. On recovery, import the stable crash identity into one redacted owner Envelope. Prove the Windows path and the Linux image path without a running daemon.
   Needs: items 5 and 6 and the existing crash records and owner inbox.
 
 **Что удаляется.** Replace daemon-owned harness teardown on qualified routes and retire the superseded start, retry and pending-batch paths after their retained work drains. Keep the existing publication, CheckRun, cleanup and source owners. See `python -I docs/swarm/tools/codemap.py --stage 6`.
@@ -355,48 +355,76 @@ Open alongside earlier stages.
 
 ## Этап 11. Облако и удалённый MCP
 
-Контекст: [plugins/cloud-agents.md](implementation/plugins/cloud-agents.md), [remote-mcp.md](implementation/remote-mcp.md), [plugins/github.md](implementation/plugins/github.md), [runtime.md](implementation/runtime.md), [plugins/README.md](implementation/plugins/README.md).
+Context — [Cloud agents](implementation/plugins/cloud-agents.md), [Remote MCP](implementation/remote-mcp.md), [GitHub](implementation/plugins/github.md), [Runtime](implementation/runtime.md), [Plugin contracts](implementation/plugins/README.md).
 
-**Цель.** Удалённый исполнитель работает по тем же Task/Attempt/Candidate и не получает права публикации main.
+**Цель.** Run a Task Attempt with one qualified cloud provider and accept its work through the ordinary Candidate path. Allow remote MCP clients to discover and invoke only the methods and projects their current Grant permits.
 
-**Что появляется.** Remote Runtime, external_ref/poll_cursor/last_seen, таблица состояний провайдера, маркер операции; Access/JWT/Grant и remote-флаг METHODS.
+**Что появляется.** A Store-backed remote Runtime binding for the selected adapter and an explicit Grant for the existing Access-protected MCP origin.
 
-- [ ] Выбрать и квалифицировать один облачный адаптер: создание, поиск по маркеру после потерянного ответа, состояния, финальный OID, отмена и ограничения. Jules может быть выбран первым; остальные провайдеры не prerequisite этого этапа.
-- [ ] Получать кандидат в выделенный ref, сканировать до локальных проверок. Неизвестное состояние провайдера не принимать за успех; orphan не освобождает слот и не допускается к merge.
-- [ ] Закрепить cloudflared >= 2026.11.0 и явно включить URL normalization; проверить encoded separators, dot segments и semicolon parameters на реальном ingress по [remote-mcp.md](implementation/remote-mcp.md).
-- [ ] Проверять JWT и Grant до вызова; список и выполнение фильтровать одинаково. Без ключей проверки JWT возвращать недоступность, а не доступ.
-- [ ] Claude Code web, Copilot, Cursor и Codex cloud квалифицировать отдельно до включения; отсутствие проверенного поиска/идемпотентности не обходить слепым повтором. Они не блокируют приёмку выбранного адаптера.
+Base — `de9d6d7a7428b0b8192fb8967d9d11c9de121aa3`, 2026-12-03.
+Open alongside earlier stages.
 
-**Что удаляется.** Неограниченный доступ remote к общему реестру; отдельные облачные модели задач и неаудируемые способы получения результата. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 11`.
+- [ ] **Qualify one cloud adapter.** Verify the selected API, credentials and repository scope on a disposable project. Exercise create, exact marker readback after a lost reply, bounded polling, terminal states, cancellation or its explicit refusal, and a result that can be pinned to a Git OID. Record which operations the provider can prove. An ambiguous or incomplete marker search leaves create unknown.
+  Needs: Stage 10's credential contract and one available provider account with a test repository.
+- [ ] **Run one remote Task Attempt through the existing lifecycle.** Commit the scoped start intent and operation marker before dispatch. Extend the Store's existing Runtime start intent with the provider session reference, polling position, last observation and provider state. Recover the same start after restart. Cancel the Task immediately when requested. Keep the original Attempt's account slot reserved while external execution is unproven. Mark the Attempt orphaned, notify the owner, and settle that reservation on exact terminal readback. Unknown provider states and orphan output cannot enter the Candidate path.
+  Needs: item 1 and the existing Stage 3 Attempt admission and Stage 6 Runtime and account custody paths.
+- [ ] **Import one verified cloud result as a Candidate.** Fetch the bound terminal result into a dedicated ref, pin the exact OID and scan it before admitting the ordinary Candidate. Retry an uncertain import from the known session and original operation. Run the existing local checks and review on the pinned OID. Qualify the cloud repository policy by proving that the provider cannot push to main and that the existing integrator can publish the approved Candidate.
+  Needs: item 2, the Stage 4 Candidate path, and the Stage 5 forge and repository policy checks.
+- [ ] **Qualify the Access-protected MCP ingress.** Reuse the supervised loopback origin and tunnel. Use the current supported `cloudflared` release, explicitly enable ingress URL normalization, and verify that alternate path forms pass the same Access and origin checks or are rejected. Qualify origin-side signature, issuer, audience, token times, human identity and session binding. Verify bounded JWKS refresh and return 503 when JWKS is unavailable and no usable cached key can verify the request.
+  Needs: an Access application and test tunnel controlled by the owner.
+- [ ] **Use the same Grant for remote discovery and invocation.** Give public Access-protected HTTP callers remote authority only. Apply the same default-deny registry and Grant decision to discovery and calls, including project-scoped Task reads. Recheck identity, Grant revision, expiry and the Store-resolved scope at mutation admission. Preserve existing project assignment and membership fences. Commit the mutation outcome and redacted audit event together, and prove same-ID recovery after a lost reply for an authorized caller. Qualify one explicit read and one permitted mutation with a real client, including revocation during an open session.
+  Needs: item 4 and the existing registry, project scope, and Store command admission paths.
 
-**Критерии приёмки.** Для одного явно выбранного и квалифицированного адаптера потерянный ответ создания не даёт вторую сессию; OID проверяется локально; remote-клиент не видит и не вызывает методы вне Grant; облачный push main запрещён. Остальные адаптеры не являются prerequisite. Сценарии 18–21. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+**Что удаляется.** Retire the wider HTTP authority and the remote allowlists that the shared Grant decision replaces. Keep the existing local command path. The [Stage 11 code map](code-map.toml) identifies the affected owners and callers.
 
-**Зависимости.** Этап 10, работающие ruleset/forge и контракт unknown.
+**Критерии приёмки.** One real provider runs a Task Attempt, survives a lost create reply without a duplicate session, and hands off one checked Candidate by OID. Unproven custody stays reserved and the provider cannot push to main on the qualified route. One real MCP client can discover and invoke only the methods allowed for its current project Grant. Verify [scenarios 18–21](implementation/scenarios.md).
 
-**На реальной машине.** Настоящий провайдер, Access/cloudflared, JWKS и expiry/revocation, path-варианты /mcp. Непроверенный продукт не входит в закрытые критерии.
+**Зависимости.** Cloud execution uses the existing Task, Runtime, Candidate and forge paths and Stage 10 credential handling. Remote MCP uses its own Access and Grant prerequisites and can proceed independently.
+
+**На реальной машине.** Record the actual provider API, tunnel and client versions and the observed outcomes. Additional providers, clients and hosting products stay outside this opening.
 
 ## Этап 12. Вторая волна и эксплуатация
 
-Контекст: [operations.md](implementation/operations.md), [plugins/muse-code.md](implementation/plugins/muse-code.md), [plugins/antigravity.md](implementation/plugins/antigravity.md), [config.md](implementation/config.md).
+Context — [operations.md](implementation/operations.md), [config.md](implementation/config.md), [store.md](implementation/store.md), [runtime.md](implementation/runtime.md), [Muse Code](implementation/plugins/muse-code.md), [Antigravity](implementation/plugins/antigravity.md), [ACP](implementation/plugins/acp.md), [CLI extensions](implementation/cli-mcp.md#расширения-cli).
 
-**Цель.** Квалифицировать остальные харнессы и длительную эксплуатацию без потери задач.
+**Цель.** Run more qualified local harnesses and keep Swarm operating through scheduled work, storage limits, crashes and upgrades. The owner can see what happened, what will recover automatically and what requires action.
 
-**Что появляется.** Muse/Antigravity адаптеры, triggers, discover/adopt, usage с источником, retention, upgrade/rollback, Docker, why/diagnose/doctor/who.
+**Что появляется.** Qualified local harness routes, durable automation and usage, recoverable operations, and a foreground owner CLI extension.
 
-Legacy rules/Run закрываются только после снятия последнего consumer. Rule-file CRUD/configuration и Run auth registry/principal остаются, пока работает соответствующий executor; перенос общего token generator допускается раньше и не означает снятие Run auth.
+Base — `74fa0bdd45970ee39cbc06d5a8a009ea9920d46c`, 2026-12-03.
+Open alongside earlier stages.
 
-- [ ] Квалифицировать Muse и Antigravity по тем же delivery/interrupt/resume/unknown-контрактам; неподдержанные функции явно показывать.
-- [ ] Исполнять cron/on_event через обычный admission и один scheduler checkpoint/pending id на trigger; временный отказ сохраняет firing, unknown сначала сверяется, только постоянный отказ отключает принятую ревизию. Trigger rev/enable проверяются в admission COMMIT; edit не повторяет старое действие. Наблюдать внешние сессии только на чтение, adopt создавать Task/Attempt без управления чужим процессом.
-- [ ] Хранить usage provider/estimate/unknown; не считать unknown бесплатным. Соблюдать retention, лимиты журнала и блокировать claim при нехватке диска.
-- [ ] Обновлять через drain, backup и проверку совместимости; rollback сначала восстанавливает состояние/журналы и сверяет Git, потом открывает dispatch.
-- [ ] Добавить диагностику, crash-запись, атрибуцию трейлерами и упаковку с закреплёнными CLI; секреты не входят в образ.
-- [ ] Подключить внешние CLI-подкоманды отдельным срезом по [cli-mcp.md](implementation/cli-mcp.md#расширения-cli): имя → ProcessProfile в принятом config.toml, owner edit через существующий API, явный extension run и native argv; дополнительного handshake-протокола нет. В первом срезе запуск доступен только локальному owner; проверка исходной identity предшествует очистке env, агентский контекст не превращается в owner. Приёмка: отказ доступа/чужой ревизии, отсутствие executable, Windows batch без shell fallback, Linux exec и Windows wait/полный exit status, Ctrl-C без двойной доставки. Произвольный stdout не выдаётся за DTO Swarm; help/completion не исполняют расширения.
+- [ ] **Qualify Muse Code on the shared Runtime.** Move the existing MSP adapter onto scoped Task Attempt and ordinary Agent delivery, interrupt, stop and retained-session resume. Use the selected executable and accepted profile revision in doctor. Qualify the installed current release on a real project. Lose the reply to a native effect and reconcile by the original scope, operation and native identity before retrying. Report unavailable or unproven capabilities with the reason.
+  Needs: Stage 6 items 1–5 and 8 for Windows qualification, and item 6 for the Linux image.
+- [ ] **Qualify Antigravity on the shared Runtime.** Move the existing ACP route onto the same scoped delivery, custody and recovery path. Extract the ACP behavior used by this route and preserve only the capabilities proved by negotiation and live runs. Qualify the current release for both scopes, including interrupt, exact-session load and a lost prompt reply. Surface unsupported or unproven behavior in doctor before admission uses it.
+  Needs: Stage 6 items 1–5 and 8 for Windows qualification, and item 6 for the Linux image.
+- [ ] **Read external session inventory.** Expose bounded, paged inventory from qualified native readers through the existing local-owner discovery path and Fluent. Redact display data and show the native identity, observation age and custody status the inventory source can substantiate. A changed source invalidates a stale view. Discovery creates no Task, credential or writer, and external processes receive no signals. Move each legacy discovery or watcher caller when its replacement is wired.
+  Needs: none.
+- [ ] **Admit an external session as a Task.** Revalidate the selected session identity, project, scope, route and evidence that the old writer has stopped. Refuse live or uncertain custody and display the reason. Ordinary Task admission commits the Task, initial Attempt binding and original adoption receipt together. Only then may a Swarm-owned Runtime load that exact session. A conflicting native writer at load time leaves the original start unresolved or refused according to the evidence. A lost reply is read back by adoption and start id before another launch can be authorized.
+  Needs: item 3 and the runtime qualification in item 1 or 2 for its respective adapter.
+- [ ] **Admit scheduled and event-triggered actions.** Accept revisioned definitions through the config API. Reuse the scheduler for cron in its configured IANA timezone and `on_event` on committed Event sequences. Both submit Task or message actions through ordinary admission. The Store records one cursor and at most one pending firing per trigger before dispatch. Derive the admission id from trigger, revision and UTC slot or Event sequence. Preserve temporary failures and read back unknown by that id. Admission checks definition revision and enablement in COMMIT. An edit fences the old pending and holds the new revision until the old outcome is resolved. A permanent definition, recipient or authority refusal disables only that revision with an owner notification. Reconcile pending ids and surface a source gap after restore.
+  Needs: none.
+- [ ] **Retire legacy automation after cutover.** Inventory active Rule, timer, script and Run consumers. Move supported consumers to accepted triggers or ordinary Task, Delivery and workflow actions. Block cutover visibly for any configured action that lacks a replacement. Preserve the Stage 4 folder-brief dedupe and manual/scheduled receipt, and reconcile in-flight or unknown actions under their old ids before their admission authority is removed. Remove old CRUD, executor and Run principal registration with their last consumer.
+  Needs: item 5.
+- [ ] **Expose usage provenance by Attempt.** Reuse scoped turn receipts, the Attempt budget ledger and existing usage reads. Publish reported token counts and turn outcomes, distinguish provider cost from a route-price estimate, and carry missing evidence as unknown. Merge late evidence under the original source and turn id without charging again or releasing an unresolved reservation. Verify a repeated batch, a provider total arriving late and an Attempt with missing usage.
+  Needs: none.
+- [ ] **Apply retention without losing replay evidence.** Reuse the Store sweep, disk reserve and Stage 6 Runtime journal watermark. Apply the record lifetimes in [operations.md](implementation/operations.md#учёт-хранение-и-диск), preserve Stop, Verdict and Gate, and retain the original source and receipt for any unresolved firing or effect. Keep expired external call ids fenced. Replace quiet-Agent retirement with record retention once live custody is independent. Verify expiry, disk pressure and restore on the existing failure path.
+  Needs: item 5 and Stage 6 item 7.
+- [ ] **Replace legacy turn resets.** Wire exact Task and Attempt history, retained receipts and stop-time WIP evidence into the CLI and Fluent readers before removing legacy checkpoint reads and guarded restore. Settle outstanding reset intents under their original Workspace fence and keep registered refs needed for readback. Remove checkpoint writers, their replay and obsolete sweeping together once all callers have moved. Recovery still reconciles the current Task, Runtime and Git before a writer can start.
+  Needs: item 8, Stage 6 items 3 and 7, and Stage 7 item 9 (committed Fluent Task detail).
+- [x] **Recover a compatible upgrade or rollback.** Extend the existing updater and drain. Resolve in-flight integration and park owned Runtimes with verified custody and resumable sessions, or defer with the reason. Use the verified staged image, and recover interrupted Store replacement from its recorded intent and filesystem evidence. Check schema and daemon/Runtime compatibility before dispatch. Restore the compatible backup and prove ordered Store, control, Runtime and export evidence, then reconcile Git. Keep dispatch closed with the recovery action when evidence is incomplete. Exercise both platform replacement paths, including the existing Linux image, with pending work.
+  Needs: Stage 6 items 5–7.
+- [x] **Import daemon crash records durably.** Use the existing bounded redacted panic marker and its stable identity to commit one owner Envelope before consuming the marker. Retry the same identity after a lost ACK or unavailable Store. Show the reason and recovery action through existing status and diagnose reads. Preserve the offline service-manager restart-exhaustion record and its separate evidence.
+  Needs: Stage 6 item 10.
+- [ ] **Complete Task commit attribution.** Keep the trailers already written by the integrator. Use the same Task and generation identity on Swarm-owned stop-time WIP commits and show committed trailer evidence in the existing `swarm who` read alongside Task scope. Verify attribution against the exact commit and preserve the ordinary Agent view.
+  Needs: Stage 6 item 3.
+- [ ] **Run an explicit owner CLI extension.** Admit name-to-ProcessProfile configuration through the owner config API with id and expected revision. Check the original principal before cleaning the environment and pin the authorized revision through `eliot-client`. Only `swarm extension run NAME -- ARGS` starts the absolute executable. Pass native argv and inherited stdio, leave help and completion side-effect free and return the child's status. Verify Linux exec and Windows foreground wait, full exit status and single Ctrl-C delivery. A missing executable, stale or unauthorized projection, or unsupported Windows batch file refuses cleanly.
+  Needs: none.
 
-**Что удаляется.** Оставшиеся старые watcher/trigger, retirement, discovery и откат хода после подключения новой обязанности; неиспользуемые кодовые пути по карте. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 12`.
+**Что удаляется.** Replace only the legacy paths named by each slice after its callers and retained work have moved. The [code map](code-map.toml) records their current source paths. Audit with `python -I docs/swarm/tools/codemap.py --open-stage 12`.
 
-**Критерии приёмки.** Каждая включённая функция проходит один реальный проект; повтор trigger не дублирует Task; чужие процессы не сигналятся; откат не открывает несовместимую базу и не оживляет отменённое. Сценарии 5–6, 12, 22–23. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+**Критерии приёмки.** Prove one action per firing, safe adoption, retained unknown usage, crash-marker replay and compatible rollback with pending work. Walk [scenarios 5–6, 12, 22–23, 30 and 34](implementation/scenarios.md).
 
-**Зависимости.** Этап 11; поведение каждой функции описано в своём блоке, без общего движка workflow.
+**Зависимости.** The Needs lines identify the prerequisites for each slice. Trigger and CLI extension work use the existing local admission and configuration APIs.
 
-**На реальной машине.** Целевые версии Muse/Antigravity, ОС, диск и Docker; обновление/откат на приватном стенде с незавершёнными задачами.
-
+**На реальной машине.** Demonstrate each enabled path on a real project on its supported platform. Verify both current vendor releases and the pinned Linux image with credentials supplied at run time. Exercise failures and recovery on a private stand.

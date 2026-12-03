@@ -2336,6 +2336,10 @@ fn print_why_diagnosis(response: &DiagnoseResponse) {
     }
     if let Some(crash) = response.previous_crash.as_ref() {
         outln!("  previous crash: {}", crash.summary());
+        outln!(
+            "  recovery action: {}",
+            eliot_core::api::CrashMarker::DAEMON_RECOVERY_ACTION
+        );
     }
 }
 

@@ -40,8 +40,8 @@ mod verbatim;
 
 pub use agent_start::{
     AgentStartParams, RuntimeDeadlines, TaskAttemptInitialSendParams, TaskAttemptStartParams,
-    TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams, TaskSendConfig,
-    task_revision_digest,
+    TaskCorrectionBinding, TaskInputCorrections, TaskNativeSession, TaskRevisionAck,
+    TaskRevisionChangedParams, TaskSendConfig, task_revision_digest,
 };
 pub use background_wake::{
     BACKGROUND_SERVER_TOPIC, BACKGROUND_WAKE_AMBIGUOUS_TAIL, BACKGROUND_WAKE_NOTE_KIND,
@@ -132,12 +132,12 @@ pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
     AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason,
-    ClaimFacts, CommandScope, ExecutionScope, IntegrationTaskOutcome, NativeWorkEvidence,
-    RecoveryEvidence, RouteIndependence, TaskAttempt, TaskCheckContinuation, TaskCheckTransition,
-    TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime, TaskExecutionEvent,
-    TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskExecutionTransition,
-    TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition, TaskSourceBatch,
-    TaskTurnSnapshot, reduce_task_execution, task_execution_transition_table,
+    ClaimFacts, CommandScope, ExecutionScope, ExecutorGateRevocation, IntegrationTaskOutcome,
+    NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TaskAttempt, TaskCheckContinuation,
+    TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime,
+    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
+    TaskExecutionTransition, TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition,
+    TaskSourceBatch, TaskTurnSnapshot, reduce_task_execution, task_execution_transition_table,
     task_source_pending_name,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};

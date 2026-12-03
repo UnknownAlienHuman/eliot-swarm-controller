@@ -4,7 +4,7 @@ use crate::{context::UNDISPATCHED_SWARM_NOTE_SQL, sql_error};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
     GoalMode, GoalStatus, LaunchIntentState, LaunchIntentView, OwnerAction, OwnerInboxItem,
-    OwnerInboxKind, OwnerWait, SwarmLiveness,
+    OwnerInboxKind, OwnerWait, SwarmLiveness, TaskGateState, TaskGateSubject,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
 use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
@@ -187,7 +187,7 @@ pub(super) fn project_into(
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
     project_task_scoped_waits(connection, now, items, None, None)?;
-    project_runtime_journal_waits(connection, now, items, None)?;
+    project_supervisor_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
     project_folder_timer_waits(connection, now, items, None)?;
     project_timers(connection, now, items, &mut liveness, &[])?;
@@ -225,10 +225,11 @@ pub(crate) fn project_item(
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
+            || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
     {
         let mut items = Vec::new();
-        project_runtime_journal_waits(db, now, &mut items, Some(subject))?;
+        project_supervisor_waits(db, now, &mut items, Some(subject))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::LaunchQueue
@@ -569,22 +570,50 @@ fn project_task_scoped_waits(
         let custody_unknown: bool = row.get(4).map_err(sql_error)?;
         let envelope = super::coordination::owner_wait_envelope_on(db, delivery.clone())?;
         let check_custody = envelope.wait.reason == "check_custody_unproven";
-        let mut actions = vec![action("inspect", "task.get", json!({"task_id":task}))];
+        let mut choices = vec![action("inspect", "task.get", json!({"task_id":task}))];
+        let mut binding = delivery;
+        let mut detail = None;
+        if envelope.wait.reason == "task_cleanup_gate"
+            && let Some(workspace) = subject.strip_prefix("task-cleanup:")
+            && let Some(gate) =
+                super::task_integration::task_cleanup_gate_on(db, &task, Some(workspace))?
+            && gate.state == TaskGateState::Open
+            && let TaskGateSubject::Cleanup {
+                archive_ref,
+                archive_oid,
+                ..
+            } = &gate.subject
+        {
+            binding = json!([binding, gate.id]).to_string();
+            detail = Some(format!(
+                "Workspace {workspace}\nArchive {archive_ref} at {archive_oid}"
+            ));
+            choices[0] = action(
+                "inspect",
+                "task.gate.get",
+                json!({"task_id":task,"workspace_id":workspace}),
+            );
+            let mut args = json!({"task_id":task,"expected_rev":gate.rev,"gate_id":gate.id});
+            choices.push(action("approve_removal", "task.gate.decide", args.clone()));
+            args["reject"] = json!("Keep the archived Workspace.");
+            choices.push(action("keep_workspace", "task.gate.decide", args));
+        }
         if envelope.wait.reason == "gate:dependency"
             && let Some(gate) = super::tasks::dependency_task_gate_on(db, &task)?
         {
-            actions.push(approve_task_gate(&gate));
+            choices.push(approve_task_gate(&gate));
         }
         let mut entry = item(
             OwnerInboxKind::TaskWait,
             subject,
-            delivery.clone(),
+            binding,
             now,
             changed_at,
             &envelope.wait.reason,
             None,
-            actions,
+            choices,
         );
+        entry.detail = detail;
         entry.envelope = Some(envelope);
         entry.blocks_work = custody_unknown || check_custody;
         entry.outcome_unknown = entry.blocks_work || row.get(5).map_err(sql_error)?;
@@ -593,7 +622,7 @@ fn project_task_scoped_waits(
     Ok(())
 }
 
-fn project_runtime_journal_waits(
+fn project_supervisor_waits(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
@@ -604,7 +633,8 @@ fn project_runtime_journal_waits(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
-                OR thread GLOB 'update-stop:*')
+                OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
+                OR thread GLOB 'daemon-panic:*')
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error)?;
@@ -615,9 +645,9 @@ fn project_runtime_journal_waits(
         let admitted = row.get(2).map_err(sql_error)?;
         let raw: String = row.get(3).map_err(sql_error)?;
         let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
-            crate::Error::new(ErrorCode::Corrupt, "Runtime wait Envelope is invalid")
+            crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
-        let (retention, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
+        let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
             [_, "agent", agent_id, _] => (
                 false,
                 vec![action("inspect", "agent.get", json!({"id": agent_id}))],
@@ -627,6 +657,9 @@ fn project_runtime_journal_waits(
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             ),
             [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
+            ["daemon-restart" | "daemon-panic", id] if ulid::Ulid::from_string(id).is_ok() => {
+                (true, Vec::new())
+            }
             ["update-stop", id] if !id.is_empty() => (
                 false,
                 vec![action("inspect", "command.get", json!({"id": id}))],
@@ -634,7 +667,7 @@ fn project_runtime_journal_waits(
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
-                    "Runtime wait scope is invalid",
+                    "Supervisor wait scope is invalid",
                 ));
             }
         };
@@ -649,7 +682,7 @@ fn project_runtime_journal_waits(
             actions,
         );
         apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
-        entry.blocks_work = !retention;
+        entry.blocks_work = !informational;
         items.push(entry);
     }
     Ok(())
@@ -3070,6 +3103,40 @@ fn project_task_owner_wait(
         json!({"task_id": row.task_id}),
     ));
     let mut detail = row.detail;
+    let mut executor_gate_id = None;
+    if row.status == TaskStatus::Held
+        && matches!(wait.reason.as_str(), "gate:claim" | "gate:replace_executor")
+        && let Some(gate) = crate::Store::claim_task_gate_on(db, &row.task_id)?
+        && gate.state == TaskGateState::Open
+    {
+        let (route, evidence) = match &gate.subject {
+            TaskGateSubject::Claim { route_binding } => {
+                (&route_binding.route_id, "Executor claim".to_owned())
+            }
+            TaskGateSubject::ReplaceExecutor {
+                prior_attempt_id,
+                reason,
+                route_binding,
+            } => (
+                &route_binding.route_id,
+                format!("Executor replacement for {prior_attempt_id} ({reason})"),
+            ),
+            _ => {
+                return Err(crate::Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Invalid executor Gate subject",
+                ));
+            }
+        };
+        detail = Some(format!("{evidence} on route {route}."));
+        choices.push(action(
+            "approve_executor",
+            "task.gate.decide",
+            json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
+        ));
+        choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
+        executor_gate_id = Some(gate.id);
+    }
     if let Some(id) = &delivery
         && row.status == TaskStatus::Held
     {
@@ -3090,7 +3157,7 @@ fn project_task_owner_wait(
             |detail| format!("{detail}\n{evidence}"),
         ));
     }
-    let binding = json!([
+    let mut binding = json!([
         row.project_id,
         row.rev,
         row.status,
@@ -3104,6 +3171,11 @@ fn project_task_owner_wait(
         wait,
         detail,
     ]);
+    if let Some(gate_id) = executor_gate_id
+        && let Some(values) = binding.as_array_mut()
+    {
+        values.push(json!(gate_id));
+    }
     let mut projected = item(
         OwnerInboxKind::TaskWait,
         format!("task:{}", row.task_id),

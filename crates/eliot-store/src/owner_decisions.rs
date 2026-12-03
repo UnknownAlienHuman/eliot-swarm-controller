@@ -227,6 +227,8 @@ pub(crate) fn is_reportable(item: &OwnerInboxItem, now: i64, confirmed: &StuckSt
         || item.reason == super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER
         // Capacity has already been checked by the journal that fenced the source.
         || item.reason == super::coordination::RUNTIME_JOURNAL_WAIT_REASON
+        // Committed crash evidence establishes the incident without a liveness sample.
+        || (super::coordination::is_daemon_incident_subject(&item.subject) && item.envelope.is_some())
         || confirmed.get(&item.subject).is_some_and(|state| {
             state.reason == item.reason && state.due_at == StuckState::due_at(item, now)
         })

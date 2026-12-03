@@ -108,6 +108,10 @@ pub struct TaskAttemptInitialSendParams {
     pub next_turn_op_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrections: Option<TaskInputCorrections>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub correction_texts: Vec<String>,
     pub budget_ms: u64,
     #[serde(default)]
     pub config: TaskSendConfig,
@@ -118,6 +122,48 @@ pub struct TaskSendConfig {
     pub config_revision: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_override: Option<String>,
+}
+
+/// The existing native input operation carries these frozen Delivery bindings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInputCorrections {
+    pub operation_id: String,
+    pub deliveries: Vec<TaskCorrectionBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCorrectionBinding {
+    pub envelope_id: String,
+    pub envelope_digest: [u8; 32],
+}
+
+impl TaskInputCorrections {
+    pub fn native_id(&self) -> String {
+        format!("task-input:{}", self.operation_id)
+    }
+
+    fn validate(&self) -> crate::Result<()> {
+        crate::validate_command_id(&self.operation_id)?;
+        if self.deliveries.is_empty() || self.deliveries.len() > 32 {
+            return Err(crate::Error::invalid_field(
+                "deliveries",
+                "one to 32 Task Deliveries",
+            ));
+        }
+        let mut ids = std::collections::HashSet::new();
+        for delivery in &self.deliveries {
+            crate::validate_command_id(&delivery.envelope_id)?;
+            if !ids.insert(&delivery.envelope_id) {
+                return Err(crate::Error::invalid_field(
+                    "deliveries",
+                    "distinct Task Deliveries",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl TaskAttemptInitialSendParams {
@@ -155,6 +201,29 @@ impl TaskAttemptInitialSendParams {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,
                 "Task next-turn binding is invalid",
+            ));
+        }
+        if let Some(corrections) = &self.corrections {
+            corrections.validate()?;
+            if self
+                .next_turn_op_id
+                .as_ref()
+                .is_some_and(|id| id != &corrections.operation_id)
+                || self.correction_texts.len() != corrections.deliveries.len()
+                || self
+                    .correction_texts
+                    .iter()
+                    .any(|text| text.trim().is_empty() || text.contains('\0'))
+            {
+                return Err(crate::Error::invalid_field(
+                    "corrections",
+                    "bindings for the exact Task input operation",
+                ));
+            }
+        } else if !self.correction_texts.is_empty() {
+            return Err(crate::Error::invalid_field(
+                "correction_texts",
+                "bound Task correction input",
             ));
         }
         Ok(())

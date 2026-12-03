@@ -1276,7 +1276,7 @@ async fn read_update_stop(
     wait_unknown: bool,
 ) -> Result<bool, Failure> {
     let query = CommandGetRequest::new(&candidate.stop_id);
-    let command = WaitClient::Caller(path)
+    let command = WaitClient::UpdateOwner(path)
         .command_readback(&query, deadline, |command| {
             validate_update_stop(candidate, &command)?;
             Ok((command.state.is_terminal()
@@ -1594,10 +1594,11 @@ async fn rollback(
         "restart_id": backup.restart_id, "state": "rollback_requested",
         "candidate_pid": retained_candidate, "startup_health": agents_at_update.health,
         "backup": backup.retained(), "update_error": update_error,
+        "binary": eliot_core::display_path(&previous.binary.to_string_lossy()),
+        "sha256": previous.sha256,
+        "continuation": "read the current daemon state and retain the Store backup before resolving this rollback",
     });
-    if published.is_some() {
-        persist_health_decision(path, backup.restart_id, &mut pending);
-    }
+    persist_health_decision(path, backup.restart_id, &mut pending);
     let restored = async {
         if binary_sha256(previous.binary).map_err(Failure::for_read)? != previous.sha256 {
             return Err(Failure::new(
@@ -1627,8 +1628,10 @@ async fn rollback(
                         .with_where("update.rollback.preflight"),
                     )
                 })?;
-            restore_update_backup(path, backup.id, previous.daemon, &offline)
-                .map_err(Failure::for_read)?;
+            restore_update_backup(path, backup.id, previous.daemon, previous.sha256, &offline)
+                .map_err(|error| {
+                    Failure::for_read(error.with_where("update.rollback.store_replacement"))
+                })?;
             store_restored = true;
         }
         drop(offline);
@@ -1652,12 +1655,18 @@ async fn rollback(
         (Some(_), Ok(_)) => ("exited", None),
         (None, _) => ("unpublished", None),
     };
+    let restore_location = restored.as_ref().err().and_then(|error| {
+        error
+            .wire
+            .as_ref()
+            .and_then(|error| error.failure_where.as_deref())
+    });
+    let restore_pending = restore_location == Some("update.rollback.store_replacement");
+    let incompatible_current_store = restore_location == Some("update.rollback.preflight");
     let (state, pid, rollback_error) = match restored {
         Ok(pid) => ("rolled_back", Some(pid), None),
         Err(error) => (
-            if error.wire.as_ref().is_some_and(|error| {
-                error.failure_where.as_deref() == Some("update.rollback.preflight")
-            }) {
+            if restore_pending || incompatible_current_store {
                 "recovery_required"
             } else if candidate_state == "alive" || error.code.as_deref() == Some("rollback_held") {
                 "rollback_held"
@@ -1696,7 +1705,9 @@ async fn rollback(
         "candidate_state": candidate_state, "candidate_admission": candidate_admission,
         "health_decision_error": pending["health_decision_error"],
         "agents_after": if pid.is_some() { observe_agents(path, &agents_at_update.before).await } else { Value::Null },
-        "continuation": if state == "recovery_required" {
+        "continuation": if restore_pending {
+            "preserve the restore evidence and restart the previously verified release to reconcile a pending Store replacement"
+        } else if incompatible_current_store {
             "start the candidate release on the retained Store and inspect its startup log"
         } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
@@ -1704,17 +1715,7 @@ async fn rollback(
             "run swarm daemon update with a healthy release that supports the current Store schema"
         } else { "boot recovery applies the configured on_restart policy" },
     });
-    if published.is_some() {
-        let mut record = json!({
-            "restart_id": backup.restart_id, "state": state, "startup_health": agents_at_update.health,
-            "candidate_state": candidate_state, "candidate_admission": candidate_admission,
-            "candidate_pid": reply["candidate_pid"], "previous_pid": previous.daemon.pid, "pid": pid,
-            "backup": reply["backup"], "rollback_error": rollback_error, "update_error": update_error,
-            "health_decision_error": pending["health_decision_error"],
-        });
-        persist_health_decision(path, backup.restart_id, &mut record);
-        reply["health_decision_error"] = record["health_decision_error"].clone();
-    }
+    persist_health_decision(path, backup.restart_id, &mut reply);
     print_update_value(&reply, json_output);
     if pid.is_some() { 1 } else { 4 }
 }
