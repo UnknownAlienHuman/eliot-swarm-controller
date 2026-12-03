@@ -45,9 +45,9 @@ take = "Share typed Task startup parameters and revision acknowledgments alongsi
 why = "A scoped startup can record native session custody before sending the first Task business input."
 src = "checked"
 edits = [
-  { stage = 3, what = "Bind the native turn request to its Store-admitted wall deadline.", symbols = ["TaskAttemptInitialSendParams"] },
   { stage = 3, what = "Deliver the revision-bound Task credential and data directory binding in the private startup frame.", symbols = ["TaskAttemptStartParams"] },
   { stage = 6, what = "Freeze profile and scoped identity in the typed launch/resume payload, preserving Task startup and revision-ACK compatibility.", refs = ["crates/eliot-core/src/agent_start.rs:12", "crates/eliot-core/src/agent_start.rs:54", "crates/eliot-core/src/agent_start.rs:79", "crates/eliot-core/src/agent_start.rs:100", "crates/eliot-core/src/agent_start.rs:121", "crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:431"] },
+  { stage = 3, what = "Bind the native turn request to its Store-admitted wall deadline.", symbols = ["TaskAttemptInitialSendParams"] },
 ]
 
 [[entry]]
@@ -5058,8 +5058,8 @@ take = "Preserve bounded native fact handling. Route refusal and warning evidenc
 why = "reuse-map: флаг выводится из отсутствия работы и решает failover в Store; перенос в демон при смене протокола (этап 6)"
 src = "checked"
 edits = [
-  { stage = 3, what = "Bind elapsed time and final per-turn usage to the exact Task terminal notification.", symbols = ["TaskFactState", "task_native_fact"] },
   { stage = 6, what = "Keep Codex event correlation and convert native refusal/work evidence into structured Runtime errors before moving route decisions to the daemon. Retire the old warning and branch-scan path.", refs = ["plugins/codex/src/events/mod.rs:2", "plugins/codex/src/events/mod.rs:2269", "plugins/codex/src/events/mod.rs:3143"] },
+  { stage = 3, what = "Bind elapsed time and final per-turn usage to the exact Task terminal notification.", symbols = ["TaskFactState", "task_native_fact"] },
   { stage = 6, what = "mod warnings; (events/mod.rs:2) убирается: предупреждения Codex идут событием runtime (этап 6)" },
   { stage = 3, what = "Reuse the real native notification parsing and exact thread/turn checks from the Agent event actor for the Task source; retain existing Agent event settlement.", refs = ["plugins/codex/src/events/mod.rs:626", "plugins/codex/src/events/mod.rs:1848", "plugins/codex/src/events/mod.rs:2182", "plugins/codex/src/events/mod.rs:2199"] },
 ]

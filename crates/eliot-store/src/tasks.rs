@@ -1497,6 +1497,34 @@ pub(super) fn record_task_queue_ticket_tx(
     Ok(())
 }
 
+pub(super) fn set_task_detector_counters_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+    counters: eliot_core::TaskDetectorCounters,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET counters=json_set(counters, '$.no_progress_turns',?5,
+             '$.no_progress',?6,'$.stop_blocks',?7)
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            counters.no_progress_turns,
+            counters.no_progress,
+            counters.stop_blocks
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task detector scope changed",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn record_report_gate_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,
@@ -1534,34 +1562,6 @@ pub(super) fn write_task_plan_pending_tx(
         return Err(Error::new(
             ErrorCode::Conflict,
             "A Task plan is already pending",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn set_task_detector_counters_tx(
-    tx: &Transaction<'_>,
-    scope: &eliot_core::CommandScope,
-    counters: eliot_core::TaskDetectorCounters,
-) -> Result<()> {
-    let changed = db!(tx.execute(
-        "UPDATE tasks SET counters=json_set(counters, '$.no_progress_turns',?5,
-             '$.no_progress',?6,'$.stop_blocks',?7)
-         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
-        params![
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id,
-            counters.no_progress_turns,
-            counters.no_progress,
-            counters.stop_blocks
-        ],
-    ));
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::StaleRevision,
-            "Task detector scope changed",
         ));
     }
     Ok(())

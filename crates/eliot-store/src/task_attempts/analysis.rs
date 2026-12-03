@@ -585,7 +585,7 @@ pub(super) fn resolve_analysis_stop_tx(
     )?;
     db!(tx.execute("UPDATE task_analysis_subjects SET closed_at=?2 WHERE packet_digest=?1 AND closed_at IS NULL",
         params![packet,now]));
-    let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
     events.push(insert_daemon_event(
         tx,
         now,
@@ -634,15 +634,13 @@ fn analysis_resume_on(
         .as_deref()
         .or(verdict.request.evidence.as_deref())
         .unwrap_or_default();
-    let (wall, reserved, usd, unresolved) = super::super::tasks::budget_balance(tx, &analyst.task)?;
-    Ok(Some((
-        runtime.attempt,
-        core::TaskCheckContinuation {
-            op_id: format!("analysis-resume-{}", verdict.request.id),
-            text: format!("Continue the Task using the analyst's findings:\n\n{note}"),
-            wait_for_budget: wall <= reserved || usd.is_some_and(|left| left <= 0.0) || unresolved,
-        },
-    )))
+    let continuation = task_check_continuation_on(
+        tx,
+        &analyst.task,
+        format!("analysis-resume-{}", verdict.request.id),
+        format!("Continue the Task using the analyst's findings:\n\n{note}"),
+    )?;
+    Ok(Some((runtime.attempt, continuation)))
 }
 
 fn decode_analysis_subject(raw: &str) -> Result<AnalysisSubject> {
