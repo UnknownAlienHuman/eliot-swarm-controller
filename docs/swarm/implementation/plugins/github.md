@@ -2,24 +2,24 @@
 
 **Зачем.** Дать интегратору ограниченный API для Git refs, pull requests, необязательных rulesets и внешних CI результатов. Swarm сам выполняет forge-вызовы в отдельном процессе; это уменьшает случайную передачу credential, но не изолирует от hostile same-user кода в локальном профиле.
 
-**Владеет.** Выбранным способом GitHub-аутентификации в forge process, взаимодействием с GitHub REST/Git transport, опциональной ruleset admission и переводом CI check runs в CheckRun с source = ci.
+**Владеет.** GitHub authentication and transport inside the forge process, repository policy observations and exact CI results. The CheckRun owner persists CI evidence.
 
-**Вход.** Только команда интегратора: immutable repository/ref/OID scope, IntegrationStep operation marker и frozen Candidate snapshot для PR/check run. Запрос не содержит token/private key.
+**Вход.** A scoped integration request with immutable repository/ref/OID and nonsecret credential selection. PR mutations also carry a committed operation marker and frozen Candidate snapshot.
 
-**Выход.** Подтверждённый remote OID/PR/CheckRun или структурированная ошибка с effect = none | applied | unknown.
+**Выход.** Remote ref, PR or CI evidence, or a structured failure with effect = none | applied | unknown.
 
-**Статус проверки.** Официальная документация GitHub по installation token и REST rulesets сверена 2026-12-01; App token issuance, live ruleset и push поведение ещё не квалифицированы.
+**Evidence.** Reviewed the GitHub.com REST API `2026-03-10` documentation on 2026-12-03. GitHub dates the API version to 2026-03-10. Live token issuance, applicable rules, write permissions and lost replies still require qualification. [API versions](https://docs.github.com/en/rest/about-the-rest-api/api-versions#supported-api-versions).
 
 Локальная интеграция на одной машине по умолчанию не требует GitHub App или remote ruleset. При отсутствии ruleset Swarm всё ещё выполняет локальные проверки и fast-forward push с выбранной аутентификацией владельца; doctor явно сообщает, что защита remote `main` серверной политикой не доказана. Hardened deployment может потребовать App и проверенный ruleset.
 
 ## Схемы методов
 
-- read_ruleset {repository, branch} → {bypass_actors, force_push, deletion, required_checks, observed_at}. Если выбран hardened-профиль с обязательным ruleset, readback проверяет все применимые правила и каждого bypass actor вместе с его режимом; правила с некорректным/неизвестным actor или ослаблением main не проходят. В локальном профиле отсутствие такого ruleset не блокирует публикацию и не считается доказательством серверной защиты.
+- `read_ruleset` qualifies the selected branch policy only when required by the profile. Read active branch rules, then verify the applicable repository and parent rulesets and their bypass actors and modes. Where classic branch protection applies, verify its relevant settings as well. Missing actor visibility is insufficient evidence for qualification. GitHub omits `bypass_actors` from ruleset detail without sufficient access. [Rules API](https://docs.github.com/en/rest/repos/rules?apiVersion=2026-03-10) and [branch protection](https://docs.github.com/en/rest/branches/branch-protection?apiVersion=2026-03-10).
 - push_ref {repository, ref, expected_old_oid, new_oid} → {remote_oid}. Перед каждым retry сначала читается текущий remote OID.
 - push_main {repository, expected_old_oid, new_oid} → {remote_oid}. Допускается только fast-forward к проверенному IntegrationStep.new_oid, построенному из принятого Candidate.
 - ensure_pr (`pr_action = create`) {repository_id, head_repo_id, head_ref, head_oid, base_ref, operation_marker, candidate_snapshot={task_id, rev, gen, base, tree, commit}, title, body} → PR receipt {repository_id, pr_id, number, head_repo_id, head_ref, observed_head_oid, base_repo_id, base_ref, observed_operation_marker, observed_snapshot_digest}. До вызова IntegrationStep сохраняет marker и snapshot digest; marker вместе с digest включается в machine-readable участок body. Readback сопоставляет exact repository id, head repository/ref/OID, base repository/ref, marker и snapshot digest. Ровно один совпавший PR подтверждает эту операцию; несколько точных совпадений дают ambiguous/unknown. PR с тем же head/base, но другим marker/snapshot, не считается её результатом и не приводит к созданию второго PR.
 - update_pr (`pr_action = update`) {repository_id, pr_id, head_repo_id, head_ref, head_oid, base_ref, expected_operation_marker, expected_snapshot_digest, operation_marker, candidate_snapshot={task_id, rev, gen, base, tree, commit}, title, body} → PR receipt той же формы. Это отдельный явно записанный шаг для обновления найденного PR, не побочный результат ensure_pr. Adapter до вызова сверяет заданный PR, repository/head/base и expected_operation_marker/expected_snapshot_digest; несовпадение даёт отказ без записи. После вызова он подтверждает новый marker/snapshot и native PR id чтением; GitHub API не объявляется условной записью или CAS.
-- read_check_runs {repository, candidate_oid} → CheckRun list, привязанный к этому OID, а не mutable branch name.
+- Read [Check Runs](https://docs.github.com/en/rest/checks/runs?apiVersion=2026-03-10#list-check-runs-for-a-git-reference) or [commit statuses](https://docs.github.com/en/rest/commits/statuses?apiVersion=2026-03-10#list-commit-statuses-for-a-reference) for the exact prepared outgoing OID in the configured repository. Follow pagination as needed to resolve the required name/context and configured producer. Persist the matched result through the CheckRun owner. Pending, missing, ambiguous and unreadable results keep the Gate closed.
 - issue_token {repository, requested_permissions} доступен только если владелец настроил GitHub App; вызывается из отдельного forge process. Private key и installation token не возвращаются в daemon Store, output, agent env или logs.
 
 ## Инварианты и границы
@@ -35,7 +35,7 @@
 ## Отказы
 
 - В hardened-профиле условия ruleset слабее требуемых или ответ GitHub неполон: forge configuration unsupported; соответствующий route disabled; merge не запускается. В локальном профиле пустой ruleset — информативное отсутствие remote защиты, а не общий отказ публикации.
-- Lease mismatch означает remote ref изменился: состояние перечитывается, Candidate/review обновляются; force push не применяется автоматически.
+- A confirmed lease mismatch triggers ref readback and the Stage 4 rebuild path. The main sender always uses the ancestry proof and expected-old update.
 - Потерянный ответ на push или PR create/update → effect unknown. Push сверяется по ожидаемому ref/OID; PR — по repository/head/base и marker плюс frozen candidate snapshot, а receipt сохраняет native PR identity. Один и тот же head branch недостаточен: существующий PR с другой marker/snapshot не доказывает эту операцию. Отсутствие результата поиска не доказывает отсутствие эффекта, пока исходный запрос может выполняться или поиск не даёт авторитетного readback. Ответ не принимается по exit code одного процесса.
 - Недостаточная авторизация, rate limit и серверная ошибка возвращаются как структурированный класс/retry_after, если присутствует. Неизвестный текст не переводится в quota Hold.
 - Ошибка чтения check runs — error, не passed; внешний CI status не заменяет обязательные локальные проверки.
@@ -46,17 +46,19 @@
 
 Схема [GitHub REST Pull Requests](https://docs.github.com/en/rest/pulls/pulls?apiVersion=2026-03-10) сверена 01.12.2026: create/update принимают body, read возвращает head/base и PR identity; expected marker/digest — проверки Swarm, не нативные CAS-поля GitHub.
 
-GitHub API для PR/check runs/rulesets — внешние changing APIs. Точные endpoint/schema version должны фиксироваться и сверяться при открытии этапа 5; exact lookup по repository/head/base/marker/snapshot, readback create/update и их поведение при нагрузке ещё не квалифицированы.
+Use the versioned [Pull Requests API](https://docs.github.com/en/rest/pulls/pulls?apiVersion=2026-03-10) for journaled create, update and readback. The legacy lookup attaches an open PR by head/base and does not bind the operation receipt.
+
+Main publication uses the recorded fast-forward sender. GitHub PR merge accepts an expected PR head SHA, and a merge queue checks a separate merge group SHA. A route requiring either server-side merge without the recorded expected-old/new-OID guarantee is unsupported here. Surface the reason on the selected route before sending. [PR merge API](https://docs.github.com/en/rest/pulls/pulls?apiVersion=2026-03-10#merge-a-pull-request) and [merge queue semantics](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue).
 
 ## Приёмка
 
 - Локальный путь публикации проходит с обычной аутентификацией владельца без GitHub App и ruleset; doctor показывает, если remote `main` не защищён подтверждённой политикой.
 - Если включён hardened-профиль, реальный App token ограничен ожидаемыми repositories/permissions и используется только forge process; readback показывает применимые bypass actor/mode и запрет force-push/delete. Утверждение о защите от same-user code допускается только после отдельной ОС-изоляции.
 - Push после потерянного ответа завершается сверкой OID без второго эффекта. Потерянный ответ PR create/update закрывается только точным readback по repository/head/base/operation marker/frozen candidate snapshot и сохранением native PR identity; same-head PR с другим snapshot не считается успехом и не создаёт дубликат.
-- CheckRun source = ci сопоставлен с неизменным candidate_oid; отсутствие обязательного статуса не становится зелёным.
+- The required CI receipt names the exact prepared outgoing OID and configured producer. Missing evidence keeps the Gate closed.
 
 **Зависит от.** [integrator.md](../integrator.md), [security.md](../security.md), [checks.md](checks.md), [cloud-agents.md](cloud-agents.md), [automata.md](../automata.md).
 
 **Этап.** [Этап 5: публикация и проверки](../../backlog.md#этап-5-публикация-и-проверки).
 
-**Донор:** проверить текущую логику publication/remote lookup перед переносом, особенно поиск существующего PR и условный push: crates/eliot-daemon/src/publication.rs:826,1455; целевая схема выше определяет ожидаемый эффект, а не текущую реализацию.
+**Донор:** The [existing Task sender](../../../../crates/eliot-daemon/src/git_actions/task_publication.rs#L482) uses expected-old Git updates and the [Task worker](../../../../crates/eliot-daemon/src/router/task_publication.rs#L675) owns network readback. The [legacy PR lookup](../../../../crates/eliot-daemon/src/publication.rs#L1475) matches branch/base, and [creation](../../../../crates/eliot-daemon/src/publication.rs#L1545) has no operation marker. Reuse the [isolated command boundary](../../../../crates/eliot-daemon/src/publication.rs#L1603) and bind the new receipt to the journal.

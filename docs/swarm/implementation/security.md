@@ -25,7 +25,7 @@
 
 Это дополнительная конфигурация для владельца, которому нужна граница против кода агента; для локальной работы она не нужна. Она должна использовать действительно отдельный низкопривилегированный Windows account, подходящий sandbox/VM или иной механизм с проверенными ACL; только очистка env и запуск дочернего процесса недостаточны. Для неё отдельно задаются допустимые project roots, выдача credentials, сеть check runner и защита remote `main`.
 
-При выборе hardened-профиля отсутствие требуемой ОС-изоляции, сетевого правила, credential source или ruleset приводит к явному отказу/unsupported. Нельзя молча запускать hardened-процесс с полномочиями владельца. Приёмка ограничений проводится на каждой поддерживаемой ОС.
+An explicitly selected hardened route requires evidence for its configured OS, network, credential and server policy capabilities. If any required capability is unavailable or unreadable, record `unsupported` with the reason and recovery action for that route before sending.
 
 ## Git, токены и учётные данные
 
@@ -82,4 +82,4 @@
 
 **Этапы.** [Этап 0: правила, секреты, опасное](../backlog.md#этап-0-правила-секреты-опасное); [этап 5: публикация и проверки](../backlog.md#этап-5-публикация-и-проверки); [этап 10: секреты второго уровня](../backlog.md#этап-10-секреты-второго-уровня).
 
-**Донор:** проверить текущие credential/quota reads, Git runner environment, process launch, project/data-dir ownership и scanning paths перед удалением или переносом: plugins/claude/src/{quota.rs,inference.rs}; plugins/antigravity/src/quota.rs; plugins/opencode/src/quota.rs; crates/eliot-daemon/src/router/{inference.rs,git_monitor.rs}; crates/eliot-daemon/src/git_actions.rs; crates/eliot-plugin/src/text_inference.rs; crates/eliot-core/src/secrets.rs; platform/{data_owner.rs,data_dir.rs}; scripts/process.rs:68; crates/eliot-daemon/src/plugin_host/host.rs:2098-2115.
+**Донор:** проверить текущие credential/quota reads, Git runner environment, process launch, project/data-dir ownership и scanning paths перед удалением или переносом: plugins/claude/src/{quota.rs,inference.rs}; plugins/antigravity/src/quota.rs; plugins/opencode/src/quota.rs; crates/eliot-daemon/src/router/{inference.rs,git_monitor.rs}; crates/eliot-daemon/src/git_actions.rs; crates/eliot-plugin/src/text_inference.rs; crates/eliot-core/src/secrets.rs; platform/{data_owner.rs,data_dir.rs}; scripts/process.rs:68; crates/eliot-daemon/src/plugin_host/host.rs:2098-2115. The [transport configuration](../../../crates/eliot-daemon/src/git_actions.rs#L1856) and [check environment](../../../crates/eliot-daemon/src/scripts/process.rs#L133) construct process inputs under the local owner identity.
