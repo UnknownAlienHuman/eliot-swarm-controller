@@ -302,7 +302,7 @@ impl Store {
                                     tx,
                                     "owner",
                                     &HandoffRequest {
-                                        id: ulid::Ulid::new().to_string(),
+                                        id: ulid::Ulid::generate().to_string(),
                                         from: from.id,
                                         from_generation: from.generation,
                                         to: to.id,

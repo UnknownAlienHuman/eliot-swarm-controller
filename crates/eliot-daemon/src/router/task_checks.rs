@@ -83,7 +83,7 @@ impl Router {
         } else {
             None
         };
-        let job_id = ulid::Ulid::new().to_string();
+        let job_id = ulid::Ulid::generate().to_string();
         let mut environment = PublicationGit::check_process_environment(
             root,
             &job_id,

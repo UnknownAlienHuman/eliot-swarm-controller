@@ -13,7 +13,7 @@ use crate::config_client::RuleWorker;
 use crate::config_view::{duration_words, local_time, rule_text};
 use eliot_core::CommandState;
 use eliot_core::ErrorCode;
-use eliot_core::api::TimerStateView;
+use eliot_core::api::{TaskMutationResponse, TaskStatus, TimerStateView};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
 
@@ -429,13 +429,32 @@ pub(super) fn assignment_sentence(
     )
 }
 
-fn assignment_outcome_label(code: &str) -> Option<&'static str> {
+fn task_status_words(status: &str) -> String {
+    match status {
+        "ready" => "ready to run".to_owned(),
+        "claimed" => "claimed".to_owned(),
+        "running" => "running".to_owned(),
+        "checking" => "checking".to_owned(),
+        "review" => "waiting for review".to_owned(),
+        "queued" => "queued".to_owned(),
+        "integrating" => "integrating".to_owned(),
+        "held" => "held".to_owned(),
+        "done" => "done".to_owned(),
+        "cancelled" => "cancelled".to_owned(),
+        other => other.replace('_', " "),
+    }
+}
+
+fn assignment_outcome_label(code: &str) -> Option<String> {
+    if let Some(status) = code.strip_prefix("task_") {
+        return Some(format!("Task is {}", task_status_words(status)));
+    }
     match code {
-        "not_found" => Some("no new brief"),
-        "bad_state" | "capacity_unavailable" => Some("its tasks are at the limit"),
-        "brief_settling" => Some("a brief is still settling"),
+        "not_found" => Some("no new brief".to_owned()),
+        "bad_state" | "capacity_unavailable" => Some("its tasks are at the limit".to_owned()),
+        "brief_settling" => Some("a brief is still settling".to_owned()),
         "brief_requires_include" => {
-            Some("this pending legacy brief needs timer run --include NAME")
+            Some("this pending legacy brief needs timer run --include NAME".to_owned())
         }
         _ => None,
     }
@@ -475,6 +494,13 @@ fn firing(timer: Option<&TimerStateView>, assignment: bool) -> CardState {
     let Some(code) = timer.and_then(|timer| timer.last_outcome.as_deref()) else {
         return CardState::Running;
     };
+    if assignment && let Some(status) = code.strip_prefix("task_") {
+        return if status == "held" {
+            CardState::Blocked("Its last check admitted a Task that is held.".to_owned())
+        } else {
+            CardState::Running
+        };
+    }
     if assignment
         && matches!(
             code,
@@ -484,7 +510,7 @@ fn firing(timer: Option<&TimerStateView>, assignment: bool) -> CardState {
         return CardState::Running;
     }
     let what = if assignment {
-        assignment_outcome_label(code).map(str::to_owned)
+        assignment_outcome_label(code)
     } else {
         None
     }
@@ -496,6 +522,37 @@ fn firing(timer: Option<&TimerStateView>, assignment: bool) -> CardState {
         code => eliot_core::reason_words(code).to_lowercase(),
     });
     CardState::Blocked(format!("Its last check started nothing: {what}."))
+}
+
+fn task_receipt(parent: &Command) -> Fallible<TaskMutationResponse> {
+    let value = parent.args.get("task_create").ok_or_else(|| {
+        "Run now: the applied folder receipt did not contain its Task admission.".to_owned()
+    })?;
+    serde_json::from_value(value.clone())
+        .map_err(|_| "Run now: the folder Task receipt could not be verified.".to_owned())
+}
+
+fn live_task_status_words(status: TaskStatus, held_reason: Option<&str>) -> String {
+    let mut words = task_status_words(&format!("{status:?}").to_lowercase());
+    if let Some(reason) = held_reason {
+        words.push_str("; held: ");
+        words.push_str(&reason.replace('_', " "));
+    }
+    words
+}
+
+fn task_run_words(data_dir: &Path, parent: &Command) -> Fallible<RunLine> {
+    let receipt = task_receipt(parent)?;
+    let status = match client::block_on(crate::config_client::get_task(data_dir, &receipt.task_id))
+    {
+        Ok(reply) => live_task_status_words(reply.task.status, reply.task.held_reason.as_deref()),
+        Err(error) => format!("live status unavailable ({error})"),
+    };
+    Ok(RunLine {
+        text: format!("Run now: admitted Task {} ({status}).", receipt.task_id),
+        busy: false,
+        error: false,
+    })
 }
 
 /// Every automation in scope as a card: the settings assignments first,
@@ -1185,12 +1242,66 @@ fn timer_run_action(
         return RunOutcome::Readback(error);
     }
     let assignment = key.0.is_none() && key.1.starts_with("assignment-");
-    match settle_timer_run(data_dir, parent, cancelled) {
-        Ok((parent, children)) => match pending.clear() {
-            Ok(()) => RunOutcome::Complete(run_words(&parent, &children, assignment)),
-            Err(error) => RunOutcome::Readback(error),
-        },
+    let task_receipt = assignment && parent.args.get("task_create").is_some();
+    let settled = if task_receipt {
+        settle_task_timer(data_dir, parent, cancelled).map(|parent| (parent, Vec::new()))
+    } else {
+        settle_timer_run(data_dir, parent, cancelled)
+    };
+    match settled {
+        Ok((parent, children)) => {
+            let line = if assignment
+                && parent.state == CommandState::Applied
+                && parent.args.get("task_create").is_some()
+            {
+                match task_run_words(data_dir, &parent) {
+                    Ok(line) => line,
+                    Err(error) => return RunOutcome::Readback(error),
+                }
+            } else {
+                // Non-folder timers and legacy folder Agent launches retain
+                // their existing command-child wait and presentation.
+                run_words(&parent, &children, assignment)
+            };
+            match pending.clear() {
+                Ok(()) => RunOutcome::Complete(line),
+                Err(error) => RunOutcome::Readback(error),
+            }
+        }
         Err(error) => RunOutcome::Readback(format!("Run now: the result was not read: {error}")),
+    }
+}
+
+/// Wait only for a migrated folder timer's parent receipt. Task admission has
+/// no legacy command children; its live state is read from `task.get` instead.
+fn settle_task_timer(
+    data_dir: &Path,
+    mut parent: Command,
+    cancelled: &dyn Fn() -> bool,
+) -> Fallible<Command> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        if cancelled() {
+            return Err("stopped waiting; the Task admission goes on in Swarm".to_owned());
+        }
+        if parent.state == CommandState::Unknown {
+            return Err(
+                "the Task admission's outcome is unknown; waiting for resolution.".to_owned(),
+            );
+        }
+        if parent.state.is_terminal() {
+            return Ok(parent);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "still {} after two minutes (command {})",
+                format!("{:?}", parent.state).to_lowercase(),
+                parent.id
+            ));
+        }
+        if let Some(settled) = super::wait_slice(data_dir, &parent.id, deadline)? {
+            parent = settled;
+        }
     }
 }
 

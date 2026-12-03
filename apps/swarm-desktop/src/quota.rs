@@ -158,14 +158,11 @@ pub fn status_line(label: &str, reply: &HarnessQuotaResponse) -> String {
 
 /// "as of 14:05" (local time) for a Muse subscription allowance observation.
 pub fn observed_note(reply: &HarnessQuotaResponse) -> Option<String> {
-    use chrono::TimeZone;
     if reply.harness != "muse" || reply.details.as_ref()?.get("observedAtMs").is_none() {
         return None;
     }
-    chrono::Local
-        .timestamp_millis_opt(reply.fetched_at_ms)
-        .single()
-        .map(|at| format!("as of {}", at.format("%H:%M")))
+    crate::monitor::local_zoned(reply.fetched_at_ms)
+        .map(|at| format!("as of {}", at.strftime("%H:%M")))
 }
 
 /// The first `HTTP <3 digits>` status in a note.
@@ -315,9 +312,7 @@ fn timestamp_ms(value: &Value) -> Option<i64> {
         return Some(if at < 100_000_000_000 { at * 1000 } else { at });
     }
     let text = value.as_str()?;
-    chrono::DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|at| at.timestamp_millis())
+    eliot_core::parse_rfc3339_timestamp_ms(text)
 }
 
 /// A window's name from its duration ("Weekly", "5-hour").

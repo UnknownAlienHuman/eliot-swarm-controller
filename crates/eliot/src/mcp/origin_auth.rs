@@ -1,6 +1,6 @@
 //! Cloudflare application-assertion verification at the HTTP origin.
 //! Managed OAuth's opaque Authorization token is never interpreted as a JWT.
-//! jsonwebtoken 11.1.0 (MIT, MSRV 1.88) supplies signature/claim verification;
+//! jsonwebtoken (MIT) supplies signature and claim verification;
 //! no cryptographic or OAuth implementation is copied here.
 use axum::http::{HeaderMap, Method, StatusCode};
 use eliot_core::{RemoteCallContext, RemoteIdentity};
@@ -560,7 +560,7 @@ impl OriginAuth {
                 .try_acquire_owned()
                 .map_err(|_| Rejection::SessionUnavailable)?;
             (
-                ulid::Ulid::new().to_string(),
+                ulid::Ulid::generate().to_string(),
                 Arc::new(SessionLease::new(claims.exp, deadline)),
                 Some(Arc::new(SessionSlot(StdMutex::new(Some(slot))))),
             )
@@ -581,7 +581,7 @@ impl OriginAuth {
             identity,
             connection_id,
             session_id,
-            call_id: ulid::Ulid::new().to_string(),
+            call_id: ulid::Ulid::generate().to_string(),
             mcp_request_id: None,
             expires_at: claims.exp,
         };

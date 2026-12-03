@@ -342,7 +342,11 @@ candidate. CLI callers pass one `--artifact <id>` per safe registration selected
 registrations group starts unchecked.
 
 The current limits are 64 candidates per page and 1,024 retained
-plans. On Windows, the [`CleanupTree` artifact-directory scan](../../crates/eliot-daemon/src/platform/script_file.rs#L391)
+plans. Interactive inventory gives each started group of candidates up to 15
+seconds of preflight time. The continuation carries candidates whose checks
+have yet to start. A started preflight that runs out of time stays kept as
+`preflight_unmeasured` with no size or removal proof.
+On Windows, the [`CleanupTree` artifact-directory scan](../../crates/eliot-daemon/src/platform/script_file.rs#L391)
 is bounded to 262,144 filesystem entries and depth 64. Interactive plans use
 their remaining page budget for a scan. Bulk planning and apply allow up to
 120 seconds per scan under daemon custody. A Windows root sharing conflict
@@ -351,7 +355,9 @@ artifact with reason `busy`.
 Managed-worktree removal uses a separate [write-fence inventory](../../crates/eliot-daemon/src/platform/worktree_guard.rs#L34),
 bounded to 20,000 entries and depth 64 with a ten-second deadline for each
 prepare and activation pass. Exceeding an applicable bound refuses its operation
-before filesystem deletion. A full plan ledger self-heals
+before filesystem deletion. Failed worktree removal receipts identify the
+fence condition and preserve the Windows error when a filesystem operation
+fails. A full plan ledger self-heals
 on retain first: it reclaims fully settled consumed plans (no `unknown` item
 outcome), consumed plans whose receipt was pruned while their own settlement
 is terminal and known (none of their item artifacts is still `unknown`), and
@@ -381,7 +387,13 @@ Agent generations and uses the same guarded cleanup path.
 Manual previews can backfill older ownership records. The [Owner settings]
 (configuration.md#daemon-and-automation-settings) control the age and enablement.
 Both the directory record and its exact finished generation must be older than
-the configured window. Automatic apply starts after the first complete plan-only
+the configured window, except for verified Cargo caches and early worktree
+reclaim. The sweep can reclaim a clean, quiescent stopped Agent's worktree early
+when its exact tip is reachable from origin's freshly verified default branch. The
+sweep checks the remote again at removal and preserves the tip in
+`refs/eliot/archive/<branch>` before removing the checkout. An unavailable
+remote proof leaves the worktree subject to the ordinary age policy.
+Automatic apply starts after the first complete plan-only
 sweep of each daemon startup. Each completed paged
 sweep updates aggregate status and sends one Owner `notify` with plan and outcome
 totals and enablement. Intermediate pages do not send notices. Per-item
@@ -390,9 +402,13 @@ The completed status sweep includes known planned, would-remove, removed and kep
 bytes by class, plus a count of unmeasured entries in each class.
 Eligible paths include managed worktrees, recorded per-generation plugin directories,
 and artifacts under exact Swarm-created generation roots, including archived terminal
-Agents. Automatic worktree removal requires a clean checkout and a local Git ancestry
-proof that the current base contains the branch. Dirty or unmerged worktrees are
-kept with their sizes for the Owner. Disjoint owned artifacts can age out independently.
+Agents. After the retention window, the ordinary removal path requires a clean
+checkout and local Git ancestry proof that the current base contains the branch.
+Pending custody and unresolved commands or turns keep a worktree. Dirty or unmerged worktrees are
+kept with their sizes for the Owner. The Owner inbox shows one item for worktrees
+kept because they are dirty, unmerged, or contain untracked or ignored files.
+It lists the reason and the generation-bound removal command and is replaced
+after the next completed sweep. Disjoint owned artifacts can age out independently.
 Manual and automatic plans discover candidates before freezing the inventory.
 Discovery looks for Cargo targets up to three levels below durable owned
 artifact roots, without crossing repository or stand boundaries. A Cargo lock

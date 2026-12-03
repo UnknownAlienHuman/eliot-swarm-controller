@@ -7,6 +7,7 @@
 //! same text. A form change saves at once through the daemon; typed source
 //! keeps the Settings save bar; an invalid draft stays here.
 
+use jiff::ZonedDateTime;
 use windows_reactor::*;
 
 use crate::profiles::{self, FormField};
@@ -540,16 +541,19 @@ pub fn profiles_screen(data: ProfilesData<'_>, actions: ProfilesActions) -> View
 /// A daemon time (epoch ms) on this computer's clock: "00:06:45" for a
 /// time today, "2026-11-18 02:00" for another day.
 pub fn local_time(ms: i64) -> String {
-    local_time_on(ms, chrono::Local::now().date_naive())
+    local_time_on(ms, ZonedDateTime::now().date())
 }
 
-fn local_time_on(ms: i64, today: chrono::NaiveDate) -> String {
-    use chrono::TimeZone;
-    match chrono::Local.timestamp_millis_opt(ms).single() {
-        Some(at) if at.date_naive() == today => at.format("%H:%M:%S").to_string(),
-        Some(at) => at.format("%Y-%m-%d %H:%M").to_string(),
-        None => "an unreadable time".to_owned(),
-    }
+fn local_time_on(ms: i64, today: jiff::civil::Date) -> String {
+    let Some(at) = crate::monitor::local_zoned(ms) else {
+        return "an unreadable time".to_owned();
+    };
+    let format = if at.date() == today {
+        "%H:%M:%S"
+    } else {
+        "%Y-%m-%d %H:%M"
+    };
+    at.strftime(format).to_string()
 }
 
 fn compact(value: &serde_json::Value) -> String {

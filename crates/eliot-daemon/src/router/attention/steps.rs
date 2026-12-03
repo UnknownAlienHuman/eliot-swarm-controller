@@ -255,7 +255,7 @@ async fn claim_step(
     } else {
         "unknown"
     };
-    let command_id = (outcome == "unknown").then(|| ulid::Ulid::new().to_string());
+    let command_id = (outcome == "unknown").then(|| ulid::Ulid::generate().to_string());
     let reaction = eliot_core::AttentionStep {
         incident_id: incident_id.to_owned(),
         step: step.name().to_owned(),

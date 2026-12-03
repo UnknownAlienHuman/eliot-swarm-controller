@@ -7,7 +7,7 @@
 //! reads and file-owned APIs the settings document does not cover:
 //! `profile.list` (launchability), `project.list` (resolved registrations),
 //! `routing.preview`, `rule.list`, `script.list/read/save`, `timer.run`,
-//! the rule worker's health (`daemon.status`),
+//! `task.get` (folder timer readback), the rule worker's health (`daemon.status`),
 //! `workspace.list` (managed worktrees) and the fleet totals for Usage
 //! (`agent.list` counts and the `daemon.status` retention view).
 //! Each runs the same request/response validators the CLI runs.
@@ -39,8 +39,8 @@ use eliot_core::api::{
     RetentionView, RoutingPreviewRequest, RoutingPreviewResponse, RuleListEntry, RuleListRequest,
     RuleListResponse, ScriptListRequest, ScriptListResponse, ScriptReadRequest, ScriptReadResponse,
     ScriptSaveRequest, ScriptSaveResponse, SettingsReadResponse, SettingsSaveRequest,
-    SettingsSaveResponse, TimerRunRequest, WorkspaceListRequest, WorkspaceListResponse,
-    discovery::ProjectListViewRequest,
+    SettingsSaveResponse, TaskGetRequest, TaskGetResponse, TimerRunRequest, WorkspaceListRequest,
+    WorkspaceListResponse, discovery::ProjectListViewRequest,
 };
 use eliot_core::{Command, Error, Result, RoutingDecision};
 use serde_json::Value;
@@ -599,6 +599,18 @@ pub async fn run_timer(
     };
     let reply: Command = crate::client::call(data_dir, &request).await?;
     Ok(reply)
+}
+
+/// Read the live Task projection for a folder timer receipt.
+pub async fn get_task(data_dir: &Path, task_id: &str) -> Result<TaskGetResponse> {
+    let request = TaskGetRequest {
+        task_id: task_id.to_owned(),
+        section: "task.md".to_owned(),
+        rev: None,
+        content_digest: None,
+        offset: None,
+    };
+    crate::client::call(data_dir, &request).await
 }
 
 /// One approved rule source file and its byte revision (`rule.read`).

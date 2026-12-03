@@ -527,7 +527,7 @@ impl Router {
         let work = self.inner.store.lock().await.begin_secret_scan(
             scope,
             &prepared.key,
-            &ulid::Ulid::new().to_string(),
+            &ulid::Ulid::generate().to_string(),
             now_ms(),
         )?;
         let (outcome, receipt) = match work {

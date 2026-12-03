@@ -177,7 +177,7 @@ impl Router {
     }
 
     fn park_owned_scan(&self, after: i64, seq: i64, binding: &str, walk: OwnedRootWalk) -> String {
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         let (expiry, cancel) = oneshot::channel();
         let expires = Instant::now() + OWNED_SCAN_TTL;
         {
@@ -502,7 +502,7 @@ impl OwnedRootWalk {
             if let Some((kind, purpose, created_at, expires_at)) = class {
                 candidates.push(ArtifactView {
                     reconciliation: None,
-                    id: ulid::Ulid::new().to_string(),
+                    id: ulid::Ulid::generate().to_string(),
                     agent: root.agent.clone(),
                     generation: root.generation,
                     project: root.project.clone(),

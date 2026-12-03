@@ -246,11 +246,15 @@ impl GitProbe {
             Gitlinks::Reject
         };
         // Cleanup streams untracked and ignored paths separately.
-        let status_args = status_args(if for_cleanup {
+        let mut status_args = status_args(if for_cleanup {
             "--untracked-files=no"
         } else {
             "--untracked-files=all"
-        });
+        })
+        .to_vec();
+        if for_cleanup {
+            status_args.push("--no-ahead-behind");
+        }
         let (index_digest, index) = self
             .index_snapshot(root, &overrides, deadline, gitlinks)
             .await?;
@@ -361,20 +365,26 @@ impl GitProbe {
         let (commits, history_complete, history_gap) = self
             .history(root, baseline, status.head.as_deref(), &overrides, deadline)
             .await?;
-        let (committed_paths, base_complete) = self
-            .committed_paths(root, base_oid, status.head.as_deref(), &overrides, deadline)
-            .await?;
-        let work = self
-            .work_probe(
-                root,
-                base_oid,
-                status.head.as_deref(),
-                &status.dirty,
-                complete,
-                &overrides,
-                deadline,
-            )
-            .await?;
+        let (committed_paths, base_complete, work) = if for_cleanup {
+            // Cleanup only consumes tracked cleanliness and checkout identity.
+            (Vec::new(), false, None)
+        } else {
+            let (paths, base_complete) = self
+                .committed_paths(root, base_oid, status.head.as_deref(), &overrides, deadline)
+                .await?;
+            let work = self
+                .work_probe(
+                    root,
+                    base_oid,
+                    status.head.as_deref(),
+                    &status.dirty,
+                    complete,
+                    &overrides,
+                    deadline,
+                )
+                .await?;
+            (paths, base_complete, Some(work))
+        };
         // Do not clear attribution from a poll that crossed a checkout/index/status
         // change. The history commands themselves use immutable object IDs.
         let (final_index_digest, _) = self
@@ -411,7 +421,7 @@ impl GitProbe {
             base_complete,
             upstream: None,
             upstream_dependency: None,
-            work: Some(work),
+            work,
         })
     }
 
@@ -1939,6 +1949,11 @@ impl GitProbe {
         ] {
             command.arg("-c").arg(format!("{key}={value}"));
         }
+        // A status read can otherwise omit a tracked long path while Git
+        // exits successfully with a warning. Use the same path support for
+        // observation and the later worktree mutation.
+        #[cfg(windows)]
+        command.args(["-c", "core.longpaths=true"]);
         command
             .args(args)
             .stdin(Stdio::piped())

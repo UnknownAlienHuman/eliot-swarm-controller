@@ -100,14 +100,34 @@ fn print_timer_summary(timer: &TimerStateView) {
         due
     );
     if let Some(outcome) = timer.last_outcome.as_deref() {
-        let description = match outcome {
-            "brief_settling" => "Briefs are still settling",
-            "brief_requires_include" => "Older briefs require explicit Owner inclusion",
-            "not_found" => "No new brief",
-            "capacity_unavailable" => "Waiting for capacity",
+        let description = timer_outcome_words(outcome);
+        outln!("    Last scheduled outcome: {description}");
+    }
+}
+
+fn timer_outcome_words(outcome: &str) -> String {
+    if let Some(status) = outcome.strip_prefix("task_") {
+        let status = match status {
+            "ready" => "ready to run",
+            "claimed" => "claimed",
+            "running" => "running",
+            "checking" => "checking",
+            "review" => "waiting for review",
+            "queued" => "queued",
+            "integrating" => "integrating",
+            "held" => "held",
+            "done" => "done",
+            "cancelled" => "cancelled",
             other => other,
         };
-        outln!("    Last scheduled outcome: {description}");
+        return format!("Task is {status}");
+    }
+    match outcome {
+        "brief_settling" => "Briefs are still settling".to_owned(),
+        "brief_requires_include" => "Older briefs require explicit Owner inclusion".to_owned(),
+        "not_found" => "No new brief".to_owned(),
+        "capacity_unavailable" => "Waiting for capacity".to_owned(),
+        other => other.to_owned(),
     }
 }
 

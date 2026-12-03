@@ -5,6 +5,7 @@ use crate::{
     daemon_process::{BoundedCapture, capture_bounded},
     git_integration::IntegrationLease,
 };
+#[cfg(windows)]
 use eliot_core::ErrorCode;
 use eliot_core::{Error, SecretPolicy, StderrSnapshot, limits::MAX_FRAME_BYTES};
 use eliot_plugin::{StderrCapture, spawn_stderr, spawn_stderr_prefix};

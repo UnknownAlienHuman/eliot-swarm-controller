@@ -958,7 +958,7 @@ fn wake_agent_num(tx: &Transaction<'_>, id: &str, generation: i64) -> Result<Opt
 
 pub(super) fn unique_wake_command_id(tx: &Transaction<'_>, wake_id: &str) -> Result<String> {
     for _ in 0..8 {
-        let id = Ulid::new().to_string();
+        let id = Ulid::generate().to_string();
         let reserved_wake_id: bool = tx
             .query_row(
                 "SELECT EXISTS(

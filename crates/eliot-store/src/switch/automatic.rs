@@ -1199,7 +1199,7 @@ impl Store {
                 .map_err(sql_error)?;
             }
             let request = SwitchRequest {
-                id: Ulid::new().to_string(),
+                id: Ulid::generate().to_string(),
                 from: agent.id.clone(),
                 from_generation: agent.generation,
                 task_command: owed.task,

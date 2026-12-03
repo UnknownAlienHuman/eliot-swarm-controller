@@ -451,18 +451,39 @@ impl Store {
                 events: Vec::new(),
             });
         }
-        let existing: bool = tx
+        let existing: Option<bool> = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agents WHERE native_scope = ?1 AND native_ref = ?2)",
-                params![request.native_scope, request.native_ref],
+                "SELECT c.origin = 'native' AND c.observe_only = 1 AND c.state = 'stopped'
+                        AND c.parent IS ?5 AND EXISTS (
+                            SELECT 1 FROM native_child_registrations r
+                            WHERE r.child = c.id AND r.producer = ?3 AND r.producer_generation < ?4
+                              AND r.parent = ?5 AND r.parent_generation < ?6
+                        )
+                 FROM agents c WHERE c.native_scope = ?1 AND c.native_ref = ?2",
+                params![
+                    request.native_scope,
+                    request.native_ref,
+                    producer_num,
+                    producer_generation,
+                    parent_num,
+                    request.parent_generation,
+                ],
                 |row| row.get(0),
             )
+            .optional()
             .map_err(sql_error)?;
-        if existing {
-            return Err(Error::new(
+        if let Some(retired) = existing {
+            let error = Error::new(
                 ErrorCode::IdConflict,
                 "native child subject is already registered",
-            ));
+            );
+            // A resumed harness may use a child whose earlier observation
+            // grant ended. Prove the retained identity without granting writes.
+            return Err(if retired {
+                error.with_where("store.native_child.retired_producer_generation")
+            } else {
+                error
+            });
         }
         // A delayed registration can cross turn boundaries. Only the
         // producer's exact spawn-turn binding may attribute this child.

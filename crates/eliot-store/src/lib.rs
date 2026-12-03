@@ -79,9 +79,9 @@ pub use resolution::{
 };
 pub use retention::{RetentionReport, RetentionSpaceStatus, StoreCompactionReport};
 pub use rules::{
-    RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission, RuleCursorOutcome,
-    RuleDefinitionInput, RuleEventAdmission, RuleEventInput, RuleProcessingState,
-    TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit,
+    FolderTaskInput, RuleCatchUpAction, RuleCatchUpActionOutcome, RuleCatchUpAdmission,
+    RuleCursorOutcome, RuleDefinitionInput, RuleEventAdmission, RuleEventInput,
+    RuleProcessingState, TimerDefinitionInput, TimerSlotAdmission, TimerSlotCommit,
 };
 pub use scripts::ScriptRunAdmission;
 pub use turn_recovery::{ActiveTurnRecovery, HistoricalTurn, HistoricalTurnCursor, RecoveredTurn};
@@ -774,7 +774,7 @@ impl Store {
             retention_processes_cursor: None,
             retention_attention_advisory_cursor: None,
             git_observed_at: BTreeMap::new(),
-            goal_holder: Ulid::new().to_string(),
+            goal_holder: Ulid::generate().to_string(),
             hierarchy_limits: core::api::HierarchyLimits::default(),
             capacity_policy: None,
             remote_manager_policy: None,

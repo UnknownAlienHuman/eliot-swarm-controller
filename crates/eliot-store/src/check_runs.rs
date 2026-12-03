@@ -285,7 +285,7 @@ impl Store {
                         rejected = true;
                         (None, Some(finding))
                     } else {
-                        match required_task_checks(tx, workflow_rev) {
+                        match required_result_checks(tx, &scope.task, workflow_rev) {
                             Ok(checks) => {
                                 let mut ids = Vec::with_capacity(checks.len());
                                 for (check_id, command) in checks {
@@ -992,6 +992,37 @@ fn required_task_checks(conn: &Connection, rev: i64) -> Result<Vec<(String, Proj
             at_turn_end: None,
         }))
     }).collect()
+}
+
+fn required_result_checks(
+    conn: &Connection,
+    task: &str,
+    rev: i64,
+) -> Result<Vec<(String, ProjectPolicyCheck)>> {
+    let current = required_task_checks(conn, rev)?;
+    let folder_check: Option<(i64, Option<String>)> = conn
+        .query_row(
+            "SELECT t.creation_workflow_rev,json_extract(p.definition,'$.checks[0]')
+         FROM assignment_admissions source JOIN tasks t ON t.id=source.task_id
+         LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=1 WHERE t.id=?1",
+            [task],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    if let Some((original_revision, check)) = folder_check {
+        let required = required_task_checks(conn, original_revision)?;
+        if !required
+            .iter()
+            .any(|entry| check.as_ref() == Some(&entry.0) && current.contains(entry))
+        {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "Restore the folder's original required check command and deadline before accepting this Task result.",
+            ));
+        }
+    }
+    Ok(current)
 }
 
 pub(crate) fn publication_check_receipts_on(

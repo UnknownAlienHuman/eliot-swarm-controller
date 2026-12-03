@@ -66,6 +66,7 @@ const TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION: i64 = 172;
 const TASK_AUXILIARY_GENERATION_VERSION: i64 = 173;
 const TASK_INTEGRATION_STEPS_VERSION: i64 = 174;
 const TASK_INTEGRATION_REBUILD_VERSION: i64 = 175;
+const TASK_FOLDER_ADMISSION_VERSION: i64 = 176;
 const TASK_CHECK_RUN_RECEIPT_VERSION: i64 = 178;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
@@ -3586,6 +3587,16 @@ impl Store {
                      WHERE state IN ('planned','sending','unknown');
                  CREATE INDEX integration_steps_task ON integration_steps(task_id,rev,gen,updated_at);",
                 Some(TASK_INTEGRATION_REBUILD_VERSION),
+            )?;
+        }
+        if current < TASK_FOLDER_ADMISSION_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE assignment_admissions ADD COLUMN task_id TEXT REFERENCES tasks(id);
+                 CREATE UNIQUE INDEX assignment_admissions_task
+                   ON assignment_admissions(task_id)
+                   WHERE task_id IS NOT NULL;
+                 ALTER TABLE assignment_legacy_floors ADD COLUMN task_cutover_at INTEGER;",
+                Some(TASK_FOLDER_ADMISSION_VERSION),
             )?;
         }
         if current < TASK_CHECK_RUN_RECEIPT_VERSION {

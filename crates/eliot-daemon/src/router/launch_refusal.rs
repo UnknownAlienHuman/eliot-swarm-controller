@@ -50,7 +50,7 @@ impl Router {
                     &[("agent", id), ("turn_id", turn)],
                     Some(&Error::new(ErrorCode::ModelUnavailable, reason)),
                 );
-                let mut stop = SubmitCommand::new(ulid::Ulid::new().to_string(), "stop");
+                let mut stop = SubmitCommand::new(ulid::Ulid::generate().to_string(), "stop");
                 stop.args = json!({"refused_launch_turn": turn});
                 stop
             } else {
@@ -87,7 +87,7 @@ impl Router {
                     return Ok(());
                 };
                 let mut remove =
-                    SubmitCommand::new(ulid::Ulid::new().to_string(), "worktree.remove");
+                    SubmitCommand::new(ulid::Ulid::generate().to_string(), "worktree.remove");
                 remove.args = json!({
                     "expected_tip": workspace.base_oid,
                     "refused_launch_command": command_id,

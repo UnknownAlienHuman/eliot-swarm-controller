@@ -41,7 +41,7 @@ pub fn write_new_file(
         return Err(create_error());
     };
     let target = parent.join(filename);
-    let temporary = parent.join(format!(".eliot-install.{}.tmp", ulid::Ulid::new()));
+    let temporary = parent.join(format!(".eliot-install.{}.tmp", ulid::Ulid::generate()));
     let Ok(mut file) = OpenOptions::new()
         .write(true)
         .create_new(true)

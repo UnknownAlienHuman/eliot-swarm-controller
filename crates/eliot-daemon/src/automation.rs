@@ -2239,11 +2239,46 @@ async fn reconcile_due_timers_with_arbitration(
                     .and_then(std::result::Result::ok)
                     .filter(|action| action.args.get("assignment").is_some());
                 if let Some(action) = assignment {
-                    if !arbitrate_launches {
+                    let plan = match assignment::task_source_plan(
+                        router,
+                        &rules[index].definition,
+                        &action,
+                    )
+                    .await
+                    {
+                        Ok(None) => None,
+                        Ok(Some(plan)) => Some(Ok(plan)),
+                        Err(error) => Some(Err(error)),
+                    };
+                    if router.rule_has_open_actions(principal, &state.id).await? {
+                        if plan.is_some() {
+                            router
+                                .sync_folder_timer_wait(
+                                    &state.id,
+                                    Some(&folder_timer_readback_wait()),
+                                )
+                                .await?;
+                        }
+                        deferred_timers.push(index);
                         continue;
                     }
-                    if router.rule_has_open_actions(principal, &state.id).await? {
-                        deferred_timers.push(index);
+                    if let Some(plan) = plan {
+                        match reconcile_folder_task_timer(
+                            router,
+                            &mut rules[index],
+                            state,
+                            now,
+                            plan,
+                        )
+                        .await?
+                        {
+                            TimerReconcileOutcome::AdmissionClosed => return Ok(false),
+                            TimerReconcileOutcome::RetryPass => router.signal_launch_arbitration(),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if !arbitrate_launches {
                         continue;
                     }
                     let retained = router.arbitration_timer_wait(&state).await?;
@@ -2469,6 +2504,130 @@ enum TimerReconcileOutcome {
     CapacityWait(String),
     RetryPass,
     AdmissionClosed,
+}
+
+pub(crate) fn folder_timer_readback_wait() -> eliot_core::api::OwnerWait {
+    eliot_core::api::OwnerWait {
+        reason: "folder_legacy_readback".into(),
+        next_step:
+            "Swarm will reconcile the recorded legacy timer action before selecting another brief."
+                .into(),
+        next_at_ms: None,
+        owner_action: None,
+    }
+}
+
+async fn reconcile_folder_task_timer(
+    router: &Router,
+    rule: &mut ActiveRule,
+    state: TimerStateView,
+    now: i64,
+    plan: Result<assignment::FolderTaskPlan>,
+) -> Result<TimerReconcileOutcome> {
+    let timer = rule.timer.as_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Folder timer has no loaded definition",
+        )
+    })?;
+    timer.state = state;
+    timer.armed_due_at_ms = timer.state.next_due_at;
+    let (scheduled_at_ms, next_due_at_ms, skip, prepared) = match timer_decision(timer, now)? {
+        TimerDecision::NotDue => return Ok(TimerReconcileOutcome::Continue),
+        TimerDecision::Skip {
+            scheduled_at_ms,
+            next_due_at_ms,
+            code,
+        } => (scheduled_at_ms, next_due_at_ms, Some(code), None),
+        TimerDecision::Fire {
+            scheduled_at_ms,
+            next_due_at_ms,
+            ..
+        } => {
+            if let Some(admission) = router
+                .replay_rule_timer_slot("owner", &timer.state, scheduled_at_ms)
+                .await?
+            {
+                timer.state = admission.state;
+                timer.blocked = admission.blocked;
+                timer.armed_due_at_ms = timer.state.next_due_at.filter(|due| *due > now);
+                return Ok(TimerReconcileOutcome::Continue);
+            }
+            let prepared = match plan {
+                Ok(plan) => {
+                    router.sync_folder_timer_wait(&timer.state.id, None).await?;
+                    assignment::prepare_task_source(router, plan, None).await
+                }
+                Err(error) => {
+                    let detail = error.clone().sanitized(&router.secret_policy_snapshot());
+                    let wait = eliot_core::api::OwnerWait {
+                        reason: "folder_cutover_blocked".into(),
+                        next_step: "Swarm will recheck compatibility at the next timer slot."
+                            .into(),
+                        next_at_ms: None,
+                        owner_action: Some(format!(
+                            "{} Review `swarm timer validate-folders`.",
+                            detail.message
+                        )),
+                    };
+                    router
+                        .sync_folder_timer_wait(&timer.state.id, Some(&wait))
+                        .await?;
+                    Err(error)
+                }
+            };
+            (scheduled_at_ms, next_due_at_ms, None, Some(prepared))
+        }
+    };
+    let mut slot = TimerSlotCommit {
+        scheduled_at_ms,
+        next_due_at_ms,
+        action: None,
+        skip_code: skip.or_else(|| Some("task_admission".to_owned())),
+        skip_capacity_message: None,
+        idle_assignment: false,
+    };
+    let admission = match prepared {
+        Some(Ok(input)) => {
+            router
+                .commit_folder_timer_slot(&timer.state, slot, rule.state.revision, input, now)
+                .await
+        }
+        Some(Err(error)) => {
+            slot.idle_assignment = error.failure_where.as_deref() == Some(assignment::EMPTY_FOLDER);
+            slot.skip_code = Some(error.code.as_str().to_owned());
+            router
+                .commit_rule_timer_slot("owner", None, &timer.state, slot, None, now)
+                .await
+        }
+        None => {
+            router
+                .commit_rule_timer_slot("owner", None, &timer.state, slot, None, now)
+                .await
+        }
+    };
+    match admission {
+        Ok(Some(admission)) => {
+            timer.state = admission.state;
+            timer.blocked = admission.blocked;
+            timer.armed_due_at_ms = if admission.blocked {
+                Some(scheduled_at_ms)
+            } else {
+                timer.state.next_due_at.filter(|due| *due > now)
+            };
+            Ok(TimerReconcileOutcome::Continue)
+        }
+        Ok(None) => Ok(TimerReconcileOutcome::AdmissionClosed),
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::BadState | ErrorCode::ArbitrationRetry | ErrorCode::Conflict
+            ) =>
+        {
+            Ok(TimerReconcileOutcome::RetryPass)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn reconcile_timer(

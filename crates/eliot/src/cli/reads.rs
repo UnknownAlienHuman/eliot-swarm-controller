@@ -843,11 +843,10 @@ pub(crate) fn print_doctor_table(response: &HarnessDoctorResponse) {
         );
         let checked_at = entry
             .checked_at
-            .and_then(|ms| {
-                std::time::UNIX_EPOCH.checked_add(Duration::from_millis(u64::try_from(ms).ok()?))
-            })
+            .and_then(super::support::utc_datetime)
             .map_or(String::new(), |time| {
-                format!(" at {}", humantime::format_rfc3339(time))
+                let precision = if time.subsec_nanosecond() == 0 { 0 } else { 9 };
+                format!(" at {time:.precision$}Z")
             });
         match entry.check_outcome {
             HarnessCheckOutcome::NotChecked => {

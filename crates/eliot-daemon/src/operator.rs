@@ -378,7 +378,7 @@ pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
     // no owner credential: it starts no daemon, so nothing authenticates to
     // it, and a diagnostic copy must not carry an Owner token.
     DataDir::open_existing(stand)?;
-    let id = ulid::Ulid::new().to_string();
+    let id = ulid::Ulid::generate().to_string();
     let copy = crate::update_backup::copy_store_to_private_root(source, stand, &id)?;
     fs::rename(copy, target).map_err(|error| {
         Error::new(
