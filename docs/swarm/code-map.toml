@@ -2683,7 +2683,7 @@ target = "hooks.md"
 take = "publish canonical bundled Agent skill, reference and declared harness wrappers with private ACL repair and atomic replace on daemon startup"
 why = "the skill directory is an owner-managed distribution artifact; it remains available to hook/runtime and must not inherit project or Agent write authority"
 src = "checked"
-edits = [{ stage = 8, what = "keep startup materialization and current-user-only atomic writes; wrapper list derives from HarnessCapabilities", refs = ["crates/eliot-daemon/src/skill.rs:1-45"], symbols = ["materialize", "HarnessCapabilities::declarations", "replace_file_atomically"] }]
+edits = [{ stage = 8, what = "keep startup materialization and current-user-only atomic writes; wrapper list derives from HarnessCapabilities", refs = ["crates/eliot-daemon/src/skill.rs:1-52"], symbols = ["materialize", "HarnessCapabilities::declarations", "replace_file_atomically"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/stand_cleanup.rs"
@@ -4341,8 +4341,8 @@ stage = 8
 target = "plugins/claude-code.md"
 take = "запуск плагина, отправка, interrupt, компакция через /compact (host.rs:1383-1480); страж SessionStart (2172-2184) заменить init-записью; quota-зависимости убрать; этап 0: вызов crate::quota::read (host.rs:561) убрать вместе с quota.rs"
 why = "reuse-map: отправка, interrupt и компакция берутся; страж SessionStart заменяется в хуках (этап 8)"
-src = "reuse-map"
-edits = [{ stage = 0, what = "вызов quota.read (host.rs:561, crate::quota::read) заменяется ответом unsupported до этапа 8; quota-зависимости убираются вместе с quota.rs", refs = ["plugins/claude/src/host.rs:561"] }]
+src = "checked"
+edits = [{ stage = 0, what = "вызов quota.read (host.rs:561, crate::quota::read) заменяется ответом unsupported до этапа 8; quota-зависимости убираются вместе с quota.rs", refs = ["plugins/claude/src/host.rs:562"] }]
 
 [[entry]]
 path = "plugins/claude/src/inference.rs"
@@ -4466,7 +4466,7 @@ src = "checked"
 edits = [
   { stage = 7, what = "crate::history::read (native.turn_evidence, host.rs:612) заменяется сверкой исхода хода этапа 7" },
   { stage = 12, what = "use crate::{observe...} (host.rs:2) и attach наблюдателя сессии (host.rs:929-985) отключаются на этапе 12" },
-  { stage = 2, what = "Adapt the Codex start boundary for a fenced Task start and a receipt tied to the same op_id and Attempt. Preserve native Agent starts and reuse process custody and readback.", refs = ["plugins/codex/src/host.rs:1019", "plugins/codex/src/host.rs:1003", "plugins/codex/src/host.rs:1112", "plugins/codex/src/host.rs:1335", "plugins/codex/src/host.rs:1260"], symbols = ["CodexPlugin::start", "validate_start", "continue_start", "dispatch_thread_start"] },
+  { stage = 2, what = "Adapt the Codex start boundary for a fenced Task start and a receipt tied to the same op_id and Attempt. Preserve native Agent starts and reuse process custody and readback.", refs = ["plugins/codex/src/host.rs:1758", "plugins/codex/src/host.rs:1125", "plugins/codex/src/host.rs:1851", "plugins/codex/src/host.rs:2074", "plugins/codex/src/host.rs:1999"], symbols = ["CodexPlugin::start", "validate_start", "continue_start", "dispatch_thread_start"] },
   { stage = 3, what = "Replace the Task-only notification drain with authenticated native lifecycle, tool and usage evidence. Provision the Task business endpoint without enabling existing Owner MCP credentials or trusting environment labels.", refs = ["plugins/codex/src/host.rs:1214-1221", "plugins/codex/src/host.rs:1249-1302", "plugins/codex/src/host.rs:1310-1345", "plugins/codex/src/host.rs:1440-1457"], symbols = ["task_start"] },
 ]
 
