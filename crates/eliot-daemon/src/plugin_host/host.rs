@@ -316,6 +316,7 @@ struct RuntimeEntry {
 #[derive(Clone)]
 struct PluginEndpoint {
     client: PluginClient,
+    journal: eliot_plugin::peer::journal::Journal,
     stderr: StderrView,
     source_credentials: Arc<[String]>,
 }
@@ -526,6 +527,7 @@ struct AgentActorConfig {
     key: AgentKey,
     agent: Agent,
     start_command: Command,
+    journal: eliot_plugin::peer::journal::Journal,
     owner_rules: Option<String>,
     instance_dir: String,
     store_root: PathBuf,
@@ -575,6 +577,7 @@ struct EventSource {
     expected_credential: String,
     observation: Option<Agent>,
     command_guard_policy: CommandGuardPolicy,
+    journal: Option<eliot_plugin::peer::journal::Journal>,
 }
 
 #[derive(Clone)]
@@ -613,7 +616,84 @@ fn resume_source_generation(command: &Command) -> Result<i64> {
     Ok(command.expected_generation.unwrap_or(previous_generation))
 }
 
+async fn open_runtime_journal(
+    data_root: &Path,
+    binding: eliot_plugin::peer::journal::Binding,
+    create: bool,
+) -> Result<Option<eliot_plugin::peer::journal::Journal>> {
+    let path = binding.path(&data_root.join("plugins"))?;
+    eliot_plugin::peer::journal::Journal::open(path, binding, create).await
+}
+
+async fn replay_agent_source(host: &HostState, agent_id: &str, generation: i64) -> Result<()> {
+    use eliot_plugin::peer::journal::{Batch, Binding};
+    let start = host
+        .store
+        .lock()
+        .await
+        .generation_start_command(agent_id, generation)?;
+    let Some(start) = start else {
+        return Ok(());
+    };
+    let binding = Binding {
+        scope: ExecutionScope::AgentGeneration {
+            agent_id: agent_id.to_owned(),
+            generation,
+        },
+        start_op_id: start.id,
+        start_rev: None,
+    };
+    let Some(journal) = open_runtime_journal(&host.data_root, binding, false).await? else {
+        return Ok(());
+    };
+    for (frame, digest, batch) in journal.pending().await? {
+        let Batch::Agent { batch, refused } = batch else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Agent journal contains an unrelated source",
+            ));
+        };
+        let batch = eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?;
+        {
+            let mut store = host.store.lock().await;
+            let commit = store.put_batch(batch, now_ms())?;
+            host.bus.publish(&commit.events);
+            drop(store);
+            journal.ack(frame, digest, &commit.ack).await?;
+        }
+    }
+    Ok(())
+}
+
 impl PluginHost {
+    /// Ordinary Agent batches are journaled by the authenticated daemon-side
+    /// transport. The new daemon has the writer lock, and must finish that
+    /// work before the Store closes the old generation's native sources.
+    pub(crate) async fn recover_agent_journals(&self) -> Result<()> {
+        let mut after = None;
+        loop {
+            let (agents, more) = self
+                .state
+                .store
+                .lock()
+                .await
+                .list_agents(after.as_deref(), 64)?;
+            after = agents.last().map(|agent| agent.id.clone());
+            for agent in agents {
+                if agent.observe_only || agent.generation == 0 {
+                    continue;
+                }
+                replay_agent_source(&self.state, &agent.id, agent.generation).await.map_err(|error| Error::new(error.code, format!(
+                    "Runtime source recovery requires evidence for {} generation {}. {} Preserve the journal and matching Store, then retry startup.",
+                    agent.id, agent.generation, error.message,
+                )))?;
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "The operation's distinct inputs remain explicit at its established call boundary."
@@ -933,6 +1013,17 @@ impl PluginHost {
             remove_empty_instance_dir(&instance_dir);
             return Err(error);
         }
+        let journal = open_runtime_journal(
+            &self.state.data_root,
+            eliot_plugin::peer::journal::Binding {
+                scope: key.execution_scope(),
+                start_op_id: command.id.clone(),
+                start_rev: None,
+            },
+            true,
+        )
+        .await?
+        .expect("creating a journal returns a writer");
         let prepared_mcp =
             if let Some(layout) = HarnessCapabilities::of(&agent.harness).prepared_mcp_config {
                 match mcp_sources::prepare(layout, &agent, &target_environment, &instance_dir) {
@@ -1105,6 +1196,7 @@ impl PluginHost {
                 expected_credential: credential.clone(),
                 observation: None,
                 command_guard_policy: CommandGuardPolicy::from_profile(&agent.profile_snapshot)?,
+                journal: Some(journal.clone()),
             },
         ));
         let (message_tx, message_rx) = mpsc::channel(16);
@@ -1123,6 +1215,7 @@ impl PluginHost {
                         .collect(),
                     endpoint: PluginEndpoint {
                         client: client.clone(),
+                        journal: journal.clone(),
                         stderr: stderr_view.clone(),
                         source_credentials: Arc::clone(&source_credentials),
                     },
@@ -1135,6 +1228,7 @@ impl PluginHost {
             key: actor_key,
             agent: agent.clone(),
             start_command: command.clone(),
+            journal,
             owner_rules,
             instance_dir: instance_dir.to_string_lossy().into_owned(),
             store_root: self.state.data_root.join("plugins"),
@@ -4670,11 +4764,12 @@ async fn settle_drained_source_exit(
 ) -> Result<()> {
     let settlement = async {
         if reader_closed {
-            record_root_exit_gap(state, key, reason).await?;
-            let state = state
+            let host = state
                 .upgrade()
                 .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
-            let mut store = timeout_at(deadline(), state.store.lock())
+            replay_agent_source(&host, &key.id, key.generation).await?;
+            record_root_exit_gap(state, key, reason).await?;
+            let mut store = timeout_at(deadline(), host.store.lock())
                 .await
                 .map_err(|_| {
                     Error::new(
@@ -4685,12 +4780,12 @@ async fn settle_drained_source_exit(
             // The reader fact can arrive before the OS observer proves custody
             // exit. Store releases capacity only once both are committed.
             let events = store.record_owned_reader_drained(&key.id, key.generation, now_ms())?;
-            state.bus.publish(&events);
+            host.bus.publish(&events);
             drop(store);
-            if native_children::has_native_child_grant(&state.store, &key.id).await? {
+            if native_children::has_native_child_grant(&host.store, &key.id).await? {
                 native_children::mark_children_unavailable(
-                    &state.store,
-                    &state.bus,
+                    &host.store,
+                    &host.bus,
                     &key.id,
                     key.generation,
                     reason,

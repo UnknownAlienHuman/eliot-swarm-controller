@@ -183,6 +183,39 @@ impl PreparedSourceBatch {
     pub fn as_batch(&self) -> &SourceBatch {
         &self.batch
     }
+
+    /// The host retains the same sanitized batch the Store would commit,
+    /// including the positions refused during authenticated preparation.
+    pub fn journal_source(&self) -> (SourceBatch, Vec<usize>) {
+        (self.batch.clone(), self.refused.clone())
+    }
+
+    pub fn from_source_journal(batch: SourceBatch, refused: Vec<usize>) -> Result<Self> {
+        let mut prepared = Self::new(batch, &[])?;
+        if !prepared.refused.is_empty()
+            || refused.windows(2).any(|pair| pair[0] >= pair[1])
+            || prepared
+                .batch
+                .events
+                .iter()
+                .enumerate()
+                .any(|(index, event)| {
+                    let marked = refused.binary_search(&index).is_ok();
+                    marked != (event.kind == NATIVE_FIELD_REFUSED)
+                        || marked && event.native_id != format!("refused:{index}")
+                })
+            || refused
+                .last()
+                .is_some_and(|index| *index >= prepared.batch.events.len())
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Runtime journal has incompatible refused source fields",
+            ));
+        }
+        prepared.refused = refused;
+        Ok(prepared)
+    }
 }
 
 fn redact_event_data(policy: &core::SecretPolicy, value: &mut Value) -> Result<()> {

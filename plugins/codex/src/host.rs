@@ -639,7 +639,11 @@ async fn serve_task_facts(
     credential: String,
     thread_id: String,
     mut turns: watch::Receiver<TaskEventTurn>,
-    publication: (PathBuf, SecretPolicy, watch::Sender<Option<String>>),
+    publication: (
+        eliot_plugin::peer::journal::Journal,
+        SecretPolicy,
+        watch::Sender<Option<String>>,
+    ),
 ) -> Result<()> {
     let sink = eliot_plugin::CommitSink::new(peer, credential);
     let (journal, secrets, completed_turn) = publication;
@@ -822,7 +826,7 @@ async fn serve_task_facts(
 
 async fn commit_task_notification(
     sink: &eliot_plugin::CommitSink,
-    publication: (&Path, &SecretPolicy),
+    publication: (&eliot_plugin::peer::journal::Journal, &SecretPolicy),
     scope: &CommandScope,
     binding: (&str, &str),
     fact_state: &mut events::TaskFactState,
@@ -861,51 +865,9 @@ async fn commit_task_notification(
         events: vec![event],
         cursor,
     };
-    record_pending_task_fact(journal, &batch).await?;
-    sink.commit_task(batch, Instant::now() + RPC_TIMEOUT)
+    sink.commit_task(batch, journal, Instant::now() + RPC_TIMEOUT)
         .await?;
-    let path = journal.to_owned();
-    if !matches!(
-        tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await,
-        Ok(Ok(()))
-    ) {
-        return Err(Error::new(
-            ErrorCode::PlatformIo,
-            "Task fact receipt could not be cleared",
-        ));
-    }
     Ok(terminal)
-}
-
-async fn record_pending_task_fact(journal: &Path, batch: &TaskSourceBatch) -> Result<()> {
-    let encoded = serde_json::to_vec(batch).map_err(|_| {
-        Error::new(
-            ErrorCode::Internal,
-            "Task pending fact could not be encoded",
-        )
-    })?;
-    let journal = journal.to_owned();
-    let write = tokio::task::spawn_blocking(move || {
-        use std::io::Write;
-        let staging = journal.with_extension("staging");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(staging, journal)
-    })
-    .await;
-    if matches!(write, Ok(Ok(()))) {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorCode::PlatformIo,
-            "Task source could not retain a pending fact",
-        ))
-    }
 }
 
 fn toml_string(value: &str) -> Result<String> {
@@ -1497,8 +1459,8 @@ impl CodexPlugin {
         }
         let params: TaskAttemptStartParams =
             decode(raw, "Codex TaskAttempt start params are invalid")?;
-        let runtime_id = params.scope.op_id.clone();
-        let session = self.open_task_session(params, &runtime_id, peer).await?;
+        let start_scope = params.scope.clone();
+        let session = self.open_task_session(params, &start_scope, peer).await?;
         let result =
             json!({"native_scope": session.native_scope, "native_ref": session.native_ref});
         self.task_session = Some(session);
@@ -1508,7 +1470,7 @@ impl CodexPlugin {
     async fn open_task_session(
         &self,
         params: TaskAttemptStartParams,
-        runtime_id: &str,
+        start_scope: &CommandScope,
         peer: &PeerClient,
     ) -> Result<TaskSession> {
         params.validate()?;
@@ -1516,15 +1478,24 @@ impl CodexPlugin {
             .initialized
             .as_ref()
             .ok_or_else(|| not_initialized("Codex"))?;
-        let journal = Path::new(&initialized.instance_dir)
+        let journal_root = Path::new(&initialized.instance_dir)
             .parent()
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::Invalid,
                     "Task fact source has no owned journal root",
                 )
-            })?
-            .join(eliot_core::task_source_pending_name(runtime_id));
+            })?;
+        let binding = eliot_plugin::peer::journal::Binding::from(start_scope);
+        let journal =
+            eliot_plugin::peer::journal::Journal::open(binding.path(journal_root)?, binding, false)
+                .await?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task source has no journal for its committed start",
+                    )
+                })?;
         let profile = params.profile.as_object().ok_or_else(|| {
             local_start_plan_profile_error("TaskAttempt requires a frozen Codex profile")
         })?;
@@ -2090,9 +2061,7 @@ impl CodexPlugin {
             let start_scope = session.start_scope.clone();
             let resumed = session.resumed;
             let last_turn = session.last_turn.take();
-            let mut replacement = self
-                .open_task_session(launch, &start_scope.op_id, peer)
-                .await?;
+            let mut replacement = self.open_task_session(launch, &start_scope, peer).await?;
             replacement.start_scope = start_scope;
             replacement.resumed = resumed;
             replacement.last_turn = last_turn;
