@@ -109,7 +109,7 @@ struct Kind {
 }
 
 /// The kinds of `docs/spec/configuration.md` (automatic attention).
-const ATTENTION: [Kind; 8] = [
+const ATTENTION: [Kind; 7] = [
     Kind {
         title: "No progress",
         sentence: "Ask a task that stops reporting progress what blocks it, and tell its manager.",
@@ -166,13 +166,6 @@ const ATTENTION: [Kind; 8] = [
             "Switch the model",
             "Also hand the work to a new session when it grows too large.",
         )),
-    },
-    Kind {
-        title: "Repeated command failure",
-        sentence: "Report a command that fails three times in one turn.",
-        enabled: "/attention/repeated_command_failure/enabled",
-        threshold: None,
-        step: None,
     },
 ];
 

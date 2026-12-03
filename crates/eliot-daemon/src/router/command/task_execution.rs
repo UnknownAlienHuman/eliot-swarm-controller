@@ -12,7 +12,8 @@ use eliot_core::{
     NativeWorkEvidence, Result, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
 };
 use eliot_store::{
-    TaskClaimInput, TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
+    TaskAnalysisRoute, TaskClaimInput, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
+    TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -31,6 +32,7 @@ const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in 
 enum TaskDispatch {
     Runtime(CommandScope),
     Result(String),
+    Steer(TaskDetectorSteer),
 }
 
 impl TaskDispatch {
@@ -38,6 +40,7 @@ impl TaskDispatch {
         match self {
             Self::Runtime(scope) => &scope.task,
             Self::Result(task) => task,
+            Self::Steer(steer) => &steer.scope.task,
         }
     }
 }
@@ -171,6 +174,7 @@ impl Router {
                                         }
                                     }
                                     TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await?,
+                                    TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await?,
                                 }
                                 Ok(())
                             });
@@ -190,6 +194,7 @@ impl Router {
                     let dispatch = dispatches.remove(&id).expect("a registered Task dispatch");
                     match (dispatch,result) {
                         (TaskDispatch::Result(task),Ok(())) => queue.push(task),
+                        (TaskDispatch::Steer(steer),Ok(())) => queue.push(steer.scope.task),
                         (TaskDispatch::Runtime(scope),Ok(())) => {
                             if self.inner.store.lock().await.has_task_result_work(&scope.task)? {
                                 queue.push(scope.task);
@@ -204,6 +209,9 @@ impl Router {
                         }
                         (TaskDispatch::Result(task),Err(error)) => {
                             self.defer_task_reconcile(&task, &error, &mut deferred).await?;
+                        }
+                        (TaskDispatch::Steer(steer),Err(error)) => {
+                            self.defer_task_reconcile(&steer.scope.task, &error, &mut deferred).await?;
                         }
                     }
                 }
@@ -253,6 +261,7 @@ impl Router {
         self.expire_task_claim(task_id).await?;
         self.claim_ready_task(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
+        self.claim_task_analyst(task_id).await?;
         if can_dispatch {
             let store = self.inner.store.lock().await;
             if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())? {
@@ -261,8 +270,89 @@ impl Router {
             if store.has_task_result_work(task_id)? {
                 return Ok(Some(TaskDispatch::Result(task_id.to_owned())));
             }
+            if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
+                return Ok(Some(TaskDispatch::Steer(steer)));
+            }
         }
         Ok(None)
+    }
+
+    async fn claim_task_analyst(&self, task: &str) -> Result<()> {
+        let admission = {
+            let store = self.inner.store.lock().await;
+            let Some(subject) = store.task_analysis_subject(task)? else {
+                return Ok(());
+            };
+            store.task_analysis_admission(&subject)?
+        };
+        let Some(admission) = admission else {
+            return Ok(());
+        };
+        let choices = self
+            .qualified_task_analysis_routes(
+                &admission.project_id,
+                &admission.executor,
+                admission.executor_family.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .map(|candidate| TaskAnalysisRoute {
+                binding: candidate.binding,
+                qualification: candidate.qualification,
+                independence: candidate.independence,
+            })
+            .collect::<Vec<_>>();
+        let mut store = self.inner.store.lock().await;
+        let result = store.admit_task_analyst(
+            &admission.subject,
+            &choices,
+            &operation_id(),
+            &operation_id(),
+            now_ms(),
+        );
+        match result {
+            Ok(change) => self.publish_locked(&change.events),
+            Err(error) if transient_admission_change(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn dispatch_task_detector_steer(&self, steer: &TaskDetectorSteer) -> Result<()> {
+        let (outcome, turn_id) = if steer.state == TaskDispatchState::Planned {
+            let budget = self
+                .inner
+                .store
+                .lock()
+                .await
+                .begin_task_detector_steer(steer, now_ms())?;
+            let Some(budget_ms) = budget else {
+                return Ok(());
+            };
+            match self.inner.plugin_host.send_task_detector_steer(
+                &steer.scope, &steer.op_id, &steer.previous_turn_id, budget_ms,
+                "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
+            ).await {
+                Ok(turn_id) => (TaskDispatchState::Applied, Some(turn_id)),
+                Err(error) if error.code == ErrorCode::NativeNotDispatched => (TaskDispatchState::Refused, None),
+                Err(_) => (TaskDispatchState::Unknown, None),
+            }
+        } else {
+            match self
+                .inner
+                .plugin_host
+                .read_task_detector_steer(&steer.scope, &steer.op_id, &steer.previous_turn_id)
+                .await
+            {
+                Ok(Some(turn_id)) => (TaskDispatchState::Applied, Some(turn_id)),
+                _ => (TaskDispatchState::Unknown, None),
+            }
+        };
+        let mut store = self.inner.store.lock().await;
+        let events =
+            store.settle_task_detector_steer(steer, outcome, turn_id.as_deref(), now_ms())?;
+        self.publish_locked(&events);
+        Ok(())
     }
 
     async fn defer_task_reconcile(
@@ -572,7 +662,13 @@ impl Router {
         let workspace = match self
             .inner
             .workspaces
-            .prepare_task_workspace(&scope, &project, intent.workspace.clone(), &task_md)
+            .prepare_task_workspace(
+                &scope,
+                intent.attempt.role,
+                &project,
+                intent.workspace.clone(),
+                &task_md,
+            )
             .await
         {
             Ok(workspace) => workspace,
@@ -1086,6 +1182,30 @@ impl Router {
             &profile,
             target_environment.as_object(),
         )?;
+        let initial_input = if intent.attempt.role == eliot_core::AttemptRole::Analyst {
+            let (subject, evidence) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_analysis_packet(&intent.scope)?;
+            let mut subject = json!(subject);
+            subject["kind"] = json!("analysis");
+            let packet = json!({"subject":subject,"evidence":evidence});
+            if self.secret_policy_snapshot().contains_value(&packet) {
+                return Err(Error::new(
+                    ErrorCode::SecretInPayload,
+                    "Task analysis packet contains a credential",
+                ));
+            }
+            format!(
+                "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
+            )
+        } else {
+            intent
+                .continuation
+                .unwrap_or_else(|| TASK_INITIAL_INPUT.to_owned())
+        };
         Ok(TaskAttemptRuntime {
             scope: intent.scope,
             qualification,
@@ -1096,9 +1216,7 @@ impl Router {
             target_environment,
             initial_turn_op_id: operation_id(),
             stop_op_id: operation_id(),
-            initial_input: intent
-                .continuation
-                .unwrap_or_else(|| TASK_INITIAL_INPUT.to_owned()),
+            initial_input,
             resume_session,
         })
     }
@@ -1231,7 +1349,7 @@ impl Router {
 
     /// Reinspect file and profile identity through the selected route doctor.
     /// Store rechecks the same binding again inside the admission transaction.
-    async fn task_route_qualification(
+    pub(in crate::router) async fn task_route_qualification(
         &self,
         route: &RouteDefinition,
         requalify_stale: bool,

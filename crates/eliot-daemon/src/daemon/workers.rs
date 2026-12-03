@@ -15,7 +15,6 @@ pub(crate) const WORKER_NAMES: &[&str] = &[
     "monitor",
     "git_sampler",
     "attention",
-    "tool_failure_attention",
     "mail_reoffer",
     "agent_wake",
     "completion_digest",

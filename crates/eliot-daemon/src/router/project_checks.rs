@@ -22,6 +22,7 @@ use eliot_core::{
 };
 use eliot_plugin::sync::LockExt;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -1678,6 +1679,31 @@ pub(crate) async fn run_argv_with_index(
     environment: CheckEnvironment<'_>,
     private: Option<(&Path, crate::git_integration::IntegrationLease)>,
 ) -> Result<CheckOutcome> {
+    Ok(run_argv_with_index_evidence(
+        argv,
+        workspace,
+        deadline_ms,
+        policy,
+        cancellation,
+        environment,
+        private,
+    )
+    .await?
+    .0)
+}
+
+/// Run a project command and retain a digest only when the process port proved
+/// complete stdout and stderr.  The normal runner above intentionally discards
+/// this optional evidence and keeps its established API.
+pub(crate) async fn run_argv_with_index_evidence(
+    argv: &[String],
+    workspace: &str,
+    deadline_ms: i64,
+    policy: Arc<SecretPolicy>,
+    cancellation: watch::Receiver<bool>,
+    environment: CheckEnvironment<'_>,
+    private: Option<(&Path, crate::git_integration::IntegrationLease)>,
+) -> Result<(CheckOutcome, Option<String>)> {
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "project command argv is empty"))?;
@@ -1709,7 +1735,50 @@ pub(crate) async fn run_argv_with_index(
     } else {
         run_owned_process(command, Vec::new(), timeout, policy.clone(), cancellation).await
     };
-    classify_outcome(outcome, &policy)
+    classify_outcome_with_evidence(outcome, &policy)
+}
+
+fn classify_outcome_with_evidence(
+    outcome: ProcessOutcome,
+    policy: &SecretPolicy,
+) -> Result<(CheckOutcome, Option<String>)> {
+    let evidence = match &outcome {
+        ProcessOutcome::Completed(capture)
+        | ProcessOutcome::Failed {
+            reason: ProcessFailure::Exit,
+            capture: Some(capture),
+        } => complete_output_digest(capture),
+        _ => None,
+    };
+    Ok((classify_outcome(outcome, policy)?, evidence))
+}
+
+fn complete_output_digest(capture: &ProcessCapture) -> Option<String> {
+    if !capture.stdout_complete
+        || capture.stderr.truncated
+        || !capture.stderr.eof
+        || capture.stderr.read_error
+    {
+        return None;
+    }
+
+    // Length-prefix each labelled stream so concatenation and stream order are
+    // unambiguous even when either stream contains arbitrary bytes.
+    let mut hasher = Sha256::new();
+    hasher.update(b"eliot-project-check-output-v1\0stdout\0");
+    hasher.update((capture.stdout.len() as u64).to_le_bytes());
+    hasher.update(&capture.stdout);
+    hasher.update(b"\0stderr\0");
+    let stderr = capture.stderr.text.as_bytes();
+    hasher.update((stderr.len() as u64).to_le_bytes());
+    hasher.update(stderr);
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
 }
 fn classify_outcome(outcome: ProcessOutcome, policy: &SecretPolicy) -> Result<CheckOutcome> {
     Ok(match outcome {

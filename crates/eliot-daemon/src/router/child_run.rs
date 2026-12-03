@@ -73,7 +73,7 @@ impl Router {
             Error::new(ErrorCode::Internal, "child.run launch could not be encoded")
         })?;
         let submitted: CommandSubmitResponse = serde_json::from_value(
-            self.submit_bound(&params, principal, Default::default(), None)
+            self.submit_bound(&params, principal, Default::default())
                 .await?,
         )
         .map_err(|_| Error::new(ErrorCode::Internal, "child.run launch reply was invalid"))?;

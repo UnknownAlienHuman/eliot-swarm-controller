@@ -1,7 +1,7 @@
 //! Durable Task check intents and their fenced settlement.
 
 use super::task_attempts::{
-    load_task_execution_state_on, persist_task_execution_transition_tx,
+    enter_task_analysis_tx, load_task_execution_state_on, persist_task_execution_transition_tx,
     persist_task_result_transition_tx, task_check_continuation_on,
 };
 use super::tasks::{
@@ -39,6 +39,7 @@ pub enum TaskDoneObservation {
         base: String,
         tree: String,
         commit: String,
+        detector_fingerprint: String,
         command: Option<ProjectPolicyCheck>,
     },
     MissingChange,
@@ -59,8 +60,14 @@ pub struct TaskCheckWork {
 }
 
 pub enum TaskCheckOutcome {
-    Passed,
-    Failed { exit_code: i32, findings: String },
+    Passed {
+        output_digest: Option<String>,
+    },
+    Failed {
+        exit_code: i32,
+        findings: String,
+        output_digest: Option<String>,
+    },
     Error(String),
 }
 
@@ -152,7 +159,7 @@ impl Store {
             let task = task_summary(tx, &scope.task)?;
             let mut result = None;
             let (disposition, event_kind, detail) = match observation {
-                TaskDoneObservation::Change { base, tree, commit, command } if task.kind == TaskKind::Change => {
+                TaskDoneObservation::Change { base, tree, commit, command, detector_fingerprint } if task.kind == TaskKind::Change => {
                     let workflow_rev = db!(tx.query_row(
                         "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
                         [&scope.task], |row| row.get::<_, i64>(0),
@@ -163,7 +170,7 @@ impl Store {
                             "kind": "change", "base": base, "tree": tree, "commit": commit,
                             "workflow_rev": workflow_rev, "command": command,
                         }))?.as_bytes());
-                        insert_check_run(tx, scope, &key, &command)?;
+                        insert_check_run(tx, scope, &key, &command, &detector_fingerprint)?;
                         Some(scope.op_id.clone())
                     } else {
                         None
@@ -203,14 +210,19 @@ impl Store {
             })?;
             settle_task_submission_tx(tx, scope, submission.seq, result.as_ref())?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-            events.push(insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
+            let fact = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
                 "scope":scope,"submission_seq":submission.seq,"detail":detail,"false_done":transition.state.false_done,
-            }))?);
+            }))?;
+            if event_kind == "task.false_done" && transition.state.false_done >= 2 {
+                events.extend(enter_task_analysis_tx(tx,scope,&fact,now)?);
+            }
+            events.push(fact);
             if transition.state.status == TaskStatus::Done {
                 events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
                     "scope":scope,"submission_seq":submission.seq,"kind":"report",
                 }))?);
             }
+            events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
     }
@@ -244,38 +256,15 @@ impl Store {
         run: &mut TaskCheckRun,
         environment_digest: &str,
         now: i64,
-    ) -> Result<Option<bool>> {
+    ) -> Result<bool> {
         self.ensure_task_control_durable()?;
         let binding = self.task_write(|tx| {
             if !check_matches(tx, task, Some(run))? {
                 return Ok(None);
             }
-            let Some(TaskResult::Change {
-                base,
-                tree,
-                commit,
-                workflow_rev,
-                ..
-            }) = task_result_on(tx, task)?
-            else {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Project check has no frozen result",
-                ));
-            };
             let key = core::task_revision_digest(
-                encode_json(&json!({
-                    "base": base, "tree": tree, "commit": commit, "workflow_rev": workflow_rev,
-                    "command": run.command, "environment_digest": environment_digest,
-                }))?
-                .as_bytes(),
+                format!("{}:{environment_digest}", run.subject_key).as_bytes(),
             );
-            let reused = db!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM check_runs WHERE check_id='project_policy'
-                 AND subject_key=?1 AND status='passed')",
-                [&key],
-                |row| row.get::<_, bool>(0),
-            ));
             let changed = db!(tx.execute(
                 "UPDATE check_runs AS run SET status='running',started_at=?3,subject_key=?4,
                       attempt_n=(SELECT COALESCE(MAX(prior.attempt_n),0)+1 FROM check_runs prior
@@ -284,12 +273,14 @@ impl Store {
                  WHERE id=?1 AND subject_key=?2 AND status='queued'",
                 params![run.id, run.subject_key, now, key],
             ));
-            Ok((changed == 1).then_some((key, reused)))
+            Ok((changed == 1).then_some(key))
         })?;
-        Ok(binding.map(|(key, reused)| {
+        if let Some(key) = binding {
             run.subject_key = key;
-            reused
-        }))
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn settle_task_check(
@@ -309,8 +300,8 @@ impl Store {
             };
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
-            let (status, exit_code, findings, reason, disposition, event_kind) = match outcome {
-                TaskCheckOutcome::Passed => {
+            let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
+                TaskCheckOutcome::Passed { output_digest } => {
                     let scan = scan.filter(|scan| scan.base == base && scan.tree == tree && scan.tip == commit)
                         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task result has no exact secret scan key"))?;
                     if clean_secret_scan_receipt_on(tx, scan)?.is_none() {
@@ -321,21 +312,20 @@ impl Store {
                         params![task, encode_json(scan)?],
                     ));
                     (
-                        "passed", Some(0), None, None,
+                        "passed", Some(0), None, None, output_digest,
                         if run.is_some() && !task_summary.review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
                         "task.checks_green",
                     )
                 }
-                TaskCheckOutcome::Failed { exit_code, findings } => (
-                    "failed", Some(exit_code), Some(findings), None,
+                TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
+                    "failed", Some(exit_code), Some(findings), None, output_digest,
                     TaskCheckTransition::Red, "task.checks_red",
                 ),
                 TaskCheckOutcome::Error(reason) => (
-                    "error", None, None, Some(reason), TaskCheckTransition::Error, "task.check_infra",
+                    "error", None, None, Some(reason), None, TaskCheckTransition::Error, "task.check_infra",
                 ),
             };
             if let Some(run) = run {
-                let output_digest = findings.as_ref().map(|text| core::task_revision_digest(text.as_bytes()));
                 let changed = db!(tx.execute(
                     "UPDATE check_runs SET status=?3,exit_code=?4,output_digest=?5,findings=?6,reason=?7,finished_at=?8
                      WHERE id=?1 AND subject_key=?2 AND status='running'",
@@ -363,7 +353,11 @@ impl Store {
             if transition.state.status == TaskStatus::Queued {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
+            if event_kind == "task.checks_red" && transition.state.false_done >= 2 {
+                events.extend(enter_task_analysis_tx(tx,&scope,&event,now)?);
+            }
             events.push(event);
+            events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
     }
@@ -584,12 +578,13 @@ fn insert_check_run(
     scope: &CommandScope,
     subject_key: &str,
     command: &ProjectPolicyCheck,
+    detector_fingerprint: &str,
 ) -> Result<()> {
     db!(tx.execute(
-        "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command)
-         SELECT ?1,?2,?3,?4,?5,?6,'project_policy',COALESCE(MAX(attempt_n),0)+1,'queued',?7
+        "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,detector_fingerprint)
+         SELECT ?1,?2,?3,?4,?5,?6,'project_policy',COALESCE(MAX(attempt_n),0)+1,'queued',?7,?8
          FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id='project_policy'",
-        params![scope.op_id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,encode_json(command)?],
+        params![scope.op_id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,encode_json(command)?,detector_fingerprint],
     ));
     Ok(())
 }

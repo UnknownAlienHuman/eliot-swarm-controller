@@ -844,7 +844,16 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             None,
         ),
         "dependency" => ("dependency", "Recheck when the dependency changes.", None),
-        "analysis" => ("analysis", "Recheck when analysis is available.", None),
+        "analysis" => (
+            "analysis",
+            "Park the executor, then assign an analyst when custody and route capacity permit.",
+            None,
+        ),
+        "gate:analysis_verdict" | "gate:replace_executor" | "gate:accept_review" => (
+            reason,
+            "Drain the assigned role and retain the verdict for a gate decision.",
+            Some("Review the proposed verdict."),
+        ),
         "budget" => (
             "budget",
             "Recheck the Task budget.",
@@ -1391,7 +1400,9 @@ pub(super) fn apply_task_execution_state_tx(
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,attempts_left=?4,
-             counters=json_set(counters,'$.launch_failures',?5,'$.false_done',?10),held_reason=?6,
+             counters=json_set(CASE WHEN gen<>?3 THEN json_set(counters,
+                 '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
+                 ELSE counters END,'$.launch_failures',?5,'$.false_done',?10),held_reason=?6,
              current_attempt_id=?7,updated_at=?8 WHERE id=?1 AND rev=?9",
         params![
             state.task_id,
@@ -1457,7 +1468,8 @@ pub(super) fn settle_task_submission_tx(
     result: Option<&eliot_core::api::TaskResult>,
 ) -> Result<()> {
     let changed = db!(tx.execute(
-        "UPDATE tasks SET done_seq=?4,result=?5
+        "UPDATE tasks SET done_seq=?4,result=?5,counters=CASE WHEN ?5 IS NOT NULL THEN
+             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0) ELSE counters END
          WHERE id=?1 AND rev=?2 AND gen=?3 AND done_seq<?4",
         params![
             scope.task,
@@ -1476,6 +1488,17 @@ pub(super) fn settle_task_submission_tx(
     Ok(())
 }
 
+pub(super) fn mark_task_hard_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET hard=1 WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id]
+    ));
+    Ok(())
+}
+
 pub(super) fn record_task_queue_ticket_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -1485,6 +1508,34 @@ pub(super) fn record_task_queue_ticket_tx(
         "UPDATE tasks SET queue_ticket=?2 WHERE id=?1 AND status='queued'",
         params![task, seq]
     ));
+    Ok(())
+}
+
+pub(super) fn set_task_detector_counters_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+    counters: eliot_core::TaskDetectorCounters,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET counters=json_set(counters, '$.no_progress_turns',?5,
+             '$.no_progress',?6,'$.stop_blocks',?7)
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            counters.no_progress_turns,
+            counters.no_progress,
+            counters.stop_blocks
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task detector scope changed",
+        ));
+    }
     Ok(())
 }
 
