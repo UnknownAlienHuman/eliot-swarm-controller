@@ -644,7 +644,7 @@ async fn replay_agent_source(host: &HostState, agent_id: &str, generation: i64) 
         start_op_id: start.id,
         start_rev: None,
     };
-    let Some(journal) = open_runtime_journal(&host.data_root, binding, false).await? else {
+    let Some(journal) = open_runtime_journal(&host.data_root, binding.clone(), false).await? else {
         return Ok(());
     };
     for (frame, digest, batch) in journal.pending().await? {
@@ -663,7 +663,10 @@ async fn replay_agent_source(host: &HostState, agent_id: &str, generation: i64) 
             journal.ack(frame, digest, &commit.ack).await?;
         }
     }
-    Ok(())
+    host.store
+        .lock()
+        .await
+        .sync_runtime_journal_wait(&binding.scope, false, now_ms())
 }
 
 impl PluginHost {

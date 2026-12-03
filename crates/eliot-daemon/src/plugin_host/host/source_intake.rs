@@ -224,8 +224,7 @@ impl ReadyToolBatches {
 }
 
 /// The authenticated source owned by a TaskAttempt. Unlike the legacy Agent
-/// source, a Task runtime has no Agent-generation fallback: its only accepted
-/// callback is an events.put carrying the exact frozen CommandScope.
+/// source, a Task runtime has no Agent-generation fallback.
 pub(super) struct TaskEventSource {
     pub(super) store: StoreHandle,
     pub(super) bus: Bus,
@@ -233,6 +232,7 @@ pub(super) struct TaskEventSource {
     pub(super) state: Weak<HostState>,
     pub(super) runtime: CommandScope,
     pub(super) expected_credential: String,
+    pub(super) journal: journal::Journal,
     pub(super) drained: tokio::sync::watch::Sender<bool>,
 }
 
@@ -725,9 +725,10 @@ async fn dispatch_agent_request(
     let unsettled = matches!(
         method.as_str(),
         "events.put" | "source.gap" | "source.handoff" | "source.health"
-    ) && result
-        .as_ref()
-        .is_err_and(|error| error.code == ErrorCode::Unknown);
+    ) && result.as_ref().is_err_and(|error| {
+        error.code == ErrorCode::Unknown
+            || error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION)
+    });
     (result, unsettled)
 }
 
@@ -745,9 +746,12 @@ async fn dispatch_task_request(
     let params = authenticate_plugin_params(request.params, &source.expected_credential);
     let result = match params {
         Err(error) => Err(error),
+        Ok(_) if method == journal::CAPACITY_REPORT => {
+            report_task_journal_full(source, request_deadline).await
+        }
         Ok(_) if method != "events.put" => Err(Error::new(
             ErrorCode::Unsupported,
-            "Task plugin host supports only events.put",
+            "Task plugin host callback is unsupported",
         )),
         Ok(params) => {
             let mut exact_secrets = source.source_credentials.to_vec();
@@ -761,6 +765,31 @@ async fn dispatch_task_request(
         .as_ref()
         .is_err_and(|error| error.code == ErrorCode::Unknown);
     (result, unsettled)
+}
+
+async fn report_task_journal_full(source: &TaskEventSource, until: Instant) -> Result<Value> {
+    if !source.journal.near_capacity().await? {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "Task Runtime journal has capacity",
+        ));
+    }
+    record_journal_full(&source.store, &source.runtime.execution_scope(), until).await?;
+    Ok(Value::Bool(true))
+}
+
+async fn record_journal_full(
+    store: &StoreHandle,
+    scope: &eliot_core::ExecutionScope,
+    until: Instant,
+) -> Result<()> {
+    let mut store = timeout_at(until, store.lock()).await.map_err(|_| Error::new(
+        ErrorCode::Unknown,
+        "Runtime journal is full and the Owner Envelope could not be recorded before the Store deadline",
+    ))?;
+    store
+        .sync_runtime_journal_wait(scope, true, now_ms())
+        .map_err(|error| error.with_where(journal::CAPACITY_LOCATION))
 }
 
 fn authenticate_plugin_params(params: Value, expected_credential: &str) -> Result<Value> {
@@ -1150,9 +1179,20 @@ async fn put_events(
         && let Some(journal) = intake.journal
     {
         let (batch, refused) = batch.journal_source();
-        let frame = journal
+        let frame = match journal
             .source(journal::Batch::Agent { batch, refused }, digest)
-            .await?;
+            .await
+        {
+            Err(error) if error.failure_where.as_deref() == Some(journal::CAPACITY_LOCATION) => {
+                let scope = eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: gap.agent_id.clone(),
+                    generation: gap.generation,
+                };
+                record_journal_full(store, &scope, until).await?;
+                return Err(error);
+            }
+            result => result?,
+        };
         Some((journal, frame))
     } else {
         None

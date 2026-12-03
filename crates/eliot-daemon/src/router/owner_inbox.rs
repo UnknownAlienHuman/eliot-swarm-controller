@@ -155,6 +155,7 @@ impl Router {
                 | "launch.intent.get"
                 | "launch.queue"
                 | "timer.get"
+                | "task.get"
                 | "provider.holds"
                 | "settings.read"
                 | "diagnose"
