@@ -796,6 +796,20 @@ fn prove_runtime_command(
                 && intent.initial_turn_state.is_some_and(dispatched)
         }));
     }
+    if command.method == "turn/interrupt" {
+        if command.rev != Some(start.rev) {
+            return Ok(false);
+        }
+        return Ok(store
+            .restore_task_source_fact(start, &command.op_id)?
+            .is_some_and(|(kind, data)| {
+                kind == "turn.notice"
+                    && data["code"] == "runtime_deadline"
+                    && data["turn_id"]
+                        .as_str()
+                        .is_some_and(|turn| !turn.is_empty())
+            }));
+    }
     let Some(rev) = command.rev else {
         return Ok(false);
     };
