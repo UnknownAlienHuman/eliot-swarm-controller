@@ -361,7 +361,11 @@ async fn run_command(
             )
         }
         TaskCommand::List { limit, after } => {
-            let request = TaskListRequest { limit, after };
+            let request = TaskListRequest {
+                limit,
+                after,
+                project_id: None,
+            };
             read_and_print!(
                 &data_dir,
                 json_output,

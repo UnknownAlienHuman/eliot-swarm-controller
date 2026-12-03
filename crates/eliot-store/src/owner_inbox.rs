@@ -400,6 +400,26 @@ pub(crate) fn project_item(
         .find(|item| item.kind == kind && item.subject == subject))
 }
 
+impl crate::Store {
+    pub fn task_current_wait(
+        &self,
+        task_id: &str,
+        now: i64,
+    ) -> eliot_core::Result<Option<OwnerWait>> {
+        self.ensure_committed_reads()?;
+        let item = project_item(
+            &self.connection,
+            OwnerInboxKind::TaskWait,
+            &format!("task:{task_id}"),
+            now,
+        )?;
+        Ok(item.and_then(|item| {
+            item.wait
+                .or_else(|| item.envelope.map(|envelope| envelope.wait))
+        }))
+    }
+}
+
 fn project_task_scoped_waits(
     db: &Connection,
     now: i64,

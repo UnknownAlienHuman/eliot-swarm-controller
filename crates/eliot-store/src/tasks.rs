@@ -788,16 +788,30 @@ impl Store {
         self.task_write(|tx| admission.commit(tx, apply))
     }
 
-    pub fn list_tasks(&self, request: &TaskListRequest) -> Result<TaskListResponse> {
+    pub fn list_tasks(
+        &self,
+        request: &TaskListRequest,
+        secrets: &core::SecretPolicy,
+    ) -> Result<TaskListResponse> {
         request.validate()?;
         self.ensure_committed_reads()?;
-        let sql = format!(
-            "SELECT {TASK_SUMMARY_COLUMNS} FROM tasks t WHERE t.id > ?1 ORDER BY t.id LIMIT ?2"
-        );
+        let sql = if request.project_id.is_some() {
+            format!(
+                "SELECT {TASK_SUMMARY_COLUMNS},json_extract(p.definition,'$.goal')
+                 FROM tasks t LEFT JOIN export_pending p ON p.task_id=t.id AND p.rev=t.rev
+                 WHERE t.id>?1 AND t.project_id=?3 ORDER BY t.id LIMIT ?2"
+            )
+        } else {
+            format!(
+                "SELECT {TASK_SUMMARY_COLUMNS},NULL FROM tasks t
+                 WHERE t.id>?1 AND ?3 IS NULL ORDER BY t.id LIMIT ?2"
+            )
+        };
         let mut statement = db!(self.connection.prepare_cached(&sql));
         let mut rows = db!(statement.query(params![
             request.after.as_deref().unwrap_or(""),
-            request.limit as i64 + 1
+            request.limit as i64 + 1,
+            request.project_id.as_deref(),
         ]));
         let mut tasks = Vec::with_capacity(request.limit);
         while let Some(row) = db!(rows.next()) {
@@ -805,7 +819,11 @@ impl Store {
                 let next_after = tasks.last().map(|task: &TaskSummary| task.task_id.clone());
                 return Ok(TaskListResponse { tasks, next_after });
             }
-            tasks.push(db!(read_summary(row)));
+            let mut task = db!(read_summary(row));
+            if let Some(goal) = db!(row.get::<_, Option<String>>(14)) {
+                task.set_title(&goal, secrets);
+            }
+            tasks.push(task);
         }
         Ok(TaskListResponse {
             tasks,
@@ -4352,6 +4370,7 @@ fn read_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSummary> {
         exported_rev: row.get(11)?,
         export_blocked_reason: row.get(12)?,
         project_id: row.get(13)?,
+        title: None,
     })
 }
 
