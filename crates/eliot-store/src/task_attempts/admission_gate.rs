@@ -302,15 +302,9 @@ fn proposed_replacement_on(conn: &Connection, task: &str) -> Result<Option<Repla
     }
     match summary.held_reason.as_deref() {
         Some("provider" | REPLACE_WAIT) => {
-            let analysis: Option<(String,String)> = db!(conn.query_row(
-                "SELECT json_extract(s.verdict,'$.request.id'),s.executor_attempt_id FROM task_analysis_subjects s
-                 JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen AND t.current_attempt_id=s.analyst_attempt_id
-                 JOIN task_attempts a ON a.attempt_id=s.analyst_attempt_id AND a.status='stopped'
-                 WHERE s.task_id=?1 AND s.closed_at IS NULL AND t.held_reason='gate:replace_executor'
-                   AND json_extract(s.verdict,'$.gate')='replace_executor'",
-                [task], |row| Ok((row.get(0)?,row.get(1)?)),
-            ).optional());
-            if let Some((verdict_id, prior_attempt_id)) = analysis {
+            if let Some((verdict_id, prior_attempt_id)) =
+                super::analysis::replacement_proposal_on(conn, task)?
+            {
                 return Ok(Some(ReplacementProposal {
                     prior_attempt_id,
                     reason: ReplacementReason::Analysis { verdict_id },
@@ -690,13 +684,18 @@ fn authorize_replacement_tx(
     replacement: &ReplacementAuthority,
     now: i64,
 ) -> Result<Vec<Event>> {
-    let mut state = load_task_execution_state_on(tx, &task.task_id)?;
     if let ReplacementReason::Analysis { verdict_id } = &replacement.proposal.reason
-        && let Some(events) =
-            super::analysis::apply_executor_replacement_tx(tx, &state, verdict_id, now)?
+        && let Some((pending, _)) = super::analysis::replacement_proposal_on(tx, &task.task_id)?
     {
-        return Ok(events);
+        if &pending != verdict_id {
+            return Err(Error::new(
+                ErrorCode::StaleSubject,
+                "Replacement verdict changed",
+            ));
+        }
+        return super::analysis::apply_replacement_proposal_tx(tx, &task.task_id, verdict_id, now);
     }
+    let mut state = load_task_execution_state_on(tx, &task.task_id)?;
     state.status = TaskStatus::Ready;
     state.held_reason = None;
     super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;

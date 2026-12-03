@@ -1118,12 +1118,27 @@ fn task_verdict_workflow(conn: &Connection, task: &str) -> Result<WorkflowDefini
     })
 }
 
-pub(super) fn apply_executor_replacement_tx(
+pub(super) fn replacement_proposal_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(db!(conn.query_row(
+        "SELECT json_extract(s.verdict,'$.request.id'),s.executor_attempt_id FROM task_analysis_subjects s
+         JOIN tasks t ON t.id=s.task_id AND t.rev=s.rev AND t.gen=s.gen AND t.current_attempt_id=s.analyst_attempt_id
+         JOIN task_attempts a ON a.attempt_id=s.analyst_attempt_id AND a.status='stopped'
+         WHERE s.task_id=?1 AND s.closed_at IS NULL AND t.held_reason IN ('gate:replace_executor','analysis')
+           AND json_extract(s.verdict,'$.gate')='replace_executor'",
+        [task], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()))
+}
+
+pub(super) fn apply_replacement_proposal_tx(
     tx: &Transaction<'_>,
-    state: &core::TaskExecutionState,
+    task: &str,
     verdict_id: &str,
     now: i64,
-) -> Result<Option<Vec<Event>>> {
+) -> Result<Vec<Event>> {
+    let mut state = load_task_execution_state_on(tx, task)?;
     let pending: Option<(String, String)> = db!(tx
         .query_row(
             "SELECT packet_digest,verdict FROM task_analysis_subjects
@@ -1134,7 +1149,10 @@ pub(super) fn apply_executor_replacement_tx(
         )
         .optional());
     let Some((packet, raw)) = pending else {
-        return Ok(None);
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Replacement verdict is no longer pending",
+        ));
     };
     let mut verdict: RecordedVerdict = serde_json::from_str(&raw).map_err(|_| {
         Error::new(
@@ -1179,7 +1197,6 @@ pub(super) fn apply_executor_replacement_tx(
         "UPDATE task_analysis_subjects SET verdict=?2 WHERE packet_digest=?1 AND closed_at IS NULL",
         params![packet, encode_json(&verdict)?],
     ));
-    let mut state = state.clone();
     state.held_reason = Some("analysis".to_owned());
     super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
     let events = resolve_analysis_stop_tx(tx, &scope, now)?;
@@ -1189,7 +1206,7 @@ pub(super) fn apply_executor_replacement_tx(
             "The approved replacement did not reach claim admission",
         ));
     }
-    Ok(Some(events))
+    Ok(events)
 }
 
 pub(super) fn resolve_analysis_stop_tx(

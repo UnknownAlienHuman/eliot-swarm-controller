@@ -6447,4 +6447,4 @@ target = "task-controller.md"
 take = "Bind executor claim and replacement Gates to the selected route, proposal, custody and policy. Recheck the committed decision before start."
 why = "The Task controller uses the existing claim transaction and original Start intent for effects and recovery."
 src = "checked"
-edits = [{ stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:112", "crates/eliot-store/src/task_attempts/admission_gate.rs:755", "crates/eliot-store/src/task_attempts/admission_gate.rs:1072"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }]
+edits = [{ stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:112", "crates/eliot-store/src/task_attempts/admission_gate.rs:780", "crates/eliot-store/src/task_attempts/admission_gate.rs:1100"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }]
