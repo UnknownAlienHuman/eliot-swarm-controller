@@ -551,11 +551,12 @@ mod runtime {
           WHERE (?3 IS NULL OR i.task_id=?3)
           AND i.task_id NOT IN (SELECT value FROM json_each(?2)) AND (
             i.state='planned' AND (i.kind='stop' OR
-              (i.kind='start' AND a.status='starting' AND t.current_attempt_id=a.attempt_id AND (
-                 (a.role='executor' AND t.status IN ('claimed','running'))
-                 OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')
-                 OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
-                 OR (a.role='reviewer' AND t.status='review'))))
+              (i.kind='start' AND a.status='starting' AND t.current_attempt_id=i.attempt_id AND (
+                (a.role='executor' AND t.status IN ('claimed','running'))
+                OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')
+                OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
+                OR (a.role='reviewer' AND t.status='review')
+              )))
             OR (i.kind='stop' AND i.state IN ('sending','unknown') AND
                 (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*' OR
                  (a.role='manager' AND i.op_id=t.plan_pending_id) OR
@@ -2396,7 +2397,8 @@ mod runtime {
                  JOIN tasks t ON t.id=a.task_id AND t.current_attempt_id=a.attempt_id
                  JOIN accepted_definitions w ON w.kind='workflow' AND w.revision=t.workflow_rev
                  JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
-                 WHERE t.status='claimed' AND a.status='starting' AND a.deadline_ms<=?1
+                 WHERE (t.status='claimed' OR (a.role='manager' AND t.status='held' AND t.held_reason='children'))
+                   AND a.status='starting' AND a.deadline_ms<=?1
                    AND c.claim_deadline_rearmed=0
                    AND EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state='planned')
                    AND NOT EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id AND i.kind='start' AND i.state!='planned')"

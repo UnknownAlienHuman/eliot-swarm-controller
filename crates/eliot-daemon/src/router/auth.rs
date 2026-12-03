@@ -110,8 +110,9 @@ impl Router {
                     None => match current {
                         Ok(scope) => scope,
                         Err(error) if method == "task.plan" => {
-                            let request = serde_json::from_value::<TaskPlanRequest>(payload.clone())
-                                .map_err(|_| error.clone())?;
+                            let request =
+                                serde_json::from_value::<TaskPlanRequest>(payload.clone())
+                                    .map_err(|_| error.clone())?;
                             self.inner
                                 .store
                                 .lock()
