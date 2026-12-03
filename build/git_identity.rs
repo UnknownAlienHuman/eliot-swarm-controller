@@ -16,11 +16,12 @@ use std::{
 };
 
 pub fn emit() {
+    println!("cargo:rerun-if-env-changed=ELIOT_BUILD_GIT_SHA_OVERRIDE");
     let manifest_dir = env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| env::current_dir().unwrap_or_default());
     let workspace_root = find_workspace_root(&manifest_dir).unwrap_or(manifest_dir);
-    let git_sha = read_git_sha(&workspace_root);
+    let git_sha = read_git_sha(&workspace_root).or_else(read_override_sha);
     let git_dirty = git_sha
         .as_ref()
         .and_then(|_| read_git_dirty(&workspace_root));
@@ -72,6 +73,15 @@ fn read_git_sha(workspace_root: &Path) -> Option<String> {
     let output = git_output(workspace_root, &["rev-parse", "--verify", "HEAD"])?;
     let sha = output_text(&output)?;
     valid_sha(&sha).then(|| sha.to_ascii_lowercase())
+}
+
+fn read_override_sha() -> Option<String> {
+    let sha = env::var("ELIOT_BUILD_GIT_SHA_OVERRIDE").ok()?;
+    let valid = sha.len() == 40
+        && sha
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    valid.then_some(sha)
 }
 
 fn watch_git_inputs(workspace_root: &Path) {

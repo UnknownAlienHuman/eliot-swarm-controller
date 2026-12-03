@@ -592,14 +592,35 @@ fn head<T: DeserializeOwned>(conn: &Connection, kind: &str) -> Result<(i64, Opti
 }
 
 fn at_revision<T: DeserializeOwned>(conn: &Connection, kind: &str, rev: i64) -> Result<T> {
-    let raw: String = conn
+    definition_at_revision(conn, kind, rev)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "accepted definition revision is missing",
+        )
+    })
+}
+
+pub(super) fn workflow_at_revision(
+    conn: &Connection,
+    rev: i64,
+) -> Result<Option<WorkflowDefinition>> {
+    definition_at_revision(conn, WORKFLOW, rev)
+}
+
+fn definition_at_revision<T: DeserializeOwned>(
+    conn: &Connection,
+    kind: &str,
+    rev: i64,
+) -> Result<Option<T>> {
+    let raw: Option<String> = conn
         .query_row(
             "SELECT definition FROM accepted_definitions WHERE kind = ?1 AND revision = ?2",
             params![kind, rev],
             |row| row.get(0),
         )
+        .optional()
         .map_err(sql_error)?;
-    parse_definition(&raw)
+    raw.as_deref().map(parse_definition).transpose()
 }
 
 fn parse_definition<T: DeserializeOwned>(encoded: &str) -> Result<T> {
