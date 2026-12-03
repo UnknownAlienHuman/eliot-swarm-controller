@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Check the canonical state-machine tables in automata.md.
 
-Usage: python3 -I docs/swarm/tools/check.py docs/swarm/implementation/automata.md
+Usage: python3 -I docs/swarm/tools/check.py docs/swarm/implementation/automata.md [--reducer]
 """
 
 from __future__ import annotations
 
+import argparse
+import json
 import re
+import subprocess
 import sys
+import tempfile
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from itertools import product
@@ -43,6 +47,7 @@ HEADING = {
 }
 
 NUMERIC_GUARD = re.compile(r"(?<![\w.])([A-Za-z_][\w.]*)\s*(<=|>=|<|>|==|=)\s*(\d+)")
+REDUCER_LABEL = re.compile(r"\s*<!-- reducer: ([a-z][a-z_0-9]*) -->\s*$")
 COUNTERS_HEADING = "Счётчики Task"
 TASK_GATE_KINDS = {
     "claim", "accept_review", "merge", "replace_executor",
@@ -465,7 +470,7 @@ def check_pending_partition(pair: tuple[str, str], guards: list[str], problems: 
 
 
 def check_pair_guards(name: str, pair: tuple[str, str], guard_rows: list[str], problems: list[str]) -> None:
-    normalized = [clean(guard) for guard in guard_rows]
+    normalized = [REDUCER_LABEL.sub("", clean(guard)) for guard in guard_rows]
     if len(normalized) > 1:
         if len(set(normalized)) != len(normalized):
             problems.append(f"дублирующийся guard: {name}, {pair[0]} + {pair[1]}")
@@ -868,7 +873,80 @@ def event_map(table: MarkdownTable | None, problems: list[str]) -> dict[str, set
     return result
 
 
-def main(path: str) -> int:
+REDUCER_FIELDS = ("entity", "from", "event", "guard", "to")
+
+
+def export_reducer_rows() -> set[tuple[str, str, str, str, str]]:
+    root = Path(__file__).resolve().parents[3]
+    with tempfile.TemporaryDirectory(prefix="swarm-reducer-") as build_dir:
+        exported = subprocess.run(
+            ["cargo", "run", "--locked", "--quiet", "-p", "eliot-core",
+             "--example", "reducer_table", "--target-dir", build_dir],
+            cwd=root, check=True, stdout=subprocess.PIPE, encoding="utf-8",
+        )
+    data = json.loads(exported.stdout)
+    if not isinstance(data, list) or not data:
+        raise ValueError("expected a nonempty JSON array")
+    rows = set()
+    for row in data:
+        if (not isinstance(row, dict) or set(row) != set(REDUCER_FIELDS)
+                or any(not isinstance(value, str) or not value.strip() for value in row.values())
+                or row["entity"] not in ("Task", "Attempt")):
+            raise ValueError(f"invalid transition row {row!r}")
+        entry = tuple(row[field] for field in REDUCER_FIELDS)
+        if entry in rows:
+            raise ValueError(f"duplicate transition row {entry!r}")
+        rows.add(entry)
+    if {row[0] for row in rows} != {"Task", "Attempt"}:
+        raise ValueError("expected transitions for Task and Attempt")
+    return rows
+
+
+def compare_reducer(transition_tables: dict[str, MarkdownTable | None], problems: list[str]) -> None:
+    try:
+        exported = export_reducer_rows()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        problems.append(f"Reducer table export failed: {error}")
+        return
+
+    implemented = {row[:3] for row in exported}
+    documented = set()
+    print("== Admission reducer")
+    for entity in ("Task", "Attempt"):
+        future = matched = 0
+        for row in rows_as_dicts(transition_tables[entity]):
+            event, guard, destination = row["Событие"], row["Условие"], row["В"]
+            if destination == "игнор":
+                continue
+            label = REDUCER_LABEL.search(guard)
+            guard = label[1] if label else guard
+            for source in state_set(row["Из"]):
+                pair = (entity, source, event)
+                # An integration hold shares the held/cancel pair with ordinary
+                # holds. Its pending-cancel branch belongs to the integrator.
+                if (pair not in implemented and label is None) or (
+                    pair == ("Task", "held", "cancel") and guard == "integration_owned"
+                ):
+                    future += 1
+                    continue
+                target = source if destination == "=" else destination
+                entry = (*pair, guard, target)
+                if entry in documented:
+                    problems.append(f"Duplicate documented reducer row: {entry!r}")
+                documented.add(entry)
+                matched += entry in exported
+        print(f"{entity}: {matched} matching rows, {future} not implemented yet (expanded by source state)")
+
+    for rows, message in (
+        (exported - documented, "Reducer row missing from automata.md"),
+        (documented - exported, "Documented row differs from the reducer"),
+    ):
+        for entity, source, event, guard, target in sorted(rows):
+            problems.append(f"{message}: {entity} {source} + {event} [{guard}] -> {target}")
+    print("Guard labels are compared literally. Equal rows do not prove equal guard semantics.")
+
+
+def main(path: str, reducer: bool = False) -> int:
     md = Path(path).read_text(encoding="utf-8")
     all_tables = tables(md)
     problems: list[str] = []
@@ -896,6 +974,9 @@ def main(path: str) -> int:
         problems.extend(machine_problems)
         total += len(table.rows) if table else 0
 
+    if reducer and not problems:
+        compare_reducer(transition_tables, problems)
+
     print("== Автоматы")
     for name, state_count, row_count, machine_problems in results:
         print(f"{name}: состояний {state_count}, строк {row_count}, проблем {len(machine_problems)}")
@@ -906,7 +987,8 @@ def main(path: str) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print(__doc__.strip(), file=sys.stderr)
-        sys.exit(2)
-    sys.exit(main(sys.argv[1]))
+    parser = argparse.ArgumentParser(description="Check the canonical state-machine tables.")
+    parser.add_argument("path")
+    parser.add_argument("--reducer", action="store_true", help="compare the compiled admission reducer")
+    args = parser.parse_args()
+    sys.exit(main(args.path, args.reducer))

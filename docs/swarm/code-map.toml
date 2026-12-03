@@ -12,6 +12,15 @@
 # Когда все пункты этапа в backlog.md отмечены, файлов delete и donor этого этапа в дереве быть не должно.
 
 [[entry]]
+path = "crates/eliot-core/examples/reducer_table.rs"
+fate = "keep"
+stage = 2
+target = "automata.md"
+take = "Print the admission reducer's Task and Attempt transition rows as JSON."
+why = "The architecture check compares the compiled reducer with the canonical tables."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-core/src/task_execution.rs"
 fate = "keep"
 stage = 2

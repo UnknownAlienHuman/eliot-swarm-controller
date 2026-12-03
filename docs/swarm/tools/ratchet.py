@@ -217,7 +217,7 @@ for src, limit in cfg["max_cycle"].items():
         fail.append(f"cycle_members для {src} не равен наблюдаемому составу SCC; удалите устаревшие исключения или исправьте новый цикл")
 
 # 3. Автоматы
-p = run("check.py", cfg["automata"]["spec"])
+p = run("check.py", cfg["automata"]["spec"], "--reducer")
 if p.returncode != 0:
     fail.append("check.py нашёл проблемы в автоматах")
 
