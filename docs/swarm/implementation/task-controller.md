@@ -58,8 +58,12 @@ retirement uses verified Attempt exit. Legacy Agents drain through their existin
 completion rules and custody. A compatibility blocker is visible to the Owner.
 The durable fence prevents a switched folder from reverting to Agent intake.
 
-An Owner's direct CLI or Fluent launch with a managed Git Goal admits a Task in
-its registered Project. The required workflow check must match the Goal check.
+An Owner's direct CLI or Fluent launch with a managed Git Goal can admit a Task
+in its registered Project when the workflow preserves the Goal's constraints.
+The required workflow check must match the Goal check. The Task budget has no
+equivalent for Goal turn, round, or no-progress limits. Launch refuses a Goal
+with any of those limits and directs the Owner to `swarm task create` to accept
+the Task workflow's budget explicitly.
 The launch ID binds the request and the Task receipt, so replay reads the
 same Task even after a policy edit. Task claims own continuation, required
 CheckRuns and review or analysis. Publication settles the change and Workspace
