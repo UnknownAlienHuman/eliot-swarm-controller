@@ -501,6 +501,28 @@ pub(super) fn continuation_stop_turn_tx(
         })
         && let Some(turn) = record.expected_turn_id
     {
+        if command
+            .args
+            .get(core::UPDATE_STOP_PREPARATION_ARG)
+            .is_some()
+            && tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM commands newer, commands original
+                 WHERE original.id=?1 AND newer.target=original.target
+                   AND newer.generation=original.generation
+                   AND newer.verb='stop' AND newer.principal='owner'
+                   AND newer.state NOT IN ('rejected','cancelled','failed')
+                   AND newer.rowid>original.rowid)",
+                    [stop],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(sql_error)?
+        {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "a later Owner Stop superseded the update continuation",
+            ));
+        }
         return Ok(turn);
     }
     Err(Error::new(

@@ -3632,8 +3632,17 @@ The CLI checks the running daemon advertises `drain_seconds` in
 full method help before preparing. A daemon without the field yields
 `unsupported`.
 With `--interrupt-on-deadline` it first uses ordinary non-force Stop for
-the captured active turns, busy roots first, and allows the bounded custody and
-settlement interval before cancellation.
+the captured active turns, busy roots first. It binds each Stop to the update
+preparation and reads their original command IDs concurrently. The daemon
+advertises the post-interrupt settlement window in `daemon.restart_status`,
+using the Stop phase budgets plus time for submission and readback. The CLI
+refreshes the lease while waiting, and the absolute lease deadline includes
+the settlement window and time to seal. If the update is cancelled or the
+preparation expires, the running daemon continues the same Stop readback. The
+`on_restart` policy applies to each proven Stop. The daemon and updater
+use the Resume ID retained with that Stop. If custody or the captured turn
+remains unresolved, the owner Inbox has one Envelope with the Agent,
+original Stop ID, and readback action.
 
 Parked rows are durable before the online backup. The seal transaction repeats
 the readiness check before writing its receipt. After an applied Resume on the

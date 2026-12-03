@@ -998,6 +998,9 @@ impl PluginHost {
                 // A parked Attempt can already have closed custody from a different stop operation.
                 proof
             } else if let Some(identity) = &receipt.process {
+                if !intent.custody_namespace.trim().is_empty() {
+                    self.request_task_shutdown(&scope, identity).await?;
+                }
                 let exit_code = self
                     .prove_task_plugin_exit(&scope, &intent.custody_namespace, identity)
                     .await?;
@@ -1045,6 +1048,63 @@ impl PluginHost {
                 Err(Box::new(TaskRuntimeError { error, receipt }))
             }
         }
+    }
+
+    async fn request_task_shutdown(
+        &self,
+        scope: &CommandScope,
+        identity: &ProcessIdentity,
+    ) -> Result<()> {
+        let owner = scope.execution_scope();
+        let owned = self.state.running.lock_recover().task(&owner).map(|entry| {
+            (
+                Arc::clone(&entry.process),
+                entry.endpoint.clone(),
+                entry.identity.clone(),
+            )
+        });
+        let Some((process, endpoint, retained_identity)) = owned else {
+            return Ok(());
+        };
+        if &retained_identity != identity {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task shutdown named a different Runtime process",
+            ));
+        }
+        if endpoint.client.reader_closed() {
+            return Ok(());
+        }
+
+        // The Store committed this stop before dispatch. Keep source intake
+        // open for terminal facts while Codex interrupts and drains its turn.
+        let shutdown = endpoint
+            .call(
+                "shutdown",
+                serde_json::json!({}),
+                Instant::now() + super::RPC_DEADLINE * 2 + super::STOP_GRACE,
+            )
+            .await
+            .and_then(super::validate_shutdown);
+        let mut process = process.lock().await;
+        process.observe_exit(&owner, &endpoint).await;
+        let failure = shutdown.err().or_else(|| {
+            (!process.family_closed).then(|| {
+                Error::new(
+                    ErrorCode::Timeout,
+                    "Task plugin family did not exit after shutdown acknowledgement",
+                )
+            })
+        });
+        if let Some(error) = failure {
+            crate::logging::record(
+                &SecretPolicy::new(endpoint.source_credentials.iter()),
+                "task.plugin_shutdown",
+                &[("context_id", &scope.task), ("attempt", &scope.attempt_id)],
+                Some(&error),
+            );
+        }
+        Ok(())
     }
 
     /// Restart readback is intentionally separate from Task state settlement;
