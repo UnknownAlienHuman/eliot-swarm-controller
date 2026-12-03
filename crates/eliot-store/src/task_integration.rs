@@ -1258,7 +1258,7 @@ fn settle_forge(
         };
         insert_step(
             tx,
-            &ulid::Ulid::new().to_string(),
+            &ulid::Ulid::generate().to_string(),
             next,
             &step.candidate,
             &step.transport,
