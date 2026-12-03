@@ -434,6 +434,15 @@ why = "configure_ui currently targets one live Agent; Task route/profile is sepa
 src = "checked"
 
 [[entry]]
+path = "apps/swarm-desktop/src/ui/assignment_ui.rs"
+fate = "keep"
+stage = 7
+target = "migration.md"
+take = "Project page manager assignment, transfer and note UI per Fluent 12.1-12.3: AssignState/AssignMsg reads project.assignment.get with the chat.organization header and submits claim/launch/release/transfer/broadcast through the desktop client"
+why = "Backlog stage 7 preserves project assignment/transfer with the manager lease and the ordinary project overview per Fluent; the module owns no Store and issues no RPC itself"
+src = "checked"
+
+[[entry]]
 path = "apps/swarm-desktop/src/ui/handoff_ui.rs"
 fate = "keep"
 stage = 7
