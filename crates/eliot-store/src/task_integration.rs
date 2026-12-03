@@ -27,6 +27,8 @@ use std::collections::BTreeMap;
 
 pub use cleanup::{TaskCleanupEffect, TaskCleanupStep};
 
+const ORIGIN_RECOVERY_BACKOFF_MS: i64 = 30_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPublicationCandidate {
     pub author: CommandScope,
@@ -211,13 +213,24 @@ impl Store {
         current_candidate(&self.connection, task)
     }
 
-    pub fn integration_steps(&self) -> Result<Vec<TaskIntegrationStep>> {
+    pub fn integration_steps(
+        &self,
+        origin_recovery: bool,
+        now: i64,
+    ) -> Result<Vec<TaskIntegrationStep>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(
             "SELECT id FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
-             ORDER BY updated_at,id LIMIT 32"
+               AND COALESCE(outcome='remote_unreadable' AND state<>'unknown',0)=?1
+               AND (NOT ?1 OR updated_at<=?2)
+             ORDER BY updated_at,id LIMIT ?3"
         ));
-        let rows = db!(statement.query_map([], |r| r.get::<_, String>(0)));
+        let due = now.saturating_sub(ORIGIN_RECOVERY_BACKOFF_MS);
+        let limit = if origin_recovery { 1 } else { 32 };
+        let rows = db!(
+            statement.query_map(params![origin_recovery, due, limit], |r| r
+                .get::<_, String>(0))
+        );
         rows.map(|row| read_step(&self.connection, &row.map_err(sql_error)?))
             .collect()
     }
@@ -325,6 +338,10 @@ impl Store {
             }
             let task = &step.candidate.author.task;
             if step.origin_wait_expired {
+                db!(tx.execute(
+                    "UPDATE integration_steps SET updated_at=?2 WHERE id=?1",
+                    params![id, now],
+                ));
                 sync_task_wait_tx(tx, task, Some(reason), now)?;
                 return Ok(Vec::new());
             }
