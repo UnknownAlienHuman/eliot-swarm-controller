@@ -8,8 +8,9 @@ use eliot_core::api::{
     RouteQualifyRequest,
 };
 use eliot_core::{
-    AcceptedRouteBinding, ClaimBlocker, ClaimBlockerReason, CommandScope, Error, ErrorCode, Event,
-    NativeWorkEvidence, Result, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
+    AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
+    ErrorCode, Event, NativeWorkEvidence, Result, TaskNativeSession, TaskRevisionAck,
+    TaskRevisionChangedParams,
 };
 use eliot_store::{
     TaskAnalysisRoute, TaskClaimInput, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
@@ -262,6 +263,7 @@ impl Router {
         self.claim_ready_task(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
         self.claim_task_analyst(task_id).await?;
+        self.claim_task_reviewer(task_id).await?;
         if can_dispatch {
             let store = self.inner.store.lock().await;
             if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())? {
@@ -289,19 +291,12 @@ impl Router {
             return Ok(());
         };
         let choices = self
-            .qualified_task_analysis_routes(
+            .task_independent_route_choices(
                 &admission.project_id,
                 &admission.executor,
                 admission.executor_family.as_deref(),
             )
-            .await?
-            .into_iter()
-            .map(|candidate| TaskAnalysisRoute {
-                binding: candidate.binding,
-                qualification: candidate.qualification,
-                independence: candidate.independence,
-            })
-            .collect::<Vec<_>>();
+            .await?;
         let mut store = self.inner.store.lock().await;
         let result = store.admit_task_analyst(
             &admission.subject,
@@ -316,6 +311,53 @@ impl Router {
             Err(error) => return Err(error),
         }
         Ok(())
+    }
+
+    async fn claim_task_reviewer(&self, task: &str) -> Result<()> {
+        let admission = self.inner.store.lock().await.task_review_admission(task)?;
+        let Some(admission) = admission else {
+            return Ok(());
+        };
+        let choices = self
+            .task_independent_route_choices(
+                &admission.project_id,
+                &admission.executor,
+                admission.executor_family.as_deref(),
+            )
+            .await?;
+        let (task, rev, r#gen) = admission.subject.coordinates();
+        let scope = CommandScope {
+            task: task.to_owned(),
+            rev,
+            r#gen,
+            attempt_id: operation_id(),
+            op_id: operation_id(),
+        };
+        let mut store = self.inner.store.lock().await;
+        match store.admit_task_reviewer(&scope, &admission.subject, &choices, now_ms()) {
+            Ok(events) => self.publish_locked(&events),
+            Err(error) if transient_admission_change(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn task_independent_route_choices(
+        &self,
+        project: &str,
+        author: &AcceptedRouteBinding,
+        family: Option<&str>,
+    ) -> Result<Vec<TaskAnalysisRoute>> {
+        Ok(self
+            .qualified_task_analysis_routes(project, author, family)
+            .await?
+            .into_iter()
+            .map(|candidate| TaskAnalysisRoute {
+                binding: candidate.binding,
+                qualification: candidate.qualification,
+                independence: candidate.independence,
+            })
+            .collect())
     }
 
     async fn dispatch_task_detector_steer(&self, steer: &TaskDetectorSteer) -> Result<()> {
@@ -1182,7 +1224,16 @@ impl Router {
             &profile,
             target_environment.as_object(),
         )?;
-        let initial_input = if intent.attempt.role == eliot_core::AttemptRole::Analyst {
+        let initial_input = if intent.attempt.role == AttemptRole::Reviewer {
+            let (subject, artifact) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_review_packet(&intent.scope)?;
+            self.build_task_review_input(&workspace, &subject, artifact.as_deref())
+                .await?
+        } else if intent.attempt.role == AttemptRole::Analyst {
             let (subject, evidence) = self
                 .inner
                 .store

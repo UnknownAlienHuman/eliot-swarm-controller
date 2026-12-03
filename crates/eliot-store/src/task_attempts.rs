@@ -502,7 +502,8 @@ mod runtime {
           SELECT latest.op_id FROM task_runtime_intents latest
           WHERE latest.task_id=t.id AND latest.gen=t.gen AND latest.attempt_id=a.attempt_id
             AND latest.kind='start' ORDER BY latest.created_at DESC,latest.rev DESC,latest.op_id DESC LIMIT 1)
-        WHERE t.status='claimed' AND a.status='starting'
+        WHERE (t.status='claimed' AND a.status='starting'
+            OR t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running'))
           AND i.state IN ('planned','sending','unknown','applied','refused')";
 
     const TASK_RUNTIME_DISPATCH: &str = "
@@ -1841,6 +1842,12 @@ mod runtime {
                 // only this unspawned start so that stop can prove its absence.
                 Vec::new()
             } else {
+                let auxiliary_exhausted = state.status == TaskStatus::Review
+                    && intent.attempt.role == AttemptRole::Reviewer
+                    && super::super::tasks::record_review_restart_tx(tx, &scope.task)?;
+                if auxiliary_exhausted {
+                    super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
+                }
                 let transition = reduce_task_execution(
                     &state,
                     &TaskExecutionEvent::LaunchRefused {
@@ -1848,6 +1855,7 @@ mod runtime {
                         route_failure,
                         native_work,
                         stop_op_id: stop_op_id.to_owned(),
+                        auxiliary_exhausted,
                     },
                 )?;
                 let mut events = persist_task_execution_transition_tx(tx, &transition, intent.qualification_binding.as_ref(), now)?;
@@ -1983,7 +1991,9 @@ mod runtime {
                 else if park && state.current_attempt.as_ref().is_some_and(|attempt| attempt.role == core::AttemptRole::Executor) { TaskExecutionEvent::BudgetParked { scope: scope.clone() } }
                 else { TaskExecutionEvent::StopConfirmed {
                 scope: scope.clone(),
-                native_work: if native_session { NativeWorkEvidence::Observed } else { NativeWorkEvidence::Unknown },
+                native_work: if native_session { NativeWorkEvidence::Observed }
+                    else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) { NativeWorkEvidence::ConfirmedAbsent }
+                    else { NativeWorkEvidence::Unknown },
                 now_ms: now,
                 retry_start_op_id: None,
             }};
@@ -1997,6 +2007,9 @@ mod runtime {
             retire_unknown_task_starts(tx, scope, now)?;
             if stop_reason.as_deref() == Some("analysis_verdict") {
                 events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
+            }
+            if stop_reason.as_deref() == Some("review_verdict") {
+                events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
             if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
                 let continuation = park.then(|| core::TaskCheckContinuation {
@@ -2293,23 +2306,47 @@ mod runtime {
             require_nonempty(stop_op_id, "Task stop operation ID")?;
             self.task_write(|tx| {
                 let state = load_task_execution_state_on(tx, &scope.task)?;
-                if state.status != TaskStatus::Claimed
-                    || state.current_attempt.as_ref().is_none_or(|attempt| {
-                        attempt.id != scope.attempt_id || now < attempt.deadline_ms
-                    })
-                {
+                let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+                    scope.validate_for(attempt).is_ok() && now >= attempt.deadline_ms
+                }) else {
                     return Ok(Change {
                         value: false,
                         events: Vec::new(),
                     });
-                }
-                let transition = reduce_task_execution(
-                    &state,
-                    &TaskExecutionEvent::ClaimTtl {
+                };
+                let event = match (state.status, attempt.role, attempt.status) {
+                    (TaskStatus::Claimed, AttemptRole::Executor, AttemptStatus::Starting) => {
+                        TaskExecutionEvent::ClaimTtl {
+                            scope: scope.clone(),
+                            stop_op_id: stop_op_id.to_owned(),
+                        }
+                    }
+                    (
+                        TaskStatus::Review,
+                        AttemptRole::Reviewer,
+                        AttemptStatus::Starting | AttemptStatus::Running,
+                    ) => TaskExecutionEvent::ReviewExpired {
                         scope: scope.clone(),
                         stop_op_id: stop_op_id.to_owned(),
+                        exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
                     },
-                )?;
+                    _ => {
+                        return Ok(Change {
+                            value: false,
+                            events: Vec::new(),
+                        });
+                    }
+                };
+                if matches!(
+                    event,
+                    TaskExecutionEvent::ReviewExpired {
+                        exhausted: true,
+                        ..
+                    }
+                ) {
+                    super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
+                }
+                let transition = reduce_task_execution(&state, &event)?;
                 let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
                 tx.execute(
                     "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
@@ -2370,6 +2407,9 @@ mod runtime {
         pub fn task_controller_keys(&self, now: i64, ready_only: bool) -> Result<Vec<String>> {
             self.ensure_committed_reads()?;
             let ready = "SELECT id AS task_id FROM tasks WHERE status='ready' AND mode='direct'
+                UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                  WHERE t.status='review' AND (a.status IN ('parked','stopped')
+                    OR (a.status='lost' AND a.native_work='confirmed_absent'))
                 UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
                   WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL";
             let sql = if ready_only {
@@ -4498,13 +4538,10 @@ impl Store {
                 });
             }
             if kind == TaskFactKind::Done {
-                if request.no_change {
-                    return Err(Error::new(
-                        ErrorCode::Unsupported,
-                        "no_change is unsupported before Stage 4 because it requires review",
-                    ));
-                }
                 let task = task_summary(tx, &scope.task)?;
+                if request.no_change && task.kind != core::api::TaskKind::Change {
+                    return Err(Error::invalid_field("no_change", "a change Task"));
+                }
                 if task.kind == core::api::TaskKind::Report
                     && request
                         .text

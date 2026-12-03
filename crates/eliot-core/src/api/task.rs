@@ -282,6 +282,37 @@ pub enum TaskVerdictSubject {
     },
 }
 
+impl TaskVerdictSubject {
+    pub fn coordinates(&self) -> (&str, i64, i64) {
+        match self {
+            Self::CodeCandidate {
+                task_id,
+                rev,
+                r#gen,
+                ..
+            }
+            | Self::Report {
+                task_id,
+                rev,
+                r#gen,
+                ..
+            }
+            | Self::NoChange {
+                task_id,
+                rev,
+                r#gen,
+                ..
+            }
+            | Self::Analysis {
+                task_id,
+                rev,
+                r#gen,
+                ..
+            } => (task_id, *rev, *r#gen),
+        }
+    }
+}
+
 /// Authenticated reviewer/analyst submission.  `author_attempt_id` is never
 /// accepted from the wire: the daemon obtains it from the Attempt principal.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -688,6 +719,15 @@ pub enum TaskResult {
         base: String,
         tree: String,
         commit: String,
+        workflow_rev: i64,
+        check_run_id: Option<String>,
+    },
+    NoChange {
+        scope: crate::CommandScope,
+        base_oid: String,
+        tree: String,
+        explanation: String,
+        payload_digest: String,
         workflow_rev: i64,
         check_run_id: Option<String>,
     },

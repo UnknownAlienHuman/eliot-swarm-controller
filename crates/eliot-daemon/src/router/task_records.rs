@@ -251,9 +251,14 @@ impl Router {
         let workspace = self
             .inner
             .workspaces
-            .inspect_task_workspace_result(scope, &input, false)
+            .inspect_task_workspace_result(scope, &input, submission.request.no_change)
             .await?;
-        if workspace.paths.is_empty() {
+        if submission.request.no_change && workspace.commit != input.base_oid {
+            return Ok(TaskDoneObservation::Unavailable(
+                "No-change review requires the Workspace at its frozen base commit.".to_owned(),
+            ));
+        }
+        if !submission.request.no_change && workspace.paths.is_empty() {
             return Ok(TaskDoneObservation::MissingChange);
         }
         let project = crate::config::load_project_registration_config(&self.inner.data_root)?
@@ -339,18 +344,26 @@ impl Router {
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TaskCheckOutcome> {
         use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
-        let TaskResult::Change {
-            scope,
-            base,
-            tree,
-            commit,
-            ..
-        } = result
-        else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "A project check requires a frozen change",
-            ));
+        let (scope, base, tree, commit) = match result {
+            TaskResult::Change {
+                scope,
+                base,
+                tree,
+                commit,
+                ..
+            } => (scope, base, tree, commit),
+            TaskResult::NoChange {
+                scope,
+                base_oid,
+                tree,
+                ..
+            } => (scope, base_oid, tree, base_oid),
+            TaskResult::Report { .. } => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "A report has no CheckRun",
+                ));
+            }
         };
         let input = self.inner.store.lock().await.task_result_workspace(scope)?;
         let verify = || async {

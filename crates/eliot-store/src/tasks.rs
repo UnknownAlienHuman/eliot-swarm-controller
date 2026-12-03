@@ -816,6 +816,31 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Park the executor, then assign an analyst when custody and route capacity permit.",
             None,
         ),
+        "review_custody" => (
+            "review_custody",
+            "Swarm will assign a reviewer when the previous Runtime has drained.",
+            None,
+        ),
+        "review_route" => (
+            "review_route",
+            "Swarm will retry reviewer admission when a qualified route has capacity.",
+            None,
+        ),
+        "review_independent_route" => (
+            "review_independent_route",
+            "Swarm will retry reviewer admission when a different qualified model has capacity.",
+            None,
+        ),
+        "review_budget_reserved" => (
+            "review_budget_reserved",
+            "Swarm will retry reviewer admission when the previous wall time reservation is released.",
+            None,
+        ),
+        "review_scan_pending" => (
+            "review_scan_pending",
+            "Swarm will admit a reviewer after the frozen Candidate has an exact clean secret scan.",
+            None,
+        ),
         "gate:analysis_verdict" | "gate:replace_executor" | "gate:accept_review" => (
             reason,
             "Drain the assigned role and retain the verdict for a gate decision.",
@@ -1411,6 +1436,14 @@ pub(super) fn apply_task_execution_state_tx(
     let wait = match state.status {
         TaskStatus::Held => state.held_reason.as_deref(),
         TaskStatus::Queued => Some("queued"),
+        TaskStatus::Review
+            if state
+                .current_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.status == eliot_core::AttemptStatus::Stopping) =>
+        {
+            Some("review_custody")
+        }
         _ => None,
     };
     sync_task_wait_tx(tx, &state.task_id, wait, now)
@@ -1424,7 +1457,7 @@ pub(super) fn settle_task_submission_tx(
 ) -> Result<()> {
     let changed = db!(tx.execute(
         "UPDATE tasks SET done_seq=?4,result=?5,counters=CASE WHEN ?5 IS NOT NULL THEN
-             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0) ELSE counters END
+             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0,'$.aux_restarts',0) ELSE counters END
          WHERE id=?1 AND rev=?2 AND gen=?3 AND done_seq<?4",
         params![
             scope.task,
@@ -1460,8 +1493,49 @@ pub(super) fn record_task_queue_ticket_tx(
     seq: i64,
 ) -> Result<()> {
     db!(tx.execute(
-        "UPDATE tasks SET queue_ticket=?2 WHERE id=?1 AND status='queued'",
+        "UPDATE tasks SET queue_ticket=?2 WHERE id=?1 AND status='queued' AND queue_ticket=0",
         params![task, seq]
+    ));
+    Ok(())
+}
+
+pub(super) fn record_review_decision_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    approved: bool,
+    owner_gate: bool,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET
+           counters=json_set(counters,'$.review_rejects',
+               CASE WHEN ?2 THEN 0 ELSE COALESCE(json_extract(counters,'$.review_rejects'),0)+1 END),
+           queue_ticket=CASE WHEN ?2 AND NOT ?3 THEN queue_ticket ELSE 0 END
+         WHERE id=?1 AND status='review'",
+        params![task, approved, owner_gate],
+    ));
+    Ok(())
+}
+
+pub(super) fn record_review_restart_tx(tx: &Transaction<'_>, task: &str) -> Result<bool> {
+    let restarts: i64 = db!(tx.query_row(
+        "UPDATE tasks SET queue_ticket=0,
+           counters=json_set(counters,'$.aux_restarts',COALESCE(json_extract(counters,'$.aux_restarts'),0)+1)
+         WHERE id=?1 AND status='review' RETURNING json_extract(counters,'$.aux_restarts')",
+        [task],
+        |row| row.get(0),
+    ));
+    Ok(restarts >= 3)
+}
+
+pub(super) fn remember_review_hold_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    db!(tx.execute("UPDATE tasks SET prev_status='review' WHERE id=?1", [task]));
+    Ok(())
+}
+
+pub(super) fn reopen_rejected_parent_plan_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET plan_ready=0 WHERE id=?1 AND json_array_length(children)>0",
+        [task],
     ));
     Ok(())
 }

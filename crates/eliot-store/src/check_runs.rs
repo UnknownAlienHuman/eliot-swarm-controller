@@ -154,6 +154,16 @@ impl Store {
             let mut result = None;
             let (disposition, event_kind, detail) = match observation {
                 TaskDoneObservation::Change { base, tree, commit, command, detector_fingerprint } if task.kind == TaskKind::Change => {
+                    let explanation = if submission.request.no_change {
+                        if base != commit {
+                            return Err(Error::new(ErrorCode::SourceIntegrity, "No-change observation is outside the frozen base"));
+                        }
+                        Some(submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
+                            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "No-change submission has no explanation"))?)
+                    } else {
+                        None
+                    };
+                    let payload_digest = explanation.map(|text| core::task_revision_digest(text.as_bytes()));
                     let workflow_rev = db!(tx.query_row(
                         "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
                         [&scope.task], |row| row.get::<_, i64>(0),
@@ -161,7 +171,8 @@ impl Store {
                     let check_run_id = if let Some(command) = command {
                         let key = core::task_revision_digest(encode_json(&json!({
                             "task": scope.task, "rev": scope.rev, "gen": scope.r#gen, "attempt_id": scope.attempt_id,
-                            "kind": "change", "base": base, "tree": tree, "commit": commit,
+                            "kind": if explanation.is_some() { "no_change" } else { "change" },
+                            "base": base, "tree": tree, "commit": commit, "payload_digest": payload_digest,
                             "workflow_rev": workflow_rev, "command": command,
                         }))?.as_bytes());
                         insert_check_run(tx, scope, &key, &command, &detector_fingerprint)?;
@@ -169,10 +180,18 @@ impl Store {
                     } else {
                         None
                     };
-                    result = Some(TaskResult::Change {
-                        scope: scope.clone(), base, tree, commit, workflow_rev, check_run_id,
-                    });
-                    (TaskResultTransition::Change, "task.result_change", None)
+                    if let Some((explanation, payload_digest)) = explanation.zip(payload_digest) {
+                        result = Some(TaskResult::NoChange {
+                            scope: scope.clone(), base_oid: base, tree, explanation: explanation.clone(),
+                            payload_digest, workflow_rev, check_run_id,
+                        });
+                        (TaskResultTransition::NoChange, "task.result_no_change", None)
+                    } else {
+                        result = Some(TaskResult::Change {
+                            scope: scope.clone(), base, tree, commit, workflow_rev, check_run_id,
+                        });
+                        (TaskResultTransition::Change, "task.result_change", None)
+                    }
                 }
                 TaskDoneObservation::MissingChange if task.kind == TaskKind::Change => {
                     (TaskResultTransition::MissingChange, "task.false_done", Some("No committed diff against the Workspace base.".to_owned()))
@@ -258,15 +277,20 @@ impl Store {
             if !check_matches(tx, task, run)? {
                 return Ok(Vec::new());
             }
-            let Some(TaskResult::Change { scope, .. }) = read_result(tx, task)? else {
-                return Err(Error::new(ErrorCode::SourceIntegrity, "Checking Task has no frozen change"));
+            let result = read_result(tx, task)?.ok_or_else(|| {
+                Error::new(ErrorCode::SourceIntegrity, "Checking Task has no frozen result")
+            })?;
+            let (scope, force_review) = match &result {
+                TaskResult::Change { scope, .. } => (scope, false),
+                TaskResult::NoChange { scope, .. } => (scope, true),
+                TaskResult::Report { .. } => return Err(Error::new(ErrorCode::SourceIntegrity, "A report has no CheckRun")),
             };
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
             let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
                 TaskCheckOutcome::Passed { output_digest } => (
                     "passed", Some(0), None, None, output_digest,
-                    if run.is_some() && !task_summary.review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
+                    if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
                     "task.checks_green",
                 ),
                 TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
@@ -349,7 +373,7 @@ fn read_submission(conn: &Connection, task: &str) -> Result<Option<TaskDoneSubmi
     .transpose()
 }
 
-fn read_result(conn: &Connection, task: &str) -> Result<Option<TaskResult>> {
+pub(super) fn read_result(conn: &Connection, task: &str) -> Result<Option<TaskResult>> {
     let raw: Option<String> = db!(conn
         .query_row(
             "SELECT result FROM tasks WHERE id=?1 AND json_extract(result,'$.scope.rev')=rev
@@ -382,16 +406,23 @@ fn read_check_work(conn: &Connection, task: &str) -> Result<Option<TaskCheckWork
     let raw: Option<String> = db!(conn.query_row(&sql, [task], |row| row.get(0)).optional());
     let Some(raw) = raw else { return Ok(None) };
     let result: TaskResult = decode(&raw)?;
-    let TaskResult::Change {
-        scope,
-        check_run_id,
-        ..
-    } = &result
-    else {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Checking Task result is not a change",
-        ));
+    let (scope, check_run_id) = match &result {
+        TaskResult::Change {
+            scope,
+            check_run_id,
+            ..
+        }
+        | TaskResult::NoChange {
+            scope,
+            check_run_id,
+            ..
+        } => (scope, check_run_id),
+        TaskResult::Report { .. } => {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "A report has no CheckRun",
+            ));
+        }
     };
     let run = check_run_id
         .as_ref()
