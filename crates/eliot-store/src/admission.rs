@@ -1092,15 +1092,9 @@ fn admit_launch_tx(
     // reuses the parent's frozen snapshot verbatim. An Owner launch that
     // resolves the same profile, or a child on an allowed different
     // profile, freezes fresh and is not inherited.
-    let profile_inherited = match parent_link.as_ref() {
-        Some(parent) => {
-            matches!(
-                hierarchy::parse_caller(tx, principal)?,
-                hierarchy::Caller::Agent { num, .. } if num == parent.num
-            ) && profile_snapshot == parent.profile_snapshot
-        }
-        None => false,
-    };
+    let profile_inherited = parent_link.as_ref().is_some_and(|parent| {
+        parent.launched_by_agent && profile_snapshot == parent.profile_snapshot
+    });
     let policy_applied = match request.args.get(core::PROJECT_POLICY_APPLIED_ARG) {
         None => false,
         Some(Value::Bool(true)) => true,
