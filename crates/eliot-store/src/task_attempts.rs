@@ -4447,6 +4447,16 @@ impl Store {
                 {
                     return Err(Error::invalid_field("text", "nonblank report artifact"));
                 }
+                let sql = format!(
+                    "SELECT EXISTS(SELECT 1 {} AND t.id=?1)",
+                    super::tasks::PENDING_TASK_DONE
+                );
+                if db!(tx.query_row(&sql, [&scope.task], |row| row.get::<_, bool>(0))) {
+                    return Err(Error::new(
+                        ErrorCode::Busy,
+                        "This Attempt already has a done submission awaiting verification",
+                    ));
+                }
             }
             if super::command_binding(tx, &request.id)?.is_some()
                 || super::write_exists(tx, &request.id)?

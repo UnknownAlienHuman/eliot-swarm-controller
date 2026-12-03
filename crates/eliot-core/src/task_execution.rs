@@ -392,6 +392,7 @@ pub enum TaskResultTransition {
     Change,
     MissingChange,
     Report { review: bool },
+    ReportOwnerGate,
     Unavailable,
 }
 
@@ -577,13 +578,15 @@ lifecycle_rules! {
         RESULT_MISSING_BUDGET: [Running] "result_change" ["false_done_budget"] => Some(TaskStatus::Held), "budget";
         RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
         RESULT_REPORT_DONE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Done);
+        RESULT_REPORT_GATE: [Running] "report_acceptance_wait" ["owner_gate"] => Some(TaskStatus::Held), "gate";
         RESULT_UNAVAILABLE: [Running] "result_unavailable" ["unreadable_subject"] => Some(TaskStatus::Held), "infra";
         CHECK_GREEN_QUEUE: [Checking] "checks_green" ["review_disabled"] => Some(TaskStatus::Queued);
         CHECK_GREEN_REVIEW: [Checking] "checks_green" ["review_required"] => Some(TaskStatus::Review);
         CHECK_RED_RESUME: [Checking] "checks_red" ["resumable"] => Some(TaskStatus::Running);
         CHECK_RED_READY: [Checking] "checks_red" ["no_session"] => Some(TaskStatus::Ready);
         CHECK_RED_ANALYSIS: [Checking] "checks_red" ["analysis"] => Some(TaskStatus::Held), "analysis";
-        CHECK_RED_BUDGET: [Checking] "checks_red" ["budget"] => Some(TaskStatus::Held), "budget";
+        CHECK_RED_NO_SESSION_BUDGET: [Checking] "checks_red" ["no_session_budget"] => Some(TaskStatus::Held), "budget";
+        CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
@@ -684,6 +687,7 @@ pub fn reduce_task_execution(
                 TaskResultTransition::Change => RESULT_CHANGE,
                 TaskResultTransition::Report { review: true } => RESULT_REPORT_REVIEW,
                 TaskResultTransition::Report { review: false } => RESULT_REPORT_DONE,
+                TaskResultTransition::ReportOwnerGate => RESULT_REPORT_GATE,
                 TaskResultTransition::Unavailable => RESULT_UNAVAILABLE,
                 TaskResultTransition::MissingChange => {
                     state.false_done = state.false_done.saturating_add(1);
@@ -735,14 +739,14 @@ pub fn reduce_task_execution(
                         if state.attempts_left > 0 {
                             CHECK_RED_ANALYSIS
                         } else {
-                            CHECK_RED_BUDGET
+                            CHECK_RED_ANALYSIS_BUDGET
                         }
                     } else if continuation.is_some() {
                         CHECK_RED_RESUME
                     } else if state.attempts_left > 0 {
                         CHECK_RED_READY
                     } else {
-                        CHECK_RED_BUDGET
+                        CHECK_RED_NO_SESSION_BUDGET
                     }
                 }
             };
