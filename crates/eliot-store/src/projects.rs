@@ -511,12 +511,14 @@ impl Store {
              JOIN project_registrations p ON p.id=a.project
              LEFT JOIN writes w ON w.method='goal.round'
                AND json_extract(w.result,'$.request.agent')='a'||m.agent
+               AND json_extract(w.result,'$.request.mode')=m.mode
                AND json_extract(w.result,'$.generation')=m.generation
                AND json_extract(w.result,'$.revision')=m.revision
                AND json_extract(w.result,'$.holder')=m.holder
                AND CASE m.round_key_kind WHEN 'idle' THEN json_extract(w.result,'$.key.Idle')
                         ELSE json_extract(w.result,'$.key.Slot') END=m.round_key
              WHERE a.parent IS NULL AND EXISTS(SELECT 1 FROM workspaces workspace WHERE workspace.agent=a.id)
+               AND json_extract(g.state,'$.project_default')=1
                AND EXISTS(SELECT 1 FROM json_each(p.actions) approved WHERE approved.value='git.publish')
              ORDER BY m.updated_at LIMIT 1",
             [],
