@@ -152,8 +152,8 @@ process groups; a descendant can `setsid` and a daemon SIGKILL does not run Rust
 cleanup. Docker's container cgroup v2 is not a delegated per-Agent cgroup and
 does not upgrade Eliot custody to exact. The daemon holds a Workspace while
 family exit or journal drain is unproven. On restart of the same container,
-a changed PID namespace and its init birth identity let the daemon prove the
-previous container's processes exited before it reuses custody.
+the daemon uses the PID namespace identity and its init process birth time to
+prove the previous container's processes exited before it reuses custody.
 
 The Windows desktop uses a Windows named pipe and cannot attach to this Unix
 socket daemon. Use `docker exec … swarm` (or an in-container stdio MCP bridge).
