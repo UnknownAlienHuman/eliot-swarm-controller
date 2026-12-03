@@ -56,11 +56,11 @@ pub use logging::log_origin_rejection;
 pub use platform::data_dir::{DataDir, persist_selected_root};
 #[cfg(target_os = "linux")]
 pub use platform::unix::{
-    runtime::run_detached_codex_runtime,
+    runtime::run_detached_runtime,
     supervisor::{
         ContainerUpdate, accept_container_update, rollback_container_update,
         run as run_container_supervisor, stage_container_update, supervised_update_pid,
     },
 };
 #[cfg(windows)]
-pub use platform::windows::runtime::run_detached_codex_runtime;
+pub use platform::windows::runtime::run_detached_runtime;

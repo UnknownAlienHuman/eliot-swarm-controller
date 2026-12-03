@@ -540,7 +540,6 @@ impl EventProcessor {
                 journal,
                 attachment.clone(),
                 SecretPolicy::new(config.secrets.iter()),
-                (&config.agent_id, config.generation),
             );
             host = host.following(attachment);
         }

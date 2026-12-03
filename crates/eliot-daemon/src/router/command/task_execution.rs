@@ -1491,29 +1491,36 @@ impl Router {
         crate::proxy::check_profile_ready(&profile)
             .await
             .map_err(|error| error.with_code(ErrorCode::ProfileError))?;
-        let native_store = self
-            .inner
-            .plugin_host
-            .profile_store(
-                profile.clone(),
-                workspace
-                    .to_str()
-                    .ok_or_else(|| Error::new(ErrorCode::Invalid, "Task Workspace is not UTF-8"))?,
-            )
-            .await?;
-        if resume_session
-            .as_ref()
-            .is_some_and(|session| session.native_scope != native_store.binding.native_scope)
+        // External native stores need separate profile readback. OpenCode
+        // owns an isolated store addressed by the exact Attempt at launch.
+        if eliot_core::api::HarnessCapabilities::of(&binding.harness)
+            .frozen_store_environment
+            .is_some()
         {
-            return Err(Error::new(
-                ErrorCode::NativeScopeUnverified,
-                "Task native session no longer matches the verified store",
-            ));
-        }
-        profile["native_store_binding"] = json!(native_store.binding);
-        if let Some(digest) = native_store.catalogue_digest {
-            profile["native_launch_metadata"] =
-                json!({"command_id": intent.scope.op_id, "catalogue_digest": digest});
+            let native_store = self
+                .inner
+                .plugin_host
+                .profile_store(
+                    profile.clone(),
+                    workspace.to_str().ok_or_else(|| {
+                        Error::new(ErrorCode::Invalid, "Task Workspace is not UTF-8")
+                    })?,
+                )
+                .await?;
+            if resume_session
+                .as_ref()
+                .is_some_and(|session| session.native_scope != native_store.binding.native_scope)
+            {
+                return Err(Error::new(
+                    ErrorCode::NativeScopeUnverified,
+                    "Task native session no longer matches the verified store",
+                ));
+            }
+            profile["native_store_binding"] = json!(native_store.binding);
+            if let Some(digest) = native_store.catalogue_digest {
+                profile["native_launch_metadata"] =
+                    json!({"command_id": intent.scope.op_id, "catalogue_digest": digest});
+            }
         }
         crate::config::verify_stand_native_route(
             self.inner.stand_store_root.as_deref(),
