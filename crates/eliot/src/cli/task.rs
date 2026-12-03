@@ -3,8 +3,9 @@ use super::{
     support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
 use eliot_core::api::{
-    TaskCancelRequest, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest,
-    TaskGetResponse, TaskListRequest, TaskListResponse, TaskMutationResponse,
+    TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
+    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest, TaskGetResponse,
+    TaskListRequest, TaskListResponse, TaskMutationResponse,
 };
 use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
 use std::path::PathBuf;
@@ -233,6 +234,35 @@ async fn run_command(
                 &data_dir,
                 json_output,
                 "task.cancel",
+                request,
+                TaskMutationResponse
+            )
+        }
+        TaskCommand::Budget { task_id } => {
+            let request = TaskBudgetGetRequest { task_id };
+            read_and_print!(
+                &data_dir,
+                json_output,
+                "task.budget.get",
+                request,
+                TaskBudgetView
+            )
+        }
+        TaskCommand::BudgetApprove {
+            task_id,
+            expected_rev,
+            gate_id,
+        } => {
+            let request = TaskBudgetApproveRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+                gate_id,
+            };
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.budget.approve",
                 request,
                 TaskMutationResponse
             )

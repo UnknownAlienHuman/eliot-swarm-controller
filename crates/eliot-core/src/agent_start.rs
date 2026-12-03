@@ -79,12 +79,13 @@ impl TaskNativeSession {
 pub struct TaskAttemptInitialSendParams {
     pub scope: CommandScope,
     pub text: String,
+    pub budget_ms: u64,
 }
 
 impl TaskAttemptInitialSendParams {
     pub fn validate(&self) -> crate::Result<()> {
         self.scope.validate()?;
-        if self.text.trim().is_empty() || self.text.contains('\0') {
+        if self.text.trim().is_empty() || self.text.contains('\0') || self.budget_ms == 0 {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,
                 "Task initial business input is invalid",

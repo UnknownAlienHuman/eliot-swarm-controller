@@ -32,10 +32,57 @@ use eliot_plugin::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+#[cfg(not(windows))]
+use std::time::Instant as StdInstant;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     time::{Instant, timeout_at},
 };
+
+#[cfg(windows)]
+pub(crate) type TaskClock = u64;
+#[cfg(not(windows))]
+pub(crate) type TaskClock = StdInstant;
+
+pub(crate) fn task_clock_now() -> Result<TaskClock> {
+    #[cfg(windows)]
+    {
+        eliot_plugin::native_transport::process_birth_boundary()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(StdInstant::now())
+    }
+}
+
+pub(crate) fn task_active_elapsed_ms(started_at: TaskClock, observed_at: TaskClock) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        observed_at
+            .checked_sub(started_at)
+            .map(|ticks| ticks / 10_000)
+    }
+    #[cfg(not(windows))]
+    {
+        u64::try_from(observed_at.checked_duration_since(started_at)?.as_millis()).ok()
+    }
+}
+
+pub(crate) struct TaskFactState {
+    started_at: TaskClock,
+    turn_usage: Option<(NativeTokenUsageDelta, NativeTokenUsageDelta)>,
+    terminal: bool,
+}
+
+impl TaskFactState {
+    pub(crate) fn new(started_at: TaskClock) -> Self {
+        Self {
+            started_at,
+            turn_usage: None,
+            terminal: false,
+        }
+    }
+}
 
 use crate::native::{
     NativeClient, NativeFrame, StreamState,
@@ -2520,10 +2567,12 @@ fn turn_activity_notification(method: &str) -> bool {
 /// could contain credentials) or promotes an error message to a provider
 /// classification.
 pub(crate) fn task_native_fact(
+    state: &mut TaskFactState,
     method: &str,
     params: &Value,
     expected_thread: &str,
     expected_turn: &str,
+    observed_at: Option<TaskClock>,
 ) -> Result<Option<eliot_core::NativeEvent>> {
     if expected_thread.trim().is_empty() || expected_turn.trim().is_empty() {
         return Err(Error::new(
@@ -2596,11 +2645,20 @@ pub(crate) fn task_native_fact(
                     "Codex Task turn/completed carried a nonterminal status",
                 ));
             }
+            if state.terminal {
+                return Ok(None);
+            }
+            state.terminal = true;
             let mut data = json!({
                 "turn_id": notification.turn.id,
                 "status": turn_status(&notification.turn.status),
                 "outcome": turn_outcome(&notification.turn.status),
                 "native_status": turn_status(&notification.turn.status),
+                "active_elapsed_ms": observed_at.and_then(|observed_at| task_active_elapsed_ms(state.started_at, observed_at)),
+                "usage": state
+                    .turn_usage
+                    .take()
+                    .and_then(|(baseline, latest)| turn_expenditure(&baseline, &latest)),
             });
             if notification.turn.status == NativeTurnStatus::Failed
                 && let Some(error) = notification.turn.error.as_ref()
@@ -2694,6 +2752,17 @@ pub(crate) fn task_native_fact(
                     .map_err(|_| malformed("Codex Task token-usage notification was malformed"))?;
             if !exact(&notification.thread_id, &notification.turn_id) {
                 return Ok(None);
+            }
+            if notification.token_usage.last.has_response_counters()
+                && let Some(total) = notification.token_usage.total.clone()
+            {
+                match state.turn_usage.as_mut() {
+                    Some((_, latest)) => *latest = total,
+                    None => {
+                        let baseline = usage_baseline(&total, &notification.token_usage.last);
+                        state.turn_usage = Some((baseline, total));
+                    }
+                }
             }
             let mut context = ContextWindowTracker::default();
             let Some(usage) = session_usage_from_token_usage(

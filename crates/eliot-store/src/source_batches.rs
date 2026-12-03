@@ -788,6 +788,16 @@ impl Store {
         }
         let first_seq = committed.first().map_or(0, |event| event.seq);
         let last_seq = committed.last().map_or(0, |event| event.seq);
+        let mut budget_events = Vec::new();
+        for event in &committed {
+            budget_events.extend(super::task_attempts::settle_task_budget_receipt_tx(
+                &tx,
+                &batch.scope,
+                event,
+                now,
+            )?);
+        }
+        committed.extend(budget_events);
         let ack = BatchAck {
             first_seq,
             last_seq,
