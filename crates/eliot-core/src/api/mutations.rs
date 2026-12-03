@@ -257,6 +257,9 @@ pub struct DaemonRestartStatusResponse {
     /// The current reason to wait. A ready read is advisory; restart rechecks
     /// admission and blockers before sealing the Store.
     pub blocker: Option<String>,
+    /// Post-interrupt readback window, covered by the prepared restart lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_settle_seconds: Option<u64>,
 }
 
 pub(super) fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(

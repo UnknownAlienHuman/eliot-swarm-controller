@@ -4,6 +4,7 @@
 )]
 
 mod data_acl;
+pub(crate) mod runtime;
 
 use super::io_error;
 use super::process_observation::{
@@ -531,39 +532,66 @@ impl LocalPeer {
     }
 }
 
-pub(crate) struct JobMembership(Arc<Mutex<Option<QueryHandle>>>);
+pub(crate) struct JobMembership(JobQuery);
+
+enum JobQuery {
+    Owned(Arc<Mutex<Option<QueryHandle>>>),
+    Runtime(String),
+}
+
+impl JobQuery {
+    fn query<T>(&self, read: impl FnOnce(Option<HANDLE>) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Owned(query) => {
+                let handle = query.lock_recover();
+                read(handle.as_ref().map(|handle| handle.0))
+            }
+            Self::Runtime(name) => {
+                // Hold a query handle only for this observation. The daemon
+                // cannot keep the Runtime's kill-on-close Job alive.
+                let handle = open_named_job_for_query(name)?.map(QueryHandle);
+                read(handle.as_ref().map(|handle| handle.0))
+            }
+        }
+    }
+}
 
 impl JobMembership {
+    pub(crate) fn runtime(name: String) -> Self {
+        Self(JobQuery::Runtime(name))
+    }
+
     pub(crate) fn contains(&self, peer: &LocalPeer) -> Result<bool> {
-        let query = self.0.lock_recover();
-        let job = query.as_ref().ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProcessCustodyUnknown,
-                "owned Job query handle is closed",
-            )
-        })?;
-        let Some(process) = &peer.process else {
-            let (pids, complete) = job_members(job.0)?;
-            if pids.contains(&peer.pid) {
-                return Ok(true);
-            }
-            if !complete {
-                return Err(Error::new(
+        self.0.query(|job| {
+            let job = job.ok_or_else(|| {
+                Error::new(
                     ErrorCode::ProcessCustodyUnknown,
-                    "owned Job member list is incomplete",
+                    "owned Job query handle is closed",
+                )
+            })?;
+            let Some(process) = &peer.process else {
+                let (pids, complete) = job_members(job)?;
+                if pids.contains(&peer.pid) {
+                    return Ok(true);
+                }
+                if !complete {
+                    return Err(Error::new(
+                        ErrorCode::ProcessCustodyUnknown,
+                        "owned Job member list is incomplete",
+                    ));
+                }
+                return Ok(false);
+            };
+            let mut contained = 0;
+            // SAFETY: both handles remain live during this read-only membership query.
+            if unsafe { IsProcessInJob(process.0, job, &mut contained) } == 0 {
+                return Err(io_error(
+                    "verify owned Job membership",
+                    std::io::Error::last_os_error(),
                 ));
             }
-            return Ok(false);
-        };
-        let mut contained = 0;
-        // SAFETY: both handles remain live during this read-only membership query.
-        if unsafe { IsProcessInJob(process.0, job.0, &mut contained) } == 0 {
-            return Err(io_error(
-                "verify owned Job membership",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        Ok(contained != 0)
+            Ok(contained != 0)
+        })
     }
 }
 
@@ -603,7 +631,7 @@ impl Job {
 
     pub(crate) fn membership(&self) -> Result<JobMembership> {
         drop(self.query_handle()?);
-        Ok(JobMembership(Arc::clone(&self.query)))
+        Ok(JobMembership(JobQuery::Owned(Arc::clone(&self.query))))
     }
 
     pub(crate) fn observer(&self, pid: u32) -> Result<ProcessObserver> {
@@ -626,7 +654,7 @@ impl Job {
             ));
         }
         Ok(ProcessObserver {
-            query: Arc::clone(&self.query),
+            query: JobQuery::Owned(Arc::clone(&self.query)),
             family_empty_confirmed: Arc::clone(&self.family_empty_confirmed),
             root: sample.record.identity,
             root_exit: None,
@@ -798,7 +826,7 @@ pub(crate) fn terminate_named_task_job(
     name: &str,
     expected: &eliot_core::ProcessIdentity,
 ) -> Result<bool> {
-    if expected.host_boot_id != host_boot_id()? {
+    if !runtime::matches_boot(&expected.host_boot_id)? {
         return Ok(false);
     }
     let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
@@ -1415,57 +1443,69 @@ impl Drop for QueryHandle {
 }
 
 pub(crate) struct ProcessObserver {
-    query: Arc<Mutex<Option<QueryHandle>>>,
+    query: JobQuery,
     family_empty_confirmed: Arc<AtomicBool>,
     root: ProcessIdentity,
     root_exit: Option<Option<i32>>,
 }
 
 impl ProcessObserver {
+    pub(crate) fn runtime(root: ProcessIdentity, name: String) -> Self {
+        Self {
+            query: JobQuery::Runtime(name),
+            family_empty_confirmed: Arc::new(AtomicBool::new(false)),
+            root,
+            root_exit: None,
+        }
+    }
+
     pub(crate) fn record_root_exit(&mut self, code: Option<i32>) {
         self.root_exit = Some(code);
     }
 
     pub(crate) fn snapshot(&self, owner: &str, now: i64) -> Result<ProcessSnapshot> {
-        let query = self.query.lock_recover();
-        let job = query.as_ref().map(|handle| handle.0);
-        let (pids, mut complete) = match job {
-            Some(job) => job_members(job)?,
-            // Drop alone proves nothing. The owner must have confirmed a
-            // complete empty Job through wait_family_empty before releasing it.
-            // Known identities are still refreshed below and by CustodyObserver.
-            None => (
-                Vec::new(),
-                self.family_empty_confirmed.load(Ordering::Acquire),
-            ),
-        };
-        let root = ProcessSample {
-            record: ProcessRecord {
-                identity: self.root.clone(),
-                owner: owner.to_owned(),
-                role: "plugin".to_owned(),
-                state: ProcessState::Unknown,
-                exit_code: None,
-                updated_at: now,
-            },
-            cpu_time_ns: None,
-            rss_bytes: None,
-        };
-        let mut samples = vec![self.refresh_with_job(job, &root, now)];
-        for pid in pids {
-            if pid == self.root.pid {
-                continue;
+        self.query.query(|job| {
+            let (pids, mut complete) = match job {
+                Some(job) => job_members(job)?,
+                // Drop alone proves nothing. The owner must have confirmed a
+                // complete empty Job through wait_family_empty before releasing it.
+                // Known identities are still refreshed below and by CustodyObserver.
+                None => (
+                    Vec::new(),
+                    match self.query {
+                        JobQuery::Runtime(_) => self.root_exit.is_some(),
+                        JobQuery::Owned(_) => self.family_empty_confirmed.load(Ordering::Acquire),
+                    },
+                ),
+            };
+            let root = ProcessSample {
+                record: ProcessRecord {
+                    identity: self.root.clone(),
+                    owner: owner.to_owned(),
+                    role: "plugin".to_owned(),
+                    state: ProcessState::Unknown,
+                    exit_code: None,
+                    updated_at: now,
+                },
+                cpu_time_ns: None,
+                rss_bytes: None,
+            };
+            let mut samples = vec![self.refresh_with_job(job, &root, now)];
+            for pid in pids {
+                if pid == self.root.pid {
+                    continue;
+                }
+                if samples.len() >= MAX_PROCESS_SAMPLES {
+                    complete = false;
+                    break;
+                }
+                match read_job_process(job, pid, &self.root.host_boot_id, owner, "child", now) {
+                    Ok((sample, true)) => samples.push(sample),
+                    _ => complete = false,
+                }
             }
-            if samples.len() >= MAX_PROCESS_SAMPLES {
-                complete = false;
-                break;
-            }
-            match read_job_process(job, pid, &self.root.host_boot_id, owner, "child", now) {
-                Ok((sample, true)) => samples.push(sample),
-                _ => complete = false,
-            }
-        }
-        Ok(ProcessSnapshot { samples, complete })
+            Ok(ProcessSnapshot { samples, complete })
+        })
     }
 
     pub(crate) fn register_pid(
@@ -1475,31 +1515,33 @@ impl ProcessObserver {
         owner: &str,
         now: i64,
     ) -> Result<ProcessSample> {
-        let query = self.query.lock_recover();
-        let job = query
-            .as_ref()
-            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "owned Job has been released"))?
-            .0;
-        let (sample, contained) =
-            read_job_process(Some(job), pid, &self.root.host_boot_id, owner, role, now)?;
-        if !contained || sample.record.state != ProcessState::Running {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "registered process is not running in the owned Job",
-            ));
-        }
-        if (role == "plugin") != same_identity(&sample.record.identity, &self.root) {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "only the owned root has the plugin role",
-            ));
-        }
-        Ok(sample)
+        self.query.query(|job| {
+            let job = job
+                .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "owned Job has been released"))?;
+            let (sample, contained) =
+                read_job_process(Some(job), pid, &self.root.host_boot_id, owner, role, now)?;
+            let runtime_root = matches!(self.query, JobQuery::Runtime(_))
+                && same_identity(&sample.record.identity, &self.root);
+            if !(contained || runtime_root) || sample.record.state != ProcessState::Running {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "registered process is not running in the owned Job",
+                ));
+            }
+            if (role == "plugin") != same_identity(&sample.record.identity, &self.root) {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "only the owned root has the plugin role",
+                ));
+            }
+            Ok(sample)
+        })
     }
 
     pub(crate) fn refresh(&self, old: &ProcessSample, now: i64) -> ProcessSample {
-        let query = self.query.lock_recover();
-        self.refresh_with_job(query.as_ref().map(|handle| handle.0), old, now)
+        self.query
+            .query(|job| Ok(self.refresh_with_job(job, old, now)))
+            .unwrap_or_else(|_| unknown_sample(old, now))
     }
 
     fn refresh_with_job(
@@ -1527,6 +1569,12 @@ impl ProcessObserver {
                 exited_sample(old, now)
             }
             Ok((sample, true)) => sample,
+            Ok((sample, false))
+                if matches!(self.query, JobQuery::Runtime(_))
+                    && same_identity(&sample.record.identity, &self.root) =>
+            {
+                sample
+            }
             Ok((sample, false)) if sample.record.state == ProcessState::Exited => sample,
             Err(error) if error.code == ErrorCode::ProcessGone => exited_sample(old, now),
             _ => unknown_sample(old, now),

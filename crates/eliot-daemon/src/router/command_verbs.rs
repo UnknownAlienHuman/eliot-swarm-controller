@@ -25,6 +25,15 @@ use tokio::{
 
 const STOP_TURN_GRACE: Duration = Duration::from_secs(5);
 
+pub(super) fn update_stop_settle_wait() -> Duration {
+    // Include the interruption, turn proof, Host Stop phases, and time to
+    // submit the Stops and read their committed receipts.
+    OWNER_INTERRUPT_TIMEOUT
+        + STOP_TURN_GRACE
+        + super::PluginHost::stop_reply_budget()
+        + Duration::from_secs(11)
+}
+
 impl Router {
     /// Run a dispatched `run` command to worker completion, or settle the
     /// pre-start cancellation when Force was requested first.

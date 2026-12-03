@@ -115,7 +115,7 @@ pub(crate) fn process_start_unix_ms(start_time: u64) -> Option<i64> {
 pub(crate) fn exact_process_alive(identity: &eliot_core::ProcessIdentity) -> Result<bool> {
     #[cfg(windows)]
     {
-        if windows::host_boot_id()? != identity.host_boot_id {
+        if !windows::runtime::matches_boot(&identity.host_boot_id)? {
             return Ok(false);
         }
         eliot_client::platform::windows::recorded_process_alive(identity.pid, identity.start_time)

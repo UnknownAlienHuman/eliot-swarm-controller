@@ -4,10 +4,11 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskCreateRequest, TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest,
-    TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest, TaskKind,
-    TaskListRequest, TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse,
-    TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
+    TaskControlResponse, TaskCreateRequest, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
+    TaskInfraFixedRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
+    TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
+    TaskResumeRequest, TaskStopRequest,
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
@@ -185,6 +186,38 @@ impl Router {
         // unknown admission outcome.
         self.publish_locked(&change.events);
         durability?;
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_stop(
+        &self,
+        params: RpcParams<'_, TaskStopRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskControlResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        // Like cancellation, an explicit pause must reach the Store behind
+        // any earlier pending record and wake the scoped Stop dispatcher.
+        let change = store.stop_task(&principal_name(principal), &request, &policy, now_ms())?;
+        let durability = self.flush_task_controls(&mut store);
+        self.publish_locked(&change.events);
+        durability?;
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_resume(
+        &self,
+        params: RpcParams<'_, TaskResumeRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskControlResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
+        let change = store.resume_task(&principal_name(principal), &request, &policy, now_ms())?;
+        self.flush_task_controls(&mut store)?;
+        self.publish_locked(&change.events);
         task_reply(change.value)
     }
 

@@ -611,6 +611,59 @@ impl Router {
     }
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
+        self.reconcile_task_start_with_adoption(intent, cfg!(windows))
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn force_detached_tasks(&self) -> Result<()> {
+        let mut after = None;
+        loop {
+            let page = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_runtime_shutdown_intents(after.as_deref(), 64)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            after = page.last().map(|scope| scope.op_id.clone());
+            for scope in page {
+                let outcome = async {
+                    let intent = self.inner.store.lock().await.task_runtime_intent(&scope)?;
+                    if let Some(intent) = intent
+                        && self
+                            .inner
+                            .plugin_host
+                            .force_task_runtime_root(&intent)
+                            .await?
+                    {
+                        self.reconcile_task_start_with_adoption(&intent, false)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = outcome {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "daemon.detached_task_stop_unconfirmed",
+                        &[("task", &scope.task), ("attempt", &scope.attempt_id)],
+                        Some(&error),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn reconcile_task_start_with_adoption(
+        &self,
+        intent: &TaskRuntimeIntent,
+        adopt: bool,
+    ) -> Result<()> {
+        #[cfg(not(windows))]
+        let _ = adopt;
         let mut readback_scope = None;
         let mut readback_error = None;
         let proof = if intent.process_identity.is_some() {
@@ -620,6 +673,22 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
+            #[cfg(windows)]
+            if adopt {
+                match self
+                    .inner
+                    .plugin_host
+                    .adopt_task_runtime(intent, &readback.scope)
+                    .await
+                {
+                    Ok(Some(events)) => {
+                        self.publish_locked(&events);
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(error) => readback_error = Some(error),
+                }
+            }
             match self
                 .inner
                 .plugin_host
@@ -640,7 +709,9 @@ impl Router {
                 }
                 Ok(_) => None,
                 Err(error) => {
-                    readback_error = Some(error);
+                    if readback_error.is_none() {
+                        readback_error = Some(error);
+                    }
                     None
                 }
             }
@@ -750,7 +821,34 @@ impl Router {
                 {
                     return Ok(());
                 }
-                self.recover_task_start(&start).await
+                let error = match self.recover_task_start(&start).await {
+                    Err(error) => error,
+                    Ok(()) => {
+                        let store = self.inner.store.lock().await;
+                        if store
+                            .task_runtime_intent(&intent.scope)?
+                            .is_some_and(|stop| {
+                                matches!(
+                                    stop.dispatch_state,
+                                    eliot_store::TaskDispatchState::ConfirmedAbsent
+                                )
+                            })
+                        {
+                            return Ok(());
+                        }
+                        Error::new(
+                            ErrorCode::ProcessCustodyUnproven,
+                            "Readback of the original Task start has not proved closed custody",
+                        )
+                    }
+                };
+                self.defer_task_intent(
+                    &intent.scope,
+                    TaskIntentWork::Readback,
+                    "task.stop_unconfirmed",
+                    &error,
+                )
+                .await
             }
             TaskIntentKind::Stop => {
                 if !journal_pending
@@ -1773,16 +1871,22 @@ fn emergency_task_stop(
     {
         return Ok(None);
     }
-    // Only an explicit Owner cancellation can move a Task to Cancelled.
-    // The exemption follows the cancelled Task's current Attempt.
+    // Cancellation and a retained Owner pause can stop the exact current
+    // Runtime while their control records await durability.
     let (task, _) = store.task_definition(&scope.task)?;
-    if task.status != TaskStatus::Cancelled {
-        return Ok(None);
-    }
     let (current, _) = store.task_execution_projection(&scope.task)?;
-    Ok(current
-        .is_some_and(|attempt| scope.validate_owner(&attempt).is_ok())
-        .then_some(intent))
+    let Some(attempt) = current else {
+        return Ok(None);
+    };
+    let allowed = match task.status {
+        TaskStatus::Cancelled => scope.validate_owner(&attempt).is_ok(),
+        TaskStatus::Held if task.held_reason.as_deref() == Some("blocked:owner_stop") => {
+            scope.validate_for(&attempt).is_ok()
+                && store.retained_owner_pause_for_stop(scope, task.rev)?
+        }
+        _ => false,
+    };
+    Ok(allowed.then_some(intent))
 }
 
 fn accepted_task_route(
