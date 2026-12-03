@@ -488,17 +488,28 @@ pub enum TaskExecutionEvent {
     ReviewRejectionResolved {
         scope: CommandScope,
         has_children: bool,
-        analysis_author: Option<Box<TaskAttempt>>,
+        escalate: bool,
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
     ReviewExpired {
         scope: CommandScope,
         stop_op_id: String,
         exhausted: bool,
+        #[serde(default)]
+        runtime_exited: bool,
     },
+    /// Mark an aggregate's non-empty child results ready for independent review.
+    ///
+    /// The Store proves the child evidence before applying this event.  The
+    /// reducer only performs the state transition: manager custody has already
+    /// been drained, so this event emits no stop/start intent and admits no
+    /// Attempt of its own.
+    AggregateChildrenDone,
     AnalysisResolved {
         scope: CommandScope,
         cancelled: bool,
+        #[serde(default)]
+        aggregate: bool,
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
     LaunchRefused {
@@ -757,8 +768,8 @@ lifecycle_rules! {
         CHECK_RED_RESUME: [Checking] "checks_red" ["resumable"] => Some(TaskStatus::Running);
         CHECK_RED_READY: [Checking] "checks_red" ["no_session"] => Some(TaskStatus::Ready);
         CHECK_RED_ANALYSIS: [Checking] "checks_red" ["analysis"] => Some(TaskStatus::Held), "analysis";
-        CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_RED_NO_SESSION_BUDGET: [Checking] "checks_red" ["no_session_budget"] => Some(TaskStatus::Held), "budget";
+        CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
         CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
@@ -1360,6 +1371,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::AnalysisResolved {
             scope,
             cancelled,
+            aggregate,
             resume,
         } => {
             let analyst = validate_current_attempt(&state, scope)?;
@@ -1375,6 +1387,9 @@ pub fn reduce_task_execution(
             state.held_reason = None;
             state.status = if *cancelled {
                 TaskStatus::Cancelled
+            } else if *aggregate {
+                state.held_reason = Some("children".to_owned());
+                TaskStatus::Held
             } else {
                 TaskStatus::Ready
             };
@@ -1385,6 +1400,7 @@ pub fn reduce_task_execution(
             }
             if let Some((executor, continuation)) = resume {
                 if *cancelled
+                    || *aggregate
                     || executor.role != AttemptRole::Executor
                     || executor.task != state.task_id
                     || executor.r#gen != state.r#gen
@@ -1440,7 +1456,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::ReviewRejectionResolved {
             scope,
             has_children,
-            analysis_author,
+            escalate,
             resume,
         } => {
             let reviewer = validate_current_attempt(&state, scope)?;
@@ -1452,20 +1468,7 @@ pub fn reduce_task_execution(
                     "review rejection requires drained reviewer custody",
                 ));
             }
-            if let Some(author) = analysis_author {
-                if author.task != state.task_id
-                    || author.authorized_rev != state.rev
-                    || !matches!(author.role, AttemptRole::Executor | AttemptRole::Manager)
-                    || !matches!(
-                        author.status,
-                        AttemptStatus::Parked | AttemptStatus::Stopped
-                    )
-                {
-                    return Err(invalid_transition(
-                        "review escalation requires the drained result author",
-                    ));
-                }
-                state.current_attempt = Some(author.as_ref().clone());
+            if *escalate {
                 state.status = TaskStatus::Held;
                 state.held_reason = Some("analysis".to_owned());
             } else if *has_children {
@@ -1498,6 +1501,7 @@ pub fn reduce_task_execution(
             scope,
             stop_op_id,
             exhausted,
+            runtime_exited,
         } => {
             if state.status != TaskStatus::Review {
                 return Err(invalid_transition("Task is not awaiting review"));
@@ -1516,12 +1520,28 @@ pub fn reduce_task_execution(
             ATTEMPT_STOP.apply(&mut attempt.status)?;
             intents.push(TaskExecutionIntent::Stop {
                 scope: stop_scope(attempt, stop_op_id.clone())?,
-                reason: "review_ttl".to_owned(),
+                reason: if *runtime_exited {
+                    "review_runtime_exited"
+                } else {
+                    "review_ttl"
+                }
+                .to_owned(),
             });
             if *exhausted {
                 state.status = TaskStatus::Held;
                 state.held_reason = Some("infra".to_owned());
             }
+        }
+        TaskExecutionEvent::AggregateChildrenDone => {
+            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("children")
+            {
+                return Err(invalid_transition(
+                    "Task is not awaiting aggregate children",
+                ));
+            }
+            state.status = TaskStatus::Review;
+            state.held_reason = None;
+            state.current_attempt = None;
         }
         TaskExecutionEvent::LaunchRefused {
             scope,

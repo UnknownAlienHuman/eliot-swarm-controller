@@ -2,8 +2,8 @@
 
 use super::*;
 use eliot_core::api::{
-    SecretScanKey, TaskResult, TaskVerdictDecision, TaskVerdictKind, TaskVerdictRequest,
-    TaskVerdictSubject,
+    SecretScanKey, TaskReportScope, TaskResult, TaskVerdictDecision, TaskVerdictKind,
+    TaskVerdictRequest, TaskVerdictSubject,
 };
 use eliot_core::{
     AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, CommandScope, NativeWorkEvidence,
@@ -292,10 +292,7 @@ impl Store {
                 super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some(reason), now)?;
                 return Ok(Vec::new());
             };
-            insert_task_admission_tx(
-                tx, &scope.op_id, &format!("attempt:{}:{}", scope.attempt_id, scope.rev),
-                REVIEW_ASSIGNMENT, &canonical::digest_serializable(subject)?, &scope.task, subject, now,
-            )?;
+            record_review_assignment_tx(tx, scope, subject, now)?;
             if independence == RouteIndependence::SameModel {
                 events.push(insert_daemon_event(
                     tx, now, "x.user.notify", "daemon", None, None,
@@ -333,80 +330,36 @@ impl Store {
         let review = require_assigned_review_input(&self.connection, &state, scope)?;
         Ok((review.subject, review.artifact))
     }
+
+    pub fn previous_review_findings(&self, scope: &CommandScope) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        if scope.r#gen <= 1 {
+            return Ok(None);
+        }
+        let row: Option<String> = db!(self
+            .connection
+            .query_row(
+                "SELECT COALESCE(json_extract(receipt,'$.verdict.request.note'),
+                             json_extract(receipt,'$.verdict.request.evidence'))
+             FROM task_admissions WHERE task_id=?1 AND method='task.verdict'
+               AND json_extract(receipt,'$.verdict.request.verdict')='reject'
+               AND json_extract(receipt,'$.verdict.request.subject.rev')=?2
+               AND json_extract(receipt,'$.verdict.request.subject.gen')=?3
+             ORDER BY created_at DESC,id DESC LIMIT 1",
+                params![scope.task, scope.rev, scope.r#gen - 1],
+                |row| row.get(0),
+            )
+            .optional());
+        Ok(row)
+    }
     /// Read the currently active analysis subject and its parked executor.
     pub fn task_analysis_admission(
         &self,
         subject: &AnalysisSubject,
     ) -> Result<Option<TaskAnalysisAdmission>> {
         self.ensure_committed_reads()?;
-        let state = super::load_task_execution_state_on(&self.connection, &subject.task_id)?;
-        if state.status != TaskStatus::Held
-            || state.held_reason.as_deref() != Some("analysis")
-            || state.rev != subject.rev
-            || state.r#gen != subject.r#gen
-        {
-            return Ok(None);
-        }
-        let Some(attempt) = state.current_attempt.as_ref() else {
-            return Ok(None);
-        };
-        if !matches!(attempt.role, AttemptRole::Executor | AttemptRole::Manager)
-            || !matches!(
-                attempt.status,
-                AttemptStatus::Parked | AttemptStatus::Stopped
-            )
-        {
-            return Ok(None);
-        }
-        if attempt.status == AttemptStatus::Stopped {
-            let proven: bool = self
-                .connection
-                .query_row(
-                    "SELECT stop_proof_json IS NOT NULL FROM task_attempt_custody
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![subject.task_id, subject.r#gen, attempt.id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error)?
-                .unwrap_or(false);
-            if !proven {
-                return Ok(None);
-            }
-        }
-        let active: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT executor_attempt_id FROM task_analysis_subjects
-                 WHERE task_id=?1 AND packet_digest=?2 AND rev=?3 AND gen=?4
-                   AND analyst_attempt_id IS NULL AND closed_at IS NULL",
-                params![
-                    subject.task_id,
-                    subject.packet_digest,
-                    subject.rev,
-                    subject.r#gen
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(sql_error)?;
-        if active.as_deref() != Some(attempt.id.as_str()) {
-            return Ok(None);
-        }
-        let project_id: String = self
-            .connection
-            .query_row(
-                "SELECT project_id FROM tasks WHERE id=?1",
-                [&subject.task_id],
-                |row| row.get(0),
-            )
-            .map_err(sql_error)?;
-        Ok(Some(TaskRoleAdmission {
-            subject: subject.clone(),
-            project_id,
-            executor: attempt.route_binding.clone(),
-            executor_family: analysis_author_family_on(&self.connection, &attempt.route_binding)?,
-        }))
+        let state = load_task_execution_state_on(&self.connection, &subject.task_id)?;
+        analysis_admission_on(&self.connection, &state, subject)
     }
 
     /// Admit the first currently usable analyst route under one Store write.
@@ -420,53 +373,11 @@ impl Store {
     ) -> Result<Change<bool>> {
         self.task_write(|tx| {
             let state = super::load_task_execution_state_on(tx, &subject.task_id)?;
-            if state.status != TaskStatus::Held
-                || state.held_reason.as_deref() != Some("analysis")
-                || state.rev != subject.rev
-                || state.r#gen != subject.r#gen
-                || state.attempts_left <= 0
-            {
+            let Some(admission) = analysis_admission_on(tx, &state, subject)? else {
                 return Ok(Change { value: false, events: Vec::new() });
-            }
-            let (wall, reserved, usd_left, unresolved) = super::super::tasks::budget_balance(tx, &subject.task_id)?;
-            if wall <= reserved || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
-                return Ok(Change { value: false, events: Vec::new() });
-            }
-            let executor = state.current_attempt.as_ref().ok_or_else(|| {
-                Error::new(ErrorCode::Conflict, "analysis executor is missing")
-            })?;
-            if !matches!(executor.role, AttemptRole::Executor | AttemptRole::Manager)
-                || !matches!(executor.status, AttemptStatus::Parked | AttemptStatus::Stopped)
-            {
-                return Ok(Change { value: false, events: Vec::new() });
-            }
-            if executor.status == AttemptStatus::Stopped {
-                let proven: bool = tx
-                    .query_row(
-                        "SELECT stop_proof_json IS NOT NULL FROM task_attempt_custody
-                         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                        params![subject.task_id, subject.r#gen, executor.id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_error)?
-                    .unwrap_or(false);
-                if !proven {
-                    return Ok(Change { value: false, events: Vec::new() });
-                }
-            }
-            let active_executor: String = tx
-                .query_row(
-                    "SELECT executor_attempt_id FROM task_analysis_subjects
-                     WHERE task_id=?1 AND packet_digest=?2 AND rev=?3 AND gen=?4
-                       AND analyst_attempt_id IS NULL AND closed_at IS NULL",
-                    params![subject.task_id, subject.packet_digest, subject.rev, subject.r#gen],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error)?
-                .ok_or_else(|| Error::new(ErrorCode::Conflict, "analysis subject is not active"))?;
-            if active_executor != executor.id {
+            };
+            let (wall, reserved, usd_left, unresolved) = budget_balance(tx, &subject.task_id)?;
+            if state.attempts_left <= 0 || wall <= reserved || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
                 return Ok(Change { value: false, events: Vec::new() });
             }
             let scope = CommandScope {
@@ -477,7 +388,7 @@ impl Store {
                 attempt_id: attempt_id.to_owned(),
             };
             let Some((independence, mut events)) = admit_independent_attempt_tx(
-                tx, &state, &executor.route_binding, choices, &scope, AttemptRole::Analyst, now,
+                tx, &state, &admission.executor, choices, &scope, AttemptRole::Analyst, now,
             )? else {
                 return Ok(Change { value: false, events: Vec::new() });
             };
@@ -510,6 +421,72 @@ impl Store {
             Ok(Change { value: true, events })
         })
     }
+}
+
+fn analysis_admission_on(
+    conn: &Connection,
+    state: &core::TaskExecutionState,
+    subject: &AnalysisSubject,
+) -> Result<Option<TaskAnalysisAdmission>> {
+    if state.status != TaskStatus::Held
+        || state.held_reason.as_deref() != Some("analysis")
+        || state.rev != subject.rev
+        || state.r#gen != subject.r#gen
+    {
+        return Ok(None);
+    }
+    let Some(prior) = state.current_attempt.as_ref().filter(|attempt| {
+        matches!(
+            attempt.role,
+            AttemptRole::Executor | AttemptRole::Manager | AttemptRole::Reviewer
+        ) && matches!(
+            attempt.status,
+            AttemptStatus::Parked | AttemptStatus::Stopped
+        )
+    }) else {
+        return Ok(None);
+    };
+    if prior.status == AttemptStatus::Stopped && !stop_proved_on(conn, prior)? {
+        return Ok(None);
+    }
+    let author: Option<(String, i64)> = db!(conn.query_row(
+        "SELECT a.attempt_id,a.gen FROM task_analysis_subjects s JOIN task_attempts a
+             ON a.attempt_id=s.executor_attempt_id AND a.task_id=s.task_id
+         WHERE s.task_id=?1 AND s.packet_digest=?2 AND s.rev=?3 AND s.gen=?4
+           AND s.analyst_attempt_id IS NULL AND s.closed_at IS NULL AND a.role IN ('executor','manager')",
+        params![subject.task_id,subject.packet_digest,subject.rev,subject.r#gen],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional());
+    let Some((attempt_id, author_gen)) = author else {
+        return Ok(None);
+    };
+    if prior.role != AttemptRole::Reviewer && prior.id != attempt_id {
+        return Ok(None);
+    }
+    let author = CommandScope {
+        op_id: attempt_id.clone(),
+        task: subject.task_id.clone(),
+        rev: subject.rev,
+        r#gen: author_gen,
+        attempt_id,
+    };
+    let executor = review_author_route(conn, &author)?;
+    let executor_family = analysis_author_family_on(conn, &executor)?;
+    Ok(Some(TaskRoleAdmission {
+        subject: subject.clone(),
+        project_id: task_summary(conn, &subject.task_id)?.project_id,
+        executor,
+        executor_family,
+    }))
+}
+
+fn stop_proved_on(conn: &Connection, attempt: &TaskAttempt) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_attempt_custody
+           WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND stop_proof_json IS NOT NULL)",
+        params![attempt.task, attempt.r#gen, attempt.id],
+        |row| row.get(0),
+    )))
 }
 
 fn admit_independent_attempt_tx(
@@ -633,12 +610,7 @@ fn review_slot_available(conn: &Connection, state: &core::TaskExecutionState) ->
     match current.status {
         AttemptStatus::Parked => Ok(true),
         AttemptStatus::Lost => Ok(current.native_work == NativeWorkEvidence::ConfirmedAbsent),
-        AttemptStatus::Stopped => Ok(db!(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_attempt_custody
-              WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND stop_proof_json IS NOT NULL)",
-            params![state.task_id, state.r#gen, current.id],
-            |row| row.get(0),
-        ))),
+        AttemptStatus::Stopped => stop_proved_on(conn, current),
         _ => Ok(false),
     }
 }
@@ -759,18 +731,65 @@ fn require_review_input(
             scope,
             artifact,
             payload_digest,
-        } => Ok(ReviewInput {
-            subject: TaskVerdictSubject::Report {
-                task_id,
-                rev,
-                r#gen,
-                payload_digest,
-            },
-            author: scope,
-            artifact: Some(artifact),
-            clean_scan_key: None,
-        }),
+        } => {
+            if scope.task() != task_id || scope.rev() != rev || scope.r#gen() != r#gen {
+                return Err(stale());
+            }
+            let author = match scope {
+                TaskReportScope::Attempt(scope) => scope,
+                TaskReportScope::Aggregate { .. } => review_plan_author_on(conn, &task_id)?,
+            };
+            Ok(ReviewInput {
+                subject: TaskVerdictSubject::Report {
+                    task_id,
+                    rev,
+                    r#gen,
+                    payload_digest,
+                },
+                author,
+                artifact: Some(artifact),
+                clean_scan_key: None,
+            })
+        }
     }
+}
+
+pub(super) fn record_review_assignment_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    subject: &TaskVerdictSubject,
+    now: i64,
+) -> Result<()> {
+    insert_task_admission_tx(
+        tx,
+        &scope.op_id,
+        &format!("attempt:{}:{}", scope.attempt_id, scope.rev),
+        REVIEW_ASSIGNMENT,
+        &canonical::digest_serializable(subject)?,
+        &scope.task,
+        subject,
+        now,
+    )
+}
+
+fn review_plan_author_on(conn: &Connection, task: &str) -> Result<CommandScope> {
+    conn.query_row(
+        "SELECT a.attempt_id,a.authorized_rev,a.gen FROM tasks t
+         JOIN task_attempts a ON a.attempt_id=t.split_by_attempt_id AND a.task_id=t.id
+         WHERE t.id=?1 AND t.mode='aggregate' AND a.role='manager'",
+        [task],
+        |row| {
+            let id: String = row.get(0)?;
+            Ok(CommandScope {
+                op_id: id.clone(),
+                task: task.to_owned(),
+                rev: row.get(1)?,
+                r#gen: row.get(2)?,
+                attempt_id: id,
+            })
+        },
+    )
+    .map_err(sql_error)
 }
 
 fn require_assigned_review_input(
@@ -814,15 +833,15 @@ fn verify_review_checks<'a>(
             "Review has no frozen required check set",
         )
     })?;
-    let green: usize =
+    let green: i64 =
         db!(conn.query_row(
         "SELECT COUNT(*) FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
            AND check_id<>'secret_scan' AND status='passed'
            AND id IN (SELECT value FROM json_each(?5))",
-        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id, encode_json(checks)?],
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id, encode_json(&checks)?],
         |row| row.get(0),
     ));
-    if green != checks.len() {
+    if usize::try_from(green).ok() != Some(checks.len()) {
         return Err(Error::new(
             ErrorCode::StaleSubject,
             "Review requires every frozen CheckRun to pass",
@@ -880,10 +899,16 @@ pub(super) fn resolve_analysis_stop_tx(
     if verdict.gate.is_some() {
         return Ok(Vec::new());
     }
-    let resume = if matches!(
-        verdict.request.verdict,
-        TaskVerdictDecision::Continue | TaskVerdictDecision::MarkHard
-    ) {
+    let aggregate: bool = db!(tx.query_row(
+        "SELECT mode='aggregate' FROM tasks WHERE id=?1",
+        [&scope.task],
+        |row| row.get(0)
+    ));
+    let resume = if !aggregate
+        && matches!(
+            verdict.request.verdict,
+            TaskVerdictDecision::Continue | TaskVerdictDecision::MarkHard
+        ) {
         analysis_resume_on(tx, scope, &executor_id, &verdict)?
     } else {
         None
@@ -897,6 +922,7 @@ pub(super) fn resolve_analysis_stop_tx(
         &TaskExecutionEvent::AnalysisResolved {
             scope: scope.clone(),
             cancelled,
+            aggregate,
             resume,
         },
     )?;
@@ -980,13 +1006,6 @@ pub(super) fn resolve_review_stop_tx(
         .as_deref()
         .or(verdict.request.evidence.as_deref())
         .unwrap_or_default();
-    let analysis_author = if rejects >= 3 {
-        original
-            .as_ref()
-            .map(|runtime| Box::new(runtime.attempt.clone()))
-    } else {
-        None
-    };
     let resume = original
         .filter(|runtime| {
             rejects < 3
@@ -1018,7 +1037,7 @@ pub(super) fn resolve_review_stop_tx(
         &TaskExecutionEvent::ReviewRejectionResolved {
             scope: scope.clone(),
             has_children,
-            analysis_author,
+            escalate: rejects >= 3,
             resume,
         },
     )?;
@@ -1037,7 +1056,12 @@ pub(super) fn resolve_review_stop_tx(
             "evidence":verdict.request.evidence,"review_rejects":rejects,"status":transition.state.status}),
     )?;
     if transition.state.held_reason.as_deref() == Some("analysis") {
-        events.extend(enter_task_analysis_tx(tx, &review.author, &event, now)?);
+        let author = CommandScope {
+            rev: state.rev,
+            r#gen: state.r#gen,
+            ..review.author
+        };
+        events.extend(enter_task_analysis_tx(tx, &author, &event, now)?);
     }
     if state.attempts_left == 0
         && (transition.state.status == TaskStatus::Ready
@@ -1148,7 +1172,14 @@ pub(crate) fn enter_task_analysis_tx(
     if active {
         return Ok(Vec::new());
     }
-    let evidence = json!({"stop":stop.data, "stop_seq":stop.seq});
+    let mut evidence = json!({"stop":stop.data, "stop_seq":stop.seq});
+    if state
+        .current_attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.role == AttemptRole::Reviewer)
+    {
+        evidence["reviewed_result"] = json!(super::super::tasks::task_result_on(tx, &scope.task)?);
+    }
     let subject = AnalysisSubject {
         task_id: scope.task.clone(),
         rev: scope.rev,

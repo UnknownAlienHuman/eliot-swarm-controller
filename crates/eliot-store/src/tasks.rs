@@ -1,9 +1,11 @@
 //! Sole writer for durable Tasks, their admission receipts and Git export intents.
 
 use super::*;
+use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{
     TaskBudgetView, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskListRequest,
-    TaskListResponse, TaskMode, TaskMutationResponse, TaskResult, TaskStatus, TaskSummary,
+    TaskListResponse, TaskMode, TaskMutationResponse, TaskPlanAllocation, TaskPlanChild,
+    TaskPlanRequest, TaskPlanResponse, TaskReportScope, TaskResult, TaskStatus, TaskSummary,
     WorkflowDefinition, is_git_oid,
 };
 
@@ -21,6 +23,23 @@ pub struct TaskExportNotice {
     pub id: String,
     pub reason: String,
 }
+
+/// Immutable parent provenance used while admitting an aggregate reviewer.
+/// The plan author is retained separately from the parent report scope so a
+/// reviewer can be checked against the exact manager Attempt and route that
+/// produced the accepted split.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct TaskAggregateReview {
+    pub task_id: String,
+    pub rev: i64,
+    pub r#gen: i64,
+    pub project_id: String,
+    pub author_attempt_id: String,
+    pub author_route: AcceptedRouteBinding,
+    pub author_family: Option<String>,
+}
+
+const MAX_AGGREGATE_REPORT_BYTES: usize = core::limits::MAX_FRAME_BYTES / 2;
 
 const MAX_CONTROL_RECORD: usize = core::limits::MAX_FRAME_BYTES;
 const CONTROL_REPLAY_MISMATCH: &str = "Restored Task control differs from original admission";
@@ -52,6 +71,27 @@ struct ControlSubmission {
     data: Value,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct TaskPlanMember {
+    task_id: String,
+    rev: i64,
+    criteria: Vec<String>,
+}
+
+const CANCELLED_PLAN_CHILD: &str = "
+    SELECT child.id FROM json_each(parent.children) member
+    JOIN tasks child ON child.id=json_extract(member.value,'$.task_id')
+      AND child.parent=parent.id
+    WHERE child.status='cancelled'";
+
+const WAITING_CHILDREN: &str = "
+    parent.mode='aggregate' AND parent.status='held' AND parent.plan_ready
+    AND parent.plan_pending_id IS NULL AND (
+        parent.held_reason='children'
+        OR (parent.held_reason='blocked:owner_stop' AND parent.held_reason_before='children')
+    )";
+
 const TASK_SUMMARY_COLUMNS: &str = "
     t.id,t.rev,t.gen,t.status,t.held_reason,t.kind,t.mode,t.review,t.budget_root_id,
     t.creation_workflow_rev,t.plan_ready,
@@ -71,9 +111,94 @@ pub(super) const PENDING_TASK_DONE: &str = "
       AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id";
 
 impl Store {
+    pub fn task_aggregate_work_keys(&self) -> Result<Vec<String>> {
+        self.ensure_committed_reads()?;
+        let sql = format!(
+            "SELECT parent.id FROM tasks parent WHERE parent.plan_pending_id IS NOT NULL
+             OR ({WAITING_CHILDREN} AND EXISTS ({CANCELLED_PLAN_CHILD}))
+             OR (parent.mode='aggregate' AND parent.kind='report'
+                 AND parent.status='held' AND parent.held_reason='children'
+                 AND parent.plan_ready AND parent.plan_pending_id IS NULL
+                 AND parent.result IS NULL AND parent.children <> '[]'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM json_each(parent.children) member
+                     LEFT JOIN tasks child ON child.id=json_extract(member.value,'$.task_id')
+                     WHERE child.id IS NULL OR child.parent<>parent.id
+                        OR child.rev<>json_extract(member.value,'$.rev')
+                        OR child.status<>'done'
+                 )) ORDER BY parent.id"
+        );
+        let mut statement = db!(self.connection.prepare_cached(&sql));
+        let rows = db!(statement.query_map([], |row| row.get(0)));
+        rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
+    }
+
+    /// Recheck membership and the committed child outcome before changing the parent.
+    pub fn replan_after_child_cancellation(
+        &mut self,
+        task_id: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        let sql = format!(
+            "SELECT parent.held_reason,({CANCELLED_PLAN_CHILD} ORDER BY child.id LIMIT 1)
+             FROM tasks parent WHERE parent.id=?1 AND {WAITING_CHILDREN}
+             AND EXISTS ({CANCELLED_PLAN_CHILD})"
+        );
+        let cancelled_child = |conn: &Connection| -> Result<Option<(String, String)>> {
+            conn.query_row(&sql, [task_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(sql_error)
+        };
+        if cancelled_child(&self.connection)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.task_write(|tx| {
+            let Some((reason, child)) = cancelled_child(tx)? else {
+                return Ok(Vec::new());
+            };
+            db!(tx.execute(
+                "UPDATE tasks SET plan_ready=0,updated_at=?2 WHERE id=?1",
+                params![task_id, now],
+            ));
+            let mut wait = task_owner_wait(&reason);
+            wait.reason = format!("Child Task {child} was cancelled.");
+            if reason == "blocked:owner_stop" {
+                wait.next_step = "Recheck the plan after the owner resumes the Task.".into();
+                wait.owner_action = Some("Resume the Task when replanning may continue.".into());
+            }
+            super::coordination::sync_owner_wait_tx(
+                tx,
+                &format!("task:{task_id}"),
+                Some(&wait),
+                now,
+            )?;
+            Ok(vec![insert_daemon_event(
+                tx,
+                now,
+                "task.child_cancelled",
+                "task",
+                None,
+                None,
+                json!({"task_id":task_id,"child_task_id":child}),
+            )?])
+        })
+    }
+
     pub fn task_result(&self, task: &str) -> Result<Option<TaskResult>> {
         self.ensure_committed_reads()?;
         task_result_on(&self.connection, task)
+    }
+
+    /// Return the current aggregate review candidate, if all of its planned
+    /// children and dependencies are durably done. The report itself is
+    /// rebuilt by the same fenced read used by reviewer admission.
+    pub fn task_aggregate_review_candidate(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<TaskAggregateReview>> {
+        self.ensure_committed_reads()?;
+        Ok(task_aggregate_review_on(&self.connection, task_id)?.map(|(candidate, _)| candidate))
     }
 
     /// Called by the accepted manager-plan transaction after it inserts the
@@ -613,6 +738,408 @@ impl Store {
             Ok(())
         })
     }
+}
+
+pub(super) fn settle_task_plan_admission_tx(
+    tx: &Transaction<'_>,
+    parent: &TaskSummary,
+    plan_id: &str,
+    record: &impl serde::Serialize,
+    receipt: &TaskPlanResponse,
+    now: i64,
+) -> Result<Event> {
+    let task_id = &parent.task_id;
+    let rows = db!(tx.execute(
+        "UPDATE task_admissions SET receipt=?3
+                 WHERE id=?1 AND task_id=?2 AND method='task.plan'",
+        params![plan_id, task_id, encode_json(record)?],
+    ));
+    if rows != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Plan admission disappeared",
+        ));
+    }
+    let cleared = db!(tx.execute(
+        "UPDATE tasks SET plan_pending_id=NULL,updated_at=?3
+                 WHERE id=?1 AND plan_pending_id=?2",
+        params![task_id, plan_id, now],
+    ));
+    if cleared != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Pending plan changed during settlement",
+        ));
+    }
+    if parent.status == TaskStatus::Held
+        && parent.held_reason.as_deref() == Some("children")
+        && let Some(reason) = receipt.reason.as_ref()
+    {
+        let mut wait = task_owner_wait("children");
+        wait.reason = format!("Task plan {} was not applied. {reason}", plan_id);
+        super::coordination::sync_owner_wait_tx(tx, &format!("task:{task_id}"), Some(&wait), now)?;
+    }
+    insert_daemon_event(
+        tx,
+        now,
+        "task.plan_settled",
+        "task",
+        None,
+        None,
+        json!({"task_id":task_id,"receipt":receipt}),
+    )
+}
+
+pub(super) fn commit_task_plan_tx(
+    tx: &Transaction<'_>,
+    parent: &TaskSummary,
+    request: &TaskPlanRequest,
+    now: i64,
+    validate_children: impl FnOnce(&Connection, &TaskPlanRequest) -> Result<()>,
+    cancel_child: impl Fn(&Transaction<'_>, &str) -> Result<Vec<Event>>,
+) -> Result<(i64, Vec<String>, Vec<Event>)> {
+    request.validate()?;
+    let (definition, previous): (String, String) = db!(tx.query_row(
+        "SELECT e.definition,t.children FROM tasks t
+         JOIN export_pending e ON e.task_id=t.id AND e.rev=t.rev
+         WHERE t.id=?1 AND t.rev=?2",
+        params![parent.task_id, parent.rev],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    let definition: TaskDefinition = decode(&definition)?;
+    let previous: Vec<TaskPlanMember> = decode(&previous)?;
+    let revision = parent.rev.checked_add(1).ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task revision exceeds Store bounds",
+        )
+    })?;
+    let mut events = Vec::new();
+    for member in previous {
+        let retain = request.full_next_child_set.iter().any(|child| {
+            matches!(child, TaskPlanChild::Retained { task_id, .. } if task_id == &member.task_id)
+        });
+        if !retain {
+            events.extend(remove_task_plan_child_tx(
+                tx,
+                &parent.task_id,
+                &member.task_id,
+                &request.id,
+                now,
+                &cancel_child,
+            )?);
+        }
+    }
+    validate_children(tx, request)?;
+
+    let mut members = Vec::with_capacity(request.full_next_child_set.len());
+    let mut new_children = Vec::new();
+    for child in &request.full_next_child_set {
+        match child {
+            TaskPlanChild::Retained {
+                task_id,
+                expected_rev,
+                criteria,
+                ..
+            } => {
+                members.push(TaskPlanMember {
+                    task_id: task_id.clone(),
+                    rev: *expected_rev,
+                    criteria: criteria.clone(),
+                });
+            }
+            TaskPlanChild::New {
+                definition,
+                criteria,
+                ..
+            } => {
+                let child_id = ulid::Ulid::new().to_string();
+                events.push(insert_task_plan_child_tx(
+                    tx, parent, &child_id, definition, now,
+                )?);
+                new_children.push(child_id.clone());
+                members.push(TaskPlanMember {
+                    task_id: child_id,
+                    rev: 1,
+                    criteria: criteria.clone(),
+                });
+            }
+        }
+    }
+    events.extend(Store::allocate_task_plan_budget_tx(
+        tx,
+        &parent.task_id,
+        &new_children,
+        &request.id,
+        now,
+    )?);
+    for (child, member) in request.full_next_child_set.iter().zip(&members) {
+        let (allocation, is_new) = match child {
+            TaskPlanChild::New { allocation, .. } => (Some(allocation), true),
+            TaskPlanChild::Retained { allocation, .. } => (allocation.as_ref(), false),
+        };
+        if let Some(allocation) = allocation {
+            events.extend(allocate_task_plan_child_tx(
+                tx,
+                &parent.task_id,
+                &member.task_id,
+                allocation,
+                is_new,
+                &request.id,
+                now,
+            )?);
+        }
+    }
+    let rows = db!(tx.execute(
+        "UPDATE tasks SET rev=?2,children=?3,plan_ready=1,split_by_attempt_id=?4,
+           current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5
+         WHERE id=?1 AND rev=?6 AND plan_pending_id=?7",
+        params![
+            parent.task_id,
+            revision,
+            encode_json(&members)?,
+            request.attempt_id,
+            now,
+            parent.rev,
+            request.id
+        ],
+    ));
+    if rows != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task plan is no longer current",
+        ));
+    }
+    insert_revision(tx, &parent.task_id, revision, Some(parent.rev), &definition)?;
+    sync_task_wait_tx(tx, &parent.task_id, Some("children"), now)?;
+    Ok((
+        revision,
+        members.into_iter().map(|member| member.task_id).collect(),
+        events,
+    ))
+}
+
+fn insert_task_plan_child_tx(
+    tx: &Transaction<'_>,
+    parent: &TaskSummary,
+    child_id: &str,
+    definition: &TaskDefinition,
+    now: i64,
+) -> Result<Event> {
+    check_dependencies(tx, child_id, &definition.depends)?;
+    let mut definition = definition.clone();
+    let (workflow_rev, workflow) = budget_workflow(tx)?;
+    let review = *definition.review.get_or_insert(workflow.review.enabled);
+    let kind = enum_text(definition.kind)?;
+    let mode = enum_text(definition.mode)?;
+    let (status, held_reason) = match definition.mode {
+        TaskMode::Direct => (TaskStatus::Ready, None),
+        TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
+    };
+    let (_, _, parent_usd, _) = budget_balance(tx, &parent.task_id)?;
+    db!(tx.execute(
+        "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,
+           project_id,parent,budget_root_id,creation_workflow_rev,attempts_left,
+           wall_left_ms,usd_left,counters,created_at,updated_at)
+         VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,?14,'{}',?15,?15)",
+        params![
+            child_id,
+            enum_text(status)?,
+            definition.source_request,
+            encode_json(&definition.scope)?,
+            kind,
+            mode,
+            review,
+            encode_json(&definition.depends)?,
+            held_reason,
+            definition.project_id,
+            parent.task_id,
+            parent.budget_root_id,
+            workflow_rev,
+            parent_usd.map(|_| 0.0),
+            now
+        ],
+    ));
+    insert_revision(tx, child_id, 1, None, &definition)?;
+    sync_task_wait_tx(tx, child_id, held_reason, now)?;
+    insert_daemon_event(
+        tx,
+        now,
+        "task.created",
+        "task",
+        None,
+        None,
+        json!({"task_id":child_id,"parent_id":parent.task_id,"rev":1,"status":status}),
+    )
+}
+
+struct TaskPlanBudget {
+    attempts: i64,
+    wall_ms: i64,
+    usd: f64,
+}
+
+fn allocate_task_plan_child_tx(
+    tx: &Transaction<'_>,
+    parent: &str,
+    child: &str,
+    allocation: &TaskPlanAllocation,
+    is_new: bool,
+    plan_id: &str,
+    now: i64,
+) -> Result<Option<Event>> {
+    let mut allocation = TaskPlanBudget {
+        attempts: i64::from(allocation.attempts),
+        wall_ms: i64::try_from(allocation.wall_ms)
+            .map_err(|_| Error::invalid_field("allocation.wall_ms", "bounded wall budget"))?,
+        usd: allocation.usd.unwrap_or_default(),
+    };
+    // Item 5 has already granted the new child's portion. Only transfer the
+    // difference to the requested total. A retained child's request is additive.
+    if is_new {
+        let attempts: i64 = db!(tx.query_row(
+            "SELECT attempts_left FROM tasks WHERE id=?1",
+            [child],
+            |row| row.get(0),
+        ));
+        let (wall_ms, _, _, _) = budget_balance(tx, child)?;
+        allocation.attempts -= attempts;
+        allocation.wall_ms -= wall_ms;
+    }
+    transfer_task_plan_budget_tx(tx, parent, child, allocation, plan_id, now)
+}
+
+fn transfer_task_plan_budget_tx(
+    tx: &Transaction<'_>,
+    parent: &str,
+    child: &str,
+    transfer: TaskPlanBudget,
+    plan_id: &str,
+    now: i64,
+) -> Result<Option<Event>> {
+    if transfer.attempts == 0 && transfer.wall_ms == 0 && transfer.usd == 0.0 {
+        return Ok(None);
+    }
+    let insufficient = || Error::new(ErrorCode::Conflict, "The plan exceeds free Task budget");
+    let read_attempts = |id| -> Result<i64> {
+        Ok(db!(tx.query_row(
+            "SELECT attempts_left FROM tasks WHERE id=?1",
+            [id],
+            |row| row.get(0)
+        )))
+    };
+    let (parent_wall, parent_reserved, parent_usd, parent_unknown) = budget_balance(tx, parent)?;
+    let (child_wall, child_reserved, child_usd, child_unknown) = budget_balance(tx, child)?;
+    let parent_attempts = read_attempts(parent)?;
+    let child_attempts = read_attempts(child)?;
+    if (parent_unknown && (transfer.attempts > 0 || transfer.wall_ms > 0 || transfer.usd > 0.0))
+        || (child_unknown && (transfer.attempts < 0 || transfer.wall_ms < 0 || transfer.usd < 0.0))
+        || transfer.attempts > parent_attempts
+        || -transfer.attempts > child_attempts
+        || transfer.wall_ms > parent_wall.saturating_sub(parent_reserved).max(0)
+        || -transfer.wall_ms > child_wall.saturating_sub(child_reserved).max(0)
+    {
+        return Err(insufficient());
+    }
+    change_budget_tx(tx, parent, -transfer.attempts, -transfer.wall_ms)?;
+    change_budget_tx(tx, child, transfer.attempts, transfer.wall_ms)?;
+    if transfer.usd != 0.0 {
+        let parent_after = parent_usd.ok_or_else(insufficient)? - transfer.usd;
+        let child_after = child_usd.ok_or_else(insufficient)? + transfer.usd;
+        if !parent_after.is_finite()
+            || !child_after.is_finite()
+            || (transfer.usd > 0.0 && parent_after < 0.0)
+            || (transfer.usd < 0.0 && child_after < 0.0)
+        {
+            return Err(insufficient());
+        }
+        db!(tx.execute(
+            "UPDATE tasks SET usd_left=CASE id WHEN ?1 THEN ?3 ELSE ?4 END WHERE id IN (?1,?2)",
+            params![parent, child, parent_after, child_after],
+        ));
+    }
+    insert_daemon_event(
+        tx,
+        now,
+        "task.child_budget_transferred",
+        "task",
+        None,
+        None,
+        json!({"task_id":child,"parent_id":parent,"plan_id":plan_id,
+            "attempts":transfer.attempts,"wall_ms":transfer.wall_ms,"usd":transfer.usd}),
+    )
+    .map(Some)
+}
+
+fn remove_task_plan_child_tx(
+    tx: &Transaction<'_>,
+    parent: &str,
+    child: &str,
+    plan_id: &str,
+    now: i64,
+    cancel_child: &impl Fn(&Transaction<'_>, &str) -> Result<Vec<Event>>,
+) -> Result<Vec<Event>> {
+    let mut descendants = db!(tx.prepare_cached(
+        "WITH RECURSIVE subtree(id,parent,depth) AS (
+            SELECT id,parent,0 FROM tasks WHERE id=?1 AND parent=?2
+            UNION ALL
+            SELECT child.id,child.parent,p.depth+1 FROM subtree p
+            JOIN tasks t ON t.id=p.id JOIN json_each(t.children) member
+            JOIN tasks child ON child.parent=t.id AND child.id=json_extract(member.value,'$.task_id')
+            WHERE p.depth<3
+        ) SELECT id,parent FROM subtree ORDER BY depth DESC,id"
+    ));
+    let rows = db!(descendants.query_map(params![child, parent], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }));
+    let descendants = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)?;
+    if descendants.is_empty() {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Plan child membership changed",
+        ));
+    }
+    let mut events = Vec::new();
+    for (id, parent) in descendants {
+        let busy: bool = db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_attempts WHERE task_id=?1
+              AND NOT (status='stopped' OR (status='lost' AND native_work='confirmed_absent')))
+              OR EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1
+                AND (state IN ('planned','sending','unknown') OR budget_wall_ms IS NOT NULL OR budget_unknown_usd<>0))
+              OR EXISTS(SELECT 1 FROM check_runs WHERE task_id=?1 AND status IN ('queued','running'))
+              OR EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND (plan_pending_id IS NOT NULL OR status='integrating'))",
+            [&id],
+            |row| row.get(0),
+        ));
+        if busy {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                format!("Child Task {id} has unsettled work."),
+            ));
+        }
+        events.extend(cancel_child(tx, &id)?);
+        let (wall_ms, _, usd, _) = budget_balance(tx, &id)?;
+        let attempts: i64 = db!(tx.query_row(
+            "SELECT attempts_left FROM tasks WHERE id=?1",
+            [&id],
+            |row| row.get(0),
+        ));
+        events.extend(transfer_task_plan_budget_tx(
+            tx,
+            &parent,
+            &id,
+            TaskPlanBudget {
+                attempts: -attempts,
+                wall_ms: -wall_ms,
+                usd: -usd.unwrap_or_default().max(0.0),
+            },
+            plan_id,
+            now,
+        )?);
+    }
+    Ok(events)
 }
 
 fn control_error(message: &str) -> Error {
@@ -1492,6 +2019,379 @@ pub(super) fn task_result_on(conn: &Connection, task: &str) -> Result<Option<Tas
         )
         .optional());
     raw.as_deref().map(decode).transpose()
+}
+
+/// Recompute an aggregate review candidate from the committed parent plan.
+/// This intentionally reads every current child rather than trusting a wake
+/// key: a wake is only a hint and can race a child edit, cancellation or
+/// result settlement.
+pub(super) fn task_aggregate_review_on(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Option<(TaskAggregateReview, TaskResult)>> {
+    type ParentRow = (
+        i64,
+        i64,
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    );
+    let parent: Option<ParentRow> = db!(conn
+        .query_row(
+            "SELECT t.rev,t.gen,t.status,t.held_reason,t.plan_ready,t.plan_pending_id,
+                    t.children,t.depends,t.project_id,t.split_by_attempt_id,
+                    t.current_attempt_id,t.result,e.definition
+             FROM tasks t JOIN export_pending e ON e.task_id=t.id AND e.rev=t.rev
+             WHERE t.id=?1",
+            [task_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                ))
+            },
+        )
+        .optional());
+    let Some((
+        rev,
+        r#gen,
+        status,
+        held_reason,
+        plan_ready,
+        plan_pending_id,
+        children_raw,
+        parent_depends_raw,
+        project_id,
+        split_by_attempt_id,
+        current_attempt_id,
+        existing_result,
+        definition_raw,
+    )) = parent
+    else {
+        return Ok(None);
+    };
+    if status != "held"
+        || held_reason.as_deref() != Some("children")
+        || !plan_ready
+        || plan_pending_id.is_some()
+        || current_attempt_id.is_some()
+        || existing_result.is_some()
+    {
+        return Ok(None);
+    }
+    let definition: TaskDefinition = decode(&definition_raw)?;
+    if definition.kind != eliot_core::api::TaskKind::Report
+        || definition.mode != TaskMode::Aggregate
+    {
+        return Ok(None);
+    }
+    let members: Vec<TaskPlanMember> = decode(&children_raw)?;
+    if members.is_empty() {
+        return Ok(None);
+    }
+    let parent_dependencies = dependency_snapshot(conn, &parent_depends_raw, true)?;
+    let Some(parent_dependencies) = parent_dependencies else {
+        return Ok(None);
+    };
+    let Some(split_by_attempt_id) = split_by_attempt_id else {
+        return Ok(None);
+    };
+    let author: Option<(String, String, String, String)> = db!(conn
+        .query_row(
+            "SELECT a.role,a.status,a.native_work,a.route_binding_json FROM task_attempts a
+             WHERE a.task_id=?1 AND a.attempt_id=?2",
+            params![task_id, split_by_attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional());
+    let Some((author_role, author_status, author_work, author_route_raw)) = author else {
+        return Ok(None);
+    };
+    if author_role != "manager"
+        || (author_status != "stopped"
+            && !(author_status == "lost" && author_work == "confirmed_absent"))
+    {
+        return Ok(None);
+    }
+    let author_route: AcceptedRouteBinding =
+        serde_json::from_str(&author_route_raw).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Aggregate plan author route binding is invalid",
+            )
+        })?;
+    let author_family: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(r.value,'$.family')
+             FROM accepted_definitions d,json_each(d.definition,'$.route') r
+             WHERE d.kind='routes' AND d.revision=?1 AND json_extract(r.value,'$.id')=?2",
+            params![author_route.routes_rev, author_route.route_id],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+
+    let mut child_payloads = Vec::with_capacity(members.len());
+    for member in members {
+        let child: Option<(i64, i64, String, String, String)> = db!(conn
+            .query_row(
+                "SELECT c.rev,c.gen,c.status,c.parent,c.depends
+                 FROM tasks c WHERE c.id=?1",
+                [&member.task_id],
+                |row| Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?
+                )),
+            )
+            .optional());
+        let Some((child_rev, child_gen, child_status, child_parent, child_depends_raw)) = child
+        else {
+            return Ok(None);
+        };
+        if child_rev != member.rev || child_parent != task_id || child_status != "done" {
+            return Ok(None);
+        }
+        let child_dependencies = dependency_snapshot(conn, &child_depends_raw, true)?;
+        let Some(child_dependencies) = child_dependencies else {
+            return Ok(None);
+        };
+        let Some(child_result) = task_result_on(conn, &member.task_id)? else {
+            return Ok(None);
+        };
+        let (result_task, result_rev, result_gen) = task_result_scope(&child_result);
+        if result_task != member.task_id || result_rev != child_rev || result_gen != child_gen {
+            return Ok(None);
+        }
+        let check_runs = task_check_references(conn, &member.task_id, child_rev, child_gen)?;
+        let merge_evidence = task_merge_evidence(conn, &member.task_id)?;
+        child_payloads.push(json!({
+            "task_id": member.task_id,
+            "rev": member.rev,
+            "criteria": member.criteria,
+            "status": child_status,
+            "dependencies": child_dependencies,
+            "result": serde_json::to_value(&child_result).map_err(|_| Error::new(
+                ErrorCode::Internal, "Aggregate child result encoding failed"))?,
+            "check_runs": check_runs,
+            "merge_evidence": merge_evidence,
+        }));
+    }
+
+    let source_request = definition.source_request.clone();
+    let goal = definition.goal.clone();
+    let criteria = definition.criteria.clone();
+    let mut artifact_value = json!({
+        "task_id": task_id,
+        "rev": rev,
+        "gen": r#gen,
+        "project_id": project_id,
+        "source_request": source_request,
+        "goal": goal,
+        "criteria": criteria,
+        "request": definition,
+        "parent_dependencies": parent_dependencies,
+        "children": child_payloads,
+        "split_by_attempt_id": split_by_attempt_id,
+    });
+    let artifact = bound_aggregate_artifact(&mut artifact_value)?;
+    let payload_digest = core::task_revision_digest(artifact.as_bytes());
+    let candidate = TaskAggregateReview {
+        task_id: task_id.to_owned(),
+        rev,
+        r#gen,
+        project_id,
+        author_attempt_id: split_by_attempt_id.clone(),
+        author_route,
+        author_family,
+    };
+    let result = TaskResult::Report {
+        scope: TaskReportScope::Aggregate {
+            task: task_id.to_owned(),
+            rev,
+            r#gen,
+        },
+        artifact,
+        payload_digest,
+    };
+    Ok(Some((candidate, result)))
+}
+
+fn task_result_scope(result: &TaskResult) -> (&str, i64, i64) {
+    match result {
+        TaskResult::Change { scope, .. } => (&scope.task, scope.rev, scope.r#gen),
+        TaskResult::Report { scope, .. } => (scope.task(), scope.rev(), scope.r#gen()),
+    }
+}
+
+/// Persist only the immutable report result. The caller owns the state
+/// transition and reviewer assignment in the surrounding transaction.
+pub(super) fn store_task_aggregate_report_tx(
+    tx: &Transaction<'_>,
+    candidate: &TaskAggregateReview,
+    result: &TaskResult,
+) -> Result<()> {
+    let TaskResult::Report {
+        scope: TaskReportScope::Aggregate { task, rev, r#gen },
+        ..
+    } = result
+    else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Aggregate review result has non-aggregate provenance",
+        ));
+    };
+    if task != &candidate.task_id || *rev != candidate.rev || *r#gen != candidate.r#gen {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Aggregate review result scope changed",
+        ));
+    }
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET result=?2
+         WHERE id=?1 AND rev=?3 AND gen=?4 AND mode='aggregate' AND kind='report'
+           AND status='held' AND held_reason='children' AND plan_ready=1
+           AND result IS NULL",
+        params![
+            candidate.task_id,
+            encode_json(result)?,
+            candidate.rev,
+            candidate.r#gen
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Aggregate review candidate is no longer current",
+        ));
+    }
+    Ok(())
+}
+
+fn dependency_snapshot(
+    conn: &Connection,
+    raw: &str,
+    require_done: bool,
+) -> Result<Option<Vec<Value>>> {
+    let dependencies: Vec<String> = decode(raw)?;
+    let mut snapshot = Vec::with_capacity(dependencies.len());
+    for dependency in dependencies {
+        let row: Option<(i64, String)> = db!(conn
+            .query_row(
+                "SELECT rev,status FROM tasks WHERE id=?1",
+                [&dependency],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional());
+        let Some((rev, status)) = row else {
+            return Ok(None);
+        };
+        if require_done && status != "done" {
+            return Ok(None);
+        }
+        snapshot.push(json!({"task_id": dependency, "rev": rev, "status": status}));
+    }
+    Ok(Some(snapshot))
+}
+
+fn task_check_references(
+    conn: &Connection,
+    task_id: &str,
+    rev: i64,
+    r#gen: i64,
+) -> Result<Vec<Value>> {
+    let mut statement = db!(conn.prepare(
+        "SELECT id,attempt_id,subject_key,check_id,status,output_digest
+         FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3 ORDER BY id"
+    ));
+    let rows = db!(statement.query_map(params![task_id, rev, r#gen], |row| {
+        Ok(json!({
+            "id": row.get::<_, String>(0)?,
+            "attempt_id": row.get::<_, String>(1)?,
+            "subject_key": row.get::<_, String>(2)?,
+            "check_id": row.get::<_, String>(3)?,
+            "status": row.get::<_, String>(4)?,
+            "output_digest": row.get::<_, Option<String>>(5)?,
+        }))
+    }));
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)
+}
+
+fn task_merge_evidence(conn: &Connection, task_id: &str) -> Result<Vec<Value>> {
+    let mut statement = db!(conn.prepare(
+        "SELECT rev,exported_oid,blocked_reason FROM export_pending
+         WHERE task_id=?1 AND exported_oid IS NOT NULL ORDER BY rev"
+    ));
+    let rows = db!(statement.query_map([task_id], |row| {
+        Ok(json!({
+            "rev": row.get::<_, i64>(0)?,
+            "exported_oid": row.get::<_, String>(1)?,
+            "blocked_reason": row.get::<_, Option<String>>(2)?,
+        }))
+    }));
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sql_error)
+}
+
+fn bound_aggregate_artifact(value: &mut Value) -> Result<String> {
+    let initial = serde_json::to_vec(value)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Aggregate report encoding failed"))?;
+    if initial.len() > MAX_AGGREGATE_REPORT_BYTES {
+        if let Some(children) = value.get_mut("children").and_then(Value::as_array_mut) {
+            for child in children {
+                let Some(result) = child.get_mut("result").and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                let Some(artifact) = result.get("artifact").and_then(Value::as_str) else {
+                    continue;
+                };
+                let bytes = artifact.len();
+                let digest = result.get("payload_digest").cloned().unwrap_or(Value::Null);
+                result.insert("artifact".into(), Value::Null);
+                result.insert(
+                    "artifact_ref".into(),
+                    json!({"payload_digest": digest, "bytes": bytes}),
+                );
+            }
+        }
+        value["artifact_evidence_only"] = Value::Bool(true);
+    }
+    let encoded = serde_json::to_vec(value)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Aggregate report encoding failed"))?;
+    if encoded.len() > MAX_AGGREGATE_REPORT_BYTES {
+        return Err(Error::new(
+            ErrorCode::Unavailable,
+            "Aggregate report exceeds the Store payload bound",
+        ));
+    }
+    String::from_utf8(encoded).map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Aggregate report encoding is not UTF-8",
+        )
+    })
 }
 
 pub(super) fn bind_task_secret_scan_tx(

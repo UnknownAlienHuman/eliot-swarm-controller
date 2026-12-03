@@ -132,6 +132,12 @@ impl Router {
                     )
                 })?;
                 let safe = self.secret_policy_snapshot().redact_text(artifact);
+                if safe != artifact {
+                    return Err(Error::new(
+                        ErrorCode::SecretInPayload,
+                        "The frozen review payload contains a credential",
+                    ));
+                }
                 prompt.push_str("\n\nFrozen result payload\n");
                 prompt.push_str(&eliot_core::fence_untrusted_text(&safe));
             }

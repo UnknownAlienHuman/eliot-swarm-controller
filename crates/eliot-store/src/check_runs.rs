@@ -10,7 +10,9 @@ use super::tasks::{
     settle_task_submission_tx, task_summary,
 };
 use super::*;
-use eliot_core::api::{ProjectPolicyCheck, SecretScanKey, TaskKind, TaskResult, TaskStatus};
+use eliot_core::api::{
+    ProjectPolicyCheck, SecretScanKey, TaskKind, TaskReportScope, TaskResult, TaskStatus,
+};
 use eliot_core::{
     AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
     TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
@@ -230,7 +232,7 @@ impl Store {
                     } else {
                         TaskResultTransition::Report { review: task.review }
                     };
-                    result = Some(TaskResult::Report { scope: scope.clone(), artifact: artifact.clone(), payload_digest });
+                    result = Some(TaskResult::Report { scope: TaskReportScope::Attempt(scope.clone()), artifact: artifact.clone(), payload_digest });
                     (disposition, "task.result_report", None)
                 }
                 TaskDoneObservation::Unavailable(detail) => {
@@ -257,6 +259,7 @@ impl Store {
                     "scope":scope,"submission_seq":submission.seq,"kind":"report",
                 }))?);
             }
+            events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
     }
@@ -569,6 +572,19 @@ impl Store {
             Ok(events)
         })
     }
+}
+
+fn scan_scope_is_ready(state: &core::TaskExecutionState) -> bool {
+    (matches!(
+        state.status,
+        TaskStatus::Checking | TaskStatus::Queued | TaskStatus::Integrating
+    ) || state.status == TaskStatus::Held && state.held_reason.as_deref() == Some("analysis"))
+        && state.current_attempt.as_ref().is_some_and(|attempt| {
+            matches!(
+                attempt.status,
+                AttemptStatus::Parked | AttemptStatus::Stopped
+            )
+        })
 }
 
 fn secret_scan_subject_key(key: &SecretScanKey) -> Result<String> {

@@ -135,6 +135,13 @@ impl Router {
                         if let Some(task) = task_event_key(&event) {
                             deferred.remove(task);
                             queue.push(task.to_owned());
+                            if matches!(event.kind.as_str(), "task.done" | "task.cancelled")
+                                && let Some(parent) = self.inner.store.lock().await
+                                    .task_aggregate_parent_for_child(task)?
+                            {
+                                deferred.remove(&parent);
+                                queue.push(parent);
+                            }
                         }
                         if shared_task_wake(&event) {
                             self.queue_ready_tasks(&mut queue).await?;
@@ -230,6 +237,9 @@ impl Router {
         for key in store.task_controller_keys(now_ms(), false)? {
             queue.push(key);
         }
+        for key in store.task_aggregate_work_keys()? {
+            queue.push(key);
+        }
         for key in store.task_result_work_keys()? {
             queue.push(key);
         }
@@ -237,13 +247,11 @@ impl Router {
     }
 
     async fn queue_ready_tasks(&self, queue: &mut TaskQueue) -> Result<()> {
-        let keys = self
-            .inner
-            .store
-            .lock()
-            .await
-            .task_controller_keys(now_ms(), true)?;
-        for key in keys {
+        let store = self.inner.store.lock().await;
+        for key in store.task_controller_keys(now_ms(), true)? {
+            queue.push(key);
+        }
+        for key in store.task_aggregate_work_keys()? {
             queue.push(key);
         }
         Ok(())
@@ -258,12 +266,17 @@ impl Router {
             let mut store = self.inner.store.lock().await;
             let events = store.advance_task_budget(task_id, now_ms())?;
             self.publish_locked(&events);
+            let events = store.apply_drained_task_plan(task_id, now_ms())?;
+            self.publish_locked(&events);
+            let events = store.replan_after_child_cancellation(task_id, now_ms())?;
+            self.publish_locked(&events);
         }
         self.expire_task_claim(task_id).await?;
         self.claim_ready_task(task_id).await?;
         self.reconcile_task_manager(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
         self.claim_task_analyst(task_id).await?;
+        self.claim_task_aggregate_reviewer(task_id).await?;
         self.claim_task_reviewer(task_id).await?;
         if can_dispatch {
             let store = self.inner.store.lock().await;
@@ -278,6 +291,45 @@ impl Router {
             }
         }
         Ok(None)
+    }
+
+    async fn claim_task_aggregate_reviewer(&self, task: &str) -> Result<()> {
+        let candidate = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_aggregate_review_candidate(task)?;
+        let Some(candidate) = candidate else {
+            return Ok(());
+        };
+        let choices = self
+            .qualified_independent_task_routes(
+                &candidate.project_id,
+                &candidate.author_route,
+                candidate.author_family.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .map(|route| TaskAnalysisRoute {
+                binding: route.binding,
+                qualification: route.qualification,
+                independence: route.independence,
+            })
+            .collect::<Vec<_>>();
+        let mut store = self.inner.store.lock().await;
+        match store.admit_task_aggregate_reviewer(
+            &candidate,
+            &choices,
+            &operation_id(),
+            &operation_id(),
+            now_ms(),
+        ) {
+            Ok(events) => self.publish_locked(&events),
+            Err(error) if transient_admission_change(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     async fn claim_task_analyst(&self, task: &str) -> Result<()> {
@@ -350,7 +402,7 @@ impl Router {
         family: Option<&str>,
     ) -> Result<Vec<TaskAnalysisRoute>> {
         Ok(self
-            .qualified_task_analysis_routes(project, author, family)
+            .qualified_independent_task_routes(project, author, family)
             .await?
             .into_iter()
             .map(|candidate| TaskAnalysisRoute {
@@ -1239,12 +1291,25 @@ impl Router {
                 .await?
         } else if intent.attempt.role == AttemptRole::Manager {
             let scope = &intent.scope;
+            let context = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_manager_plan_context(scope)?;
+            if self.secret_policy_snapshot().contains_value(&context) {
+                return Err(Error::new(
+                    ErrorCode::SecretInPayload,
+                    "Task plan context contains a credential",
+                ));
+            }
             format!(
                 "Read .swarm/task.md and plan the goal without editing project files. \
                  Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
                  Use task_id {}, rev {}, gen {}, and attempt_id {}. \
                  Include each child's allocation and the original criterion IDs it covers. \
-                 After an accepted_pending receipt, your plan is queued for application after this Attempt stops.",
+                 After an accepted_pending receipt, your plan is queued for application after this Attempt stops. \
+                 Use the committed child and review evidence below when updating a plan.\n\n{context}",
                 scope.task, scope.rev, scope.r#gen, scope.attempt_id,
             )
         } else if intent.attempt.role == AttemptRole::Analyst {
@@ -1266,10 +1331,24 @@ impl Router {
             format!(
                 "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
             )
+        } else if let Some(continuation) = intent.continuation {
+            continuation
         } else {
-            intent
-                .continuation
-                .unwrap_or_else(|| TASK_INITIAL_INPUT.to_owned())
+            let findings = self
+                .inner
+                .store
+                .lock()
+                .await
+                .previous_review_findings(&intent.scope)?;
+            if let Some(findings) = findings {
+                let safe = self.secret_policy_snapshot().redact_text(&findings);
+                format!(
+                    "{TASK_INITIAL_INPUT}\n\nAddress the previous review findings before submitting done.\n\n{}",
+                    eliot_core::fence_untrusted_text(&safe)
+                )
+            } else {
+                TASK_INITIAL_INPUT.to_owned()
+            }
         };
         Ok(TaskAttemptRuntime {
             scope: intent.scope,
