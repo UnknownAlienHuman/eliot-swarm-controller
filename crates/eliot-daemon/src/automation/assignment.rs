@@ -109,6 +109,44 @@ pub(crate) async fn prepare(
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment max_busy must be positive"))?;
 
     router.require_assignment_slot(key, max_busy).await?;
+    let (brief, text) = select_brief(router, key, folder, include).await?;
+
+    // Goal-owned work freezes the brief's Goal into the launch, so Store
+    // installs it with the Agent before any native dispatch.
+    let goal = assignment
+        .get("goal")
+        .map(|goal| {
+            serde_json::from_value::<eliot_core::api::AssignmentGoal>(goal.clone())
+                .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal is invalid"))
+        })
+        .transpose()?;
+    request.args["text"] = Value::String(text);
+    request.args["assignment"] = serde_json::json!({
+        "key": key,
+        "brief": brief,
+        "max_busy": max_busy,
+    });
+    if let Some(name) = include {
+        request.args["assignment"]["include"] = Value::String(name.to_owned());
+    }
+    if let Some(goal) = goal {
+        goal.validate()?;
+        let text = goal.definition(&brief).text;
+        let mut fields = serde_json::to_value(goal)
+            .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal cannot be encoded"))?;
+        fields["text"] = Value::String(text);
+        request.args["assignment"]["goal"] = fields;
+    }
+    request.validate()?;
+    Ok(request)
+}
+
+async fn select_brief(
+    router: &Router,
+    key: &str,
+    folder: &str,
+    include: Option<&str>,
+) -> eliot_core::Result<(String, String)> {
     let root = canonical_directory(Path::new(folder))?;
     let ready_root = root.join(READY_DIRECTORY);
     let ready_root = match fs::symlink_metadata(&ready_root) {
@@ -165,48 +203,18 @@ pub(crate) async fn prepare(
         }
         settling = true;
     }
-    let (brief, text) =
-        selected.ok_or_else(|| match (settling, requires_include && include.is_none()) {
-            (true, _) => Error::new(
-                ErrorCode::BriefSettling,
-                "assignment briefs are still settling",
-            ),
-            (false, true) => Error::new(
-                ErrorCode::BriefRequiresInclude,
-                "an older brief requires explicit Owner inclusion",
-            ),
-            (false, false) => Error::new(ErrorCode::NotFound, "assignment folder has no new brief")
-                .with_where(EMPTY_FOLDER),
-        })?;
-
-    // Goal-owned work freezes the brief's Goal into the launch, so Store
-    // installs it with the Agent before any native dispatch.
-    let goal = assignment
-        .get("goal")
-        .map(|goal| {
-            serde_json::from_value::<eliot_core::api::AssignmentGoal>(goal.clone())
-                .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal is invalid"))
-        })
-        .transpose()?;
-    request.args["text"] = Value::String(text);
-    request.args["assignment"] = serde_json::json!({
-        "key": key,
-        "brief": brief,
-        "max_busy": max_busy,
-    });
-    if let Some(name) = include {
-        request.args["assignment"]["include"] = Value::String(name.to_owned());
-    }
-    if let Some(goal) = goal {
-        goal.validate()?;
-        let text = goal.definition(&brief).text;
-        let mut fields = serde_json::to_value(goal)
-            .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal cannot be encoded"))?;
-        fields["text"] = Value::String(text);
-        request.args["assignment"]["goal"] = fields;
-    }
-    request.validate()?;
-    Ok(request)
+    selected.ok_or_else(|| match (settling, requires_include && include.is_none()) {
+        (true, _) => Error::new(
+            ErrorCode::BriefSettling,
+            "assignment briefs are still settling",
+        ),
+        (false, true) => Error::new(
+            ErrorCode::BriefRequiresInclude,
+            "an older brief requires explicit Owner inclusion",
+        ),
+        (false, false) => Error::new(ErrorCode::NotFound, "assignment folder has no new brief")
+            .with_where(EMPTY_FOLDER),
+    })
 }
 
 fn canonical_directory(path: &Path) -> eliot_core::Result<PathBuf> {

@@ -121,6 +121,183 @@ pub(super) const PENDING_TASK_DONE: &str = "
       AND json_extract(e.data,'$.scope.gen')=t.gen
       AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id";
 
+struct TaskAdmission<'a> {
+    principal: &'a str,
+    id: &'a str,
+    method: &'a str,
+    secrets: &'a core::SecretPolicy,
+    now: i64,
+    payload: Value,
+    digest: Vec<u8>,
+}
+
+impl<'a> TaskAdmission<'a> {
+    fn prepare(
+        principal: &'a str,
+        id: &'a str,
+        method: &'a str,
+        request: &impl serde::Serialize,
+        secrets: &'a core::SecretPolicy,
+        now: i64,
+    ) -> Result<Self> {
+        validate_ulid(id)?;
+        require_nonempty(principal, "principal")?;
+        let payload = serde_json::to_value(request)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task request encoding failed"))?;
+        let digest = canonical::digest(&payload)?;
+        Ok(Self {
+            principal,
+            id,
+            method,
+            secrets,
+            now,
+            payload,
+            digest,
+        })
+    }
+
+    fn commit(
+        self,
+        tx: &Transaction<'_>,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
+    ) -> Result<Change<TaskMutationResponse>> {
+        let Self {
+            principal,
+            id,
+            method,
+            secrets,
+            now,
+            payload,
+            digest,
+        } = self;
+        if let Some(value) = replay(tx, id, principal, method, &digest)? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        if command_binding(tx, id)?.is_some() || write_exists(tx, id)? {
+            return Err(Error::new(
+                ErrorCode::IdConflict,
+                "Task operation id is already bound to another mutation",
+            ));
+        }
+        ensure_no_digest_id(tx, id, "Task operation id is bound to a completion digest")?;
+        validate_id_age(id, now)?;
+        if secrets.contains_native_value(&payload) {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task definition contains a credential",
+            ));
+        }
+        let control = task_control_context(tx, principal, method, &payload)?;
+        let value = apply(tx)?;
+        db!(insert_write_tx(
+            tx, id, principal, method, &digest, "null", now
+        ));
+        let deferred_edit = method == "task.edit"
+            && matches!(
+                value.edit_disposition,
+                Some(eliot_core::api::TaskEditDisposition::AcceptedPending)
+            );
+        let receipt = if deferred_edit {
+            json!({"response": value, "request": &payload})
+        } else {
+            serde_json::to_value(&value)
+                .map_err(|_| Error::new(ErrorCode::Internal, "Task receipt encoding failed"))?
+        };
+        insert_task_admission_tx(
+            tx,
+            id,
+            principal,
+            method,
+            &digest,
+            &value.task_id,
+            &receipt,
+            now,
+        )?;
+        let kind = if method == "task.create" {
+            "task.created"
+        } else if deferred_edit {
+            "task.edit_pending"
+        } else {
+            "task.edited"
+        };
+        let event = insert_daemon_event(tx, now, kind, "task", None, None, json!(value))?;
+        record_task_control_tx(
+            tx,
+            control,
+            principal,
+            method,
+            &digest,
+            payload,
+            secrets,
+            &value,
+            std::slice::from_ref(&event),
+            now,
+        )?;
+        Ok(Change {
+            value,
+            events: vec![event],
+        })
+    }
+}
+
+fn create_task_definition_tx(
+    tx: &Transaction<'_>,
+    request: &TaskCreateRequest,
+    policy: Result<AcceptedWorkflowPolicy>,
+    scope_admission: Result<()>,
+    now: i64,
+) -> Result<TaskMutationResponse> {
+    request.validate()?;
+    require_registered_task_project(tx, &request.definition.project_id)?;
+    scope_admission?;
+    let policy = policy?;
+    let budget_error = || {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Accepted workflow Task budget exceeds Store bounds",
+        )
+    };
+    let attempts_left = i64::try_from(policy.budget.attempts).map_err(|_| budget_error())?;
+    let wall_left_ms = i64::try_from(policy.budget.wall_hours)
+        .ok()
+        .and_then(|hours| hours.checked_mul(3_600_000))
+        .ok_or_else(budget_error)?;
+    let usd_left = policy.budget.usd.as_f64();
+    check_dependencies(tx, &request.id, &request.definition.depends)?;
+    let mut definition = request.definition.clone();
+    let review = *definition.review.get_or_insert(policy.review.enabled);
+    let (status, held_reason) = match definition.mode {
+        TaskMode::Direct => (TaskStatus::Ready, None),
+        TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
+    };
+    db!(tx.execute(
+    "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,project_id,
+       budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,usd_left,
+       counters,created_at,updated_at)
+     VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?1,?11,?12,?13,?14,?15,?16,?16)",
+    params![request.id, enum_text(status)?, definition.source_request,
+        encode_json(&definition.scope)?, enum_text(definition.kind)?,
+        enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
+        held_reason, definition.project_id, policy.workflow_rev, attempts_left,
+        wall_left_ms, usd_left, initial_task_counters()?, now],
+));
+    insert_revision(tx, &request.id, 1, None, &definition)?;
+    sync_task_wait_tx(tx, &request.id, held_reason, now)?;
+    Ok(TaskMutationResponse {
+        id: request.id.clone(),
+        task_id: request.id.clone(),
+        rev: 1,
+        status,
+        budget_root_id: request.id.clone(),
+        held_reason: held_reason.map(str::to_owned),
+        plan_ready: false,
+        edit_disposition: None,
+    })
+}
+
 impl Store {
     pub fn release_expired_integration_review_reservations(
         &mut self,
@@ -331,55 +508,7 @@ impl Store {
             request,
             secrets,
             now,
-            |tx| {
-                request.validate()?;
-                require_registered_task_project(tx, &request.definition.project_id)?;
-                scope_admission?;
-                let policy = policy?;
-                let budget_error = || {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Accepted workflow Task budget exceeds Store bounds",
-                    )
-                };
-                let attempts_left =
-                    i64::try_from(policy.budget.attempts).map_err(|_| budget_error())?;
-                let wall_left_ms = i64::try_from(policy.budget.wall_hours)
-                    .ok()
-                    .and_then(|hours| hours.checked_mul(3_600_000))
-                    .ok_or_else(budget_error)?;
-                let usd_left = policy.budget.usd.as_f64();
-                check_dependencies(tx, &request.id, &request.definition.depends)?;
-                let mut definition = request.definition.clone();
-                let review = *definition.review.get_or_insert(policy.review.enabled);
-                let (status, held_reason) = match definition.mode {
-                    TaskMode::Direct => (TaskStatus::Ready, None),
-                    TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
-                };
-                db!(tx.execute(
-                "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,project_id,
-                   budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,usd_left,
-                   counters,created_at,updated_at)
-                 VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?1,?11,?12,?13,?14,?15,?16,?16)",
-                params![request.id, enum_text(status)?, definition.source_request,
-                    encode_json(&definition.scope)?, enum_text(definition.kind)?,
-                    enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
-                    held_reason, definition.project_id, policy.workflow_rev, attempts_left,
-                    wall_left_ms, usd_left, initial_task_counters()?, now],
-            ));
-                insert_revision(tx, &request.id, 1, None, &definition)?;
-                sync_task_wait_tx(tx, &request.id, held_reason, now)?;
-                Ok(TaskMutationResponse {
-                    id: request.id.clone(),
-                    task_id: request.id.clone(),
-                    rev: 1,
-                    status,
-                    budget_root_id: request.id.clone(),
-                    held_reason: held_reason.map(str::to_owned),
-                    plan_ready: false,
-                    edit_disposition: None,
-                })
-            },
+            |tx| create_task_definition_tx(tx, request, policy, scope_admission, now),
         )
     }
 
@@ -397,90 +526,15 @@ impl Store {
         now: i64,
         apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
     ) -> Result<Change<TaskMutationResponse>> {
-        validate_ulid(id)?;
-        require_nonempty(principal, "principal")?;
-        let payload = serde_json::to_value(request)
-            .map_err(|_| Error::new(ErrorCode::Internal, "Task request encoding failed"))?;
-        let digest = canonical::digest(&payload)?;
+        let admission = TaskAdmission::prepare(principal, id, method, request, secrets, now)?;
         self.ensure_committed_reads()?;
-        if let Some(value) = replay(&self.connection, id, principal, method, &digest)? {
+        if let Some(value) = replay(&self.connection, id, principal, method, &admission.digest)? {
             return Ok(Change {
                 value,
                 events: Vec::new(),
             });
         }
-        self.task_write(|tx| {
-            if let Some(value) = replay(tx, id, principal, method, &digest)? {
-                return Ok(Change {
-                    value,
-                    events: Vec::new(),
-                });
-            }
-            if command_binding(tx, id)?.is_some() || write_exists(tx, id)? {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "Task operation id is already bound to another mutation",
-                ));
-            }
-            ensure_no_digest_id(tx, id, "Task operation id is bound to a completion digest")?;
-            validate_id_age(id, now)?;
-            if secrets.contains_native_value(&payload) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "Task definition contains a credential",
-                ));
-            }
-            let control = task_control_context(tx, principal, method, &payload)?;
-            let value = apply(tx)?;
-            db!(insert_write_tx(
-                tx, id, principal, method, &digest, "null", now
-            ));
-            let deferred_edit = method == "task.edit"
-                && matches!(
-                    value.edit_disposition,
-                    Some(eliot_core::api::TaskEditDisposition::AcceptedPending)
-                );
-            let receipt = if deferred_edit {
-                json!({"response": value, "request": request})
-            } else {
-                serde_json::to_value(&value)
-                    .map_err(|_| Error::new(ErrorCode::Internal, "Task receipt encoding failed"))?
-            };
-            insert_task_admission_tx(
-                tx,
-                id,
-                principal,
-                method,
-                &digest,
-                &value.task_id,
-                &receipt,
-                now,
-            )?;
-            let kind = if method == "task.create" {
-                "task.created"
-            } else if deferred_edit {
-                "task.edit_pending"
-            } else {
-                "task.edited"
-            };
-            let event = insert_daemon_event(tx, now, kind, "task", None, None, json!(value))?;
-            record_task_control_tx(
-                tx,
-                control,
-                principal,
-                method,
-                &digest,
-                payload,
-                secrets,
-                &value,
-                std::slice::from_ref(&event),
-                now,
-            )?;
-            Ok(Change {
-                value,
-                events: vec![event],
-            })
-        })
+        self.task_write(|tx| admission.commit(tx, apply))
     }
 
     pub fn list_tasks(&self, request: &TaskListRequest) -> Result<TaskListResponse> {
