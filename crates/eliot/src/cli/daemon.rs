@@ -320,7 +320,11 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
             )
             .await
         }
-        Err(error) if error.code == ErrorCode::Unavailable => {
+        Err(error)
+            if error.code == ErrorCode::Unavailable
+                || (error.code == ErrorCode::PlatformIo
+                    && error.failure_where.as_deref() == Some("client.rpc.before_send")) =>
+        {
             print_offline_restart_failures(&data_dir, json_output)?;
             Err(error)
         }
@@ -437,6 +441,16 @@ fn print_offline_restart_failures(data_dir: &Path, json_output: bool) -> Result<
     let Ok(data) = eliot_client::DataDir::open_existing(data_dir) else {
         return Ok(());
     };
+    // A daemon killed before shutdown can leave its metadata and socket behind.
+    // Confirm the recorded process has exited before presenting offline evidence.
+    let daemon_down = match data.read_daemon_info() {
+        Ok(None) => true,
+        Ok(Some(info)) => eliot_client::daemon_alive(&info).is_ok_and(|alive| !alive),
+        Err(_) => false,
+    };
+    if !daemon_down {
+        return Ok(());
+    }
     let failures = eliot_daemon::crash::restart_failures(data.path()).map_err(Failure::for_read)?;
     if failures.is_empty() {
         return Ok(());
