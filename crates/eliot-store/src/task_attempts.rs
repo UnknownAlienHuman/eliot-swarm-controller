@@ -589,6 +589,32 @@ pub(super) fn task_source_runtime_on(
         })
 }
 
+pub(super) fn require_task_source_scope_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+    batch: &CommandScope,
+) -> Result<()> {
+    if batch == runtime {
+        return Ok(());
+    }
+    let issue_matches: bool = db!(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_runtime_intents
+             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
+               AND source_runtime_id=?2 AND scope_json=?3
+         )",
+        params![batch.op_id, runtime.op_id, encode_json(batch)?],
+        |row| row.get(0),
+    ));
+    if !issue_matches {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task native facts are not bound to a recorded start or revision intent",
+        ));
+    }
+    Ok(())
+}
+
 /// Identify the last admitted native turn using the retained Runtime identity.
 /// A pending batch is evidence only under that exact source and Attempt.
 fn require_task_terminal_turn<'a>(
@@ -644,21 +670,23 @@ fn require_task_terminal_turn<'a>(
         params![scope.task, scope.r#gen, scope.attempt_id, runtime_id, turn],
         |row| row.get(0),
     ));
-    let pending_terminal = pending_source.is_some_and(|source| {
-        source.op_id == runtime_id
-            && source.execution_scope() == scope.execution_scope()
-            && pending.into_iter().any(|batch| {
-                batch.scope.execution_scope() == source.execution_scope()
-                    && batch.events.iter().any(|event| {
-                        event.kind == "turn.completed"
-                            && event.data["turn_id"].as_str() == Some(turn.as_str())
-                            && matches!(
-                                event.data["outcome"].as_str(),
-                                Some("success" | "failure" | "interrupted")
-                            )
-                    })
-            })
-    });
+    let mut pending_terminal = false;
+    if let Some(source) = pending_source {
+        if source.op_id != runtime_id || source.execution_scope() != scope.execution_scope() {
+            return Err(missing());
+        }
+        for batch in pending {
+            require_task_source_scope_on(conn, source, &batch.scope)?;
+            pending_terminal |= batch.events.iter().any(|event| {
+                event.kind == "turn.completed"
+                    && event.data["turn_id"].as_str() == Some(turn.as_str())
+                    && matches!(
+                        event.data["outcome"].as_str(),
+                        Some("success" | "failure" | "interrupted")
+                    )
+            });
+        }
+    }
     if committed || pending_terminal {
         Ok(())
     } else {

@@ -472,34 +472,6 @@ fn task_start_intent(
         })
 }
 
-fn require_task_source_scope(
-    connection: &Connection,
-    runtime: &core::CommandScope,
-    batch: &core::CommandScope,
-) -> Result<()> {
-    if batch == runtime {
-        return Ok(());
-    }
-    let issue_matches: bool = connection
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM task_runtime_intents
-                 WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
-                   AND source_runtime_id=?2 AND scope_json=?3
-             )",
-            params![batch.op_id, runtime.op_id, encode_json(batch)?],
-            |row| row.get(0),
-        )
-        .map_err(sql_error)?;
-    if !issue_matches {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task native facts are not bound to a recorded start or revision intent",
-        ));
-    }
-    Ok(())
-}
-
 struct RetainedTaskEvent {
     seq: i64,
     kind: String,
@@ -748,7 +720,7 @@ impl Store {
                 "Task source was not opened before native facts",
             ));
         }
-        require_task_source_scope(&tx, runtime, &batch.scope)?;
+        task_attempts::require_task_source_scope_on(&tx, runtime, &batch.scope)?;
         let current = match super::task_attempts::require_current_task_scope_on(&tx, &batch.scope) {
             Ok(()) => {
                 super::task_attempts::task_source_runtime_on(&tx, &batch.scope)?.as_ref()
