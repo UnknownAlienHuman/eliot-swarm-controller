@@ -1136,8 +1136,21 @@ async fn put_events(
     let subject = binding.expected_subject()?;
     if let Some(frame) = runtime_source_frame {
         let proved = match intake.journal {
-            Some(journal) if !is_child && subject.is_none() => {
-                journal.proves_agent_source(frame, digest).await?
+            Some(journal) if subject.is_none() => {
+                journal
+                    .proves_agent_source(
+                        frame,
+                        digest,
+                        eliot_core::ExecutionScope::AgentGeneration {
+                            agent_id: binding.agent_id.to_owned(),
+                            generation: binding.generation,
+                        },
+                        eliot_core::ExecutionScope::AgentGeneration {
+                            agent_id: gap.agent_id.clone(),
+                            generation: gap.generation,
+                        },
+                    )
+                    .await?
             }
             _ => false,
         };

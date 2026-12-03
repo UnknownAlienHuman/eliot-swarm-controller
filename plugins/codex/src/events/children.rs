@@ -1610,9 +1610,9 @@ impl EventProcessor {
         }
         let turn_usage = state
             .turn_usage
-            .take()
+            .as_ref()
             .filter(|(turn_id, _, _)| turn_id == &notification.turn.id)
-            .and_then(|(_, baseline, latest)| turn_expenditure(&baseline, &latest));
+            .and_then(|(_, baseline, latest)| turn_expenditure(baseline, latest));
         if let Some(usage) = turn_usage {
             data["usage"] = serde_json::to_value(usage).map_err(|_| {
                 Error::new(
@@ -1623,8 +1623,8 @@ impl EventProcessor {
         }
         let policy = SecretPolicy::new(self.secrets.iter().cloned());
         attach_native_error(&mut data, notification.turn.error.as_ref(), &policy);
-        if let Some(text) = state.final_text.take() {
-            attach_final_text(&mut data, &text);
+        if let Some(text) = state.final_text.as_deref() {
+            attach_final_text(&mut data, text);
         }
         let native_id = event_id(
             child_thread,
@@ -1635,6 +1635,8 @@ impl EventProcessor {
         state
             .commit_event(sink, &host, &credential, "turn.completed", native_id, data)
             .await?;
+        state.final_text = None;
+        state.turn_usage = None;
         state.lifecycle.completed(Some(&status_text));
         Ok(())
     }
