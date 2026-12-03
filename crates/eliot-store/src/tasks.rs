@@ -2402,12 +2402,23 @@ pub(super) fn record_aggregate_review_outcome_tx(
          WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4
            AND mode='aggregate' AND status='review' AND plan_ready
          RETURNING CAST(json_extract(counters,'$.review_rejects') AS INTEGER)",
-        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id, accepted],
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            accepted
+        ],
         |row| row.get(0),
     )
     .optional()
     .map_err(sql_error)?
-    .ok_or_else(|| Error::new(ErrorCode::StaleSubject, "Aggregate review is no longer current"))
+    .ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleSubject,
+            "Aggregate review is no longer current",
+        )
+    })
 }
 
 pub(super) fn write_task_plan_pending_tx(
