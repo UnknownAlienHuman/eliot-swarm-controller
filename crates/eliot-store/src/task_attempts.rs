@@ -565,7 +565,7 @@ mod runtime {
                  OR i.op_id GLOB 'edit-stop-*' OR i.op_id GLOB 'review-ttl-stop-*' OR
                  (a.role='manager' AND i.op_id=t.plan_pending_id) OR
                  CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
-                       ELSE i.reason END IN ('revision_boundary_timeout','manager_plan')))
+                       ELSE i.reason END IN ('revision_boundary_timeout','manager_plan','cancel')))
             OR (
               i.kind='start' AND i.state IN ('sending','unknown') AND i.rev<t.rev
               AND t.current_attempt_id=i.attempt_id AND t.status IN ('claimed','running')
@@ -1244,12 +1244,17 @@ mod runtime {
             &self.connection,
             "SELECT i.scope_json FROM task_runtime_intents i
              JOIN task_attempts a ON a.task_id=i.task_id AND a.gen=i.gen AND a.attempt_id=i.attempt_id
+             JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
              WHERE i.kind='start' AND i.state IN ('sending','unknown','applied')
                AND a.status IN ('starting','running','stopping','lost')
                AND NOT EXISTS (SELECT 1 FROM task_runtime_intents park
                  WHERE park.attempt_id=i.attempt_id AND park.kind='stop'
                    AND (park.op_id GLOB 'result-park-*' OR park.op_id GLOB 'detector-park-*'
-                     OR park.op_id GLOB 'verdict-stop-*' OR park.op_id GLOB 'edit-stop-*') AND park.state IN ('planned','sending','unknown'))
+                     OR park.op_id GLOB 'verdict-stop-*' OR park.op_id GLOB 'edit-stop-*'
+                     OR (i.state='applied' AND c.stop_proof_json IS NOT NULL
+                       AND CASE WHEN json_valid(park.reason) THEN json_extract(park.reason,'$.reason')
+                                ELSE park.reason END = 'cancel'))
+                   AND park.state IN ('planned','sending','unknown'))
                AND i.op_id=(SELECT newest.op_id FROM task_runtime_intents newest
                  WHERE newest.task_id=i.task_id AND newest.gen=i.gen
                    AND newest.attempt_id=i.attempt_id AND newest.kind='start'
@@ -1952,7 +1957,28 @@ mod runtime {
             }
             self.task_write(|tx| {
             require_stop_receipt_state(tx, scope, &["sending"])?;
-            if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
+            let (process, existing): (Option<String>, Option<String>) = tx.query_row(
+                "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                params![scope.task, scope.r#gen, scope.attempt_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(sql_error)?;
+            let encoded = encode_runtime_json(proof)?;
+            if let Some(existing) = &existing {
+                if *existing != encoded {
+                    return Err(Error::new(ErrorCode::IdConflict, "Task Attempt already has different stop proof"));
+                }
+                let start_open: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1 AND gen=?2
+                     AND attempt_id=?3 AND kind='start' AND state IN ('sending','unknown'))",
+                    params![scope.task, scope.r#gen, scope.attempt_id],
+                    |row| row.get(0),
+                ).map_err(sql_error)?;
+                if start_open || (matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) && process.is_some()) {
+                    return Err(Error::new(ErrorCode::ProcessCustodyUnproven,
+                        "Task stop proof cannot settle custody while a start is unresolved"));
+                }
+            } else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) {
                 let absent: bool = tx.query_row(
                     "SELECT i.state IN ('planned','superseded','refused')
                        AND c.process_identity_json IS NULL AND c.workspace_state IN ('not_reserved','ready','removed')
@@ -1977,45 +2003,19 @@ mod runtime {
                     ));
                 }
             }
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT stop_proof_json FROM task_attempt_custody
-                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                    params![scope.task, scope.r#gen, scope.attempt_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error)?
-                .flatten();
-            let encoded = encode_runtime_json(proof)?;
-            if let Some(existing) = existing {
-                if existing != encoded {
-                    return Err(Error::new(ErrorCode::IdConflict, "Task Attempt already has different stop proof"));
-                }
-                return Ok(Change { value: false, events: Vec::new() });
-            }
             if let TaskStopProof::ProcessExited { identity, .. } = proof {
-                let process: Option<String> = tx
-                    .query_row(
-                        "SELECT process_identity_json FROM task_attempt_custody
-                         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
-                        params![scope.task, scope.r#gen, scope.attempt_id],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_error)?
-                    .flatten();
                 let stored: Option<ProcessIdentity> = process.as_deref().map(decode_runtime_json).transpose()?;
                 if stored.as_ref() != Some(identity) {
                     return Err(Error::new(ErrorCode::Conflict, "Task stop proof does not match recorded process"));
                 }
             }
-            let changed = tx.execute(
-                "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND stop_proof_json IS NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id, encoded, now],
-            ).map_err(sql_error)?;
-            if changed != 1 { return Ok(Change { value: false, events: Vec::new() }); }
+            if existing.is_none() {
+                tx.execute(
+                    "UPDATE task_attempt_custody SET stop_proof_json=?4,updated_at=?5
+                     WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
+                    params![scope.task, scope.r#gen, scope.attempt_id, encoded, now],
+                ).map_err(sql_error)?;
+            }
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let native_session: bool = tx.query_row(
                 "SELECT native_scope IS NOT NULL AND native_ref IS NOT NULL FROM task_attempt_custody
@@ -2094,7 +2094,7 @@ mod runtime {
                        (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*'
                         OR op_id GLOB 'edit-stop-*' OR op_id GLOB 'review-ttl-stop-*'
                         OR CASE WHEN json_valid(reason) THEN json_extract(reason,'$.reason')
-                                ELSE reason END = 'manager_plan'
+                                ELSE reason END IN ('manager_plan','cancel')
                         OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?3 AND t.plan_pending_id=?1))))",
                         params![
                             scope.op_id,
@@ -2246,7 +2246,21 @@ mod runtime {
                 ).map_err(sql_error)?;
                 (state, decode_runtime_json(&raw)?, Vec::new())
             } else {
-                let event = if state.status == TaskStatus::Review && intent.attempt.role == AttemptRole::Reviewer {
+                let event = if state.status == TaskStatus::Running && state.rev == start.rev
+                    && intent.attempt.role == AttemptRole::Executor
+                    && intent.attempt.status == AttemptStatus::Starting
+                    && intent.attempt.budget_charge == BudgetCharge::Spent
+                    && intent.attempt.native_work != NativeWorkEvidence::ConfirmedAbsent
+                    && start.op_id.starts_with("edit-resume-") && intent.initial_turn_op_id.is_none()
+                {
+                    // The resumed process exited before a turn was dispatched for the edited Task.
+                    // Keep the previous Attempt charge and use the bounded resume failure path.
+                    TaskExecutionEvent::LaunchRefused {
+                        scope: start.clone(), route_failure: false,
+                        native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
+                        auxiliary_exhausted: false,
+                    }
+                } else if state.status == TaskStatus::Review && intent.attempt.role == AttemptRole::Reviewer {
                     let exhausted = super::super::tasks::record_review_restart_tx(tx, &start.task)?;
                     if exhausted {
                         super::super::tasks::remember_review_hold_tx(tx, &start.task)?;
@@ -4101,13 +4115,19 @@ fn task_held_edit_resume_on(
         Err(error) if error.code == ErrorCode::SourceIntegrity => return Ok(None),
         Err(error) => return Err(error),
     }
-    let continuation = task_check_continuation_on(
-        tx,
-        &state.task_id,
-        format!("edit-resume-{edit_id}"),
-        "The Owner updated the Task. Read the new Task definition before continuing.".to_owned(),
-    )?;
-    Ok((!continuation.wait_for_budget).then_some((runtime.attempt, continuation)))
+    let (wall_left, wall_reserved, usd_left, unresolved) = budget_balance(tx, &state.task_id)?;
+    if wall_left <= wall_reserved || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
+        return Ok(None);
+    }
+    Ok(Some((
+        runtime.attempt,
+        core::TaskCheckContinuation {
+            op_id: format!("edit-resume-{edit_id}"),
+            text: "The Owner updated the Task. Read the new Task definition before continuing."
+                .to_owned(),
+            wait_for_budget: false,
+        },
+    )))
 }
 
 fn supersede_unsent_task_commands(
