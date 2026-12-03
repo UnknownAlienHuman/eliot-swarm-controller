@@ -258,6 +258,10 @@ impl Router {
                             .task_budget_approve(RpcParams::new(&action.args), principal)
                             .await
                             .map(RpcReply::into_value),
+                        "task.gate.decide" => self
+                            .task_gate_decide(RpcParams::new(&action.args), principal)
+                            .await
+                            .map(RpcReply::into_value),
                         "provider.clear_hold" => self
                             .provider_clear_hold(RpcParams::new(&action.args), principal)
                             .await

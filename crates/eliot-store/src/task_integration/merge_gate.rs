@@ -1,8 +1,14 @@
 //! Owner decisions for one frozen main-publication Step.
 
 use super::*;
-use crate::task_attempts::{persist_task_execution_transition_tx, task_held_resume_on};
-use crate::tasks::{TASK_GATE_DECIDE, set_task_merge_gate_tx};
+use crate::task_attempts::{
+    decide_dependency_gate_tx, decide_verdict_gate_tx, persist_task_execution_transition_tx,
+    task_held_resume_on, verdict_task_gate_on,
+};
+use crate::tasks::{
+    TASK_GATE_DECIDE, TaskAdmission, TaskAdmissionOutcome, dependency_task_gate_on,
+    set_task_merge_gate_tx,
+};
 use eliot_core::api::{
     TaskGateDecisionRequest, TaskGateGetResponse, TaskGateState, TaskGateSubject, TaskGateView,
     TaskMutationResponse,
@@ -26,7 +32,7 @@ impl Store {
         self.ensure_committed_reads()?;
         task_summary(&self.connection, task)?;
         Ok(TaskGateGetResponse {
-            gate: task_gate_on(&self.connection, task)?,
+            gate: task_gate_view_on(&self.connection, task)?,
         })
     }
 
@@ -70,93 +76,122 @@ impl Store {
                 "Gate decisions require Owner authority",
             ));
         }
-        self.admit_task(
+        let admission = TaskAdmission::prepare(
             principal,
             &request.id,
             TASK_GATE_DECIDE,
             request,
             secrets,
             now,
-            |tx| {
-                let mut gate = current_merge_gate(tx, &request.task_id)?
-                    .filter(|gate| {
-                        gate.view.id == request.gate_id
-                            && gate.view.rev == request.expected_rev
-                            && gate.view.state == TaskGateState::Open
-                    })
-                    .ok_or_else(|| stale("Merge Gate changed. Read the current Task Gate."))?;
-                let TaskGateSubject::Merge { step_id, .. } = &gate.view.subject;
-                let step = read_step(tx, step_id)?;
-                if step.phase != IntegrationPhase::PushPlanned
-                    || budget_workflow(tx)?.1.gate.merge != "owner"
+        )?;
+        self.ensure_committed_reads()?;
+        if let Some(value) = admission.replay_on(&self.connection)? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        self.task_write(|tx| {
+            admission.commit_with(tx, |tx, _| {
+                let mut events = Vec::new();
+                if !decide_verdict_gate_tx(tx, request, now, &mut events)?
+                    && !decide_dependency_gate_tx(tx, request, now)?
                 {
-                    return Err(stale("Merge Gate no longer authorizes this Step"));
+                    let mut gate = current_merge_gate(tx, &request.task_id)?
+                        .filter(|gate| {
+                            gate.view.id == request.gate_id
+                                && gate.view.rev == request.expected_rev
+                                && gate.view.state == TaskGateState::Open
+                        })
+                        .ok_or_else(|| stale("Merge Gate changed. Read the current Task Gate."))?;
+                    let TaskGateSubject::Merge { step_id, .. } = &gate.view.subject else {
+                        return Err(stale("The retained Merge Gate has an invalid subject"));
+                    };
+                    let step = read_step(tx, step_id)?;
+                    if step.phase != IntegrationPhase::PushPlanned
+                        || budget_workflow(tx)?.1.gate.merge != "owner"
+                    {
+                        return Err(stale("Merge Gate no longer authorizes this Step"));
+                    }
+                    let evidence =
+                        push_evidence(tx, &step, &gate.scan, CiReadback::Retained, true)?;
+                    if gate.basis
+                        != gate_basis(
+                            tx,
+                            &step,
+                            &evidence,
+                            &gate.origin_tree,
+                            gate.hardened_receipt.as_deref(),
+                        )?
+                    {
+                        return Err(stale(
+                            "Merge Gate evidence changed. Read the current Task Gate.",
+                        ));
+                    }
+                    let task = &request.task_id;
+                    let mut state = load_task_execution_state_on(tx, task)?;
+                    if state.status != TaskStatus::Held
+                        || state.held_reason.as_deref() != Some(MERGE_HOLD)
+                    {
+                        return Err(stale("Task is no longer waiting for this Gate"));
+                    }
+                    if let Some(reason) = &request.reject {
+                        let definition = db!(tx.query_row(
+                            "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
+                            params![task, state.rev],
+                            |row| row.get::<_, String>(0),
+                        ));
+                        let resume = task_held_resume_on(
+                            tx,
+                            &state,
+                            &decode_step(&definition)?,
+                            format!("merge-rejected-{}", request.id),
+                            &format!("The Owner rejected publication of the Candidate: {reason}"),
+                        )?;
+                        let transition = reduce_task_execution(
+                            &state,
+                            &TaskExecutionEvent::MergeGateRejected { resume },
+                        )?;
+                        persist_task_execution_transition_tx(tx, &transition, None, now)?;
+                        clear_gate_tx(tx, task)?;
+                        reject_main_step_tx(tx, &step.id, now)?;
+                        set_publication_result_tx(tx, task, 0, None)?;
+                        sync_task_wait_tx(tx, task, None, now)?;
+                    } else {
+                        gate.view.state = TaskGateState::Approved;
+                        gate.decision_id = Some(request.id.clone());
+                        write_gate_tx(tx, task, &gate)?;
+                        state.status = TaskStatus::Integrating;
+                        state.held_reason = None;
+                        apply_task_execution_state_tx(tx, &state, now)?;
+                        sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
+                    }
                 }
-                let evidence = push_evidence(tx, &step, &gate.scan, CiReadback::Retained, true)?;
-                if gate.basis
-                    != gate_basis(
-                        tx,
-                        &step,
-                        &evidence,
-                        &gate.origin_tree,
-                        gate.hardened_receipt.as_deref(),
-                    )?
-                {
-                    return Err(stale(
-                        "Merge Gate evidence changed. Read the current Task Gate.",
-                    ));
-                }
-                let task = &request.task_id;
-                let mut state = load_task_execution_state_on(tx, task)?;
-                if state.status != TaskStatus::Held
-                    || state.held_reason.as_deref() != Some(MERGE_HOLD)
-                {
-                    return Err(stale("Task is no longer waiting for this Gate"));
-                }
-                if let Some(reason) = &request.reject {
-                    let definition = db!(tx.query_row(
-                        "SELECT definition FROM export_pending WHERE task_id=?1 AND rev=?2",
-                        params![task, state.rev],
-                        |row| row.get::<_, String>(0),
-                    ));
-                    let resume = task_held_resume_on(
-                        tx,
-                        &state,
-                        &decode_step(&definition)?,
-                        format!("merge-rejected-{}", request.id),
-                        &format!("The Owner rejected publication of the Candidate: {reason}"),
-                    )?;
-                    let transition = reduce_task_execution(
-                        &state,
-                        &TaskExecutionEvent::MergeGateRejected { resume },
-                    )?;
-                    persist_task_execution_transition_tx(tx, &transition, None, now)?;
-                    clear_gate_tx(tx, task)?;
-                    reject_main_step_tx(tx, &step.id, now)?;
-                    set_publication_result_tx(tx, task, 0, None)?;
-                    sync_task_wait_tx(tx, task, None, now)?;
-                } else {
-                    gate.view.state = TaskGateState::Approved;
-                    gate.decision_id = Some(request.id.clone());
-                    write_gate_tx(tx, task, &gate)?;
-                    state.status = TaskStatus::Integrating;
-                    state.held_reason = None;
-                    apply_task_execution_state_tx(tx, &state, now)?;
-                    sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
-                }
-                let summary = task_summary(tx, task)?;
-                Ok(TaskMutationResponse {
+                let summary = task_summary(tx, &request.task_id)?;
+                let response = TaskMutationResponse {
                     id: request.id.clone(),
-                    task_id: task.clone(),
+                    task_id: summary.task_id,
                     rev: summary.rev,
                     status: summary.status,
                     budget_root_id: summary.budget_root_id,
                     held_reason: summary.held_reason,
                     plan_ready: summary.plan_ready,
                     edit_disposition: None,
+                };
+                Ok(TaskAdmissionOutcome {
+                    task_id: request.task_id.clone(),
+                    receipt: json!(response),
+                    response,
+                    event_kind: if request.reject.is_some() {
+                        "task.gate_rejected"
+                    } else {
+                        "task.gate_approved"
+                    },
+                    events,
+                    requeue: false,
                 })
-            },
-        )
+            })
+        })
         .map_err(|mut error| {
             // A stale subject here has rolled back the decision transaction.
             // Keep publication readback errors outside this classification.
@@ -188,7 +223,9 @@ fn gate_scope_current(conn: &Connection, gate: &MergeGate) -> Result<bool> {
     let task = &gate.view.task_id;
     let proposal = &gate.view;
     let state = task_summary(conn, task)?;
-    let TaskGateSubject::Merge { step_id, .. } = &proposal.subject;
+    let TaskGateSubject::Merge { step_id, .. } = &proposal.subject else {
+        return Ok(false);
+    };
     if !owner
         || workflow != proposal.workflow_rev
         || proposal.policy_rev != policy_revision(conn, task)?
@@ -233,6 +270,16 @@ pub(crate) fn task_gate_on(conn: &Connection, task: &str) -> Result<Option<TaskG
         return Ok(None);
     };
     Ok(gate_scope_current(conn, &gate)?.then_some(gate.view))
+}
+
+pub(crate) fn task_gate_view_on(conn: &Connection, task: &str) -> Result<Option<TaskGateView>> {
+    if let Some(gate) = task_gate_on(conn, task)? {
+        return Ok(Some(gate));
+    }
+    if let Some(gate) = verdict_task_gate_on(conn, task)? {
+        return Ok(Some(gate));
+    }
+    dependency_task_gate_on(conn, task)
 }
 
 fn current_merge_gate(conn: &Connection, task: &str) -> Result<Option<MergeGate>> {
