@@ -1,5 +1,6 @@
 # Supported target: linux/amd64. Pins resolved from official sources 2026-11-16.
 FROM rust:1.99.1-bookworm@sha256:4715c3ad743951a3cea90e8b432f2a17e0ef5f3f3c3abf75108879e783b396f0 AS build
+ARG ELIOT_GIT_SHA
 RUN useradd --uid 10001 --create-home swarm \
     && install -d -o 10001 -g 10001 /src /target
 WORKDIR /src
@@ -8,7 +9,7 @@ ENV CARGO_HOME=/home/swarm/.cargo CARGO_TARGET_DIR=/target RUSTUP_TOOLCHAIN=1.99
 COPY --chown=10001:10001 . .
 USER 10001:10001
 # Exercise the Linux platform as the same unprivileged UID as the runtime.
-RUN cargo build --locked -p eliot -p eliot-daemon -p eliot-plugin-opencode --all-targets
+RUN ELIOT_BUILD_GIT_SHA_OVERRIDE=${ELIOT_GIT_SHA:-} cargo build --locked -p eliot -p eliot-daemon -p eliot-plugin-opencode --all-targets
 
 FROM debian:bookworm-slim@sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018 AS runtime-base
 RUN apt-get update \
