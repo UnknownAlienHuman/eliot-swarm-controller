@@ -16,7 +16,7 @@
 
 **Статус.** Runtime adoption and platform stop evidence are Stage 6 targets. Current boot recovery reads committed Task intents before dispatch and uses the retained custody proof and same-session resume path. The Windows daemon runs as a per-user scheduled task. [Measured status](../STATUS.md).
 
-Донор: `crates/eliot-daemon/src/router/goals.rs`, `automation.rs` (событийное пробуждение), `platform/`, `startup.rs`, `workspaces.rs` (платформенные операции); границы переноса — [code-map.toml](../code-map.toml). Stage 6 source anchors at the opening base are `crates/eliot-daemon/src/router/command/task_execution.rs:80`, `crates/eliot-daemon/src/router/command/task_execution.rs:514`, `crates/eliot/src/cli/autostart/windows.rs:96`.
+Донор: `crates/eliot-daemon/src/router/goals.rs`, `automation.rs` (событийное пробуждение), `platform/`, `startup.rs`, `workspaces.rs` (платформенные операции); границы переноса — [code-map.toml](../code-map.toml). Stage 6 source anchors at the opening base are `crates/eliot-daemon/src/router/command/task_execution.rs:80`, `crates/eliot-daemon/src/router/command/task_execution.rs:514`, `crates/eliot/src/cli/autostart/windows.rs:96`. Restart exhaustion uses the unit and handler at `crates/eliot/src/cli/autostart/linux.rs:322` and the startup import at `crates/eliot-daemon/src/crash.rs:231`.
 The native Linux installation enables the optional user unit at [autostart/linux.rs:65](../../../crates/eliot/src/cli/autostart/linux.rs#L65) and writes the daemon-only foreground command and retry policy at [autostart/linux.rs:290](../../../crates/eliot/src/cli/autostart/linux.rs#L290). The daemon takes the exclusive data-directory lock at [daemon.rs:236](../../../crates/eliot-daemon/src/daemon.rs#L236).
 
 ## Дерево супервизии
@@ -36,7 +36,7 @@ Windows uses a per-user Task Scheduler task. On the supported Linux image, Docke
 
 Стартовые пределы: агент — не больше 3 падений за скользящие 10 минут; systemd — 4 запуска за 4 минуты с паузой 60 секунд; Windows — 3 перезапуска через минуту. Это политика, не измеренный оптимум. Исчерпание лимита агента даёт Stop restart_limit, Hold cooldown и разбор, а не бесконечный локальный retry.
 
-On native Linux, the per-user systemd unit has a dedicated `OnFailure` service. With systemd 251 or later, the handler takes `start-limit-hit` and the failed invocation ID from the manager. `swarm status` reads the resulting private record while the daemon is down. On recovery the Store imports the record by that identity before Swarm removes the pending file. [Unit and handler](../../../crates/eliot/src/cli/autostart/linux.rs#L322), [Startup import](../../../crates/eliot-daemon/src/crash.rs#L231), [systemd.exec](https://manpages.debian.org/trixie/systemd/systemd.exec.5.en.html).
+On native Linux, the per-user systemd unit has a dedicated `OnFailure` service. With systemd 251 or later, the handler takes `start-limit-hit` and the failed invocation ID from the manager. `swarm status` reads the resulting private record while the daemon is down. On recovery the Store imports the record by that identity before Swarm removes the pending file. [systemd.exec](https://manpages.debian.org/trixie/systemd/systemd.exec.5.en.html).
 
 ### Локальный канал Windows
 
