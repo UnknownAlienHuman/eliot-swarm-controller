@@ -64,7 +64,7 @@ use std::{
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
-    time::{Instant, MissedTickBehavior, interval},
+    time::{Instant, MissedTickBehavior, interval, timeout_at},
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -5162,6 +5162,60 @@ impl CodexPlugin {
         }
     }
 
+    async fn send_event_status(session: &AgentSession) -> Result<events::EventStatus> {
+        let published = session.events.status();
+        if published.failure.is_some() || published.active_turn_id.is_none() {
+            return Ok(published);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        // Store can release a send as soon as it commits the terminal event.
+        // Ask the event actor after that commit, before trusting its snapshot.
+        let status = session.events.current_status(until).await?;
+        let Some((thread_id, turn_id)) = session
+            .thread_id
+            .as_deref()
+            .zip(status.active_turn_id.as_deref())
+            .filter(|_| status.failure.is_none())
+        else {
+            return Ok(status);
+        };
+        if !session
+            .current_turn
+            .as_ref()
+            .is_some_and(|(command, turn)| {
+                turn == turn_id && status.active_command_id.as_deref() == Some(command.as_str())
+            })
+        {
+            return Ok(status);
+        }
+        let Some(turn) = find_owned_turn(&session.native_client, thread_id, turn_id, until).await?
+        else {
+            return Ok(status);
+        };
+        if !matches!(
+            turn["status"].as_str(),
+            Some("completed" | "interrupted" | "failed")
+        ) {
+            return Ok(status);
+        }
+        let final_text = timeout_at(
+            until,
+            read_final_text(&session.native_client, thread_id, turn_id, &session.secrets),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Codex terminal readback timed out",
+            )
+        })??;
+        session
+            .events
+            .settle_readback(thread_id.to_owned(), turn, final_text, until)
+            .await?;
+        session.events.current_status(until).await
+    }
+
     async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
         let session = self.session.as_mut().ok_or_else(|| {
             Error::new(ErrorCode::BadState, "Codex Agent session has not started")
@@ -5188,7 +5242,17 @@ impl CodexPlugin {
                 "Codex input exceeds 512 KiB",
             ));
         }
-        let event_status = session.events.status();
+        let event_status = Self::send_event_status(session).await.map_err(|error| {
+            contextual_error(
+                error,
+                ErrorCode::NativeNotDispatched,
+                format!(
+                    "Codex could not reconcile the previous turn. Run swarm interrupt {} before sending again.",
+                    session.agent_id
+                ),
+            )
+            .with_where("plugin.codex.command.send")
+        })?;
         if let Some(reason) = event_status.failure {
             return Err(Error::new(ErrorCode::NativeNotDispatched, reason)
                 .with_where(crate::capabilities::SEND_SOURCE_GATE_LOCATION)
@@ -5199,7 +5263,13 @@ impl CodexPlugin {
         }
         if event_status.active_turn_id.is_some() {
             return Err(
-                Error::new(ErrorCode::Busy, "Codex already has an active turn")
+                Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    format!(
+                        "Codex still has an unresolved active turn. Run swarm interrupt {} before sending again.",
+                        session.agent_id
+                    ),
+                )
                     .with_where("plugin.codex.command.send")
                     .with_origin(
                         eliot_core::FailureOrigin::Swarm,
@@ -5504,19 +5574,8 @@ impl CodexPlugin {
             return Ok(result);
         };
         let Some(turn_id) = bound_turn else {
-            if event_status.active_turn_id.is_some() {
-                return Err(Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    "Codex is running a turn that this interrupt did not capture",
-                ));
-            }
-            let thread = read_owned_thread(&session.native_client, &thread_id)
-                .await
-                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-            return eliot_plugin::session::idle_interrupt_result(
-                &params.command_id,
-                thread_state(&thread) == "idle",
-            );
+            return Self::interrupt_owned_native_turn(session, &thread_id, &params.command_id)
+                .await;
         };
         let interrupt_params = NativeTurnInterruptParams {
             thread_id,
@@ -5558,6 +5617,84 @@ impl CodexPlugin {
                 Ok(result)
             }
         }
+    }
+
+    async fn interrupt_owned_native_turn(
+        session: &AgentSession,
+        thread_id: &str,
+        command_id: &str,
+    ) -> Result<Value> {
+        // Leave time within the daemon's ten-second Owner interrupt budget
+        // to deliver the reply. A timeout after the native call stays unknown.
+        let until = Instant::now() + Duration::from_secs(8);
+        let (thread, latest) = timeout_at(until, async {
+            let thread = read_owned_thread(&session.native_client, thread_id).await?;
+            let latest = if matches!(thread_state(&thread), "busy" | "waiting") {
+                read_latest_native_turn_status(&session.native_client, thread_id).await?
+            } else {
+                None
+            };
+            Ok::<_, Error>((thread, latest))
+        })
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex active turn readback timed out",
+            )
+        })?
+        .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        if thread_state(&thread) == "idle" {
+            return eliot_plugin::session::idle_interrupt_result(command_id, true);
+        }
+        let Some((turn_id, _)) = latest.filter(|(_, status)| status == "inProgress") else {
+            return Ok(rejected_control(
+                "Codex could not verify an exact active turn. Use swarm stop to end the session.",
+            ));
+        };
+        let params = serde_json::to_value(NativeTurnInterruptParams {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.clone(),
+        })
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex interrupt params could not be encoded",
+            )
+        })?;
+        let result = session
+            .native_client
+            .call("turn/interrupt", params, until)
+            .await;
+        let terminal = find_owned_turn(&session.native_client, thread_id, &turn_id, until)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|turn| {
+                matches!(
+                    turn["status"].as_str(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+            });
+        if terminal {
+            return Ok(json!({
+                "state": "applied",
+                "command_id": command_id,
+                "turn_id": null,
+                "native_turn_id": turn_id,
+                "interrupt_confirmed": true,
+            }));
+        }
+        if let Err(error) = result
+            && native_no_write(error.code.as_str())
+        {
+            return Ok(rejected_control(
+                "Codex refused the verified native interrupt",
+            ));
+        }
+        Ok(unknown_control(
+            "Codex could not confirm that the interrupted turn ended. Use swarm stop if it remains active.",
+        ))
     }
 
     async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
