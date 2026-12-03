@@ -209,7 +209,12 @@ impl Router {
             Ok(_) => {}
             Err(error) if error.code == ErrorCode::NotFound => {
                 let tip = self
-                    .worktree_cleanup_preflight(&artifact, true, false)
+                    .worktree_cleanup_preflight(
+                        &artifact,
+                        true,
+                        false,
+                        Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+                    )
                     .await?
                     .ok_or_else(|| {
                         Error::new(ErrorCode::MergeProofUnavailable, "no current worktree tip")

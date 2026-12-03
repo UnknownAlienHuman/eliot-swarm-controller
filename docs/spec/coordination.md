@@ -342,7 +342,11 @@ candidate. CLI callers pass one `--artifact <id>` per safe registration selected
 registrations group starts unchecked.
 
 The current limits are 64 candidates per page and 1,024 retained
-plans. On Windows, the [`CleanupTree` artifact-directory scan](../../crates/eliot-daemon/src/platform/script_file.rs#L391)
+plans. Interactive inventory gives each started group of candidates up to 15
+seconds of preflight time. The continuation carries candidates whose checks
+have yet to start. A started preflight that runs out of time stays kept as
+`preflight_unmeasured` with no size or removal proof.
+On Windows, the [`CleanupTree` artifact-directory scan](../../crates/eliot-daemon/src/platform/script_file.rs#L391)
 is bounded to 262,144 filesystem entries and depth 64. Interactive plans use
 their remaining page budget for a scan. Bulk planning and apply allow up to
 120 seconds per scan under daemon custody. A Windows root sharing conflict
@@ -351,7 +355,9 @@ artifact with reason `busy`.
 Managed-worktree removal uses a separate [write-fence inventory](../../crates/eliot-daemon/src/platform/worktree_guard.rs#L34),
 bounded to 20,000 entries and depth 64 with a ten-second deadline for each
 prepare and activation pass. Exceeding an applicable bound refuses its operation
-before filesystem deletion. A full plan ledger self-heals
+before filesystem deletion. Failed worktree removal receipts identify the
+fence condition and preserve the Windows error when a filesystem operation
+fails. A full plan ledger self-heals
 on retain first: it reclaims fully settled consumed plans (no `unknown` item
 outcome), consumed plans whose receipt was pruned while their own settlement
 is terminal and known (none of their item artifacts is still `unknown`), and

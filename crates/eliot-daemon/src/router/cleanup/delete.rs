@@ -131,7 +131,12 @@ impl Router {
 
             if let Some(mut artifact) = self.agent_delete_worktree(agent).await? {
                 let tip = self
-                    .worktree_cleanup_preflight(&artifact, false, false)
+                    .worktree_cleanup_preflight(
+                        &artifact,
+                        false,
+                        false,
+                        Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+                    )
                     .await?;
                 if let Some(git) = artifact.git.as_mut() {
                     git.planned_tip = tip;

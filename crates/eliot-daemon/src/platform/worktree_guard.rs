@@ -115,7 +115,9 @@ mod windows {
             // Pin the original ancestry and open the leaf without following
             // a replacement reparse point.
             let root = path.to_path_buf();
-            let parent_path = root.parent().ok_or_else(refused)?;
+            let parent_path = root
+                .parent()
+                .ok_or_else(|| refused("worktree has no parent directory"))?;
             let ancestors = crate::platform::script_file::Directory::open(parent_path)?;
             let parent = open_directory(parent_path, false)?;
             let mut guard = Self {
@@ -126,17 +128,16 @@ mod windows {
                 directories: Vec::new(),
                 _files: Vec::new(),
                 inventory: Vec::new(),
-                restored: false,
+                restored: true,
             };
             guard.visit(&root, String::new(), 0, deadline)?;
             guard.inventory.sort();
             guard.root_identity = guard
                 .directories
                 .first()
-                .ok_or_else(refused)?
+                .ok_or_else(|| refused("worktree root was not captured"))?
                 .identity
                 .clone();
-            let _ = guard.journal()?;
             Ok(guard)
         }
 
@@ -171,8 +172,12 @@ mod windows {
             let value = serde_json::to_value(journal).map_err(|_| {
                 Error::new(ErrorCode::Internal, "worktree ACL journal encoding failed")
             })?;
-            if serde_json::to_vec(&value).map_err(|_| refused())?.len() > MAX_JOURNAL_BYTES {
-                return Err(refused());
+            if serde_json::to_vec(&value)
+                .map_err(|_| refused("could not serialize the ACL journal"))?
+                .len()
+                > MAX_JOURNAL_BYTES
+            {
+                return Err(refused("ACL journal exceeds 64 KiB"));
             }
             Ok(value)
         }
@@ -181,13 +186,18 @@ mod windows {
         pub(crate) fn activate(&mut self) -> Result<()> {
             let deadline = Instant::now() + FENCE_TIME;
             for entry in &mut self.directories {
-                if Instant::now() >= deadline
-                    || identity(&entry.handle)? != entry.identity
-                    || read_acl(&entry.handle)?
-                        != (entry.original_acl.clone(), entry.original_protected)
-                {
-                    return Err(refused());
+                if Instant::now() >= deadline {
+                    return Err(refused("ACL activation exceeded 10 seconds"));
                 }
+                if identity(&entry.handle)? != entry.identity {
+                    return Err(refused("directory identity changed before ACL activation"));
+                }
+                if read_acl(&entry.handle)?
+                    != (entry.original_acl.clone(), entry.original_protected)
+                {
+                    return Err(refused("directory ACL changed before activation"));
+                }
+                self.restored = false;
                 set_acl(&entry.handle, &entry.fenced_acl, entry.original_protected)?;
                 if read_acl(&entry.handle)? != (entry.fenced_acl.clone(), entry.original_protected)
                 {
@@ -201,8 +211,10 @@ mod windows {
         }
 
         pub(crate) fn restore(mut self) -> Result<()> {
-            self.restore_all()?;
-            self.restored = true;
+            if !self.restored {
+                self.restore_all()?;
+                self.restored = true;
+            }
             Ok(())
         }
 
@@ -234,7 +246,10 @@ mod windows {
                     "worktree ACL journal is invalid",
                 )
             })?;
-            if serde_json::to_vec(value).map_err(|_| refused())?.len() > MAX_JOURNAL_BYTES
+            if serde_json::to_vec(value)
+                .map_err(|_| refused("could not serialize the retained ACL journal"))?
+                .len()
+                > MAX_JOURNAL_BYTES
                 || journal.version != 1
                 || journal.entries.len() > MAX_ENTRIES
                 || journal.acls.len() > MAX_ENTRIES
@@ -320,12 +335,7 @@ mod windows {
             depth: usize,
             deadline: Instant,
         ) -> Result<()> {
-            if depth >= MAX_DEPTH
-                || Instant::now() >= deadline
-                || self.inventory.len() >= MAX_ENTRIES
-            {
-                return Err(refused());
-            }
+            require_inventory_budget(depth, self.inventory.len(), deadline, "preparation")?;
             let handle = open_directory(directory, true)?;
             let object_id = identity(&handle)?;
             let (original_acl, original_protected) = read_acl(&handle)?;
@@ -344,21 +354,26 @@ mod windows {
                 original_protected,
                 fenced_acl,
             });
-            for child in fs::read_dir(directory).map_err(|_| refused())? {
-                if Instant::now() >= deadline || self.inventory.len() >= MAX_ENTRIES {
-                    return Err(refused());
-                }
-                let child = child.map_err(|_| refused())?;
-                let name = child.file_name().into_string().map_err(|_| refused())?;
+            for child in
+                fs::read_dir(directory).map_err(|error| io_refused("enumerate directory", error))?
+            {
+                require_inventory_budget(depth, self.inventory.len(), deadline, "preparation")?;
+                let child = child.map_err(|error| io_refused("read directory entry", error))?;
+                let name = child
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| refused("directory entry name is not Unicode"))?;
                 let child_path = child.path();
                 let child_relative = if relative.is_empty() {
                     name
                 } else {
                     format!("{relative}/{name}")
                 };
-                let kind = child.file_type().map_err(|_| refused())?;
+                let kind = child
+                    .file_type()
+                    .map_err(|error| io_refused("read entry type", error))?;
                 if kind.is_symlink() {
-                    return Err(refused());
+                    return Err(refused("symbolic link inside the worktree"));
                 }
                 if kind.is_dir() {
                     self.visit(&child_path, child_relative, depth + 1, deadline)?;
@@ -367,7 +382,7 @@ mod windows {
                     self.inventory.push((child_relative, identity(&file)?));
                     self._files.push(file);
                 } else {
-                    return Err(refused());
+                    return Err(refused("entry is neither a regular file nor a directory"));
                 }
             }
             Ok(())
@@ -435,23 +450,30 @@ mod windows {
         deadline: Instant,
         output: &mut Vec<(String, String)>,
     ) -> Result<()> {
-        if depth >= MAX_DEPTH || Instant::now() >= deadline || output.len() >= MAX_ENTRIES {
-            return Err(refused());
-        }
+        require_inventory_budget(depth, output.len(), deadline, "recheck")?;
         let handle = open_inventory_directory(directory)?;
         output.push((relative.clone(), identity(&handle)?));
-        for child in fs::read_dir(directory).map_err(|_| refused())? {
-            let child = child.map_err(|_| refused())?;
-            let name = child.file_name().into_string().map_err(|_| refused())?;
+        for child in fs::read_dir(directory)
+            .map_err(|error| io_refused("enumerate directory for recheck", error))?
+        {
+            require_inventory_budget(depth, output.len(), deadline, "recheck")?;
+            let child =
+                child.map_err(|error| io_refused("read directory entry for recheck", error))?;
+            let name = child
+                .file_name()
+                .into_string()
+                .map_err(|_| refused("directory entry name is not Unicode"))?;
             let path = child.path();
             let child_relative = if relative.is_empty() {
                 name
             } else {
                 format!("{relative}/{name}")
             };
-            let kind = child.file_type().map_err(|_| refused())?;
+            let kind = child
+                .file_type()
+                .map_err(|error| io_refused("read entry type for recheck", error))?;
             if kind.is_symlink() {
-                return Err(refused());
+                return Err(refused("symbolic link inside the worktree"));
             }
             if kind.is_dir() {
                 walk_inventory(&path, child_relative, depth + 1, deadline, output)?;
@@ -459,8 +481,32 @@ mod windows {
                 let file = open_file(&path)?;
                 output.push((child_relative, identity(&file)?));
             } else {
-                return Err(refused());
+                return Err(refused("entry is neither a regular file nor a directory"));
             }
+        }
+        Ok(())
+    }
+
+    fn require_inventory_budget(
+        depth: usize,
+        entries: usize,
+        deadline: Instant,
+        phase: &str,
+    ) -> Result<()> {
+        if depth >= MAX_DEPTH {
+            return Err(refused(&format!(
+                "{phase} reached directory depth {MAX_DEPTH}"
+            )));
+        }
+        if entries >= MAX_ENTRIES {
+            return Err(refused(&format!(
+                "{phase} exceeded {MAX_ENTRIES} inventory entries"
+            )));
+        }
+        if Instant::now() >= deadline {
+            return Err(refused(&format!(
+                "{phase} exceeded the 10-second fence budget"
+            )));
         }
         Ok(())
     }
@@ -510,10 +556,21 @@ mod windows {
             .share_mode(share)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
-            .map_err(|_| refused())?;
-        let metadata = handle.metadata().map_err(|_| refused())?;
+            .map_err(|error| {
+                io_refused(
+                    if in_tree {
+                        "open directory"
+                    } else {
+                        "pin parent directory"
+                    },
+                    error,
+                )
+            })?;
+        let metadata = handle
+            .metadata()
+            .map_err(|error| io_refused("inspect directory handle", error))?;
         if !metadata.is_dir() || crate::platform::is_reparse_point(&metadata) {
-            return Err(refused());
+            return Err(refused("directory is a reparse point or has changed type"));
         }
         Ok(handle)
     }
@@ -524,10 +581,12 @@ mod windows {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
-            .map_err(|_| refused())?;
-        let metadata = handle.metadata().map_err(|_| refused())?;
+            .map_err(|error| io_refused("open directory for recheck", error))?;
+        let metadata = handle
+            .metadata()
+            .map_err(|error| io_refused("inspect directory handle for recheck", error))?;
         if !metadata.is_dir() || crate::platform::is_reparse_point(&metadata) {
-            return Err(refused());
+            return Err(refused("directory is a reparse point or has changed type"));
         }
         Ok(handle)
     }
@@ -538,17 +597,20 @@ mod windows {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
-            .map_err(|_| refused())?;
-        let metadata = handle.metadata().map_err(|_| refused())?;
+            .map_err(|error| io_refused("open file without sharing writes", error))?;
+        let metadata = handle
+            .metadata()
+            .map_err(|error| io_refused("inspect file handle", error))?;
         if !metadata.is_file() || crate::platform::is_reparse_point(&metadata) {
-            return Err(refused());
+            return Err(refused("file is a reparse point or has changed type"));
         }
         Ok(handle)
     }
 
     fn identity(handle: &File) -> Result<String> {
-        serde_json::to_string(&eliot_plugin::file_identity(handle).map_err(|_| refused())?)
-            .map_err(|_| refused())
+        let identity = eliot_plugin::file_identity(handle)
+            .map_err(|error| io_refused("read file identity", error))?;
+        serde_json::to_string(&identity).map_err(|_| refused("could not encode file identity"))
     }
 
     fn read_acl(handle: &File) -> Result<(Vec<u8>, bool)> {
@@ -568,11 +630,13 @@ mod windows {
             )
         };
         if status != 0 {
-            return Err(refused());
+            return Err(refused(&format!(
+                "GetSecurityInfo failed (Win32 error {status})"
+            )));
         }
         let result = (|| {
             if dacl.is_null() {
-                return Err(refused());
+                return Err(refused("directory has a null DACL"));
             }
             let mut present = 0;
             let mut defaulted = 0;
@@ -584,12 +648,14 @@ mod windows {
                 || present == 0
                 || pointer.is_null()
             {
-                return Err(refused());
+                return Err(refused(
+                    "directory security descriptor provided no readable DACL",
+                ));
             }
             // SAFETY: pointer is the DACL within the live security descriptor.
             let length = usize::from(unsafe { (*pointer).AclSize });
             if !(8..=u16::MAX as usize).contains(&length) || unsafe { IsValidAcl(pointer) } == 0 {
-                return Err(refused());
+                return Err(refused("directory DACL is invalid"));
             }
             // SAFETY: IsValidAcl validated the ACL and AclSize bounds the slice.
             let bytes =
@@ -599,7 +665,10 @@ mod windows {
             // SAFETY: descriptor is live and control/revision are writable outputs.
             if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
             {
-                return Err(refused());
+                return Err(io_refused(
+                    "read security descriptor control flags",
+                    std::io::Error::last_os_error(),
+                ));
             }
             Ok((bytes, control & SE_DACL_PROTECTED != 0))
         })();
@@ -617,12 +686,12 @@ mod windows {
                 .checked_add(WORLD_DENY_ACE.len())
                 .is_none_or(|len| len > u16::MAX as usize)
         {
-            return Err(refused());
+            return Err(refused("directory DACL cannot fit a deny ACE"));
         }
         let old_size = u16::from_le_bytes([old[2], old[3]]) as usize;
         let old_count = u16::from_le_bytes([old[4], old[5]]);
         if old_size != old.len() || old_count == u16::MAX {
-            return Err(refused());
+            return Err(refused("directory DACL header cannot accept another ACE"));
         }
         let mut result = Vec::with_capacity(old.len() + WORLD_DENY_ACE.len());
         result.extend_from_slice(&old[..2]);
@@ -654,7 +723,13 @@ mod windows {
                 std::ptr::null_mut(),
             )
         };
-        if status == 0 { Ok(()) } else { Err(refused()) }
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(refused(&format!(
+                "SetSecurityInfo failed (Win32 error {status})"
+            )))
+        }
     }
 
     fn aligned_acl(bytes: &[u8]) -> Result<Vec<u32>> {
@@ -663,7 +738,7 @@ mod windows {
             || !bytes.len().is_multiple_of(4)
             || usize::from(u16::from_le_bytes([bytes[2], bytes[3]])) != bytes.len()
         {
-            return Err(refused());
+            return Err(refused("ACL byte length or alignment is invalid"));
         }
         let words: Vec<u32> = bytes
             .as_chunks::<4>()
@@ -673,7 +748,7 @@ mod windows {
             .collect();
         // SAFETY: words are 4-byte aligned and the ACL size was validated above.
         if unsafe { IsValidAcl(words.as_ptr().cast()) } == 0 {
-            return Err(refused());
+            return Err(refused("ACL failed validation before writing"));
         }
         Ok(words)
     }
@@ -714,11 +789,15 @@ mod windows {
             .collect()
     }
 
-    fn refused() -> Error {
+    fn refused(condition: &str) -> Error {
         Error::new(
             ErrorCode::Busy,
-            "worktree has a writer, unsafe entry, or could not be write-fenced",
+            format!("worktree write fence: {condition}"),
         )
+    }
+
+    fn io_refused(operation: &str, error: std::io::Error) -> Error {
+        refused(&format!("{operation}: {error}"))
     }
 }
 
