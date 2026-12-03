@@ -769,12 +769,20 @@ fn prove_runtime_command(
     {
         return Ok(store.get_command(&command.op_id)?.is_some_and(|record| {
             let method_matches = match command.method.as_str() {
-                "agent.start" | "native.unarchive" | "agent.start.continue" => {
+                "agent.start"
+                | "native.unarchive"
+                | "agent.start.continue"
+                | "runtime.deadline.daemon_loss" => {
                     record.id == binding.start_op_id
                         && matches!(record.verb.as_str(), "launch" | "resume")
                 }
                 "agent.stop" => record.verb == "stop",
                 "agent.command" => !matches!(record.verb.as_str(), "launch" | "resume"),
+                // These are local consequences of an admitted send. Proving
+                // the dispatch keeps its journal intent without settling it.
+                "runtime.deadline.interrupt" | "runtime.deadline.unbound_turn" => {
+                    record.verb == "send"
+                }
                 _ => false,
             };
             method_matches
