@@ -276,7 +276,7 @@ Context — [hooks.md](implementation/hooks.md), [task-controller.md](implementa
 
 **Что появляется.** A qualified Task hook path on the existing Codex Runtime, one Store-owned Stop decision, and revision-bound correction and context delivery. Native hooks, approvals, explicit compaction and wake delivery for ordinary Agent chats retain their existing authorities.
 
-Base — `da919e685787c7c78612faac0fcd49a96c428688`, 2026-12-03.
+Base — `a62d20ddcf7a59fc9d588e51aa9c1b6228d6dd78`, 2026-12-03.
 Open alongside earlier stages.
 
 - [ ] **Qualify bounded Codex callbacks on the current Task Runtime.** Extend the existing route doctor and authenticated Runtime binding for the Codex app-server surface. Qualify the installed executable, effective hook configuration and each event this stage uses together. Admit only the bound Runtime and current authorized revision, with exact native correlation where the event supports it. Initially return the native continue response and prove arrival, duplicate identity, timeout, command error and missing callback behavior. Requalify changed inputs before use and keep the exact native session when the route still qualifies. An optional callback failure falls back to existing Task recovery. A failed required route capability uses the existing wait, reason and growing probe interval. Keep provider evidence on the existing typed source and Hold path.

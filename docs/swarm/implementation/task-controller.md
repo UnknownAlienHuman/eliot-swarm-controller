@@ -26,7 +26,7 @@
 **Статус.** Проверка таблиц описана в [tools/README.md](../tools/README.md); она не доказывает работу runtime. Пороги детектора, сроки и размер порций — гипотеза; польза ролей измеряется по принятому результату.
 
 Донор: `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, budget decision at `crates/eliot-store/src/task_attempts.rs:332`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
-Stage 8 callback and committed continuation evidence — [existing false-done continuation at task_attempts.rs:2339](../../../crates/eliot-store/src/task_attempts.rs#L2339), [counter writer at tasks.rs:4374](../../../crates/eliot-store/src/tasks.rs#L4374), [task_attempts.rs:2339](../../../crates/eliot-store/src/task_attempts.rs#L2339).
+Stage 8 callback and committed continuation evidence — [existing false-done continuation at task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398), [counter writer at tasks.rs:4367](../../../crates/eliot-store/src/tasks.rs#L4367), [task_attempts.rs:2398](../../../crates/eliot-store/src/task_attempts.rs#L2398).
 
 ---
 

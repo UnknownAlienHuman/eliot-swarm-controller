@@ -5350,10 +5350,10 @@ fate = "keep"
 stage = 8
 target = "plugins/codex.md"
 take = "Extend the authenticated Task Runtime for qualified callbacks and current context. Keep existing prompt, scoped turn control and explicit compact readback."
-why = "The managed Task adapter publishes scoped facts at host.rs:827 and :1392. Revision acknowledgement starts at :2861; ordinary explicit compact starts at :4806."
+why = "The managed Task adapter publishes scoped facts at host.rs:858 and :1418. Revision acknowledgement starts at :2905; ordinary explicit compact starts at :4856."
 src = "checked"
 edits = [
-  { stage = 8, what = "Qualify Task callbacks on the existing Runtime and restore current context at a safe revision boundary. Keep the native turn-control and ordinary Agent compaction receipts.", refs = ["plugins/codex/src/host.rs:827","plugins/codex/src/host.rs:1392","plugins/codex/src/host.rs:2861","plugins/codex/src/host.rs:3054","plugins/codex/src/host.rs:4806"], symbols = ["serve_task_facts","task_revision_changed","task_turn_control","compact_command"] },
+  { stage = 8, what = "Qualify Task callbacks on the existing Runtime and restore current context at a safe revision boundary. Keep the native turn-control and ordinary Agent compaction receipts.", refs = ["plugins/codex/src/host.rs:858","plugins/codex/src/host.rs:1418","plugins/codex/src/host.rs:2905","plugins/codex/src/host.rs:3098","plugins/codex/src/host.rs:4856"], symbols = ["serve_task_facts","task_revision_changed","task_turn_control","compact_command"] },
   { stage = 3, what = "Enforce the reserved Task turn deadline and commit the terminal receipt through the source journal.", symbols = ["serve_task_facts", "commit_task_notification"] },
   { stage = 12, what = "use crate::{observe...} (host.rs:2) и attach наблюдателя сессии (host.rs:929-985) отключаются на этапе 12" },
   { stage = 2, what = "Adapt the Codex start boundary for a fenced Task start and a receipt tied to the same op_id and Attempt. Preserve native Agent starts and reuse process custody and readback.", refs = ["plugins/codex/src/host.rs:1758", "plugins/codex/src/host.rs:1125", "plugins/codex/src/host.rs:1851", "plugins/codex/src/host.rs:2074", "plugins/codex/src/host.rs:1999"], symbols = ["CodexPlugin::start", "validate_start", "continue_start", "dispatch_thread_start"] },
@@ -6370,7 +6370,7 @@ target = "runtime.md"
 take = "Bind native sending records and source ACKs to the original Runtime and retain them for scoped recovery."
 why = "Shared bounded journal on the current plugin transport."
 src = "checked"
-edits = [{ stage = 8, what = "Retain replayable source observations under their original binding. Native input continues to use the existing sending record and exact ACK.", refs = ["crates/eliot-plugin/src/peer/journal.rs:220", "crates/eliot-plugin/src/peer/journal.rs:254", "crates/eliot-plugin/src/peer/journal.rs:301"], symbols = ["Journal::begin", "Journal::source", "Journal::ack"] }]
+edits = [{ stage = 8, what = "Retain replayable source observations under their original binding. Native input continues to use the existing sending record and exact ACK.", refs = ["crates/eliot-plugin/src/peer/journal.rs:220", "crates/eliot-plugin/src/peer/journal.rs:292", "crates/eliot-plugin/src/peer/journal.rs:339"], symbols = ["Journal::begin", "Journal::source", "Journal::ack"] }]
 
 [[entry]]
 path = "crates/eliot-plugin/src/session.rs"
