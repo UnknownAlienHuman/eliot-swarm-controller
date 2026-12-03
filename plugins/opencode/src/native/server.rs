@@ -682,19 +682,27 @@ impl OwnedServer {
             .kill_on_drop(false);
         #[cfg(windows)]
         eliot_plugin::native_cli::detach_from_console(&mut command);
-        let mut child = command.spawn().map_err(|error| {
-            Error::new(
-                ErrorCode::NativeSpawn,
-                capture.redact_text(&format!(
-                    "could not start the configured OpenCode serve: {error}"
-                )),
-            )
-            .with_where("plugin.opencode.start.spawn")
-            .with_origin(
-                FailureOrigin::Environment,
-                "OS could not start the native serve binary",
-            )
-        })?;
+        #[cfg(windows)]
+        let runtime_child = eliot_plugin::native_transport::spawn_runtime_child(&mut command);
+        #[cfg(not(windows))]
+        let runtime_child: Option<Result<Child>> = None;
+        let mut child = if let Some(child) = runtime_child {
+            child.map_err(|error| error.with_where("plugin.opencode.start.spawn"))
+        } else {
+            command.spawn().map_err(|error| {
+                Error::new(
+                    ErrorCode::NativeSpawn,
+                    capture.redact_text(&format!(
+                        "could not start the configured OpenCode serve: {error}"
+                    )),
+                )
+                .with_where("plugin.opencode.start.spawn")
+                .with_origin(
+                    FailureOrigin::Environment,
+                    "OS could not start the native serve binary",
+                )
+            })
+        }?;
         *native_pid = child.id();
         drop(spawn_timing);
         let ready_timing = super::startup::Step::new("serve_readiness");

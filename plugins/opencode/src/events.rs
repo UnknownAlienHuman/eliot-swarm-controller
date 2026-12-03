@@ -231,6 +231,10 @@ pub(crate) struct EventConfig {
     pub agent_id: String,
     pub generation: i64,
     pub secrets: Vec<String>,
+    pub runtime_source: Option<(
+        eliot_plugin::peer::journal::Journal,
+        watch::Receiver<Option<PeerClient>>,
+    )>,
 }
 
 pub(crate) struct EventHandle {
@@ -769,7 +773,14 @@ impl EventHandle {
 
 impl EventProcessor {
     fn new(http: OpenCodeHttp, host: PeerClient, config: EventConfig) -> Self {
-        let sink = CommitSink::new(host.clone(), config.credential.clone());
+        let mut sink = CommitSink::new(host.clone(), config.credential.clone());
+        if let Some((journal, daemon)) = config.runtime_source {
+            sink.bind_agent_journal(
+                journal,
+                daemon,
+                eliot_core::SecretPolicy::new(&config.secrets),
+            );
+        }
         let (context_tx, context_rx) = mpsc::channel(16);
         Self {
             http,

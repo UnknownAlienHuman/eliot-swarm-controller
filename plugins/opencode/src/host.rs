@@ -20,11 +20,14 @@ use crate::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::api::HarnessModelEntry;
-use eliot_core::{ContextItem, Error, FailureOrigin, InjectPoint, McpPolicy, Result, SecretPolicy};
+use eliot_core::{
+    ContextItem, Error, ExecutionScope, FailureOrigin, InjectPoint, McpPolicy, Result, SecretPolicy,
+};
 use eliot_plugin::start_classification::{StartPoint, is_proven_no_effect, start_failure};
 use eliot_plugin::{
     AgentCommandParams, AgentCommandVerb, AgentSnapshotParams, AgentStartParams, AgentStopParams,
     InitializeParams, MAX_TEXT_BYTES, Peer, PeerClient, PluginManifest, RpcRequest,
+    peer::journal::{self, Binding, Journal},
     protocol::{
         AgentModelCatalogue, AgentModelsParams, ModelListParams, ModelListPart,
         NativeArchiveParams, stream_sources,
@@ -47,7 +50,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::{Instant, timeout_at},
 };
 
@@ -211,6 +214,9 @@ struct OpenCodePlugin {
     initialized: Option<Initialized>,
     session: Option<AgentSession>,
     failed_start: Option<FailedStart>,
+    binding: Option<Binding>,
+    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+    original_start: Option<[u8; 32]>,
 }
 
 struct Initialized {
@@ -390,18 +396,25 @@ fn is_preemptible_read(method: &str) -> bool {
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let mut peer = Peer::stdio();
-    let client = peer.client();
-    let (request_tx, mut requests) = mpsc::channel(16);
-    let reader = tokio::spawn(async move {
-        while let Some(request) = peer.next_request().await {
-            if request_tx.send(request).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (request_tx, requests) = mpsc::channel(16);
+    let reader = tokio::spawn(Peer::stdio().forward_requests(request_tx));
+    let result = run_attached(None, requests, None).await;
+    reader.abort();
+    let _ = reader.await;
+    result
+}
 
-    let mut plugin = OpenCodePlugin::default();
+pub(crate) async fn run_attached(
+    binding: Option<Binding>,
+    mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
+    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+) -> Result<()> {
+    let detached = binding.is_some();
+    let mut plugin = OpenCodePlugin {
+        binding,
+        daemon,
+        ..OpenCodePlugin::default()
+    };
     let mut completed_shutdown = false;
     let mut native_endpoint_retired = false;
     let mut native_retirement = Ok(());
@@ -433,7 +446,7 @@ pub(crate) async fn run() -> Result<()> {
                 request = requests.recv() => request,
             }
         };
-        let Some(request) = request else {
+        let Some((request, client)) = request else {
             break;
         };
         let is_shutdown = request.method == "shutdown";
@@ -456,7 +469,7 @@ pub(crate) async fn run() -> Result<()> {
                             Instant::now() + RPC_TIMEOUT,
                         )
                         .await;
-                    if preempted.is_err() {
+                    if preempted.is_err() && !detached {
                         break;
                     }
                     let Some(next) = next else { break };
@@ -474,7 +487,7 @@ pub(crate) async fn run() -> Result<()> {
             completed_shutdown = response.is_ok();
             break;
         }
-        if response.is_err() {
+        if response.is_err() && !detached {
             break;
         }
     }
@@ -482,8 +495,6 @@ pub(crate) async fn run() -> Result<()> {
     if !completed_shutdown && !native_endpoint_retired {
         plugin.shutdown_owned().await;
     }
-    reader.abort();
-    let _ = reader.await;
     if native_endpoint_retired {
         native_retirement
     } else if completed_shutdown {
@@ -497,6 +508,54 @@ pub(crate) async fn run() -> Result<()> {
 }
 
 impl OpenCodePlugin {
+    fn agent_start_binding(&self, params: &AgentStartParams) -> Result<()> {
+        let offered = Binding {
+            scope: ExecutionScope::AgentGeneration {
+                agent_id: params.agent_id.clone(),
+                generation: params.generation,
+            },
+            start_op_id: params.command_id.clone(),
+            start_rev: None,
+        };
+        self.require_start_binding(&offered)
+    }
+
+    fn require_start_binding(&self, offered: &Binding) -> Result<()> {
+        if self.binding.as_ref().is_some_and(|bound| bound != offered) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "OpenCode start differs from its Runtime binding",
+            ));
+        }
+        Ok(())
+    }
+
+    fn runtime_start_readback(&self, raw: &Value) -> Result<Value> {
+        let offered: Binding = decode(raw, "invalid OpenCode Runtime start readback")?;
+        if self.binding.as_ref() != Some(&offered) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "OpenCode Runtime readback differs from its start binding",
+            ));
+        }
+        let Some(session) = self.session.as_ref().filter(|session| {
+            session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
+        }) else {
+            return Ok(Value::Null);
+        };
+        let Some(native_ref) = session.session_id.as_ref() else {
+            return Ok(Value::Null);
+        };
+        let instance_dir = self
+            .initialized
+            .as_ref()
+            .map(|instance| &instance.instance_dir);
+        Ok(
+            json!({"native_scope":session.native_scope,"native_ref":native_ref,
+            "instance_dir":instance_dir,"manifest":opencode_manifest()}),
+        )
+    }
+
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
         let result = match request.method.as_str() {
             "initialize" => self.initialize(&request.params),
@@ -504,7 +563,8 @@ impl OpenCodePlugin {
             "quota.read" => crate::quota::read(&request.params).await,
             "native.archive" => self.native_archive(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
-            "agent.start" => self.start(&request.params, client).await,
+            "agent.start" => Box::pin(self.start(&request.params, client)).await,
+            "runtime.start_readback" => self.runtime_start_readback(&request.params),
             "agent.command" => self.command(&request.params).await,
             "agent.models" => self.session_models(&request.params).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
@@ -934,6 +994,27 @@ impl OpenCodePlugin {
             &params.command_id,
             "OpenCode",
         )?;
+        self.agent_start_binding(&params)?;
+        if let Some(binding) = &self.binding {
+            let digest = journal::digest(raw)?;
+            if let Some(original) = self.original_start {
+                if original != digest {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "OpenCode Runtime start ID was reused with different input",
+                    ));
+                }
+                let outcome = self.runtime_start_readback(&json!(binding))?;
+                if outcome.is_null() {
+                    return Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Original OpenCode Runtime start outcome is unresolved",
+                    ));
+                }
+                return Ok(outcome);
+            }
+            self.original_start = Some(digest);
+        }
         let parsed = match self.parse_start_request(&params) {
             Ok(parsed) => parsed,
             Err(error) if error.code == ErrorCode::BadState => return Err(error),
@@ -956,7 +1037,7 @@ impl OpenCodePlugin {
         // while this plugin is still working).
         let envelope = Instant::now() + START_ENVELOPE;
         debug_assert!(START_ENVELOPE + START_SETTLE_RESERVE <= DAEMON_START_TIMEOUT);
-        let session = match Self::launch_start_session(peer, &parsed, envelope).await {
+        let session = match self.launch_start_session(peer, &parsed, envelope).await {
             Ok(session) => session,
             Err(failure) => {
                 self.failed_start = Some(FailedStart);
@@ -1215,10 +1296,24 @@ impl OpenCodePlugin {
     /// spawn failure carries its provenance: an uncertain auth import (code
     /// `unknown`) settles unknown, definite refusals settle failed.
     async fn launch_start_session(
+        &self,
         peer: &PeerClient,
         parsed: &ParsedStart,
         envelope: Instant,
     ) -> std::result::Result<AgentSession, PhaseFailure> {
+        let runtime_source = self
+            .runtime_source(Path::new(&parsed.store_root))
+            .await
+            .map_err(|error| PhaseFailure {
+                phase: StartPhase::Admission,
+                point: StartPoint::BeforeSpawn,
+                error: Box::new(error),
+                native_pid: None,
+            })?;
+        let event_peer = match self.daemon.clone() {
+            Some(daemon) => peer.clone().following(daemon),
+            None => peer.clone(),
+        };
         let mut native_pid = None;
         let server = match OwnedServer::spawn(
             ServerLaunch {
@@ -1290,12 +1385,13 @@ impl OpenCodePlugin {
             frames,
             stream,
             http.clone(),
-            peer.clone(),
+            event_peer,
             EventConfig {
                 credential: parsed.credential.clone(),
                 agent_id: parsed.params.agent_id.clone(),
                 generation: parsed.params.generation,
                 secrets: parsed.secrets.clone(),
+                runtime_source,
             },
         );
         let session = AgentSession {
@@ -1316,6 +1412,30 @@ impl OpenCodePlugin {
         };
 
         Ok(session)
+    }
+
+    async fn runtime_source(
+        &self,
+        root: &Path,
+    ) -> Result<Option<(Journal, watch::Receiver<Option<PeerClient>>)>> {
+        let Some(binding) = self.binding.as_ref() else {
+            return Ok(None);
+        };
+        let daemon = self.daemon.clone().ok_or_else(|| {
+            Error::new(
+                ErrorCode::TransportClosed,
+                "OpenCode Runtime attachment monitor is missing",
+            )
+        })?;
+        let journal = Journal::open(binding.path(root)?, binding.clone(), false)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "OpenCode Runtime start journal is missing",
+                )
+            })?;
+        Ok(Some((journal, daemon)))
     }
 
     /// Start phase 3, confirm the owned process belongs to this generation.
