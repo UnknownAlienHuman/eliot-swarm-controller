@@ -60,9 +60,39 @@ pub struct TurnInactiveProof {
 /// Exact current Muse session model, read through the owned generation's plugin.
 pub struct ConfigureReadback {
     pub agent: String,
+    pub operation_id: String,
     pub generation: i64,
+    pub native_scope: String,
     pub native_ref: String,
     pub model: String,
+}
+
+impl Store {
+    pub fn apply_unknown_native_configure(
+        &mut self,
+        proof: &ConfigureReadback,
+        now: i64,
+    ) -> Result<super::AgentConfig> {
+        self.ensure_writer_healthy()?;
+        let result = (|| {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            let record = load_command_record(&tx, &proof.operation_id)?
+                .filter(|record| {
+                    record.state == CommandState::Unknown && record.command.verb == "configure"
+                })
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::BadState, "Native configure is no longer unknown")
+                })?;
+            let config = resolve_configure_overlay(&tx, &record, Some(proof), now)?;
+            commit_transaction(tx, &self.write_faulted)?;
+            Ok(config)
+        })();
+        self.fault_on_persistence_error(&result);
+        result
+    }
 }
 
 /// Bounded Git readback for an initial managed launch that never reached its
@@ -1313,7 +1343,7 @@ fn resolve_configure_overlay(
     record: &CommandRecord,
     readback: Option<&ConfigureReadback>,
     now: i64,
-) -> Result<()> {
+) -> Result<super::AgentConfig> {
     let agent = record
         .target
         .map(|target| load_agent_by_num(tx, target))
@@ -1328,8 +1358,10 @@ fn resolve_configure_overlay(
             eliot_core::api::HarnessCapabilities::of(&agent.harness).configure_resolution_readback
                 && agent.state == eliot_core::AgentState::Idle
                 && proof.agent == agent.id
+                && proof.operation_id == record.command.id
                 && proof.generation == agent.generation
                 && Some(proof.generation) == record.command.generation
+                && agent.native_scope.as_deref() == Some(proof.native_scope.as_str())
                 && agent.native_ref.as_deref() == Some(proof.native_ref.as_str())
                 && record.command.args.get("model").and_then(serde_json::Value::as_str) == Some(proof.model.as_str())
         }).ok_or_else(|| Error::new(ErrorCode::BadState, "applying an unknown native configure requires exact live configuration readback"))?;
@@ -1337,8 +1369,7 @@ fn resolve_configure_overlay(
     } else {
         None
     };
-    super::config_overlay::apply_agent_config_tx(tx, record, native, now)?;
-    Ok(())
+    super::config_overlay::apply_agent_config_tx(tx, record, native, now)
 }
 
 /// Digest of one turn-resolution assertion payload, shared by the

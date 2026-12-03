@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_EXTERNAL_CI_RECEIPT_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = SCOPED_CONFIG_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -71,6 +71,7 @@ const TASK_CHECK_RUN_RECEIPT_VERSION: i64 = 178;
 const TASK_FORGE_PUBLICATION_VERSION: i64 = 179;
 const TASK_WORKSPACE_CLEANUP_VERSION: i64 = 180;
 const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 181;
+const SCOPED_CONFIG_VERSION: i64 = 182;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3655,6 +3656,44 @@ impl Store {
                 "ALTER TABLE check_runs ADD COLUMN ci_receipt TEXT
                      CHECK(ci_receipt IS NULL OR json_valid(ci_receipt));",
                 Some(TASK_EXTERNAL_CI_RECEIPT_VERSION),
+            )?;
+        }
+        if current < SCOPED_CONFIG_VERSION {
+            self.migrate_sql(
+                "CREATE TABLE agent_config_scoped (
+                     scope_kind TEXT NOT NULL DEFAULT 'agent_generation',
+                     agent INTEGER REFERENCES agents(id),
+                     task_id TEXT,
+                     generation INTEGER NOT NULL CHECK(generation >= 0),
+                     attempt_id TEXT,
+                     revision INTEGER NOT NULL CHECK(revision > 0),
+                     requested TEXT NOT NULL,
+                     effective TEXT NOT NULL,
+                     application TEXT NOT NULL CHECK(application = 'next_turn'),
+                     provenance TEXT NOT NULL CHECK(provenance IN ('configure', 'inherited_from')),
+                     command_id TEXT UNIQUE REFERENCES commands(id),
+                     task_op_id TEXT UNIQUE REFERENCES task_admissions(id),
+                     created_at INTEGER NOT NULL,
+                     UNIQUE(agent, generation, revision),
+                     UNIQUE(task_id, generation, attempt_id, revision),
+                     FOREIGN KEY(task_id, generation, attempt_id)
+                         REFERENCES task_attempts(task_id, gen, attempt_id),
+                     CHECK((scope_kind = 'agent_generation' AND agent IS NOT NULL AND generation > 0
+                            AND command_id IS NOT NULL AND task_id IS NULL AND attempt_id IS NULL AND task_op_id IS NULL)
+                        OR (scope_kind = 'task_attempt' AND task_id IS NOT NULL AND attempt_id IS NOT NULL
+                            AND task_op_id IS NOT NULL AND agent IS NULL AND command_id IS NULL AND provenance = 'configure'))
+                 );
+                 INSERT INTO agent_config_scoped
+                     (agent,generation,revision,requested,effective,application,provenance,command_id,created_at)
+                 SELECT agent,generation,revision,requested,effective,application,provenance,command_id,created_at
+                 FROM agent_config;
+                 DROP TABLE agent_config;
+                 ALTER TABLE agent_config_scoped RENAME TO agent_config;
+                 ALTER TABLE task_runtime_intents ADD COLUMN turn_config_revision INTEGER
+                     CHECK(turn_config_revision >= 0);
+                 ALTER TABLE task_detector_steers ADD COLUMN config_revision INTEGER
+                     CHECK(config_revision >= 0);",
+                Some(SCOPED_CONFIG_VERSION),
             )?;
         }
         Ok(())

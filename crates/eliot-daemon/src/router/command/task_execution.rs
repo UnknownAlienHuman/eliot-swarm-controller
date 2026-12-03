@@ -460,11 +460,11 @@ impl Router {
                 .lock()
                 .await
                 .begin_task_detector_steer(steer, now_ms())?;
-            let Some(budget_ms) = budget else {
+            let Some(turn_config) = budget else {
                 return Ok(());
             };
             match self.inner.plugin_host.send_task_detector_steer(
-                &steer.scope, &steer.op_id, &steer.previous_turn_id, budget_ms,
+                &steer.scope, &steer.op_id, &steer.previous_turn_id, turn_config,
                 "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
             ).await {
                 Ok(turn_id) => (TaskDispatchState::Applied, Some(turn_id)),
@@ -566,6 +566,7 @@ impl Router {
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
         let mut readback_scope = None;
+        let mut readback_error = None;
         let proof = if intent.process_identity.is_some() {
             let readback = {
                 let mut store = self.inner.store.lock().await;
@@ -581,10 +582,7 @@ impl Router {
             {
                 Ok(receipt)
                     if receipt.scope == readback.scope
-                        && matches!(
-                            receipt.state,
-                            TaskRuntimeState::Ready | TaskRuntimeState::Stopped
-                        ) =>
+                        && receipt.state == TaskRuntimeState::Stopped =>
                 {
                     receipt
                         .process
@@ -594,7 +592,11 @@ impl Router {
                             observed_at_ms: now_ms(),
                         })
                 }
-                Ok(_) | Err(_) => None,
+                Ok(_) => None,
+                Err(error) => {
+                    readback_error = Some(error);
+                    None
+                }
             }
         } else {
             None
@@ -624,10 +626,12 @@ impl Router {
                 .retire_task_plugin(&intent.scope, identity);
         }
         if unproven {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Task start readback has not yet proved that its process exited",
-            ));
+            return Err(readback_error.unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task start readback has not yet proved closed Runtime custody",
+                )
+            }));
         }
         Ok(())
     }
@@ -1193,18 +1197,18 @@ impl Router {
 
     async fn send_task_revision_initial_turn(&self, scope: &CommandScope) -> Result<()> {
         let turn_op_id = format!("task-turn-{}", scope.op_id);
-        let budget_ms = {
+        let turn_config = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
             store.begin_task_initial_turn(scope, &turn_op_id, now_ms())?
         };
-        let Some(budget_ms) = budget_ms else {
+        let Some(turn_config) = turn_config else {
             return Ok(());
         };
         let turn_id = match self
             .inner
             .plugin_host
-            .send_task_revision_turn(scope, &turn_op_id, TASK_INITIAL_INPUT, budget_ms)
+            .send_task_revision_turn(scope, &turn_op_id, TASK_INITIAL_INPUT, turn_config)
             .await
         {
             Ok(turn_id) => turn_id,
