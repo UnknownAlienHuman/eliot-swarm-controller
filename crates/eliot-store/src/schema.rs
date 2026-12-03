@@ -501,6 +501,9 @@ impl Store {
                      source_last_batch_first_seq INTEGER,
                      source_last_batch_last_seq INTEGER,
                      source_runtime_id TEXT,
+                     budget_wall_ms INTEGER,
+                     budget_terminal_seq INTEGER,
+                     budget_unknown_usd INTEGER NOT NULL DEFAULT 0,
                      FOREIGN KEY(task_id, gen, attempt_id)
                          REFERENCES task_attempts(task_id, gen, attempt_id)
                  ) WITHOUT ROWID;
@@ -508,12 +511,12 @@ impl Store {
                      op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,
                      updated_at,credential_digest,source_state,source_cursor,source_last_batch_id,
                      source_last_batch_digest,source_last_batch_first_seq,source_last_batch_last_seq,
-                     source_runtime_id
+                     source_runtime_id,budget_wall_ms,budget_terminal_seq,budget_unknown_usd
                  )
                  SELECT op_id,task_id,rev,gen,attempt_id,kind,reason,state,scope_json,created_at,
                         updated_at,credential_digest,source_state,source_cursor,source_last_batch_id,
                         source_last_batch_digest,source_last_batch_first_seq,source_last_batch_last_seq,
-                        source_runtime_id
+                        source_runtime_id,budget_wall_ms,budget_terminal_seq,budget_unknown_usd
                  FROM task_runtime_intents;
 
                  DROP TABLE task_runtime_intents;
