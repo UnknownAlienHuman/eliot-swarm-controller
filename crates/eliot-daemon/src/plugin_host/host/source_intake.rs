@@ -253,13 +253,21 @@ where
     S: Into<IntakeSource>,
 {
     let source = source.into();
+    let stream_order = match &source {
+        IntakeSource::Agent(source) => source
+            .state
+            .upgrade()
+            .map(|host| host.tool_batches.stream_order(&source.key)),
+        IntakeSource::Task(_) => None,
+    };
     let client = connection.client();
     while let Some(request) = connection.next_request().await {
         let request_id = request.id.clone();
         let reply_deadline = deadline();
         let (result, unsettled) = match &source {
             IntakeSource::Agent(source) => {
-                dispatch_agent_request(source, request, reply_deadline).await
+                dispatch_agent_request(source, request, reply_deadline, stream_order.as_deref())
+                    .await
             }
             IntakeSource::Task(source) => {
                 dispatch_task_request(source, request, reply_deadline).await
@@ -271,7 +279,7 @@ where
         };
         let result = result.map_err(|error| redact_native_error(error, credentials));
         let replied = client.respond(request_id, result, reply_deadline).await;
-        if (unsettled || replied.is_err()) && !client.reader_closed() {
+        if unsettled || (replied.is_err() && !client.reader_closed()) {
             let _ = client.close_input(Instant::now() + RPC_GRACE).await;
             break;
         }
@@ -279,7 +287,9 @@ where
     if let IntakeSource::Agent(source) = &source
         && let Some(state) = source.state.upgrade()
     {
-        fence_runtime_generation(&state, &source.key);
+        if source.observation.is_none() {
+            fence_runtime_generation(&state, &source.key);
+        }
         signal_progress(&state);
     }
 }
@@ -288,6 +298,7 @@ async fn dispatch_agent_request(
     source: &EventSource,
     request: RpcRequest,
     reply_deadline: Instant,
+    stream_order: Option<&AsyncMutex<()>>,
 ) -> (Result<Value>, bool) {
     let EventSource {
         store,
@@ -309,9 +320,6 @@ async fn dispatch_agent_request(
         generation,
         observation: observation.as_ref(),
     };
-    let stream_order = state
-        .upgrade()
-        .map(|host| host.tool_batches.stream_order(key));
     let request_id = request.id.clone();
     let method = request.method.clone();
     // A Store lock timeout must leave time to transmit the proven rejection.
@@ -452,7 +460,7 @@ async fn dispatch_agent_request(
                     }
                 }
                 "events.put" => {
-                    if let Some(order) = &stream_order
+                    if let Some(order) = stream_order
                         && params["source"].as_str() == Some("stream")
                         && params["agent_id"].as_str() == Some(agent_id)
                         && params["generation"].as_i64() == Some(generation)
