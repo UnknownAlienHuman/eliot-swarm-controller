@@ -43,7 +43,7 @@ jobs:
         run: git show -s --format="%H %T"
       - name: Install the repository-pinned toolchain
         # Keep this version aligned with rust-toolchain.toml.
-        run: rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
       - name: Formatting
         run: cargo fmt --check
       - name: Scoped Clippy and static checks
