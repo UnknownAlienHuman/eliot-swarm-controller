@@ -791,21 +791,31 @@ pub(crate) struct ProcessObserver {
 #[cfg(target_os = "linux")]
 impl ProcessObserver {
     pub(crate) fn new(group: ProcessGroupIdentity) -> Result<Self> {
+        Self::with_root(
+            group,
+            ProcessIdentity {
+                host_boot_id: host_boot_id()?,
+                pid: group.pid,
+                start_time: group.start_ticks,
+            },
+        )
+    }
+
+    pub(super) fn with_root(group: ProcessGroupIdentity, root: ProcessIdentity) -> Result<Self> {
         let current = read_linux_process_identity(group.pid)
             .map_err(|error| unknown_process_identity("verify observed group leader", error))?;
-        if current != (group.pgid, group.start_ticks) {
+        if current != (group.pgid, group.start_ticks)
+            || root.pid != group.pid
+            || root.start_time != group.start_ticks
+        {
             return Err(Error::new(
                 ErrorCode::ProcessCustodyUnknown,
                 "owned group leader identity changed",
             ));
         }
         Ok(Self {
-            root: ProcessIdentity {
-                host_boot_id: host_boot_id()?,
-                pid: group.pid,
-                start_time: group.start_ticks,
-            },
             group,
+            root,
             root_exit: None,
         })
     }

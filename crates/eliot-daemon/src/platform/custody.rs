@@ -446,8 +446,20 @@ impl OwnedChild {
                     )
                 }
             })?;
-            let observer =
-                super::CustodyObserver::new(super::unix::ProcessObserver::new(identity)?);
+            #[cfg(target_os = "linux")]
+            let runtime = match &self.child {
+                UnixChild::Runtime(process) => Some(process.identity().clone()),
+                UnixChild::Owned(_) => None,
+            };
+            #[cfg(target_os = "linux")]
+            let platform = if let Some(root) = runtime {
+                super::unix::ProcessObserver::with_root(identity, root)?
+            } else {
+                super::unix::ProcessObserver::new(identity)?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let platform = super::unix::ProcessObserver::new(identity)?;
+            let observer = super::CustodyObserver::new(platform);
             *retained = Some(observer.clone());
             Ok(observer)
         }
@@ -1322,22 +1334,31 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
     }
     #[cfg(target_os = "linux")]
     {
-        let detached = generation
+        let retained = generation
             .processes
             .iter()
-            .filter(|process| super::unix::runtime::is_retained_runtime(&process.identity))
-            .collect::<Vec<_>>();
-        if !detached.is_empty() {
+            .find(|process| super::unix::runtime::is_retained_runtime(&process.identity));
+        if let Some(retained) = retained {
             // Detached Runtime records describe the container's private
             // process namespace. A missing root or process group is not
             // evidence that descendants are gone; only a changed namespace
             // epoch proves closure.
-            if detached.len() != 1 || generation.processes.len() != 1 {
+            if generation
+                .processes
+                .iter()
+                .filter(|process| process.role == "plugin")
+                .count()
+                != 1
+                || generation
+                    .processes
+                    .iter()
+                    .any(|process| process.identity.host_boot_id != retained.identity.host_boot_id)
+            {
                 return Ok(RestartCustody::Retained {
                     missing: "detached_runtime_namespace_binding_ambiguous",
                 });
             }
-            return match super::unix::runtime::namespace_ended(&detached[0].identity) {
+            return match super::unix::runtime::namespace_ended(&retained.identity) {
                 Ok(true) => Ok(RestartCustody::Closed {
                     evidence: "linux_container_namespace_ended",
                     orphan_possible: false,

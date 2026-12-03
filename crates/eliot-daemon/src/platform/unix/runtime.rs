@@ -58,12 +58,16 @@ fn verify_supervisor(pid: u32, ticks: u64) -> Result<SupervisorIdentity> {
         ));
     }
     let container = container_identity()?;
+    let namespace_epoch = eliot_core::task_revision_digest(
+        format!("{host_boot}:{namespace}:{}", pid1.start_ticks).as_bytes(),
+    );
     Ok(SupervisorIdentity {
         pid,
         namespace,
         marker: format!(
-            "{IDENTITY_PREFIX}{host_boot}:{namespace}:{}:{pid}:{ticks}:{container}",
-            pid1.start_ticks
+            "{IDENTITY_PREFIX}{}:{}:{pid}:{ticks}",
+            &container[..32],
+            &namespace_epoch[..32]
         ),
     })
 }
@@ -301,26 +305,54 @@ pub(crate) fn is_retained_runtime(identity: &ProcessIdentity) -> bool {
     identity.host_boot_id.starts_with(IDENTITY_PREFIX)
 }
 
-/// A different host boot or PID namespace is positive evidence that the old
-/// container Runtime cannot still be running. Same-namespace disagreement is
-/// deliberately left unresolved, including a changed supervisor epoch.
+/// Cold recovery requires the same Docker container and a new PID namespace
+/// epoch. A different container can have live processes in a sibling namespace.
 pub(crate) fn namespace_ended(identity: &ProcessIdentity) -> Result<bool> {
     if !is_retained_runtime(identity) {
         return Ok(false);
     }
-    let parts: Vec<_> = identity.host_boot_id[IDENTITY_PREFIX.len()..]
-        .split(':')
-        .collect();
-    if parts.len() != 6 {
-        return Err(identity_error(
-            "Retained Linux Runtime boot identity is malformed",
-        ));
-    }
+    let (container, epoch) = container_epoch(&identity.host_boot_id)?;
     let current = retained_identity(std::process::id())?;
-    let current: Vec<_> = current.host_boot_id[IDENTITY_PREFIX.len()..]
-        .split(':')
-        .collect();
-    Ok(current[5] == parts[5] && current[..3] != parts[..3])
+    let (current_container, current_epoch) = container_epoch(&current.host_boot_id)?;
+    Ok(container == current_container && epoch != current_epoch)
+}
+
+fn container_epoch(marker: &str) -> Result<(&str, &str)> {
+    let mut parts = marker[IDENTITY_PREFIX.len()..].split(':');
+    let digest =
+        |value: &str| value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some(container), Some(epoch), Some(pid), Some(ticks), None)
+            if digest(container)
+                && digest(epoch)
+                && pid.parse::<u32>().is_ok_and(|pid| pid > 0)
+                && ticks.parse::<u64>().is_ok_and(|ticks| ticks > 0) =>
+        {
+            Ok((container, epoch))
+        }
+        _ => Err(identity_error(
+            "Retained Linux Runtime boot identity is malformed",
+        )),
+    }
+}
+
+pub(in crate::platform) fn recorded_member_alive(identity: &ProcessIdentity) -> Result<bool> {
+    if supervisor_binding()?.marker != identity.host_boot_id {
+        return if namespace_ended(identity)? {
+            Ok(false)
+        } else {
+            Err(identity_error(
+                "Retained Linux Runtime process epoch could not be verified",
+            ))
+        };
+    }
+    eliot_client::platform::linux_process::recorded_process_alive(identity.pid, identity.start_time)
 }
 
 fn supervisor_env() -> Result<(u32, u64)> {

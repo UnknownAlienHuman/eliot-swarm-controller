@@ -124,6 +124,10 @@ pub(crate) fn exact_process_alive(identity: &eliot_core::ProcessIdentity) -> Res
     }
     #[cfg(unix)]
     {
+        #[cfg(target_os = "linux")]
+        if unix::runtime::is_retained_runtime(identity) {
+            return unix::runtime::recorded_member_alive(identity);
+        }
         if unix::host_boot_id()? != identity.host_boot_id {
             return Ok(false);
         }
