@@ -667,7 +667,7 @@ fn require_task_terminal_turn<'a>(
 }
 
 fn task_custody_wait_thread(scope: &CommandScope) -> String {
-    format!("task-custody:{}:{}", scope.task, scope.attempt_id)
+    format!("task-custody:{}", scope.attempt_id)
 }
 
 mod runtime {
