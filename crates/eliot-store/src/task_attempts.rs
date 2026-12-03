@@ -414,19 +414,18 @@ fn extend_budget_tx(
         && state.current_attempt.as_ref().is_some_and(|attempt| {
             attempt.status == AttemptStatus::Parked && attempt.budget_charge == BudgetCharge::Spent
         });
-    let pending: Option<(String, String)> =
-        if resume {
-            db!(tx.query_row(
+    let pending: Option<(String, String)> = if resume {
+        db!(tx.query_row(
             "SELECT i.op_id,i.reason FROM task_runtime_intents i JOIN tasks t ON t.id=i.task_id
              WHERE t.id=?1 AND i.attempt_id=t.current_attempt_id AND i.rev=t.rev AND i.gen=t.gen
                AND i.kind='start' AND i.state='planned'
-               AND (i.op_id GLOB 'result-resume-*' OR i.op_id GLOB 'continue-result-park-*')
+               AND (i.op_id GLOB 'result-resume-*' OR i.op_id GLOB 'continue-result-park-*' OR i.op_id GLOB 'analysis-resume-*')
              ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
             [task_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional())
-        } else {
-            None
-        };
+    } else {
+        None
+    };
     if resume && pending.is_none() {
         db!(tx.execute(
             "UPDATE task_attempt_custody SET process_identity_json=NULL,stop_proof_json=NULL,
