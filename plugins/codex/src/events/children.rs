@@ -4,6 +4,7 @@
 //! usage attribution, frame buffering and gap settlement for child threads.
 //! The shared runtime owns child registration and turn state.
 use super::*;
+use crate::native::types::ThreadReadback;
 use eliot_core::ErrorCode;
 use eliot_plugin::native_child::ChildLifecycle;
 /// Bound on tracked child threads, unconfirmed threads and in-flight spawns per
@@ -182,23 +183,27 @@ impl ChildState {
     }
 }
 
-/// Native subagent threads of the owned thread. Their frames are not this
-/// generation's lifecycle. A 0.167.1 child's first frames can precede both
-/// its `thread/started` and the parent's `spawnAgent` announcement, so frames
-/// of an unannounced thread are always taken and held as unconfirmed in the
-/// bounded early buffer; a non-owned thread's frame never routes to the owned
-/// path. Such a thread must still be confirmed (spawn result or
-/// `thread/started` parent link) before the window settles, or the settle
-/// records a source gap.
+/// Native subagent threads of the owned thread. Early frames stay in the
+/// bounded child buffer until a spawn announcement or native thread metadata
+/// proves their parent. Only the owned thread enters the parent turn path.
 #[derive(Default)]
 pub(super) struct ChildThreads {
     confirmed: HashSet<String>,
     pending_spawns: HashMap<String, HashMap<String, Option<String>>>,
-    unconfirmed: HashMap<String, Option<String>>,
+    unconfirmed: HashSet<String>,
     bound: HashSet<String>,
+    settlement: ChildSettlement,
     pub(super) parents: HashMap<String, String>,
     pub(super) spawn_items: HashMap<String, String>,
     pub(super) spawn_turns: HashMap<String, String>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ChildSettlement {
+    #[default]
+    Open,
+    ReadbackPending,
+    Draining,
 }
 
 impl ChildThreads {
@@ -206,18 +211,14 @@ impl ChildThreads {
         if self.confirmed.contains(thread) || self.bound.contains(thread) {
             return Ok(true);
         }
-        if self.unconfirmed.contains_key(thread) {
+        if self.unconfirmed.contains(thread) {
             return Ok(true);
         }
-        // No spawn-window gate: a 0.167.1 child's first frames can arrive
-        // before the parent's `spawnAgent` item opens a window. Admit the
-        // thread as unconfirmed so the child path buffers it; confirmation
-        // (spawn result or `thread/started` parent link) or a settle-point gap
-        // decides it later. The owned path never sees this frame.
-        if self.unconfirmed.len() >= MAX_CHILD_THREADS && !self.unconfirmed.contains_key(thread) {
+        // A child can emit frames before the parent publishes a spawn item.
+        if self.unconfirmed.len() >= MAX_CHILD_THREADS {
             return Err("Codex sent frames from more unannounced threads than are tracked");
         }
-        self.unconfirmed.insert(thread.to_owned(), None);
+        self.unconfirmed.insert(thread.to_owned());
         Ok(true)
     }
     fn has_pending(&self) -> bool {
@@ -231,36 +232,6 @@ impl ChildThreads {
         let item = items.next()?;
         items.next().is_none().then_some(item.as_str())
     }
-    pub(super) fn producers(&self) -> Vec<String> {
-        self.pending_spawns
-            .iter()
-            .filter(|(_, items)| !items.is_empty())
-            .map(|(producer, _)| producer.clone())
-            .collect()
-    }
-    fn settle_all(&mut self) -> std::result::Result<(), &'static str> {
-        let producers = self.producers();
-        if !self.has_pending() && self.unconfirmed.is_empty() {
-            return Ok(());
-        }
-        if !self.has_pending() {
-            self.unconfirmed.clear();
-            return Err("Codex sent frames from a thread no spawn announced");
-        }
-        let mut error = None;
-        for producer in &producers {
-            if let Err(reason) = self.settle(producer)
-                && error.is_none()
-            {
-                error = Some(reason);
-            }
-        }
-        match error {
-            Some(reason) => Err(reason),
-            None => Ok(()),
-        }
-    }
-
     pub(super) fn is_parent(&self, owned: &str, parent: &str) -> bool {
         parent == owned || self.confirmed.contains(parent) || self.bound.contains(parent)
     }
@@ -273,10 +244,10 @@ impl ChildThreads {
         if thread == owned {
             return Err("Codex named the owned thread as a spawned child");
         }
-        self.unconfirmed.remove(thread);
         if self.confirmed.len() >= MAX_CHILD_THREADS && !self.confirmed.contains(thread) {
             return Err("Codex announced more native child threads than are tracked");
         }
+        self.unconfirmed.remove(thread);
         self.confirmed.insert(thread.to_owned());
         self.bound.insert(thread.to_owned());
         Ok(())
@@ -327,32 +298,12 @@ impl ChildThreads {
                     .or_insert_with(|| turn.to_owned());
             }
         }
-        let items = self.pending_spawns.get(producer);
-        if items.is_none_or(|items| items.is_empty()) {
-            return self.settle(producer);
-        }
-        Ok(())
-    }
-
-    fn settle(&mut self, producer: &str) -> std::result::Result<(), &'static str> {
-        self.settle_with_retain(producer, false)
-    }
-
-    fn settle_with_retain(
-        &mut self,
-        producer: &str,
-        retain_unattributed: bool,
-    ) -> std::result::Result<(), &'static str> {
-        self.pending_spawns.remove(producer);
-        if retain_unattributed {
-            return Ok(());
-        }
-        if self.producers().is_empty() {
-            let count = self.unconfirmed.len();
-            self.unconfirmed.clear();
-            if count > 0 {
-                return Err("Codex sent frames from a thread no spawn announced");
-            }
+        if self
+            .pending_spawns
+            .get(producer)
+            .is_some_and(HashMap::is_empty)
+        {
+            self.pending_spawns.remove(producer);
         }
         Ok(())
     }
@@ -362,7 +313,7 @@ impl ChildThreads {
     }
 
     fn is_unconfirmed(&self, thread: &str) -> bool {
-        self.unconfirmed.contains_key(thread)
+        self.unconfirmed.contains(thread)
     }
 
     fn parent_of(&self, thread: &str) -> Option<String> {
@@ -400,14 +351,10 @@ impl EventProcessor {
             return false;
         }
         let item = &params["item"];
-        let (Some((child, kind)), Some(item_id)) = (sub_agent_activity(item), item["id"].as_str())
-        else {
+        let Some(activity) = SubAgentActivity::from_item(item) else {
             return false;
         };
-        if child == producer
-            || !matches!(kind, "started" | "interacted" | "interrupted" | "completed")
-            || item_id.trim().is_empty()
-        {
+        if activity.thread == producer {
             return false;
         }
         let terminal = self
@@ -435,37 +382,14 @@ impl EventProcessor {
             return false;
         }
 
-        if kind == "started" && self.children.confirm(producer, child).is_ok() {
+        if activity.kind == "started" && self.children.confirm(producer, activity.thread).is_ok() {
             let _ = self
-                .bind_sub_agent_activity(producer, child, Some(turn), true)
+                .bind_sub_agent_activity(producer, activity.thread, Some(turn), true)
                 .await;
         }
-        // The item names a child thread. Its own turn/completed carries the
-        // exact child turn and outcome. Keep this additional observation on
-        // that child's source when registered, without settling any turn.
-        if let Ok(native_id) = event_id(child, turn, item_id, site) {
-            let data = unclassified(site, kind);
-            if let Some(state) = self
-                .child_states
-                .get_mut(child)
-                .filter(|state| state.ready_committed)
-            {
-                let _ = state
-                    .commit_event(
-                        &mut self.sink,
-                        &self.host,
-                        &self.credential,
-                        UNCLASSIFIED_NATIVE_EVENT,
-                        native_id,
-                        data,
-                    )
-                    .await;
-            } else {
-                let _ = self
-                    .commit_event(UNCLASSIFIED_NATIVE_EVENT, native_id, data)
-                    .await;
-            }
-        }
+        let _ = self
+            .record_sub_agent_activity(producer, turn, site, activity)
+            .await;
         true
     }
 
@@ -480,27 +404,104 @@ impl EventProcessor {
     }
 
     fn settle_spawn_window_for(&mut self, producer: &str) {
-        let retain = self.retain_unattributed_excluding(producer);
-        if let Err(reason) = self.children.settle_with_retain(producer, retain) {
-            self.defer_gap(reason);
+        self.children.pending_spawns.remove(producer);
+        if !self.children.unconfirmed.is_empty()
+            && !self.children.has_pending()
+            && !self.retain_unattributed_excluding(producer)
+            && self.children.settlement == ChildSettlement::Open
+        {
+            self.children.settlement = ChildSettlement::ReadbackPending;
+        }
+    }
+
+    pub(super) async fn reconcile_unannounced_children(
+        &mut self,
+        frames: &mpsc::Receiver<NativeFrame>,
+    ) {
+        if self.children.settlement == ChildSettlement::Open || self.children.has_pending() {
+            return;
+        }
+        if self.children.settlement == ChildSettlement::ReadbackPending {
+            self.children.settlement = ChildSettlement::Draining;
+            if self.loss_reason.is_none() && !self.writes_blocked && !self.gap_reported {
+                self.read_unannounced_child_parents().await;
+            }
+        }
+        // A spawn announcement can arrive while thread/read is in flight.
+        if frames.is_empty() {
+            self.finish_unannounced_children();
+        }
+    }
+
+    async fn read_unannounced_child_parents(&mut self) {
+        let Some(owned) = self.status.thread_id.clone() else {
+            return;
+        };
+        let deadline = Instant::now() + EVENT_DEADLINE;
+        let mut candidates = BTreeMap::new();
+        for child in &self.children.unconfirmed {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let response = self
+                .native
+                .call(
+                    "thread/read",
+                    json!({"threadId": child, "includeTurns": false}),
+                    deadline,
+                )
+                .await;
+            if let Ok(value) = response
+                && let Ok(ThreadReadback { thread }) = serde_json::from_value(value)
+                && thread["id"].as_str() == Some(child)
+                && let Some(parent) = readback_parent(&thread)
+            {
+                candidates.insert(child.clone(), parent.to_owned());
+            }
+        }
+        // A readback only proves the immediate parent. Register a descendant
+        // after its own parent is bound to this generation and acknowledged.
+        while let Some((child, parent)) = candidates
+            .iter()
+            .find(|(_, parent)| {
+                *parent == &owned
+                    || self
+                        .child_states
+                        .get(*parent)
+                        .is_some_and(|s| s.ready_committed)
+            })
+            .map(|(child, parent)| (child.clone(), parent.clone()))
+        {
+            candidates.remove(&child);
+            if self.children.is_unconfirmed(&child) && self.children.confirm(&owned, &child).is_ok()
+            {
+                // thread/read carries ancestry, without the initiating turn.
+                self.children.parents.insert(child.clone(), parent);
+                if let Err(error) = self.ensure_child_registered(&child).await {
+                    let reason = format!(
+                        "Codex child readback could not be committed ({})",
+                        error.code
+                    );
+                    self.stream_source()
+                        .note_event_failure(&error, &reason)
+                        .await;
+                }
+            }
+        }
+    }
+
+    fn finish_unannounced_children(&mut self) {
+        self.children.settlement = ChildSettlement::Open;
+        if !self.children.unconfirmed.is_empty() {
+            self.children.unconfirmed.clear();
+            self.defer_gap("Codex sent frames from a thread no spawn announced");
         }
         self.collect_orphan_child_state();
     }
 
     pub(super) fn settle_child_tracking(&mut self) {
-        let producers: Vec<String> = self.children.producers();
-        if producers.is_empty() {
-            if let Err(reason) = self.children.settle_all() {
-                self.defer_gap(reason);
-            }
-        } else {
-            for producer in &producers {
-                if let Err(reason) = self.children.settle(producer) {
-                    self.defer_gap(reason);
-                }
-            }
-        }
-        self.collect_orphan_child_state();
+        self.children.pending_spawns.clear();
+        self.finish_unannounced_children();
         if !self.child_pending.is_empty() {
             self.defer_gap("Codex child registration acknowledgement is unresolved");
             let abandoned: Vec<String> = self.child_pending.keys().cloned().collect();
@@ -539,10 +540,7 @@ impl EventProcessor {
                 .get(thread)
                 .is_some_and(|state| state.ready_committed);
         }
-        // A thread already retained as unconfirmed while a spawn window was
-        // open must keep routing to the child after that window closes
-        // (e.g. the root turn completed while A was still active). New
-        // unannounced threads still require an open window below.
+        // Keep routing already-buffered threads while their parent is being resolved.
         if self.children.is_unconfirmed(thread) {
             return true;
         }
@@ -606,45 +604,81 @@ impl EventProcessor {
         }
     }
 
-    /// v2 child announcement: a `subAgentActivity` item with
-    /// `kind: "started"` on the producer thread confirms `agentThreadId` as
-    /// a native child of that producer, equivalent to a completed spawn's
-    /// receiver. The producer is the owned thread or a confirmed child;
-    /// activity from any other thread is buffered upstream and never reaches
-    /// here unconfirmed, so anything else is ignored without a gap. Any
-    /// other `kind` (`interacted` | `interrupted` | `completed`) is a
-    /// lifecycle fact with no state-machine transition: never a gap, never a
-    /// confirmation, never a fabricated terminal. Like the spawn path,
-    /// confirmation registers through `ensure_child_registered`, which flushes
-    /// the thread's buffered early frames once the ACK validates.
+    /// Route recognized v2 items before the generic item diagnostics. A start
+    /// binds the named child and flushes early frames after registration.
+    /// Other activity is advisory and leaves the child turn to its own frames.
     pub(super) async fn observe_sub_agent_activity(
         &mut self,
+        method: &str,
         producer: &str,
         item: &Value,
         turn: Option<&str>,
-    ) -> Result<()> {
-        let Some((agent_thread, kind)) = sub_agent_activity(item) else {
-            return Ok(());
+    ) -> Result<bool> {
+        let (Some(activity), Some(turn), Some(owned)) = (
+            SubAgentActivity::from_item(item),
+            turn.filter(|id| !id.trim().is_empty()),
+            self.status.thread_id.as_deref(),
+        ) else {
+            return Ok(false);
         };
-        if kind != "started" {
-            return Ok(());
+        if !self.children.is_parent(owned, producer) && !self.child_states.contains_key(producer) {
+            return Ok(false);
         }
-        let owned = self
-            .status
-            .thread_id
-            .as_deref()
-            .unwrap_or(producer)
-            .to_owned();
-        if producer != owned
-            && !self.children.is_parent(&owned, producer)
-            && !self.child_states.contains_key(producer)
+        if activity.kind == "started" {
+            if activity.thread == producer {
+                self.record_child_spawn_gap(producer, "Codex named the producer as its own child")
+                    .await?;
+            } else if let Err(reason) = self.children.confirm(owned, activity.thread) {
+                self.record_child_spawn_gap(producer, reason).await?;
+            } else {
+                self.bind_sub_agent_activity(producer, activity.thread, Some(turn), false)
+                    .await?;
+            }
+        } else {
+            let site = if method == "item/started" {
+                "codex.native_rpc.subagent.item_started"
+            } else {
+                "codex.native_rpc.subagent.item_completed"
+            };
+            self.record_sub_agent_activity(producer, turn, site, activity)
+                .await?;
+        }
+        Ok(true)
+    }
+
+    async fn record_sub_agent_activity(
+        &mut self,
+        producer: &str,
+        producer_turn: &str,
+        site: &'static str,
+        activity: SubAgentActivity<'_>,
+    ) -> Result<()> {
+        // The item carries the producer's turn. A child terminal still requires
+        // the child's own turn/completed event.
+        let native_id = event_id(activity.thread, producer_turn, activity.item_id, site)?;
+        let data = unclassified(site, activity.kind);
+        let subject = if self
+            .child_states
+            .get(activity.thread)
+            .is_some_and(|state| state.ready_committed)
         {
-            return Ok(());
+            activity.thread
+        } else {
+            producer
+        };
+        if let Some(state) = self.child_states.get_mut(subject) {
+            return state
+                .commit_event(
+                    &mut self.sink,
+                    &self.host,
+                    &self.credential,
+                    UNCLASSIFIED_NATIVE_EVENT,
+                    native_id,
+                    data,
+                )
+                .await;
         }
-        if let Err(reason) = self.children.confirm(&owned, agent_thread) {
-            return self.record_child_spawn_gap(producer, reason).await;
-        }
-        self.bind_sub_agent_activity(producer, agent_thread, turn, false)
+        self.commit_event(UNCLASSIFIED_NATIVE_EVENT, native_id, data)
             .await
     }
 
@@ -1287,6 +1321,13 @@ impl EventProcessor {
             }
             "item/started" => {
                 let raw_item = params.get("item").cloned().unwrap_or(Value::Null);
+                let turn = params["turnId"].as_str();
+                if self
+                    .observe_sub_agent_activity(method, child_thread, &raw_item, turn)
+                    .await?
+                {
+                    return Ok(());
+                }
                 if let Some((site, native_tag, _)) = unclassified_native_item(&raw_item) {
                     let host = self.host.clone();
                     let credential = self.credential.clone();
@@ -1304,16 +1345,18 @@ impl EventProcessor {
                         )
                         .await?;
                 }
-                let turn = params["turnId"].as_str();
                 self.observe_child_spawn(child_thread, &raw_item, false, turn)
-                    .await?;
-                // Depth-2 v2 announcement from a confirmed child: same
-                // confirmation as the owned thread's, idempotent on repeat.
-                self.observe_sub_agent_activity(child_thread, &raw_item, turn)
                     .await?;
             }
             "item/completed" => {
                 let raw_item = params.get("item").cloned().unwrap_or(Value::Null);
+                let turn = params["turnId"].as_str();
+                if self
+                    .observe_sub_agent_activity(method, child_thread, &raw_item, turn)
+                    .await?
+                {
+                    return Ok(());
+                }
                 if let Some((site, native_tag, _)) = unclassified_native_item(&raw_item) {
                     let host = self.host.clone();
                     let credential = self.credential.clone();
@@ -1331,10 +1374,7 @@ impl EventProcessor {
                         )
                         .await?;
                 }
-                let turn = params["turnId"].as_str();
                 self.observe_child_spawn(child_thread, &raw_item, true, turn)
-                    .await?;
-                self.observe_sub_agent_activity(child_thread, &raw_item, turn)
                     .await?;
                 let item_type = raw_item
                     .get("type")
@@ -1686,23 +1726,33 @@ fn spawn_call(item: &Value) -> Option<(String, Vec<String>)> {
     Some((item_id.to_owned(), receivers))
 }
 
-/// A v2 `subAgentActivity` thread item: the announced child thread and its
-/// lifecycle kind. Only `kind: "started"` confirms; every other kind is a
-/// fact with no transition. Malformed items (wrong type, missing thread or
-/// kind) are not activity at all and stay ignored without a gap.
-fn sub_agent_activity(item: &Value) -> Option<(&str, &str)> {
-    if item.get("type").and_then(Value::as_str) != Some("subAgentActivity") {
-        return None;
+struct SubAgentActivity<'a> {
+    thread: &'a str,
+    kind: &'a str,
+    item_id: &'a str,
+}
+
+impl<'a> SubAgentActivity<'a> {
+    fn from_item(item: &'a Value) -> Option<Self> {
+        if item["type"].as_str() != Some("subAgentActivity") {
+            return None;
+        }
+        let thread = item["agentThreadId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())?;
+        let item_id = item["id"].as_str().filter(|id| !id.trim().is_empty())?;
+        let kind = item["kind"].as_str().filter(|kind| {
+            matches!(
+                *kind,
+                "started" | "interacted" | "interrupted" | "completed"
+            )
+        })?;
+        Some(Self {
+            thread,
+            kind,
+            item_id,
+        })
     }
-    let agent_thread = item
-        .get("agentThreadId")
-        .and_then(Value::as_str)
-        .filter(|thread| !thread.trim().is_empty())?;
-    let kind = item
-        .get("kind")
-        .and_then(Value::as_str)
-        .filter(|kind| !kind.trim().is_empty())?;
-    Some((agent_thread, kind))
 }
 
 /// Encoded size of one buffered child frame, shared by buffering,
@@ -1743,6 +1793,15 @@ fn frame_thread_id(params: &Value) -> Option<&str> {
             .and_then(|thread| thread.get("id"))
             .and_then(Value::as_str)
     })
+}
+
+fn readback_parent(thread: &Value) -> Option<&str> {
+    let source_parent = spawned_parent_thread(thread);
+    let thread_parent = top_level_parent_thread(thread);
+    match (source_parent, thread_parent) {
+        (Some(source), Some(parent)) if source != parent => None,
+        _ => thread_parent.or(source_parent),
+    }
 }
 
 pub(super) fn spawned_item_id(thread: &Value) -> Option<&str> {
