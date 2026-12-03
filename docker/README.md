@@ -25,10 +25,22 @@ host PID namespace or cgroup delegation is needed.
 For unattended startup, add `--restart unless-stopped` to `docker run`.
 The main command is an unprivileged supervisor. Killing the Swarm daemon inside
 the container leaves the supervisor, its Codex Runtimes and the loopback Agent
-MCP bridge running. The supervisor starts a replacement daemon. A committed
+MCP bridge running. The supervisor starts a replacement daemon within its limit
+of four starts in four minutes. A committed
 `swarm daemon update` can replace just the daemon while the container runs if its
 Runtime protocol and Store schema match the image. Restarting the container boots
 the image binary. Use `docker stop eliot` to keep the container stopped.
+
+When the daemon exhausts the limit, the supervisor records the failure in the
+data volume and exits nonzero. Docker applies the container's configured restart
+policy. If the container stays down, read the reason and recovery action using
+the same data volume.
+
+```sh
+docker run --rm --mount source=eliot-data,target=/data,readonly eliot:linux status
+```
+
+After a successful start, the incident appears in the Owner Inbox.
 
 ## Frozen dependencies
 

@@ -106,10 +106,53 @@ pub fn crash_dir(data_root: &Path) -> PathBuf {
     data_root.join("crashes")
 }
 
+pub struct DaemonRestartLimit {
+    pub burst: u32,
+    pub interval: Duration,
+}
+
+pub const DAEMON_RESTART_LIMIT: DaemonRestartLimit = DaemonRestartLimit {
+    burst: 4,
+    interval: Duration::from_secs(4 * 60),
+};
+
+impl DaemonRestartLimit {
+    pub fn retry_delay(&self) -> Duration {
+        self.interval / self.burst
+    }
+}
+
+/// An external supervisor's start window. It counts attempts to start the
+/// daemon, including a launch that fails before a process exists.
+#[derive(Default)]
+pub struct DaemonRestartBudget {
+    window: Option<(Instant, u32)>,
+}
+
+impl DaemonRestartBudget {
+    pub fn record_start(&mut self) {
+        if let Some((first, starts)) = &mut self.window
+            && first.elapsed() < DAEMON_RESTART_LIMIT.interval
+        {
+            *starts = starts.saturating_add(1);
+        } else {
+            self.window = Some((Instant::now(), 1));
+        }
+    }
+
+    pub fn exhausted(&self) -> bool {
+        self.window.is_some_and(|(first, starts)| {
+            first.elapsed() < DAEMON_RESTART_LIMIT.interval && starts >= DAEMON_RESTART_LIMIT.burst
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestartManager {
     Systemd,
+    WindowsTaskScheduler,
+    ContainerSupervisor,
 }
 
 impl RestartManager {
@@ -118,6 +161,12 @@ impl RestartManager {
             Self::Systemd => {
                 "The user systemd manager rejected the Swarm daemon start (start-limit-hit)."
             }
+            Self::WindowsTaskScheduler => {
+                "The Windows scheduled action exhausted its Swarm daemon starts."
+            }
+            Self::ContainerSupervisor => {
+                "The container supervisor exhausted its Swarm daemon starts."
+            }
         }
     }
 
@@ -125,6 +174,12 @@ impl RestartManager {
         match self {
             Self::Systemd => {
                 "Review the Swarm user unit in the journal, correct the failure, then reset its failed state and start it."
+            }
+            Self::WindowsTaskScheduler => {
+                "Review the daemon log and the Swarm task in Task Scheduler, correct the failure, then run the task again."
+            }
+            Self::ContainerSupervisor => {
+                "Review the container logs, correct the failure, then start the container."
             }
         }
     }
@@ -241,7 +296,7 @@ pub(crate) fn import_restart_failures(
             next_step: policy
                 .redact_text("The daemon has restarted. Swarm will reconcile its retained work."),
             next_at_ms: None,
-            owner_action: Some(policy.redact_text(record.manager.recovery_action())),
+            owner_action: None,
         };
         store.record_daemon_restart_failure(id, &wait, record.occurred_at)?;
         // If a crash or I/O error interrupts removal, the same id replays in Store.

@@ -1738,6 +1738,9 @@ pub(crate) struct DaemonArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum DaemonAction {
+    #[cfg(windows)]
+    #[command(hide = true)]
+    RunScheduledDaemon,
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     ReportRestartFailure,

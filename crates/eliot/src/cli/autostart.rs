@@ -8,6 +8,8 @@ mod linux;
 pub(super) use linux::report_restart_failure;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(super) use windows::run_scheduled_daemon;
 
 pub(crate) async fn install(
     data_dir: &Path,

@@ -1,5 +1,6 @@
 use super::super::support::{Failure, print_value};
 use eliot_daemon::DataDir;
+use eliot_daemon::crash::DAEMON_RESTART_LIMIT;
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -18,9 +19,6 @@ use tokio::time::timeout;
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
-const RESTART_DELAY_SECONDS: u64 = 60;
-const START_LIMIT_INTERVAL_SECONDS: u64 = 4 * 60;
-const START_LIMIT_BURST: u32 = 4;
 
 struct UnitPlan {
     data_dir: PathBuf,
@@ -326,19 +324,22 @@ fn unit_contents(
     failure_unit: &str,
 ) -> Result<String, Failure> {
     let command = systemd_command(executable, data_dir, "--foreground")?;
+    let interval = DAEMON_RESTART_LIMIT.interval.as_secs();
+    let burst = DAEMON_RESTART_LIMIT.burst;
+    let delay = DAEMON_RESTART_LIMIT.retry_delay().as_secs();
     Ok(format!(
         "{marker}\n\
 [Unit]\n\
 Description=Eliot per-user daemon\n\
 OnFailure={failure_unit}\n\
-StartLimitIntervalSec={START_LIMIT_INTERVAL_SECONDS}s\n\
-StartLimitBurst={START_LIMIT_BURST}\n\
+StartLimitIntervalSec={interval}s\n\
+StartLimitBurst={burst}\n\
 \n\
 [Service]\n\
 Type=simple\n\
 ExecStart=:{command}\n\
 Restart=on-failure\n\
-RestartSec={RESTART_DELAY_SECONDS}s\n\
+RestartSec={delay}s\n\
 \n\
 [Install]\n\
 WantedBy=default.target\n"
@@ -597,9 +598,9 @@ fn report_result(result: &Value, json_output: bool) {
 
 fn restart_policy() -> Value {
     json!({
-        "delay_seconds": RESTART_DELAY_SECONDS,
-        "start_limit_interval_seconds": START_LIMIT_INTERVAL_SECONDS,
-        "start_limit_burst": START_LIMIT_BURST,
+        "delay_seconds": DAEMON_RESTART_LIMIT.retry_delay().as_secs(),
+        "start_limit_interval_seconds": DAEMON_RESTART_LIMIT.interval.as_secs(),
+        "start_limit_burst": DAEMON_RESTART_LIMIT.burst,
         "mode": "on-failure",
     })
 }
