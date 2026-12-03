@@ -11,13 +11,13 @@ use eliot_core::api::{
 };
 use eliot_daemon::operator::{
     PinnedStandRoot, STAND_MARKER, StandExternalCleanupReport, StandMarker, StandRegistration,
-    StandRegistryScan, UnusableStandRegistration, add_former_registrations, bind_stand_owner_token,
-    check_directory_chain, check_nested_roots, cleanup_stand_external_git, create_stand_root,
-    data_dirs_match, ensure_registry_is_external, inherited_agent_parent_data_dir,
-    list_stand_registrations, locate_stand_registration, lock_stand_removal, lock_transition,
-    parse_stand_ttl_ms, read_stand_registration, registry_name, remove_offline_stand_root,
-    remove_stand_registration, settle_former_registration, stand_base, stand_now_ms,
-    stand_registry, verify_stand_marker, verify_stand_target, write_stand_registration,
+    StandRegistryScan, UnusableStandRegistration, add_former_registrations, check_directory_chain,
+    check_nested_roots, cleanup_stand_external_git, create_stand_root, data_dirs_match,
+    ensure_registry_is_external, inherited_agent_parent_data_dir, list_stand_registrations,
+    locate_stand_registration, lock_stand_removal, lock_transition, parse_stand_ttl_ms,
+    read_stand_registration, registry_name, remove_offline_stand_root, remove_stand_registration,
+    settle_former_registration, stand_base, stand_now_ms, stand_registry, verify_stand_marker,
+    verify_stand_target, write_stand_registration,
 };
 use serde_json::{Value, json};
 use std::fs::{self, File};
@@ -142,7 +142,8 @@ pub(crate) async fn up(
         .canonicalize()
         .map_err(|error| io_failure("resolve created stand", error))?;
     // Hold the directory just created and every ancestor by handle until the
-    // daemon's owner token is bound: none of them can be renamed or swapped
+    // stand is fully created (for a live stand, until the daemon's owner
+    // token is bound): none of them can be renamed or swapped
     // for a junction meanwhile. Every later owner operation requires this
     // exact directory identity.
     let pinned_root = PinnedStandRoot::open(&root).map_err(Failure::for_read)?;
@@ -205,22 +206,12 @@ pub(crate) async fn up(
         .write_all(&bytes)
         .and_then(|()| marker.sync_all())
         .map_err(|error| io_failure("write stand marker", error))?;
-    // Close the marker before the bind reads it through the pinned root.
+    // Close the marker before later steps read it through the pinned root.
     drop(marker);
     write_stand_registration(&registry, &reg_name, &registration).map_err(Failure::for_read)?;
-    if read_only_source.is_some() {
-        if !bind_stand_owner_token(&root).map_err(Failure::for_read)? {
-            return Err(Failure::new(
-                4,
-                format!(
-                    "read-only stand owner binding incomplete at {}",
-                    display(&root)
-                ),
-            ));
-        }
-        registration =
-            read_stand_registration(&registry, &reg_name, &root).map_err(Failure::for_read)?;
-    }
+    // A read-only copy mints no owner token, so there is nothing to bind:
+    // `verify_stand_target` accepts the offline copy on its marker, registry
+    // and directory identity alone.
 
     if let Some(parent_dir) = agent_parent.as_ref()
         && artifact_root
