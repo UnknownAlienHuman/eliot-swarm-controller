@@ -2721,6 +2721,16 @@ impl CodexPlugin {
                     "TaskAttempt resume session is outside the authenticated Codex scope",
                 ));
             }
+            let thread = read_owned_thread(&client, &session.native_ref).await?;
+            if !matches!(
+                thread.pointer("/status/type").and_then(Value::as_str),
+                Some("idle" | "notLoaded")
+            ) {
+                return Err(Error::new(
+                    ErrorCode::NativeReadback,
+                    "Codex retained Task thread is active or has no resumable runtime status",
+                ));
+            }
             thread_method = "thread/resume";
             serde_json::to_value(NativeThreadResumeParams {
                 thread_id: session.native_ref.clone(),
