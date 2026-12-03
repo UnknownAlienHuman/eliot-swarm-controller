@@ -279,15 +279,14 @@ impl Router {
             ));
         };
         let input = self.inner.store.lock().await.task_result_workspace(scope)?;
+        if input.base_oid != *base {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Task scan Workspace base changed",
+            ));
+        }
         let Some(scan) = self
-            .ensure_task_secret_scan(
-                scope,
-                &input.worktree_path,
-                base,
-                tree,
-                commit,
-                shutdown.clone(),
-            )
+            .ensure_task_secret_scan(scope, &input, tree, commit, shutdown.clone())
             .await?
         else {
             return Ok(());
@@ -329,14 +328,22 @@ impl Router {
     pub(super) async fn ensure_task_secret_scan(
         &self,
         scope: &eliot_core::CommandScope,
-        workspace: &str,
-        base: &str,
+        input: &eliot_core::WorkspacePreparationInput,
         tree: &str,
         tip: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<SecretScanKey>> {
-        let prepared = match crate::git_integration::prepare_secret_scan(workspace, base, tree, tip)
-            .await
+        // Serialize receipt lookup and scanner execution in the repository's
+        // existing check lane so simultaneous Tasks can reuse the receipt.
+        let scan_lock = self.workspace_check_lock(&input.repo_common_dir);
+        let _scan = scan_lock.lock().await;
+        let prepared = match crate::git_integration::prepare_secret_scan(
+            &input.worktree_path,
+            &input.base_oid,
+            tree,
+            tip,
+        )
+        .await
         {
             Ok(prepared) => prepared,
             Err(_) => {
