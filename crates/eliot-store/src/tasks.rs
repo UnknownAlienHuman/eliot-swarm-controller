@@ -2200,7 +2200,7 @@ pub(super) fn edit_task_definition_tx(
 pub(super) fn task_has_open_integration_tx(tx: &Transaction<'_>, task: &str) -> Result<bool> {
     Ok(db!(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM integration_steps
-             WHERE task_id=?1 AND state IN ('planned','sending','unknown'))",
+             WHERE task_id=?1 AND kind<>'cleanup' AND state IN ('planned','sending','unknown'))",
         [task],
         |row| row.get(0),
     )))

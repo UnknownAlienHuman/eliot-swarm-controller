@@ -69,7 +69,8 @@ const TASK_INTEGRATION_REBUILD_VERSION: i64 = 175;
 const TASK_FOLDER_ADMISSION_VERSION: i64 = 176;
 const TASK_CHECK_RUN_RECEIPT_VERSION: i64 = 178;
 const TASK_FORGE_PUBLICATION_VERSION: i64 = 179;
-const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 180;
+const TASK_WORKSPACE_CLEANUP_VERSION: i64 = 180;
+const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 181;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3643,6 +3644,11 @@ impl Store {
                  CREATE INDEX integration_steps_task ON integration_steps(task_id,rev,gen,updated_at);",
                 Some(TASK_FORGE_PUBLICATION_VERSION),
             )?;
+        }
+        if current < TASK_WORKSPACE_CLEANUP_VERSION {
+            // Forge migration 179 already creates the cleanup kind and both
+            // partial indexes. Record the cleanup cutover without rebuilding the journal.
+            self.migrate_sql("", Some(TASK_WORKSPACE_CLEANUP_VERSION))?;
         }
         if current < TASK_EXTERNAL_CI_RECEIPT_VERSION {
             self.migrate_sql(

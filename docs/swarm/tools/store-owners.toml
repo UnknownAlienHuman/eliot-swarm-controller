@@ -116,7 +116,7 @@ callers = [
     "src/router/launch_refusal.rs",
     "src/router/launch_result.rs",
     "src/router/patch_digest.rs",
-    "src/router/project_checks.rs",
+    "src/router/goals/project_worker.rs",
     "src/router/provider_resilience.rs",
     "src/router/resolution.rs",
     "src/router/routing.rs",
@@ -155,7 +155,7 @@ callers = [
     "src/router/cleanup/ownership.rs",
     "src/router/cleanup/reconciliation.rs",
     "src/router/goals.rs",
-    "src/router/project_checks.rs",
+    "src/router/goals/project_worker.rs",
     "src/router/status.rs",
     "src/stand_cleanup.rs",
 ]
@@ -467,7 +467,7 @@ callers = [
     "src/router/goals.rs",
     "src/router/insertion_facts.rs",
     "src/router/owner_inbox.rs",
-    "src/router/project_checks.rs",
+    "src/router/goals/project_worker.rs",
     "src/router/task_card.rs",
     "src/router/work_truth.rs",
 ]
@@ -483,7 +483,7 @@ callers = [
     "src/router/goals.rs",
     "src/router/insertion_facts.rs",
     "src/router/owner_inbox.rs",
-    "src/router/project_checks.rs",
+    "src/router/goals/project_worker.rs",
     "src/router/task_card.rs",
     "src/router/work_truth.rs",
 ]
@@ -670,7 +670,7 @@ callers = ["src/router/command.rs", "src/router/project_assignment.rs"]
 name = "project_check_obligations"
 owner = "src/launch_result.rs"
 legacy_writers = ["src/source_batches.rs"]
-callers = ["src/router/project_checks.rs"]
+callers = ["src/router/goals/project_worker.rs"]
 
 [[table]]
 name = "project_registrations"
@@ -685,8 +685,9 @@ callers = [
     "src/router/command.rs",
     "src/router/config_ops.rs",
     "src/router/goals.rs",
+    "src/router/goals/launch.rs",
     "src/router/project_assignment.rs",
-    "src/router/project_checks.rs",
+    "src/router/goals/project_worker.rs",
     "src/router/rules.rs",
     "src/router/switch.rs",
 ]

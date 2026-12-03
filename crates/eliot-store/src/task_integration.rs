@@ -25,6 +25,8 @@ use eliot_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use cleanup::{TaskCleanupEffect, TaskCleanupStep};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPublicationCandidate {
     pub author: CommandScope,
@@ -212,7 +214,7 @@ impl Store {
     pub fn integration_steps(&self) -> Result<Vec<TaskIntegrationStep>> {
         self.ensure_committed_reads()?;
         let mut statement = db!(self.connection.prepare_cached(
-            "SELECT id FROM integration_steps WHERE state IN ('planned','sending','unknown')
+            "SELECT id FROM integration_steps WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown')
              ORDER BY updated_at,id LIMIT 32"
         ));
         let rows = db!(statement.query_map([], |r| r.get::<_, String>(0)));
@@ -924,9 +926,12 @@ impl Store {
 
     pub fn arm_task_integration_sender(&mut self, id: &str) -> Result<()> {
         self.task_write(|tx| {
+            cleanup::require_cleanup_sender_tx(tx, id)?;
             let count = db!(tx.execute(
-                "UPDATE integration_steps SET sender_armed=1,sender_started=1 WHERE id=?1 AND kind IN ('push_main','push_branch','pr')
-                   AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0",
+                "UPDATE integration_steps SET sender_armed=1,sender_started=1 WHERE id=?1
+                   AND kind IN ('push_main','push_branch','pr','cleanup')
+                   AND state='sending' AND sender_boot IS NOT NULL AND sender_armed=0
+                   AND (kind<>'cleanup' OR sender_started=0)",
                 [id],
             ));
             require_sender_write(count)
@@ -952,7 +957,7 @@ impl Store {
         self.task_write(|tx| {
             let count = db!(tx.execute(
                 "UPDATE integration_steps SET sender_armed=0,sender_process=NULL
-                 WHERE id=?1 AND state='sending' AND sender_armed=1",
+                 WHERE id=?1 AND state IN ('sending','unknown') AND sender_armed=1",
                 [id],
             ));
             require_sender_write(count)
@@ -1623,7 +1628,7 @@ fn publication_queue_heads(
          JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
          WHERE t.status='queued' AND a.status IN ('parked','stopped')
            AND (?1 IS NULL OR t.id=?1)
-           AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir
+           AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.common_dir=p.repo_common_dir AND s.kind<>'cleanup'
                           AND s.state IN ('planned','sending','unknown'))
          ORDER BY t.queue_ticket,t.id LIMIT 32"
     ));
@@ -1974,4 +1979,358 @@ fn decode_step<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
 
 fn stale(message: &str) -> Error {
     Error::new(ErrorCode::StaleSubject, message)
+}
+
+mod cleanup {
+    //! Terminal Workspace effects use the integration journal without a publication ticket.
+
+    use super::*;
+    use crate::task_attempts::{
+        TASK_WORKSPACE_CLEANUPS, settle_task_cleanup_workspace_tx, task_cleanup_workspace_on,
+    };
+    use eliot_core::api::{OwnerWait, is_git_oid};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum TaskCleanupEffect {
+        Archive,
+        RemoveWorktree,
+        RemoveBranch,
+    }
+
+    #[derive(Clone, Copy, Serialize, Deserialize)]
+    struct CleanupAdmission {
+        effect: TaskCleanupEffect,
+        workflow_rev: Option<i64>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct CleanupInput {
+        scope: CommandScope,
+    }
+
+    pub struct TaskCleanupStep {
+        pub id: String,
+        pub workspace: TaskWorkspaceCustody,
+        pub quiescent: bool,
+        pub archive_tip: Option<String>,
+        pub tip: Option<String>,
+        pub effect: TaskCleanupEffect,
+        pub reconciling: bool,
+        pub sender_boot: Option<String>,
+        pub sender_armed: bool,
+        pub sender_process: Option<ProcessIdentity>,
+        task_rev: i64,
+        admission: CleanupAdmission,
+    }
+
+    impl Store {
+        pub fn has_due_task_cleanup(&self, task: &str, now: i64) -> Result<bool> {
+            self.ensure_committed_reads()?;
+            Ok(db!(self.connection.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE task_id=?1 AND deadline<=?2)"),
+                params![task, now], |row| row.get(0),
+            )))
+        }
+
+        pub fn plan_task_cleanup(
+            &mut self,
+            task: &str,
+            now: i64,
+        ) -> Result<Option<TaskCleanupStep>> {
+            self.ensure_task_control_durable()?;
+            self.task_write(|tx| {
+                let row = db!(tx.query_row(
+                    &format!("SELECT scope_json,id,state,rev FROM ({TASK_WORKSPACE_CLEANUPS})
+                         WHERE task_id=?1 AND deadline<=?2 ORDER BY deadline,scope_json LIMIT 1"),
+                    params![task, now],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?, row.get::<_, i64>(3)?)),
+                ).optional());
+                let Some((scope, id, state, rev)) = row else { return Ok(None) };
+                if let Some(id) = id && state.as_deref() != Some("failed") {
+                    return read_cleanup(tx, &id).map(Some);
+                }
+                let scope: CommandScope = decode_step(&scope)?;
+                let (workspace, archive, _) = task_cleanup_workspace_on(tx, &scope)?;
+                let preparation = workspace.preparation.ok_or_else(cleanup_integrity)?;
+                let id = ulid::Ulid::generate().to_string();
+                let admission = CleanupAdmission { effect: TaskCleanupEffect::Archive, workflow_rev: None };
+                let generation = scope.r#gen;
+                db!(tx.execute(
+                    "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,new_oid,updated_at)
+                     VALUES (?1,?2,?3,?4,?5,'cleanup','planned',?6,'null',?7,?8,?9)",
+                    params![id,task,rev,generation,preparation.repo_common_dir,
+                        encode_json(&CleanupInput { scope })?,encode_json(&admission)?,archive,now],
+                ));
+                read_cleanup(tx, &id).map(Some)
+            })
+        }
+
+        pub fn task_cleanup_step(&self, id: &str) -> Result<TaskCleanupStep> {
+            self.ensure_committed_reads()?;
+            read_cleanup(&self.connection, id)
+        }
+
+        pub fn begin_task_cleanup_effect(
+            &mut self,
+            id: &str,
+            tip: &str,
+            boot: &str,
+            now: i64,
+        ) -> Result<()> {
+            self.ensure_task_control_durable()?;
+            self.task_write(|tx| {
+                let mut step = read_cleanup(tx, id)?;
+                if step.reconciling || !is_git_oid(tip) || step.tip.as_deref().is_some_and(|saved| saved != tip) {
+                    return Err(cleanup_integrity());
+                }
+                require_cleanup_workspace_tx(tx, &step)?;
+                require_cleanup_writers_closed(tx, &step)?;
+                if step.effect != TaskCleanupEffect::Archive {
+                    if step.archive_tip.as_deref() != Some(tip) {
+                        return Err(cleanup_integrity());
+                    }
+                    let (rev, workflow) = budget_workflow(tx)?;
+                    if workflow.gate.cleanup != "auto" {
+                        return Err(Error::new(ErrorCode::NotAllowed, "The cleanup Gate requires Owner approval"));
+                    }
+                    step.admission.workflow_rev = Some(rev);
+                }
+                db!(tx.execute(
+                    "UPDATE integration_steps SET state='sending',new_oid=?2,admissions=?3,sender_boot=?4,
+                       outcome=NULL,updated_at=?5 WHERE id=?1",
+                    params![id,tip,encode_json(&step.admission)?,boot,now],
+                ));
+                Ok(())
+            })
+        }
+
+        pub fn require_task_cleanup_effect(&mut self, id: &str) -> Result<()> {
+            self.ensure_task_control_durable()?;
+            self.task_write(|tx| require_cleanup_sender_tx(tx, id))
+        }
+
+        pub fn settle_task_cleanup_effect(
+            &mut self,
+            id: &str,
+            applied: bool,
+            now: i64,
+        ) -> Result<Vec<Event>> {
+            self.ensure_task_control_durable()?;
+            self.task_write(|tx| {
+                let step = read_cleanup(tx, id)?;
+                require_cleanup_workspace_tx(tx, &step)?;
+                if !step.reconciling {
+                    return Err(cleanup_integrity());
+                }
+                let tip = step.tip.as_deref().filter(|tip| is_git_oid(tip)).ok_or_else(cleanup_integrity)?;
+                let scope = &step.workspace.scope;
+                if !applied {
+                    db!(tx.execute(
+                        "UPDATE integration_steps SET state='failed',outcome='not_sent',sender_armed=0,
+                         sender_process=NULL,updated_at=?2 WHERE id=?1", params![id,now],
+                    ));
+                    return wait_cleanup_tx(tx, &step, "effect_absent", now, true);
+                }
+                let (state, effect, event) = match step.effect {
+                    TaskCleanupEffect::Archive => {
+                        settle_task_cleanup_workspace_tx(tx, scope, tip, false, now)?;
+                        ("planned", TaskCleanupEffect::RemoveWorktree, "task.workspace_archived")
+                    }
+                    TaskCleanupEffect::RemoveWorktree => {
+                        ("planned", TaskCleanupEffect::RemoveBranch, "task.workspace_checkout_removed")
+                    }
+                    TaskCleanupEffect::RemoveBranch => {
+                        settle_task_cleanup_workspace_tx(tx, scope, tip, true, now)?;
+                        ("done", TaskCleanupEffect::RemoveBranch, "task.workspace_removed")
+                    }
+                };
+                db!(tx.execute(
+                    "UPDATE integration_steps SET state=?2,admissions=?3,sender_boot=NULL,sender_armed=0,
+                     sender_started=0,sender_process=NULL,outcome=CASE WHEN ?2='done' THEN 'ok' END,
+                     observed_oid=?4,updated_at=?5 WHERE id=?1",
+                    params![id,state,encode_json(&CleanupAdmission { effect, workflow_rev: None })?,tip,now],
+                ));
+                super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+                Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
+            })
+        }
+
+        pub fn defer_task_cleanup(
+            &mut self,
+            id: &str,
+            reason: &str,
+            now: i64,
+        ) -> Result<Vec<Event>> {
+            self.task_write(|tx| {
+                let step = read_cleanup(tx, id)?;
+                wait_cleanup_tx(tx, &step, reason, now, false)
+            })
+        }
+    }
+
+    fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
+        let (input, admission, state, tip, boot, armed, process, rev, common) = db!(conn.query_row(
+            "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
+             FROM integration_steps WHERE id=?1 AND kind='cleanup' AND state IN ('planned','sending','unknown')",
+            [id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,
+                row.get(3)?,row.get(4)?,row.get(5)?,row.get::<_, Option<String>>(6)?,row.get(7)?,row.get::<_, String>(8)?)),
+        ));
+        let input: CleanupInput = decode_step(&input)?;
+        let admission: CleanupAdmission = decode_step(&admission)?;
+        let (workspace, archive_tip, quiescent) = task_cleanup_workspace_on(conn, &input.scope)?;
+        if workspace
+            .preparation
+            .as_ref()
+            .is_none_or(|workspace| workspace.repo_common_dir != common)
+        {
+            return Err(cleanup_integrity());
+        }
+        Ok(TaskCleanupStep {
+            id: id.to_owned(),
+            workspace,
+            quiescent,
+            archive_tip,
+            tip,
+            effect: admission.effect,
+            reconciling: state != "planned",
+            sender_boot: boot,
+            sender_armed: armed,
+            sender_process: process.as_deref().map(decode_step).transpose()?,
+            task_rev: rev,
+            admission,
+        })
+    }
+
+    pub(super) fn require_cleanup_sender_tx(conn: &Transaction<'_>, id: &str) -> Result<()> {
+        let cleanup: bool = db!(conn.query_row(
+            "SELECT kind='cleanup' FROM integration_steps WHERE id=?1",
+            [id],
+            |row| row.get(0)
+        ));
+        if !cleanup {
+            return Ok(());
+        }
+        let step = read_cleanup(conn, id)?;
+        require_cleanup_workspace_tx(conn, &step)?;
+        require_cleanup_writers_closed(conn, &step)?;
+        if !step.reconciling {
+            return Err(cleanup_integrity());
+        }
+        if step.effect != TaskCleanupEffect::Archive {
+            let (rev, workflow) = budget_workflow(conn)?;
+            if step.admission.workflow_rev != Some(rev) || workflow.gate.cleanup != "auto" {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "The cleanup Gate changed before the effect",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_cleanup_workspace_tx(conn: &Connection, step: &TaskCleanupStep) -> Result<()> {
+        let scope = &step.workspace.scope;
+        let eligible: bool = db!(conn.query_row(
+            "SELECT status IN ('done','cancelled') AND rev=?2 FROM tasks WHERE id=?1",
+            params![scope.task, step.task_rev],
+            |row| row.get(0),
+        ));
+        if !eligible || !step.quiescent {
+            return Err(Error::new(
+                ErrorCode::AgentNotQuiescent,
+                "Terminal Workspace needs confirmed writer exit",
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_cleanup_writers_closed(tx: &Transaction<'_>, step: &TaskCleanupStep) -> Result<()> {
+        let workspace = &step
+            .workspace
+            .preparation
+            .as_ref()
+            .ok_or_else(cleanup_integrity)?
+            .worktree_path;
+        crate::work_truth::require_no_checkpoint_restore(tx, workspace)?;
+        crate::work_truth::require_restore_workspace_idle(tx, workspace)
+    }
+
+    fn wait_key(step: &TaskCleanupStep) -> String {
+        format!("task-cleanup:{}", step.workspace.scope.attempt_id)
+    }
+
+    fn wait_cleanup_tx(
+        tx: &Transaction<'_>,
+        step: &TaskCleanupStep,
+        reason: &str,
+        now: i64,
+        absent: bool,
+    ) -> Result<Vec<Event>> {
+        let previous: Option<String> = db!(tx.query_row(
+            "SELECT outcome FROM integration_steps WHERE id=?1",
+            [&step.id],
+            |row| row.get(0),
+        ));
+        if !absent {
+            db!(tx.execute(
+                "UPDATE integration_steps SET state=CASE WHEN state='sending' THEN 'unknown' ELSE state END,
+                 outcome=?2,updated_at=?3 WHERE id=?1", params![step.id,reason,now],
+            ));
+        }
+        let (next_step, owner_action) = match reason {
+            "cleanup_gate" => (
+                "Swarm will recheck the current cleanup policy.",
+                Some("Keep the archive or set the workflow cleanup Gate to auto."),
+            ),
+            "dirty_workspace" => (
+                "Swarm will recheck the archived Workspace.",
+                Some("Preserve or remove uncommitted files before cleanup can proceed."),
+            ),
+            "effect_absent" => (
+                "Swarm will plan a fresh cleanup after confirming Workspace custody.",
+                None,
+            ),
+            _ if step.reconciling => (
+                "Swarm will read the Workspace and refs again before authorizing any further effect.",
+                None,
+            ),
+            _ => (
+                "Swarm will probe Workspace identity and writer custody again.",
+                None,
+            ),
+        };
+        super::super::coordination::sync_owner_wait_tx(
+            tx,
+            &wait_key(step),
+            Some(&OwnerWait {
+                reason: format!("task_cleanup_{reason}"),
+                next_step: next_step.to_owned(),
+                next_at_ms: Some(now.saturating_add(30000)),
+                owner_action: owner_action.map(str::to_owned),
+            }),
+            now,
+        )?;
+        if !absent && previous.as_deref() == Some(reason) {
+            return Ok(Vec::new());
+        }
+        let scope = &step.workspace.scope;
+        Ok(vec![insert_daemon_event(
+            tx,
+            now,
+            "task.workspace_cleanup_wait",
+            "task",
+            None,
+            None,
+            json!({"task_id":scope.task,"step_id":step.id,"workspace_id":scope.attempt_id,"reason":reason}),
+        )?])
+    }
+
+    fn cleanup_integrity() -> Error {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Cleanup IntegrationStep does not match its retained Workspace",
+        )
+    }
 }

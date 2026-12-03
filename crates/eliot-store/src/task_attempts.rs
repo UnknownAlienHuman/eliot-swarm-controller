@@ -66,21 +66,22 @@ fn settle_task_detector_turn_tx(
     Ok(())
 }
 
-const TASK_WORKSPACE_ARCHIVES: &str = "
-    SELECT i.scope_json, i.task_id, i.gen,
-           COALESCE(CASE WHEN json_valid(i.reason)
-             THEN json_extract(i.reason,'$.wait.retry_at_ms') END, i.updated_at) AS deadline
+pub(super) const TASK_WORKSPACE_CLEANUPS: &str = "
+    SELECT i.scope_json,c.task_id,j.id,j.state,t.rev,
+           CASE WHEN j.id IS NULL THEN c.updated_at
+                WHEN j.state='planned' AND j.outcome IS NULL THEN j.updated_at
+                ELSE j.updated_at+30000 END AS deadline
     FROM task_attempt_custody c
     JOIN tasks t ON t.id=c.task_id
-    JOIN task_attempts a ON a.task_id=c.task_id AND a.gen=c.gen AND a.attempt_id=c.attempt_id
     JOIN task_runtime_intents i ON i.op_id=(
         SELECT s.op_id FROM task_runtime_intents s WHERE s.task_id=c.task_id AND s.gen=c.gen
           AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)
-    WHERE ((t.status='cancelled' AND a.status='stopped')
-         OR (t.status='done' AND a.status IN ('parked','stopped')
-             AND EXISTS(SELECT 1 FROM assignment_admissions WHERE task_id=t.id)))
-      AND c.workspace_state='ready'
-      AND c.stop_proof_json IS NOT NULL AND c.workspace_archive_oid IS NULL";
+    LEFT JOIN integration_steps j ON j.id=(
+        SELECT s.id FROM integration_steps s WHERE s.task_id=t.id AND s.gen=c.gen AND s.kind='cleanup'
+          AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id
+        ORDER BY (s.state IN ('planned','sending','unknown')) DESC,s.updated_at DESC,s.id DESC LIMIT 1)
+    WHERE t.status IN ('done','cancelled') AND c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+      AND (j.id IS NULL OR j.state NOT IN ('done','cancelled'))";
 
 pub(super) fn record_task_source_cursor_tx(
     tx: &Transaction<'_>,
@@ -1147,7 +1148,7 @@ mod runtime {
                     return Ok(Vec::new());
                 };
                 if matches!(state.as_str(), "superseded" | "confirmed_absent" | "refused")
-                    && !matches!(work, TaskIntentWork::Archive | TaskIntentWork::ExpireClaim)
+                    && !matches!(work, TaskIntentWork::ExpireClaim)
                 {
                     return Ok(Vec::new());
                 }
@@ -2548,7 +2549,7 @@ mod runtime {
                      UNION SELECT task_id FROM ({TASK_CLAIM_EXPIRATIONS})
                      UNION SELECT task_id FROM dispatch
                      UNION SELECT task_id FROM task_detector_steers WHERE state IN ('planned','sending','unknown')
-                     UNION SELECT task_id FROM ({TASK_WORKSPACE_ARCHIVES})
+                     UNION SELECT task_id FROM ({TASK_WORKSPACE_CLEANUPS})
                      UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                           WHERE t.held_reason='children' AND a.role='manager' AND a.status='running'
                      UNION SELECT t.id FROM tasks t WHERE t.held_reason='budget'
@@ -2603,7 +2604,8 @@ mod runtime {
                         UNION ALL SELECT task_id,deadline FROM dispatch WHERE ?4
                         UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
                           FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
-                        UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_ARCHIVES})
+                        UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
+                          AND task_id NOT IN (SELECT value FROM json_each(?2))
                     )
                     SELECT task_id,deadline FROM deadlines
                     WHERE task_id NOT IN (SELECT value FROM json_each(?5))
@@ -3132,70 +3134,49 @@ mod workspaces {
             ))
             })
         }
+    }
 
-        pub fn pending_task_workspace_archives(
-            &self,
-            task_id: &str,
-            now: i64,
-            limit: usize,
-        ) -> Result<Vec<CommandScope>> {
-            self.ensure_committed_reads()?;
-            let scopes = self
-                .connection
-                .prepare_cached(&format!(
-                    "SELECT scope_json FROM ({TASK_WORKSPACE_ARCHIVES})
-                 WHERE deadline<=?1 AND task_id=?2 ORDER BY deadline,gen LIMIT ?3"
-                ))
-                .map_err(sql_error)?
-                .query_map(params![now, task_id, workspace_page_size(limit)?], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(sql_error)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(sql_error)?;
-            scopes
-                .into_iter()
-                .map(|encoded| parse_workspace_scope(&encoded))
-                .collect()
+    pub(crate) fn task_cleanup_workspace_on(
+        conn: &Connection,
+        scope: &CommandScope,
+    ) -> Result<(TaskWorkspaceCustody, Option<String>, bool)> {
+        let custody = read_workspace(conn, scope)?;
+        if custody.scope != *scope {
+            return Err(stale_workspace());
         }
+        let (archive, unresolved): (Option<String>, bool) = db!(conn.query_row(
+            "SELECT c.workspace_archive_oid, EXISTS (
+                 SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=c.attempt_id
+                   AND i.state IN ('sending','unknown') AND i.kind IN ('start','resume','stop','readback','revision_changed'))
+             FROM task_attempt_custody c WHERE c.attempt_id=?1",
+            [&scope.attempt_id], |row| Ok((row.get(0)?,row.get(1)?)),
+        ));
+        let quiescent = custody.ready
+            && custody.state == "ready"
+            && custody.stop_proof.is_some()
+            && matches!(
+                custody.attempt.status,
+                AttemptStatus::Stopped | AttemptStatus::Parked
+            )
+            && !unresolved;
+        Ok((custody, archive, quiescent))
+    }
 
-        pub fn record_task_workspace_archive(
-            &mut self,
-            scope: &CommandScope,
-            oid: &str,
-            now: i64,
-        ) -> Result<()> {
-            scope.validate()?;
-            if !core::api::is_git_oid(oid) {
-                return Err(Error::new(
-                    ErrorCode::Invalid,
-                    "Task archive is not a full Git object ID",
-                ));
-            }
-            self.task_write(|tx| {
-                require_workspace_change(tx.execute(
-                    "UPDATE task_attempt_custody SET workspace_archive_oid=?4,updated_at=?5
-                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'
-                   AND stop_proof_json IS NOT NULL
-                   AND (workspace_archive_oid IS NULL OR workspace_archive_oid=?4)
-                   AND EXISTS(SELECT 1 FROM tasks t
-                     JOIN task_attempts a ON a.task_id=t.id AND a.gen=?2 AND a.attempt_id=?3
-                     WHERE t.id=?1 AND ((t.status='cancelled' AND a.status='stopped')
-                       OR (t.status='done' AND a.status IN ('parked','stopped')
-                           AND EXISTS(SELECT 1 FROM assignment_admissions WHERE task_id=t.id))))
-                   AND EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=?1 AND i.gen=?2
-                              AND i.attempt_id=?3 AND i.kind='start' AND i.scope_json=?6)",
-                    params![
-                        scope.task,
-                        scope.r#gen,
-                        scope.attempt_id,
-                        oid,
-                        now,
-                        encode_json(scope)?
-                    ],
-                ))
-            })
-        }
+    pub(crate) fn settle_task_cleanup_workspace_tx(
+        tx: &Transaction<'_>,
+        scope: &CommandScope,
+        tip: &str,
+        removed: bool,
+        now: i64,
+    ) -> Result<()> {
+        require_workspace_change(tx.execute(
+            "UPDATE task_attempt_custody SET workspace_archive_oid=?4,updated_at=?5,
+               workspace_state=CASE WHEN ?6 THEN 'removed' ELSE workspace_state END,
+               workspace_ready=CASE WHEN ?6 THEN 0 ELSE workspace_ready END
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'
+               AND (workspace_archive_oid IS NULL OR workspace_archive_oid=?4)",
+            params![scope.task, scope.r#gen, scope.attempt_id, tip, now, removed],
+        ))
     }
 
     pub(crate) fn task_workspace_custody_page_on(
@@ -3392,7 +3373,9 @@ mod workspaces {
         )
     }
 }
-pub(crate) use workspaces::task_workspace_custody_page_on;
+pub(crate) use workspaces::{
+    settle_task_cleanup_workspace_tx, task_cleanup_workspace_on, task_workspace_custody_page_on,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3523,7 +3506,6 @@ pub enum TaskIntentWork {
     Readback,
     RecoverStart,
     ExpireClaim,
-    Archive,
 }
 
 pub(super) fn task_workspace_owner_wait(retry_at_ms: Option<i64>) -> core::api::OwnerWait {
@@ -3668,10 +3650,7 @@ pub(crate) fn owner_inbox_task_waits(
                      OR (ri.kind='revision_changed' AND ri.state='applied' AND ri.rev=t.rev)
                      OR (ri.kind='start' AND ri.state='applied' AND CASE WHEN json_valid(ri.reason)
                          THEN json_extract(ri.reason,'$.wait.recover_start') END = 1)
-                     OR (ri.kind='start' AND a.status='stopped'
-                         AND EXISTS (SELECT 1 FROM task_attempt_custody c
-                           WHERE c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=a.attempt_id
-                             AND c.workspace_archive_oid IS NULL))))
+                     ))
           )
           ORDER BY ri.updated_at DESC,ri.op_id LIMIT 1)
         WHERE (?1 IS NULL OR t.id>?1) AND (?2 IS NULL OR t.id=?2)

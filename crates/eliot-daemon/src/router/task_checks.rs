@@ -4,7 +4,7 @@ use super::{Router, now_ms};
 use crate::git_actions::task_publication::{self, PublicationGit};
 use crate::git_integration::{boot_id, sender_closed};
 use crate::scripts::process::{
-    CheckProcessLease, ProcessCapture, ProcessFailure, ProcessOutcome, TASK_BASE_ENV,
+    CheckProcessLease, ProcessCapture, ProcessFailure, ProcessLease, ProcessOutcome, TASK_BASE_ENV,
     run_check_process,
 };
 use eliot_core::{Error, ErrorCode, Result};
@@ -166,13 +166,14 @@ impl Router {
             let (cancel, cancellation) = watch::channel(*shutdown.borrow());
             let execution = run_check_process(
                 command,
+                Vec::new(),
                 timeout,
                 policy.clone(),
                 cancellation,
-                CheckProcessLease {
+                Some(ProcessLease::Check(CheckProcessLease {
                     store: self.inner.store.clone(),
                     run: Arc::new(run.clone()),
-                },
+                })),
             );
             let monitor = self.watch_frozen_check(run, shutdown);
             tokio::pin!(execution);
