@@ -4,8 +4,8 @@ use super::*;
 use eliot_core::{
     AttemptRole, AttemptStatus, NativeWorkEvidence,
     api::{
-        OwnerAction, OwnerDecideRequest, OwnerInboxItemRef, TaskGateView, TaskGetResponse,
-        TaskStatus, TaskStopStatus,
+        OwnerAction, OwnerDecideRequest, OwnerInboxItemRef, TaskGateState, TaskGateSubject,
+        TaskGateView, TaskGetResponse, TaskStatus, TaskStopStatus,
     },
 };
 
@@ -584,46 +584,135 @@ fn decision_input(action: &OwnerAction) -> Option<String> {
 }
 
 fn gate_panel(gate: &TaskGateView) -> View {
-    let subject = serde_json::to_value(&gate.subject).unwrap_or_default();
-    let kind = subject["kind"].as_str().unwrap_or_default();
-    let title = if kind == "merge" {
-        "Main publication Gate".to_owned()
-    } else {
-        format!("{} Gate", eliot_core::reason_words(kind))
+    use eliot_core::api::{TaskVerdictDecision, TaskVerdictSubject};
+
+    let (title, subject) = match &gate.subject {
+        TaskGateSubject::Merge {
+            step_id,
+            base,
+            tree,
+            candidate,
+            outgoing,
+            registration_rev,
+        } => (
+            "Main publication Gate",
+            vec![
+                kv("step", "Step", step_id),
+                kv("candidate", "Candidate", candidate),
+                kv("base", "Expected base", base),
+                kv("outgoing", "Outgoing commit", outgoing),
+                kv("tree", "Tree", tree),
+                kv(
+                    "registration",
+                    "Registration revision",
+                    &registration_rev.to_string(),
+                ),
+            ],
+        ),
+        TaskGateSubject::AcceptReview { result, verdict_id } => {
+            let evidence = match result {
+                TaskVerdictSubject::CodeCandidate { commit, .. } => {
+                    kv("result", "Candidate", commit)
+                }
+                TaskVerdictSubject::Report { payload_digest, .. } => {
+                    kv("result", "Report digest", payload_digest)
+                }
+                TaskVerdictSubject::NoChange { payload_digest, .. } => {
+                    kv("result", "No-change result digest", payload_digest)
+                }
+                TaskVerdictSubject::Analysis { packet_digest, .. } => {
+                    kv("result", "Packet digest", packet_digest)
+                }
+            };
+            let mut subject = vec![evidence];
+            if let Some(id) = verdict_id {
+                subject.push(kv("verdict_id", "Verdict ID", id));
+            }
+            ("Review acceptance Gate", subject)
+        }
+        TaskGateSubject::AnalysisVerdict {
+            subject: analysis,
+            verdict_id,
+            verdict,
+            plan_pending_id,
+            split_plan,
+            ..
+        } => {
+            let decision = match verdict {
+                TaskVerdictDecision::Accept => "Accept",
+                TaskVerdictDecision::Reject => "Reject",
+                TaskVerdictDecision::Continue => "Continue",
+                TaskVerdictDecision::Edit => "Continue with findings",
+                TaskVerdictDecision::MarkHard => "Mark as hard",
+                TaskVerdictDecision::Replace => "Replace executor",
+                TaskVerdictDecision::RestartClean => "Restart clean",
+                TaskVerdictDecision::Split => "Split into child Tasks",
+                TaskVerdictDecision::Cancel => "Cancel Task",
+            };
+            let mut subject = vec![
+                kv("verdict", "Proposed decision", decision),
+                kv("verdict_id", "Verdict ID", verdict_id),
+            ];
+            if let TaskVerdictSubject::Analysis { packet_digest, .. } = analysis {
+                subject.push(kv("packet", "Analysis packet digest", packet_digest));
+            }
+            if let (Some(id), Some(plan)) = (plan_pending_id, split_plan) {
+                subject.push(kv("plan", "Pending plan ID", id));
+                subject.push(kv(
+                    "children",
+                    "Proposed children",
+                    &plan.0.len().to_string(),
+                ));
+            }
+            ("Analysis verdict Gate", subject)
+        }
+        TaskGateSubject::Dependency {
+            edit_id,
+            definition_digest,
+            depends,
+        } => {
+            let task_ids = depends.join(", ");
+            (
+                "Dependency edit Gate",
+                vec![
+                    kv("edit", "Edit ID", edit_id),
+                    kv(
+                        "definition",
+                        "Proposed definition digest",
+                        definition_digest,
+                    ),
+                    kv(
+                        "dependencies",
+                        "Proposed dependencies",
+                        if task_ids.is_empty() {
+                            "None"
+                        } else {
+                            &task_ids
+                        },
+                    ),
+                ],
+            )
+        }
     };
-    let state = serde_json::to_value(gate.state).unwrap_or_default();
-    let state = state.as_str().unwrap_or_default();
-    let status = if state == "open" {
-        "Awaiting decision".to_owned()
-    } else {
-        crate::ui::inbox_ui::choice_words(state)
+    let status = match gate.state {
+        TaskGateState::Open => "Awaiting decision",
+        TaskGateState::Approved => "Approved",
     };
-    let mut fields = vec![
+    let mut rows = vec![
         KeyedView::new("head", page_ui::heading(title)),
-        kv("status", "State", &status),
+        kv("status", "State", status),
         kv("id", "Gate ID", &gate.id),
+    ];
+    rows.extend(subject);
+    rows.extend([
         kv(
             "workflow",
             "Workflow revision",
             &gate.workflow_rev.to_string(),
         ),
         kv("policy", "Policy revision", &gate.policy_rev.to_string()),
-    ];
-    if let Some(subject) = subject.as_object() {
-        for (key, value) in subject {
-            if key != "kind" {
-                let label = crate::ui::inbox_ui::choice_words(key);
-                fields.push(kv(
-                    key,
-                    &label,
-                    &value
-                        .as_str()
-                        .map_or_else(|| value.to_string(), str::to_owned),
-                ));
-            }
-        }
-    }
-    page_ui::panel(tokens::spacing::SM, fields)
+    ]);
+    page_ui::panel(tokens::spacing::SM, rows)
 }
 
 fn kv(key: &str, label: &str, value: &str) -> KeyedView {

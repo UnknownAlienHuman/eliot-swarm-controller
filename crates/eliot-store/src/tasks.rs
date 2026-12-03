@@ -3,10 +3,10 @@
 use super::*;
 use eliot_core::AcceptedRouteBinding;
 use eliot_core::api::{
-    TaskBudgetView, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskListRequest,
-    TaskListResponse, TaskMode, TaskMutationResponse, TaskPlanAllocation, TaskPlanChild,
-    TaskPlanRequest, TaskPlanResponse, TaskReportScope, TaskResult, TaskStatus, TaskSummary,
-    WorkflowDefinition, is_git_oid,
+    TaskBudgetView, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateState, TaskGateSubject, TaskGateView, TaskListRequest, TaskListResponse, TaskMode,
+    TaskMutationResponse, TaskPlanAllocation, TaskPlanChild, TaskPlanRequest, TaskPlanResponse,
+    TaskReportScope, TaskResult, TaskStatus, TaskSummary, WorkflowDefinition, is_git_oid,
 };
 
 pub struct TaskExport {
@@ -158,6 +158,26 @@ pub(super) fn record_task_analyst_failure_tx(
     )))
 }
 
+pub(super) fn restore_analysis_author_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    analyst: &str,
+    author: &str,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET current_attempt_id=?3
+         WHERE id=?1 AND current_attempt_id=?2 AND status='held' AND held_reason='analysis'",
+        params![task, analyst, author],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Analysis assignment changed before the decision",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn infra_fixed_owner_action(task: &str, rev: i64) -> String {
     format!(
         "After repairing the reported failure, run `swarm task infra-fixed --task-id {task} --expected-rev {rev} --id <ULID>`."
@@ -235,6 +255,8 @@ struct ControlRecord {
     after: i64,
     context: String,
     outcome: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dependency_gate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submission: Option<ControlSubmission>,
 }
@@ -346,29 +368,16 @@ impl<'a> TaskAdmission<'a> {
         apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
     ) -> Result<Change<TaskMutationResponse>> {
         let method = self.method;
-        self.commit_with(tx, |tx, payload| {
+        self.commit_with(tx, |tx, _| {
             let response = apply(tx)?;
-            let deferred_edit = method == "task.edit"
-                && matches!(
-                    response.edit_disposition,
-                    Some(core::api::TaskEditDisposition::AcceptedPending)
-                );
-            let receipt = if deferred_edit {
-                json!({"response": response, "request": payload})
-            } else {
-                admission_response(&response)?
-            };
             Ok(TaskAdmissionOutcome {
                 task_id: response.task_id.clone(),
+                receipt: admission_response(&response)?,
                 response,
-                receipt,
-                event_kind: match method {
-                    "task.create" => "task.created",
-                    TASK_INFRA_FIXED_METHOD => TASK_INFRA_FIXED_METHOD,
-                    TASK_GATE_DECIDE if payload.get("reject").is_some() => "task.gate_rejected",
-                    TASK_GATE_DECIDE => "task.gate_approved",
-                    _ if deferred_edit => "task.edit_pending",
-                    _ => "task.edited",
+                event_kind: if method == TASK_INFRA_FIXED_METHOD {
+                    TASK_INFRA_FIXED_METHOD
+                } else {
+                    "task.created"
                 },
                 events: Vec::new(),
                 requeue: false,
@@ -1184,10 +1193,10 @@ impl Store {
                     .admit_launch_task(decode_control_payload(&record)?, policy, secrets, record.at)
                     .map(|_| ()),
                 "task.edit" => self
-                    .edit_task(
+                    .edit_task_with_dependency_gate(
                         "owner",
                         &decode_control_payload(&record)?,
-                        Ok(()),
+                        (Ok(()), Some(record.dependency_gate)),
                         secrets,
                         record.at,
                     )
@@ -1300,17 +1309,7 @@ pub(super) fn settle_task_plan_admission_tx(
     now: i64,
 ) -> Result<Event> {
     let task_id = &parent.task_id;
-    let rows = db!(tx.execute(
-        "UPDATE task_admissions SET receipt=?3
-                 WHERE id=?1 AND task_id=?2 AND method='task.plan'",
-        params![plan_id, task_id, encode_json(record)?],
-    ));
-    if rows != 1 {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Plan admission disappeared",
-        ));
-    }
+    write_task_plan_receipt_tx(tx, task_id, plan_id, record)?;
     let cleared = db!(tx.execute(
         "UPDATE tasks SET plan_pending_id=NULL,updated_at=?3
                  WHERE id=?1 AND plan_pending_id=?2",
@@ -1341,10 +1340,31 @@ pub(super) fn settle_task_plan_admission_tx(
     )
 }
 
+pub(super) fn write_task_plan_receipt_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    plan_id: &str,
+    record: &impl serde::Serialize,
+) -> Result<()> {
+    let rows = db!(tx.execute(
+        "UPDATE task_admissions SET receipt=?3
+                 WHERE id=?1 AND task_id=?2 AND method='task.plan'",
+        params![plan_id, task_id, encode_json(record)?],
+    ));
+    if rows != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Plan admission disappeared",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn commit_task_plan_tx(
     tx: &Transaction<'_>,
     parent: &TaskSummary,
     request: &TaskPlanRequest,
+    analyst_split: bool,
     now: i64,
     validate_children: impl FnOnce(&Connection, &TaskPlanRequest) -> Result<()>,
     cancel_child: impl Fn(&Transaction<'_>, &str) -> Result<Vec<Event>>,
@@ -1357,7 +1377,11 @@ pub(super) fn commit_task_plan_tx(
         params![parent.task_id, parent.rev],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ));
-    let definition: TaskDefinition = decode(&definition)?;
+    let mut definition: TaskDefinition = decode(&definition)?;
+    if analyst_split {
+        definition.mode = TaskMode::Aggregate;
+        definition.kind = core::api::TaskKind::Report;
+    }
     let previous: Vec<TaskPlanMember> = decode(&previous)?;
     let revision = parent.rev.checked_add(1).ok_or_else(|| {
         Error::new(
@@ -1367,7 +1391,7 @@ pub(super) fn commit_task_plan_tx(
     })?;
     let mut events = Vec::new();
     for member in previous {
-        let retain = request.full_next_child_set.iter().any(|child| {
+        let retain = request.full_next_child_set.0.iter().any(|child| {
             matches!(child, TaskPlanChild::Retained { task_id, .. } if task_id == &member.task_id)
         });
         if !retain {
@@ -1383,9 +1407,9 @@ pub(super) fn commit_task_plan_tx(
     }
     validate_children(tx, request)?;
 
-    let mut members = Vec::with_capacity(request.full_next_child_set.len());
+    let mut members = Vec::with_capacity(request.full_next_child_set.0.len());
     let mut new_children = Vec::new();
-    for child in &request.full_next_child_set {
+    for child in &request.full_next_child_set.0 {
         match child {
             TaskPlanChild::Retained {
                 task_id,
@@ -1417,14 +1441,16 @@ pub(super) fn commit_task_plan_tx(
             }
         }
     }
-    events.extend(Store::allocate_task_plan_budget_tx(
-        tx,
-        &parent.task_id,
-        &new_children,
-        &request.id,
-        now,
-    )?);
-    for (child, member) in request.full_next_child_set.iter().zip(&members) {
+    if !analyst_split {
+        events.extend(Store::allocate_task_plan_budget_tx(
+            tx,
+            &parent.task_id,
+            &new_children,
+            &request.id,
+            now,
+        )?);
+    }
+    for (child, member) in request.full_next_child_set.0.iter().zip(&members) {
         let (allocation, is_new) = match child {
             TaskPlanChild::New { allocation, .. } => (Some(allocation), true),
             TaskPlanChild::Retained { allocation, .. } => (allocation.as_ref(), false),
@@ -1444,7 +1470,7 @@ pub(super) fn commit_task_plan_tx(
     let rows = db!(tx.execute(
         "UPDATE tasks SET rev=?2,children=?3,plan_ready=1,split_by_attempt_id=?4,
            counters=json_set(counters,'$.aux_restarts',0),
-           current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5
+           current_attempt_id=NULL,result=NULL,gate_wait=NULL,updated_at=?5,mode=?8,kind=?9
          WHERE id=?1 AND rev=?6 AND plan_pending_id=?7",
         params![
             parent.task_id,
@@ -1453,7 +1479,9 @@ pub(super) fn commit_task_plan_tx(
             request.attempt_id,
             now,
             parent.rev,
-            request.id
+            request.id,
+            enum_text(definition.mode)?,
+            enum_text(definition.kind)?,
         ],
     ));
     if rows != 1 {
@@ -1462,6 +1490,7 @@ pub(super) fn commit_task_plan_tx(
             "Task plan is no longer current",
         ));
     }
+    retire_dependency_gate_tx(tx, &parent.task_id, TaskStatus::Held, now)?;
     insert_revision(tx, &parent.task_id, revision, Some(parent.rev), &definition)?;
     sync_task_wait_tx(tx, &parent.task_id, Some("children"), now)?;
     Ok((
@@ -1556,8 +1585,8 @@ fn allocate_task_plan_child_tx(
             .map_err(|_| Error::invalid_field("allocation.wall_ms", "bounded wall budget"))?,
         usd: allocation.usd.unwrap_or_default(),
     };
-    // Item 5 has already granted the new child's portion. Only transfer the
-    // difference to the requested total. A retained child's request is additive.
+    // A manager plan may have credited a default portion. An analyst split
+    // starts at zero. New children request totals and retained children request additions.
     if is_new {
         let attempts: i64 = db!(tx.query_row(
             "SELECT attempts_left FROM tasks WHERE id=?1",
@@ -1864,6 +1893,10 @@ pub(super) fn record_task_control_tx(
         after: event_high_water(tx)?,
         context,
         outcome: core::task_revision_digest(encode_json(&(response, events))?.as_bytes()),
+        dependency_gate: method == "task.edit"
+            && events
+                .iter()
+                .any(|event| event.kind == "task.dependency_proposed"),
         submission,
     };
     let raw = encode_json(&record)?;
@@ -2200,6 +2233,16 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Swarm will admit a reviewer after the frozen Candidate has an exact clean secret scan.",
             None,
         ),
+        "gate:dependency" => (
+            reason,
+            "Swarm will use the committed dependency graph until the edit is approved.",
+            Some("Read the exact edit and approve or reject it with swarm task gate-decide."),
+        ),
+        "analysis_split_draining" => (
+            reason,
+            "Swarm will apply the approved child plan after proving Runtime drain and final accounting.",
+            None,
+        ),
         "gate:analysis_verdict" | "gate:replace_executor" | "gate:accept_review" => (
             reason,
             "Drain the assigned role and retain the verdict for a gate decision.",
@@ -2343,6 +2386,23 @@ pub(super) fn task_owner_wait_on(
     task: &str,
     reason: &str,
 ) -> Result<eliot_core::api::OwnerWait> {
+    if reason == "children" {
+        let split: Option<String> = db!(conn
+            .query_row(
+                "SELECT plan_pending_id FROM tasks WHERE id=?1 AND mode='direct'",
+                [task],
+                |row| row.get(0),
+            )
+            .optional())
+        .flatten();
+        if let Some(plan_id) = split {
+            let mut wait = task_owner_wait("analysis_split_draining");
+            wait.next_step = format!(
+                "Swarm will verify Runtime drain and final accounting before applying approved child plan {plan_id}."
+            );
+            return Ok(wait);
+        }
+    }
     let mut wait = task_owner_wait(reason);
     if reason == "infra" {
         let rev = db!(
@@ -2569,15 +2629,10 @@ pub(super) fn insert_task_admission_tx<T: serde::Serialize>(
     Ok(())
 }
 
-pub(super) fn edit_task_definition_tx(
+pub(super) fn validate_task_edit_on(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,
-    now: i64,
-    apply_execution: impl FnOnce(
-        &TaskDefinition,
-        Option<String>,
-    ) -> Result<core::TaskExecutionTransition>,
-) -> Result<(TaskMutationResponse, core::TaskExecutionTransition)> {
+) -> Result<TaskSummary> {
     request.validate()?;
     let task = task_summary(tx, &request.task_id)?;
     if request.expected_rev != task.rev {
@@ -2627,17 +2682,183 @@ pub(super) fn edit_task_definition_tx(
         require_registered_task_project(tx, &request.definition.project_id)?;
     }
     check_dependencies(tx, &task.task_id, &request.definition.depends)?;
+    Ok(task)
+}
+
+pub(super) fn task_dependencies_on(conn: &Connection, task: &str) -> Result<Vec<String>> {
+    let raw: String = db!(conn
+        .query_row("SELECT depends FROM tasks WHERE id=?1", [task], |row| row
+            .get(0),));
+    decode(&raw)
+}
+
+pub(super) fn pending_dependency_edit_on(
+    conn: &Connection,
+    task: &str,
+    edit_id: &str,
+) -> Result<Option<TaskEditRequest>> {
+    let raw: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(receipt,'$.request') FROM task_admissions
+         WHERE task_id=?1 AND principal='owner' AND method='task.edit' AND id=?2
+           AND json_extract(receipt,'$.gate.subject.kind')='dependency'
+           AND json_extract(receipt,'$.response.edit_disposition')='accepted_pending'",
+            params![task, edit_id],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+    raw.as_deref().map(decode).transpose()
+}
+
+pub(super) fn finish_dependency_edit_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    receipt: &TaskMutationResponse,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE task_admissions SET receipt=?3 WHERE id=?1 AND task_id=?2 AND method='task.edit'
+         AND json_extract(receipt,'$.gate.subject.kind')='dependency'",
+        params![receipt.id, task, encode_json(receipt)?],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The dependency edit is no longer pending",
+        ));
+    }
+    db!(tx.execute(
+        "UPDATE tasks SET pending_edit_id=NULL WHERE id=?1 AND pending_edit_id=?2",
+        params![task, receipt.id],
+    ));
+    Ok(())
+}
+
+pub(super) fn bind_dependency_gate_tx(
+    tx: &Transaction<'_>,
+    view: &TaskGateView,
+    now: i64,
+) -> Result<Event> {
+    db!(tx.execute(
+        "UPDATE tasks SET pending_edit_id=?2 WHERE id=?1 AND pending_edit_id IS NULL",
+        params![view.task_id, view.id],
+    ));
+    let mut wait = task_owner_wait("gate:dependency");
+    wait.owner_action = Some(format!(
+        "Approve or reject dependency Gate {} with swarm task gate-decide.",
+        view.id,
+    ));
+    super::coordination::sync_owner_wait_tx(
+        tx,
+        &format!("task-dependency:{}", view.task_id),
+        Some(&wait),
+        now,
+    )?;
+    insert_daemon_event(
+        tx,
+        now,
+        "task.dependency_proposed",
+        "task",
+        None,
+        None,
+        json!(view),
+    )
+}
+
+pub(crate) fn dependency_task_gate_on(
+    conn: &Connection,
+    task: &str,
+) -> Result<Option<TaskGateView>> {
+    let raw: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(a.receipt,'$.gate')
+         FROM tasks t JOIN task_admissions a ON a.id=t.pending_edit_id AND a.task_id=t.id
+         WHERE t.id=?1 AND a.principal='owner' AND a.method='task.edit'
+           AND json_extract(a.receipt,'$.gate.subject.kind')='dependency'",
+            [task],
+            |row| row.get(0),
+        )
+        .optional());
+    raw.as_deref().map(decode).transpose()
+}
+
+pub(super) fn sync_dependency_gate_closed_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<()> {
+    super::coordination::sync_owner_wait_tx(tx, &format!("task-dependency:{task}"), None, now)
+}
+
+pub(super) fn approve_deferred_dependency_edit_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    edit: &str,
+    now: i64,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE task_admissions SET receipt=json_remove(receipt,'$.gate')
+         WHERE id=?1 AND task_id=?2 AND method='task.edit'
+           AND json_extract(receipt,'$.gate.subject.kind')='dependency'",
+        params![edit, task],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "The dependency edit is no longer pending",
+        ));
+    }
+    append_task_pending_tx(tx, task, &json!({"kind":"edit","id":edit}), now)?;
+    sync_dependency_gate_closed_tx(tx, task, now)
+}
+
+fn retire_dependency_gate_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    status: TaskStatus,
+    now: i64,
+) -> Result<()> {
+    let Some(gate) = dependency_task_gate_on(tx, task)? else {
+        return Ok(());
+    };
+    let summary = task_summary(tx, task)?;
+    finish_dependency_edit_tx(
+        tx,
+        task,
+        &TaskMutationResponse {
+            id: gate.id,
+            task_id: summary.task_id,
+            rev: gate.rev,
+            status,
+            budget_root_id: summary.budget_root_id,
+            held_reason: (status == TaskStatus::Held)
+                .then_some(summary.held_reason)
+                .flatten(),
+            plan_ready: summary.plan_ready,
+            edit_disposition: Some(if status == TaskStatus::Cancelled {
+                core::api::TaskEditDisposition::SuppressedByCancel
+            } else {
+                core::api::TaskEditDisposition::Rejected
+            }),
+        },
+    )?;
+    sync_dependency_gate_closed_tx(tx, task, now)
+}
+
+pub(super) fn edit_task_definition_tx(
+    tx: &Transaction<'_>,
+    request: &TaskEditRequest,
+    now: i64,
+    apply_execution: impl FnOnce(
+        &TaskDefinition,
+        Option<String>,
+    ) -> Result<core::TaskExecutionTransition>,
+) -> Result<(TaskMutationResponse, core::TaskExecutionTransition)> {
+    let task = validate_task_edit_on(tx, request)?;
     let mut definition = request.definition.clone();
     let review = *definition.review.get_or_insert(task.review);
     let unmet_dependency = if matches!(task.status, TaskStatus::Claimed | TaskStatus::Running) {
-        let old_depends: Vec<String> = tx
-            .query_row(
-                "SELECT depends FROM tasks WHERE id=?1",
-                [&task.task_id],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(sql_error)
-            .and_then(|raw| decode(&raw))?;
+        let old_depends = task_dependencies_on(tx, &task.task_id)?;
         let mut unmet = None;
         for dependency in &definition.depends {
             if old_depends.iter().any(|old| old == dependency) {
@@ -3175,6 +3396,9 @@ pub(super) fn apply_task_execution_state_tx(
             ErrorCode::StaleRevision,
             "Task execution state changed during transition",
         ));
+    }
+    if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        retire_dependency_gate_tx(tx, &state.task_id, state.status, now)?;
     }
     if state.current_attempt.as_ref().is_some_and(|attempt| {
         attempt.role == eliot_core::AttemptRole::Reviewer
@@ -3768,7 +3992,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
     published: bool,
     now: i64,
 ) -> Result<Option<Event>> {
-    let (pending_raw, pending_edit): (String, Option<String>) = db!(tx.query_row(
+    let (pending_raw, mut pending_edit): (String, Option<String>) = db!(tx.query_row(
         "SELECT pending,pending_edit_id FROM tasks WHERE id=?1",
         [task],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -3777,9 +4001,53 @@ pub(super) fn settle_deferred_integration_controls_tx(
     let cancel = pending
         .iter()
         .find(|item| item.get("kind").and_then(Value::as_str) == Some("cancel"));
+    if pending_edit.is_some() && dependency_task_gate_on(tx, task)?.is_some() {
+        if published || cancel.is_some() {
+            let status = if published {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Cancelled
+            };
+            retire_dependency_gate_tx(tx, task, status, now)?;
+        }
+        pending_edit = None;
+    }
     let stop = pending.iter().any(is_owner_stop);
+    let mut rejected_edit = None;
+    if cancel.is_none()
+        && let Some(edit_id) = pending_edit.as_deref()
+    {
+        let (request, mut receipt) = deferred_task_edit_on(tx, edit_id)?;
+        if let Err(error) = check_dependencies(tx, task, &request.definition.depends) {
+            if !matches!(error.code, ErrorCode::Invalid | ErrorCode::NotFound) {
+                return Err(error);
+            }
+            let summary = task_summary(tx, task)?;
+            receipt.status = summary.status;
+            receipt.held_reason = summary.held_reason;
+            receipt.edit_disposition = Some(core::api::TaskEditDisposition::Rejected);
+            db!(tx.execute(
+                "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
+                params![edit_id, encode_json(&receipt)?],
+            ));
+            db!(tx.execute("UPDATE tasks SET pending_edit_id=NULL WHERE id=?1", [task]));
+            rejected_edit = Some(insert_daemon_event(
+                tx,
+                now,
+                "task.dependency_edit_rejected",
+                "task",
+                None,
+                None,
+                json!({"task_id":task,"edit_id":edit_id,"reason":error.message}),
+            )?);
+            pending_edit = None;
+        }
+    }
     if cancel.is_none() && pending_edit.is_none() && !stop {
-        return Ok(None);
+        if rejected_edit.is_some() {
+            db!(tx.execute("UPDATE tasks SET pending='[]' WHERE id=?1", [task]));
+        }
+        return Ok(rejected_edit);
     }
     let cancel_id = cancel
         .and_then(|item| item.get("id"))
@@ -3817,19 +4085,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
             )
             .map(Some);
         };
-        let raw: String = db!(tx.query_row(
-            "SELECT receipt FROM task_admissions WHERE id=?1 AND method='task.edit'",
-            [edit_id.as_str()],
-            |row| row.get(0),
-        ));
-        let wrapper: Value = decode(&raw)?;
-        let request: TaskEditRequest =
-            serde_json::from_value(wrapper["request"].clone()).map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Pending Task edit payload is invalid",
-                )
-            })?;
+        let (request, mut receipt) = deferred_task_edit_on(tx, &edit_id)?;
         let parent = task_summary(tx, task)?;
         let child_id = ulid::Ulid::generate().to_string();
         insert_task_plan_child_tx(tx, &parent, &child_id, &request.definition, now)?;
@@ -3878,13 +4134,6 @@ pub(super) fn settle_deferred_integration_controls_tx(
                 apply_deferred_owner_stop_tx(tx, &child_id, "ready", now)?;
             }
         }
-        let mut receipt: TaskMutationResponse = serde_json::from_value(wrapper["response"].clone())
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Pending Task edit receipt is invalid",
-                )
-            })?;
         receipt.rev = parent.rev;
         receipt.status = TaskStatus::Done;
         receipt.held_reason = None;
@@ -3944,19 +4193,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
         )
         .map(Some);
     };
-    let raw: String = db!(tx.query_row(
-        "SELECT receipt FROM task_admissions WHERE id=?1 AND method='task.edit'",
-        [edit_id.as_str()],
-        |row| row.get(0),
-    ));
-    let wrapper: Value = decode(&raw)?;
-    let request: TaskEditRequest =
-        serde_json::from_value(wrapper["request"].clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Pending Task edit payload is invalid",
-            )
-        })?;
+    let (request, mut receipt) = deferred_task_edit_on(tx, &edit_id)?;
     request.definition.validate()?;
     let parent = task_summary(tx, task)?;
     let rev = parent
@@ -3973,13 +4210,6 @@ pub(super) fn settle_deferred_integration_controls_tx(
     } else {
         sync_task_wait_tx(tx, task, None, now)?;
     }
-    let mut receipt: TaskMutationResponse = serde_json::from_value(wrapper["response"].clone())
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "Pending Task edit receipt is invalid",
-            )
-        })?;
     receipt.rev = rev;
     receipt.status = if stop {
         TaskStatus::Held
@@ -4012,10 +4242,28 @@ fn apply_deferred_owner_stop_tx(
 ) -> Result<()> {
     db!(tx.execute(
         "UPDATE tasks SET status='held',held_reason='blocked:owner_stop',prev_status=?2,
-                 queue_ticket=0,pending='[]',pending_edit_id=NULL,updated_at=?3 WHERE id=?1",
+                 queue_ticket=0,pending='[]',updated_at=?3 WHERE id=?1",
         params![task, previous, now],
     ));
     sync_task_wait_tx(tx, task, Some("blocked:owner_stop"), now)
+}
+
+fn deferred_task_edit_on(
+    tx: &Transaction<'_>,
+    edit_id: &str,
+) -> Result<(TaskEditRequest, TaskMutationResponse)> {
+    #[derive(serde::Deserialize)]
+    struct RetainedEdit {
+        request: TaskEditRequest,
+        response: TaskMutationResponse,
+    }
+    let raw: String = db!(tx.query_row(
+        "SELECT receipt FROM task_admissions WHERE id=?1 AND method='task.edit'",
+        [edit_id],
+        |row| row.get(0),
+    ));
+    let RetainedEdit { request, response } = decode(&raw)?;
+    Ok((request, response))
 }
 
 fn suppress_pending_edit_receipt_tx(
@@ -4096,13 +4344,16 @@ pub(super) fn remember_review_hold_tx(tx: &Transaction<'_>, task: &str) -> Resul
 
 pub(super) fn write_task_plan_pending_tx(
     tx: &Transaction<'_>,
-    task: &str,
-    plan: &str,
+    request: &TaskPlanRequest,
+    analyst_split: bool,
 ) -> Result<()> {
     let changed = db!(tx.execute(
         "UPDATE tasks SET plan_pending_id=?2,plan_ready=0
-         WHERE id=?1 AND mode='aggregate' AND plan_pending_id IS NULL",
-        params![task, plan],
+         WHERE id=?1 AND rev=?3 AND gen=?4 AND current_attempt_id=?5 AND status='held'
+           AND plan_pending_id IS NULL
+           AND ((mode='aggregate' AND held_reason='children' AND NOT ?6)
+                OR (mode='direct' AND held_reason='analysis' AND json_array_length(children)=0 AND ?6))",
+        params![request.task_id, request.id, request.rev, request.r#gen, request.attempt_id, analyst_split],
     ));
     if changed != 1 {
         return Err(Error::new(
@@ -4213,6 +4464,83 @@ pub(super) fn record_review_gate_tx(
             encode_json(&gate)?,
             scope.attempt_id
         ],
+    ));
+    Ok(())
+}
+
+pub(super) fn record_review_owner_approval_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    verdict_id: &str,
+    decision: &core::api::TaskGateDecisionRequest,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE task_admissions SET receipt=json_set(receipt,'$.verdict.owner_approval',
+           json_object('gate_id',?3,'decision_id',?4))
+         WHERE id=?1 AND task_id=?2 AND method='task.verdict'
+           AND json_extract(receipt,'$.verdict.gate')='accept_review'
+           AND json_extract(receipt,'$.verdict.owner_approval') IS NULL",
+        params![verdict_id, task, decision.gate_id, decision.id],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Review acceptance evidence changed",
+        ));
+    }
+    Ok(())
+}
+
+/// Read the frozen result written by completion or by the assigned reviewer.
+/// The older Gate records retain the same result and id without an outer view.
+pub(super) fn review_task_gate_on(conn: &Connection, task: &str) -> Result<Option<TaskGateView>> {
+    let raw: Option<String> = db!(conn
+        .query_row(
+            "SELECT gate_wait FROM tasks WHERE id=?1 AND status='held'
+           AND held_reason='gate:accept_review' AND json_extract(gate_wait,'$.kind')='accept_review'
+           AND json_extract(gate_wait,'$.rev')=rev AND json_extract(gate_wait,'$.gen')=gen
+           AND json_extract(gate_wait,'$.workflow_rev')=COALESCE(workflow_rev,creation_workflow_rev)
+           AND COALESCE(json_extract(gate_wait,'$.policy_rev'),0)=COALESCE(policy_rev,0)",
+            [task],
+            |row| row.get(0),
+        )
+        .optional());
+    #[derive(serde::Deserialize)]
+    struct ReviewGate {
+        id: String,
+        rev: i64,
+        r#gen: i64,
+        workflow_rev: i64,
+        policy_rev: Option<i64>,
+        subject: core::api::TaskVerdictSubject,
+        author_attempt_id: Option<String>,
+    }
+    let Some(raw) = raw else { return Ok(None) };
+    let gate: ReviewGate = decode(&raw)?;
+    let verdict_id = gate.author_attempt_id.map(|_| gate.id.clone());
+    Ok(Some(TaskGateView {
+        id: gate.id,
+        task_id: task.to_owned(),
+        rev: gate.rev,
+        r#gen: gate.r#gen,
+        workflow_rev: gate.workflow_rev,
+        policy_rev: gate.policy_rev.unwrap_or_default(),
+        subject: TaskGateSubject::AcceptReview {
+            result: gate.subject,
+            verdict_id,
+        },
+        state: TaskGateState::Open,
+    }))
+}
+
+pub(super) fn clear_review_task_gate_tx(
+    tx: &Transaction<'_>,
+    decision: &TaskGateDecisionRequest,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET gate_wait=NULL,prev_status=NULL WHERE id=?1
+           AND json_extract(gate_wait,'$.kind')='accept_review' AND json_extract(gate_wait,'$.id')=?2",
+        params![decision.task_id, decision.gate_id],
     ));
     Ok(())
 }

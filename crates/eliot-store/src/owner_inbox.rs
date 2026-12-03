@@ -549,8 +549,10 @@ fn project_task_scoped_waits(
          LEFT JOIN task_analysis_subjects a ON m.thread GLOB 'task-analysis-route:*'
            AND a.packet_digest=substr(m.thread,length('task-analysis-route:')+1)
            AND a.closed_at IS NULL
-         LEFT JOIN tasks t ON m.thread GLOB 'task-review-route:*'
-           AND t.id=substr(m.thread,length('task-review-route:')+1) AND t.status='review'
+         LEFT JOIN tasks t ON (
+           m.thread='task-review-route:' || t.id AND t.status='review'
+           OR m.thread='task-dependency:' || t.id AND t.pending_edit_id IS NOT NULL
+         )
          WHERE m.recipient=0 AND m.owner_wait_closed_at IS NULL
            AND (?1 IS NULL OR m.thread=?1)
            AND COALESCE(c.task_id,r.task_id,s.task_id,a.task_id,t.id) IS NOT NULL
@@ -567,6 +569,12 @@ fn project_task_scoped_waits(
         let custody_unknown: bool = row.get(4).map_err(sql_error)?;
         let envelope = super::coordination::owner_wait_envelope_on(db, delivery.clone())?;
         let check_custody = envelope.wait.reason == "check_custody_unproven";
+        let mut actions = vec![action("inspect", "task.get", json!({"task_id":task}))];
+        if envelope.wait.reason == "gate:dependency"
+            && let Some(gate) = super::tasks::dependency_task_gate_on(db, &task)?
+        {
+            actions.push(approve_task_gate(&gate));
+        }
         let mut entry = item(
             OwnerInboxKind::TaskWait,
             subject,
@@ -575,7 +583,7 @@ fn project_task_scoped_waits(
             changed_at,
             &envelope.wait.reason,
             None,
-            vec![action("inspect", "task.get", json!({"task_id":task}))],
+            actions,
         );
         entry.envelope = Some(envelope);
         entry.blocks_work = custody_unknown || check_custody;
@@ -3035,6 +3043,19 @@ fn project_task_owner_wait(
     if row.status == TaskStatus::Held && wait.reason == "budget" {
         project_budget_gate(db, &row.task_id, &mut wait, &mut choices)?;
     }
+    if matches!(
+        wait.reason.as_str(),
+        "gate:accept_review" | "gate:analysis_verdict"
+    ) && let Some(gate) = super::task_attempts::verdict_task_gate_on(db, &row.task_id)?
+    {
+        if super::tasks::task_infra_custody_open_on(db, &row.task_id)? {
+            wait.next_step =
+                "Swarm will recheck the Gate after the assigned Runtime drains.".to_owned();
+            wait.owner_action = None;
+        } else {
+            choices.push(approve_task_gate(&gate));
+        }
+    }
     if let Some(gate) = super::task_integration::task_gate_on(db, &row.task_id)?
         && gate.state == eliot_core::api::TaskGateState::Open
         && !choices
@@ -3109,6 +3130,14 @@ pub(super) fn append_task_gate_choices(
     choices.push(action("approve_gate", "task.gate.decide", args.clone()));
     args["reject"] = Value::Null;
     choices.push(action("reject_gate", "task.gate.decide", args));
+}
+
+fn approve_task_gate(gate: &eliot_core::api::TaskGateView) -> OwnerAction {
+    action(
+        "approve_gate",
+        "task.gate.decide",
+        json!({"task_id":gate.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
+    )
 }
 
 fn project_budget_gate(
