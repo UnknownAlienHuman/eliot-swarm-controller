@@ -1249,12 +1249,12 @@ Core `ProjectRegistrationView.git` is `Option<ProjectGitView>`; `ProjectGitView`
 [`api.rs`](../../crates/eliot-core/src/api.rs). These approvals are part of the saved
 registration revision and cannot be changed by project rule files.
 
-The optional `[projects.ID.git.publication]` table maps literal aliases to direct
-Owner-approved push endpoints. Endpoints are absolute local paths or direct HTTP, HTTPS,
+The optional `[projects.ID.git.publication]` table maps remote names to direct
+Owner-approved push endpoints for checked Tasks. Endpoints are absolute local paths or direct HTTP, HTTPS,
 Git, or file URLs without credentials, rewrites, helper schemes, query data, or fragments;
 SSH and ambient remote selection are unsupported. This is an independent allowlist from
-`fetch_remotes`: a fetch approval never authorizes a push. A project rule must also be
-granted the `git.publish` action in `actions` and name an approved publication alias.
+`fetch_remotes`: a fetch approval never authorizes a push. Task publication selects the
+approved `origin` endpoint and requires the accepted workflow's evidence and merge Gate.
 
 The optional `[projects.ID.git.publication.github_cli]` table selects one executable,
 existing GitHub CLI config directory, host, repository (`owner/name`), and base ref. Every
@@ -1265,23 +1265,8 @@ are never copied into settings, command args, events, or logs. The CLI executabl
 config directory must be absolute existing paths without a symlink or reparse root. These
 fields are part of the saved registration revision and are rechecked at publication.
 
-An owner-approved publication rule is stored in the registered checkout's
-`.eliot/rules/*.toml`:
-
-```toml
-[[rule]]
-id = "publish-final-check"
-on = { event = "project.check.passed" }
-do = [{ action = "git.publish", repository = "app", remote = "qa" }]
-```
-
-The rule is opt-in per project. It always commits the exact checked managed-worktree
-snapshot with the first line of the matching final answer. Omitting `remote` makes a local
-commit only. Setting `create_pr = true` requires a named approved remote and the explicit
-GitHub CLI integration above. The dedicated pass event comes only from successful final
-project-check settlement; manual Goals and ordinary `goal.changed`/turn events do not
-qualify. The event envelope and Core `ProjectCheckPassed` bind the project, retained turn,
-Agent generation, workspace fingerprint, and commit subject before Store dispatch.
+Use the [Task publication workflow](../swarm/implementation/integrator.md) to
+configure publication and cut over legacy rules.
 
 For `git.fetch`, a project rule must be granted `git.fetch` and its literal `repository`
 must equal the ID in its saved `project:ID` principal. Owner-global rules may select any

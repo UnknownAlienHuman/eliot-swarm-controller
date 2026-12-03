@@ -93,7 +93,7 @@ use eliot_core::{
     Agent, AgentOrigin, AgentState, Command, CommandState, Error, Event, FrozenScriptContext,
     FrozenScriptRun, NativeStoreBinding, Result, RunDefinitionArgs, ScriptProcessResult,
     SecretPolicy, SessionUsage, SubmitCommand, Turn, TurnOutcome, TurnState, WorkspacePhase,
-    WorkspacePreparation, WorkspacePreparationInput,
+    WorkspacePreparationInput,
     api::{
         AgentConfigView, AgentDiscoverRequest, AgentEditsRequest, AgentEditsResponse,
         AgentGetRequest, AgentGetResponse, AgentGitRequest, AgentGitResponse, AgentHistoryRequest,
@@ -103,20 +103,20 @@ use eliot_core::{
         CommandSubmitRequest, CommandSubmitResponse, CrashMarker, DaemonShutdownRequest,
         DaemonShutdownResponse, DiscoverPage, DoctorHarnessEntry, EventsBoundsRequest,
         EventsBoundsResponse, EventsFilter, EventsReadRequest, EventsReadResponse,
-        EventsSubscribeRequest, EventsSubscribeResponse, FrozenGitPublish, GitFetchDefinitionArgs,
-        GitPublishTrigger, GitView, HarnessCheckOutcome, HarnessDoctorRequest,
-        HarnessDoctorResponse, HeavyAgentTotals, HeavyEpisodeView, HeavySummaryView,
-        LaunchCommandArgs, MAX_OBSERVATION_PAGE_BYTES, MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS,
-        MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES, MaintenancePurgeLegacyAttentionRequest,
-        MaintenancePurgeLegacyAttentionResponse, MaintenanceRunRequest, MaintenanceRunResponse,
-        ObservationPage, ObservationQuery, ObservationView, ObserveHeavyRequest,
-        ObserveHeavyResponse, ProcessPageCursor, ProjectCheckConfiguration, ProjectCheckPassed,
-        ProjectDiscoverRequest, ProjectRegistrationView, ProviderClearHoldRequest,
-        ProviderHoldsRequest, RuleGetRequest, RuleStateView, SWITCH_BLANK_SCOPE_ARG,
-        SWITCH_PROJECT_REVISION_ARG, ShutdownMode, SourceState, SwarmWaitRequest,
-        SwarmWaitResponse, TimerGetRequest, TimerStateView, TurnGetRequest, UsageScopeView,
-        UsageSummaryRequest, UsageSummaryResponse, WaitEntryResult, WorkSummaryView,
-        WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap, is_supported_harness,
+        EventsSubscribeRequest, EventsSubscribeResponse, GitFetchDefinitionArgs, GitView,
+        HarnessCheckOutcome, HarnessDoctorRequest, HarnessDoctorResponse, HeavyAgentTotals,
+        HeavyEpisodeView, HeavySummaryView, LaunchCommandArgs, MAX_OBSERVATION_PAGE_BYTES,
+        MAX_SWARM_WAIT_MS, MAX_SWARM_WAIT_TARGETS, MAX_WAIT_FINAL_TEXT_BYTES, MAX_WAIT_FRAME_BYTES,
+        MaintenancePurgeLegacyAttentionRequest, MaintenancePurgeLegacyAttentionResponse,
+        MaintenanceRunRequest, MaintenanceRunResponse, ObservationPage, ObservationQuery,
+        ObservationView, ObserveHeavyRequest, ObserveHeavyResponse, ProcessPageCursor,
+        ProjectCheckConfiguration, ProjectDiscoverRequest, ProjectRegistrationView,
+        ProviderClearHoldRequest, ProviderHoldsRequest, RuleGetRequest, RuleStateView,
+        SWITCH_BLANK_SCOPE_ARG, SWITCH_PROJECT_REVISION_ARG, ShutdownMode, SourceState,
+        SwarmWaitRequest, SwarmWaitResponse, TimerGetRequest, TimerStateView, TurnGetRequest,
+        UsageScopeView, UsageSummaryRequest, UsageSummaryResponse, WaitEntryResult,
+        WorkSummaryView, WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap,
+        is_supported_harness,
     },
 };
 use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
@@ -3115,169 +3115,6 @@ impl Router {
             .await
     }
 
-    async fn prepare_git_publish_submission(
-        &self,
-        mut request: SubmitCommand,
-        principal: &Principal,
-        expected_registration: Option<&ProjectRegistrationView>,
-    ) -> Result<PreparedSubmission> {
-        if request.verb != "git.publish" || request.has_agent_bindings() {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "git.publish must be a targetless project-check action",
-            ));
-        }
-        authorize_command(principal, &mut request)?;
-        if contains_known_secret(&request.args, &self.inner.secrets) {
-            return Err(Error::new(
-                ErrorCode::SecretInPayload,
-                "git.publish request contains a known credential",
-            ));
-        }
-        let trigger: GitPublishTrigger =
-            eliot_core::api::discovery::decode_params_at(request.args.clone(), "params.args")?;
-        trigger.validate()?;
-        let Principal::ProjectRule {
-            registration: saved,
-        } = principal
-        else {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish requires a project rule principal",
-            ));
-        };
-        if trigger.repository != saved.id
-            || expected_registration.is_some_and(|expected| expected != saved.as_ref())
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish project differs from its saved rule principal",
-            ));
-        }
-        let (registration, agent, workspace, event) = self
-            .load_git_publish_facts(
-                &trigger.repository,
-                &trigger.agent,
-                trigger.source_event_seq,
-                "git.publish Agent is no longer retained",
-            )
-            .await?;
-        if &registration != saved.as_ref()
-            || expected_registration.is_some_and(|expected| expected != &registration)
-            || event.kind != "project.check.passed"
-            || event.agent.as_deref() != Some(trigger.agent.as_str())
-            || event.generation != Some(trigger.generation)
-            || event
-                .subject
-                .as_ref()
-                .and_then(|subject| subject.workspace.as_deref())
-                != Some(trigger.workspace.as_str())
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish no longer matches its successful project check event",
-            ));
-        }
-        Self::verify_git_publish_check(event.data, &trigger.check)?;
-        let frozen: FrozenGitPublish =
-            crate::publication::freeze(&registration, &agent, &workspace, trigger).await?;
-        request.args = serde_json::to_value(frozen).map_err(|_| {
-            Error::new(
-                ErrorCode::Internal,
-                "frozen git.publish intent cannot be encoded",
-            )
-        })?;
-        self.prepare_submission_after_authorization(request, principal, true, false)
-            .await
-    }
-
-    pub(crate) async fn verify_git_publish_state(&self, frozen: &FrozenGitPublish) -> Result<()> {
-        frozen.validate()?;
-        let (registration, agent, workspace, event) = self
-            .load_git_publish_facts(
-                &frozen.repository,
-                &frozen.agent,
-                frozen.source_event_seq,
-                "git.publish Agent is not retained",
-            )
-            .await?;
-        if !frozen.matches_registration(&registration)
-            || !registration
-                .actions
-                .iter()
-                .any(|action| action == "git.publish")
-            || !frozen.matches_managed_workspace(&registration, &agent, &workspace)
-            || event.kind != "project.check.passed"
-            || event.agent.as_deref() != Some(frozen.agent.as_str())
-            || event.generation != Some(frozen.generation)
-            || event
-                .subject
-                .as_ref()
-                .and_then(|subject| subject.workspace.as_deref())
-                != Some(frozen.workspace.as_str())
-        {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish project-check state changed before its effect",
-            ));
-        }
-        Self::verify_git_publish_check(event.data, &frozen.check)
-    }
-
-    async fn load_git_publish_facts(
-        &self,
-        repository: &str,
-        agent: &str,
-        event_seq: i64,
-        missing_agent: &str,
-    ) -> Result<(ProjectRegistrationView, Agent, WorkspacePreparation, Event)> {
-        let store = self.inner.store.lock().await;
-        let registration = store
-            .get_project_registration("owner", repository)?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotAllowed,
-                    "git.publish project is not registered",
-                )
-            })?;
-        let agent_record = store
-            .get_agent(agent)?
-            .ok_or_else(|| Error::new(ErrorCode::NotAllowed, missing_agent))?;
-        let workspace = store.get_workspace(agent)?.ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish managed workspace is absent",
-            )
-        })?;
-        let event = store
-            .read_events(event_seq - 1, 1, Some(event_seq))?
-            .pop()
-            .filter(|event| event.seq == event_seq)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NotFound,
-                    "git.publish check event is not retained",
-                )
-            })?;
-        Ok((registration, agent_record, workspace, event))
-    }
-
-    fn verify_git_publish_check(data: Value, expected: &ProjectCheckPassed) -> Result<()> {
-        let check: ProjectCheckPassed = serde_json::from_value(data).map_err(|_| {
-            Error::new(
-                ErrorCode::SourceIntegrity,
-                "project check event data is invalid",
-            )
-        })?;
-        if &check != expected {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish check evidence differs from its retained event",
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) async fn prepare_owner_submission(
         &self,
         mut request: SubmitCommand,
@@ -3425,9 +3262,6 @@ impl Router {
             } else if request.verb == "git.fetch" {
                 self.prepare_git_fetch_submission(request, &principal, Some(registration))
                     .await?
-            } else if request.verb == "git.publish" {
-                self.prepare_git_publish_submission(request, &principal, Some(registration))
-                    .await?
             } else {
                 self.prepare_submission(request, &principal).await?
             };
@@ -3488,14 +3322,6 @@ impl Router {
             };
             return self
                 .prepare_git_fetch_submission(request, &principal, Some(registration))
-                .await;
-        }
-        if request.verb == "git.publish" {
-            let principal = Principal::ProjectRule {
-                registration: Box::new(registration.clone()),
-            };
-            return self
-                .prepare_git_publish_submission(request, &principal, Some(registration))
                 .await;
         }
         validate_rule_launch_action(&request, Some(registration))?;

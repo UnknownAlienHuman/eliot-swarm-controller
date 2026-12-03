@@ -479,173 +479,80 @@ pub(super) fn validate_git_integrate_intent_tx(
     }
     Ok(registration)
 }
-pub(super) fn decode_frozen_git_publish(args: &Value) -> Result<core::api::FrozenGitPublish> {
-    let frozen =
-        serde_json::from_value::<core::api::FrozenGitPublish>(args.clone()).map_err(|_| {
-            Error::new(
-                ErrorCode::Invalid,
-                "git.publish args must be a frozen intent",
+impl Store {
+    /// Require the previous daemon to drain its own publication commands before
+    /// the Task-only publication daemon can accept work.
+    pub fn require_legacy_publication_drained(&self) -> Result<()> {
+        self.ensure_committed_reads()?;
+        let command: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT id,state FROM commands WHERE verb='git.publish'
+             AND state IN ('accepted','queued','dispatched','unknown')
+             ORDER BY rowid LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-        })?;
-    frozen.validate()?;
-    Ok(frozen)
-}
-
-pub(super) fn validate_git_publish_intent_tx(
-    tx: &Transaction<'_>,
-    principal: &str,
-    frozen: &core::api::FrozenGitPublish,
-) -> Result<core::api::ProjectRegistrationView> {
-    let project_id = project_id_from_principal(principal)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish requires project authority",
-        )
-    })?;
-    if project_id != frozen.repository {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "Project git.publish repository must match its saved principal",
-        ));
-    }
-    let registration = load_project_registration(tx, &project_id)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish project is not registered",
-        )
-    })?;
-    registration.validate().map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "stored project registration is invalid",
-        )
-    })?;
-    if !frozen.matches_registration(&registration)
-        || !registration
-            .actions
-            .iter()
-            .any(|action| action == "git.publish")
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish registration or action approval is stale",
-        ));
-    }
-    let agent_num = parse_agent_id(&frozen.agent)?;
-    let agent = load_agent_by_num(tx, agent_num)?
-        .ok_or_else(|| Error::new(ErrorCode::NotAllowed, "git.publish Agent is not retained"))?;
-    let workspace = workspace::load_workspace(tx, agent_num)?.ok_or_else(|| {
-        Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish managed workspace is absent",
-        )
-    })?;
-    if !frozen.matches_managed_workspace(&registration, &agent, &workspace) {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish Agent or managed worktree state changed",
-        ));
-    }
-    let publication = registration
-        .git
-        .as_ref()
-        .and_then(|git| git.publication.as_ref());
-    match (&frozen.remote, &frozen.endpoint) {
-        (Some(remote), Some(endpoint))
-            if publication.and_then(|publication| publication.remotes.get(remote))
-                == Some(endpoint) => {}
-        (None, None) if !frozen.create_pr => {}
-        _ => {
+            .optional()
+            .map_err(sql_error)?;
+        if let Some((id, state)) = command {
             return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "git.publish endpoint does not match Owner approval",
+                ErrorCode::BadState,
+                format!(
+                    "Legacy publication {id} is {state}. Use the previous daemon to read and settle the original command with swarm cmd show {id} before enabling Task-only publication."
+                ),
             ));
         }
-    }
-    let registered_gh = publication.and_then(|publication| publication.github_cli.as_ref());
-    if frozen.create_pr && frozen.github_cli.as_ref() != registered_gh {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish GitHub integration does not match Owner approval",
-        ));
-    }
-    let helper_approved = frozen.remote.is_some()
-        && registration
-            .git
-            .as_ref()
-            .and_then(|git| git.credential_helper)
-            == Some(core::api::GitCredentialHelper::Manager);
-    if helper_approved != frozen.credential_helper.is_some() {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish helper receipt does not match Owner approval",
-        ));
-    }
-    let (kind, agent, generation, encoded_data, encoded_subject): (
-        String,
-        Option<i64>,
-        Option<i64>,
-        String,
-        String,
-    ) = tx
-        .query_row(
-            "SELECT kind, agent, generation, data, subject FROM events WHERE seq = ?1",
-            [frozen.source_event_seq],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(sql_error)?
-        .ok_or_else(|| {
-            Error::new(
-                ErrorCode::NotFound,
-                "git.publish check event was not retained",
+        let check: Option<(String, i64, i64, String)> = self.connection.query_row(
+            "SELECT COALESCE(w.id,'unavailable for Agent a'||m.agent),m.generation,m.revision,m.state FROM goal_markers m
+             JOIN agents a ON a.id=m.agent AND a.generation=m.generation
+             JOIN goals g ON g.agent=m.agent AND g.mode=m.mode
+               AND g.generation=m.generation AND g.revision=m.revision
+             JOIN project_registrations p ON p.id=a.project
+             LEFT JOIN writes w ON w.method='goal.round'
+               AND json_extract(w.result,'$.request.agent')='a'||m.agent
+               AND json_extract(w.result,'$.generation')=m.generation
+               AND json_extract(w.result,'$.revision')=m.revision
+               AND json_extract(w.result,'$.holder')=m.holder
+               AND CASE m.round_key_kind WHEN 'idle' THEN json_extract(w.result,'$.key.Idle')
+                        ELSE json_extract(w.result,'$.key.Slot') END=m.round_key
+             WHERE a.branch IS NOT NULL AND a.parent IS NULL
+               AND EXISTS(SELECT 1 FROM json_each(p.actions) approved WHERE approved.value='git.publish')
+             ORDER BY m.updated_at LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        ).optional().map_err(sql_error)?;
+        if let Some((id, generation, revision, state)) = check {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                format!(
+                    "Legacy publication Goal round {id} is {state} at generation {generation}, revision {revision}. Settle the original Goal round with the previous daemon before enabling Task-only publication."
+                ),
+            ));
+        }
+        let rule: Option<(String, String)> = self
+            .connection
+            .query_row(
+                "SELECT r.principal,r.rule FROM rule_state r
+             WHERE r.enabled=1 AND EXISTS(
+                 SELECT 1 FROM json_each(r.current_definition,'$.do') action
+                 WHERE json_extract(action.value,'$.action')='git.publish')
+             ORDER BY r.principal,r.rule LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-        })?;
-    let data: Value = serde_json::from_str(&encoded_data).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "project check event data is invalid",
-        )
-    })?;
-    let check = serde_json::from_value::<core::api::ProjectCheckPassed>(data).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "project check event data is invalid",
-        )
-    })?;
-    let subject: core::EventSubject = serde_json::from_str(&encoded_subject).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "project check event subject is invalid",
-        )
-    })?;
-    check.validate().map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "project check event data is invalid",
-        )
-    })?;
-    if kind != "project.check.passed"
-        || check != frozen.check
-        || check.project != frozen.repository
-        || agent.map(format_agent_id).as_deref() != Some(frozen.agent.as_str())
-        || generation != Some(frozen.generation)
-        || subject.workspace.as_deref() != Some(frozen.workspace.as_str())
-    {
-        return Err(Error::new(
-            ErrorCode::NotAllowed,
-            "git.publish does not match its successful project check event",
-        ));
+            .optional()
+            .map_err(sql_error)?;
+        if let Some((principal, rule)) = rule {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "Legacy publication rule {rule} ({principal}) has an Agent Goal check rather than a Task Candidate. Drain and remove the rule on the previous daemon and use the Task workflow merge Gate."
+                ),
+            ));
+        }
+        Ok(())
     }
-    Ok(registration)
 }
 
 pub(super) fn validate_git_fetch_intent_tx(
@@ -779,10 +686,6 @@ pub(super) fn capture_project_command_binding_tx(
         let frozen = decode_frozen_git_fetch(command.args)?;
         validate_git_fetch_intent_tx(tx, command.principal, &frozen)?;
         targetless_project_command_binding(registration.revision)
-    } else if command.verb == "git.publish" {
-        let frozen = decode_frozen_git_publish(command.args)?;
-        validate_git_publish_intent_tx(tx, command.principal, &frozen)?;
-        targetless_project_command_binding(registration.revision)
     } else if command.verb == "run" {
         require_project_registration_action(&registration, "run")?;
         targetless_project_command_binding(registration.revision)
@@ -893,17 +796,6 @@ pub(super) fn validate_project_command_dispatch_tx(
             return Err(Error::new(
                 ErrorCode::NotAllowed,
                 "Project git.fetch binding does not match its saved registration",
-            ));
-        }
-        return Ok(());
-    }
-    if command.target.is_none() && command.command.verb == "git.publish" {
-        let frozen = decode_frozen_git_publish(&command.command.args)?;
-        validate_git_publish_intent_tx(tx, &command.command.principal, &frozen)?;
-        if binding != targetless_project_command_binding(registration.revision) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Project git.publish binding does not match its saved registration",
             ));
         }
         return Ok(());

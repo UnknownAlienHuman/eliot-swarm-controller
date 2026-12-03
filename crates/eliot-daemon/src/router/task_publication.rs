@@ -627,7 +627,7 @@ impl Router {
             None
         } else {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match crate::publication::task_github_repository(
+            match task_publication::task_github_repository(
                 &probe.github,
                 &step.transport.endpoint,
                 &step.transport.canonical_checkout,
@@ -652,7 +652,7 @@ impl Router {
             if remaining.is_zero() {
                 BTreeMap::new()
             } else {
-                crate::publication::read_task_external_ci(
+                task_publication::read_task_external_ci(
                     &probe.github,
                     new_oid,
                     &probe.requirements,
@@ -930,7 +930,7 @@ impl Router {
             Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
         let policy = self.secret_policy_snapshot();
-        let repository_id = match crate::publication::task_pr_repository(
+        let repository_id = match task_publication::task_pr_repository(
             &gh,
             &step.transport.endpoint,
             &step.transport.canonical_checkout,
@@ -958,7 +958,7 @@ impl Router {
             Ok(_) => return self.settle_forge(step, TaskForgeOutcome::Conflict).await,
             Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
         }
-        let preflight = crate::publication::read_task_pr(
+        let preflight = task_publication::read_task_pr(
             &gh,
             &intent,
             &step.transport.canonical_checkout,
@@ -970,12 +970,12 @@ impl Router {
             Ok(value) => value,
             Err(_) => return self.settle_forge(step, TaskForgeOutcome::Unreadable).await,
         };
-        if matches!(preflight, crate::publication::TaskPrRead::Match(_))
-            || matches!(preflight, crate::publication::TaskPrRead::Conflict)
+        if matches!(preflight, task_publication::TaskPrRead::Match(_))
+            || matches!(preflight, task_publication::TaskPrRead::Conflict)
             || matches!(
                 (&preflight, &intent.previous),
-                (crate::publication::TaskPrRead::Prior, None)
-                    | (crate::publication::TaskPrRead::Absent, Some(_))
+                (task_publication::TaskPrRead::Prior, None)
+                    | (task_publication::TaskPrRead::Absent, Some(_))
             )
         {
             return self.settle_forge(step, TaskForgeOutcome::Conflict).await;
@@ -1001,7 +1001,7 @@ impl Router {
             .lock()
             .await
             .arm_task_integration_sender(&step.id)?;
-        let _ = crate::publication::send_task_pr(
+        let _ = task_publication::send_task_pr(
             &gh,
             &intent,
             &step.transport.canonical_checkout,
@@ -1027,7 +1027,7 @@ impl Router {
     ) -> Result<()> {
         let current = self.inner.store.lock().await.integration_step(&step.id)?;
         let policy = self.secret_policy_snapshot();
-        let read = crate::publication::read_task_pr(
+        let read = task_publication::read_task_pr(
             gh,
             intent,
             &step.transport.canonical_checkout,
@@ -1036,18 +1036,18 @@ impl Router {
         )
         .await;
         let outcome = match read {
-            Ok(crate::publication::TaskPrRead::Match(receipt)) => {
+            Ok(task_publication::TaskPrRead::Match(receipt)) => {
                 TaskForgeOutcome::PrPublished(receipt)
             }
-            Ok(crate::publication::TaskPrRead::Conflict) => TaskForgeOutcome::Conflict,
-            Ok(crate::publication::TaskPrRead::Prior)
-            | Ok(crate::publication::TaskPrRead::Absent)
+            Ok(task_publication::TaskPrRead::Conflict) => TaskForgeOutcome::Conflict,
+            Ok(task_publication::TaskPrRead::Prior) | Ok(task_publication::TaskPrRead::Absent)
                 if !current.sender_started =>
             {
                 TaskForgeOutcome::NotSent
             }
-            Ok(crate::publication::TaskPrRead::Prior)
-            | Ok(crate::publication::TaskPrRead::Absent) => TaskForgeOutcome::Unknown,
+            Ok(task_publication::TaskPrRead::Prior) | Ok(task_publication::TaskPrRead::Absent) => {
+                TaskForgeOutcome::Unknown
+            }
             Err(_) => TaskForgeOutcome::Unreadable,
         };
         self.settle_forge(&current, outcome).await
