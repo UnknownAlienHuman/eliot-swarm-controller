@@ -10,8 +10,8 @@ use crate::{
     common::now_ms,
     git_monitor::GitProbe,
     scripts::process::{
-        ARTIFACT_ROOT_ENV, ProcessCapture, ProcessFailure, ProcessOutcome, TASK_BASE_ENV,
-        local_process_command, run_owned_process,
+        ARTIFACT_ROOT_ENV, LocalProcessEnvironment, ProcessCapture, ProcessFailure, ProcessOutcome,
+        TASK_BASE_ENV, local_process_command, run_owned_process,
     },
     workspace_git::WorkspaceGit,
 };
@@ -1641,6 +1641,7 @@ pub(crate) enum CheckOutcome {
 pub(crate) struct CheckEnvironment<'a> {
     pub(crate) task_base: Option<&'a str>,
     pub(crate) artifact_root: Option<&'a str>,
+    pub(crate) process: Option<&'a LocalProcessEnvironment>,
 }
 
 async fn run_argv(
@@ -1661,6 +1662,7 @@ async fn run_argv(
         CheckEnvironment {
             task_base,
             artifact_root,
+            process: None,
         },
         None,
     )
@@ -1679,7 +1681,10 @@ pub(crate) async fn run_argv_with_index(
     let (program, args) = argv
         .split_first()
         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "project command argv is empty"))?;
-    let mut command = local_process_command(program)?;
+    let mut command = match environment.process {
+        Some(process) => process.command(program),
+        None => local_process_command(program)?,
+    };
     command.args(args).current_dir(workspace);
     if let Some(base) = environment.task_base {
         command.env(TASK_BASE_ENV, base);

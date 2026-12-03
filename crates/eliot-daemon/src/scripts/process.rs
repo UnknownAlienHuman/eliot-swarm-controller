@@ -8,7 +8,14 @@ use crate::{
 use eliot_core::ErrorCode;
 use eliot_core::{Error, SecretPolicy, StderrSnapshot, limits::MAX_FRAME_BYTES};
 use eliot_plugin::{StderrCapture, spawn_stderr, spawn_stderr_prefix};
-use std::{ffi::OsStr, io, process::ExitStatus, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    process::ExitStatus,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 #[expect(
     clippy::disallowed_types,
     reason = "Script process supervision transfers native commands through owned custody."
@@ -52,38 +59,125 @@ const LOCAL_BASE_ENVIRONMENT: &[&str] = &[
 #[cfg(not(any(windows, unix)))]
 const LOCAL_BASE_ENVIRONMENT: &[&str] = &[];
 
+/// A captured, explicit environment for daemon-local child processes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalProcessEnvironment {
+    entries: Vec<(OsString, OsString)>,
+}
+
+impl LocalProcessEnvironment {
+    pub(crate) fn capture() -> eliot_core::Result<Self> {
+        #[cfg(windows)]
+        for (name, message) in [
+            ("SystemRoot", "Windows SystemRoot is unavailable"),
+            ("PATHEXT", "Windows PATHEXT is unavailable"),
+        ] {
+            if std::env::var_os(name).is_none() {
+                return Err(Error::new(ErrorCode::Unavailable, message));
+            }
+        }
+
+        let mut environment = Self::default();
+        for &name in LOCAL_BASE_ENVIRONMENT {
+            if let Some(value) = std::env::var_os(name) {
+                environment.set(name, value);
+            }
+        }
+        Ok(environment)
+    }
+
+    pub(crate) fn set(&mut self, name: &str, value: impl AsRef<OsStr>) {
+        let name = OsString::from(name);
+        let value = value.as_ref().to_os_string();
+        if let Some((_, existing)) = self
+            .entries
+            .iter_mut()
+            .find(|(key, _)| env_key_eq(key, &name))
+        {
+            *existing = value;
+        } else {
+            self.entries.push((name, value));
+        }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&OsStr> {
+        self.entries
+            .iter()
+            .find(|(key, _)| env_key_eq(key, OsStr::new(name)))
+            .map(|(_, value)| value.as_os_str())
+    }
+
+    pub(crate) fn digest(&self) -> String {
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort_by_cached_key(|(name, _)| os_bytes(name));
+        let mut bytes = Vec::new();
+        for (name, value) in entries {
+            let name = os_bytes(name);
+            let value = os_bytes(value);
+            bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&name);
+            bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(&value);
+        }
+        eliot_core::api::inference::sha256_hex(&bytes)
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "This builder creates commands for daemon scripts and Goal checks."
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "This statement constructs a process owned by this module."
+    )]
+    pub(crate) fn command(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut command = Command::new(program);
+        command.env_clear();
+        for (name, value) in &self.entries {
+            command.env(name, value);
+        }
+        command
+    }
+}
+
+#[cfg(windows)]
+fn env_key_eq(left: &OsStr, right: &OsStr) -> bool {
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn env_key_eq(left: &OsStr, right: &OsStr) -> bool {
+    left == right
+}
+
+#[cfg(unix)]
+fn os_bytes(value: &OsStr) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    value.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+fn os_bytes(value: &OsStr) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    value.encode_wide().flat_map(u16::to_le_bytes).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_bytes(value: &OsStr) -> Vec<u8> {
+    value.to_string_lossy().as_bytes().to_vec()
+}
+
 /// Build a local child command with the shared, explicit platform environment.
 ///
 /// These checks and scripts need installed developer tools from PATH, while
 /// ambient credentials and unrelated daemon variables must stay out.
 #[expect(
     clippy::disallowed_types,
-    reason = "This builder creates commands for daemon scripts and Goal checks."
+    reason = "Existing script callers consume the owned command built from the environment snapshot."
 )]
 pub(crate) fn local_process_command(program: impl AsRef<OsStr>) -> eliot_core::Result<Command> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "This statement constructs a process owned by this module."
-    )]
-    let mut command = Command::new(program);
-    command.env_clear();
-
-    #[cfg(windows)]
-    for (name, message) in [
-        ("SystemRoot", "Windows SystemRoot is unavailable"),
-        ("PATHEXT", "Windows PATHEXT is unavailable"),
-    ] {
-        if std::env::var_os(name).is_none() {
-            return Err(Error::new(ErrorCode::Unavailable, message));
-        }
-    }
-
-    for &name in LOCAL_BASE_ENVIRONMENT {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    Ok(command)
+    Ok(LocalProcessEnvironment::capture()?.command(program))
 }
 
 #[derive(Debug)]
@@ -93,6 +187,15 @@ pub(crate) struct ProcessCapture {
     pub(crate) stderr: StderrSnapshot,
     pub(crate) status: ExitStatus,
     pub(crate) custody: CustodyGuarantee,
+}
+
+impl ProcessCapture {
+    pub(crate) fn custody_proven(&self) -> bool {
+        #[cfg(windows)]
+        return self.custody == CustodyGuarantee::Exact;
+        #[cfg(not(windows))]
+        return self.custody != CustodyGuarantee::Unknown;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

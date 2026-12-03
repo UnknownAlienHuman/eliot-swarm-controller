@@ -1,12 +1,16 @@
 use super::*;
+use crate::scripts::process::{LocalProcessEnvironment, TASK_BASE_ENV};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
+    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
     TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskKind, TaskListRequest,
     TaskListResponse, TaskMutationResponse, TaskResult,
 };
-use eliot_store::{TaskCheckOutcome, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission};
+use eliot_store::{
+    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckWork, TaskDoneObservation,
+    TaskDoneSubmission,
+};
 
 impl Router {
     pub(super) async fn task_budget_get(
@@ -258,27 +262,56 @@ impl Router {
     async fn drive_task_check(
         &self,
         task_id: &str,
-        work: TaskCheckWork,
+        mut work: TaskCheckWork,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let outcome = match work.run.as_ref() {
+        let TaskResult::Change {
+            scope,
+            base,
+            tree,
+            commit,
+            ..
+        } = &work.result
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task check has no frozen change",
+            ));
+        };
+        let input = self.inner.store.lock().await.task_result_workspace(scope)?;
+        let Some(scan) = self
+            .ensure_task_secret_scan(
+                scope,
+                &input.worktree_path,
+                base,
+                tree,
+                commit,
+                shutdown.clone(),
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let outcome = match work.run.as_mut() {
             None => TaskCheckOutcome::Passed,
             Some(run) if run.running => TaskCheckOutcome::Error(
                 "The daemon lost the outcome of this check. The command was not run again."
                     .to_owned(),
             ),
             Some(run) => {
-                if !self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .begin_task_check(task_id, run, now_ms())?
-                {
+                let mut environment = LocalProcessEnvironment::capture()?;
+                environment.set(TASK_BASE_ENV, base);
+                let reused = self.inner.store.lock().await.begin_task_check(
+                    task_id,
+                    run,
+                    &environment.digest(),
+                    now_ms(),
+                )?;
+                let Some(reused) = reused else {
                     return Ok(());
-                }
+                };
                 match self
-                    .run_task_check(&work.result, &run.command, shutdown)
+                    .run_task_check(&work.result, &run.command, &environment, reused, shutdown)
                     .await
                 {
                     Ok(outcome) => outcome,
@@ -287,15 +320,68 @@ impl Router {
             }
         };
         let mut store = self.inner.store.lock().await;
-        let events = store.settle_task_check(task_id, work.run.as_ref(), outcome, now_ms())?;
+        let events =
+            store.settle_task_check(task_id, work.run.as_ref(), outcome, Some(&scan), now_ms())?;
         self.publish_locked(&events);
         Ok(())
+    }
+
+    pub(super) async fn ensure_task_secret_scan(
+        &self,
+        scope: &eliot_core::CommandScope,
+        workspace: &str,
+        base: &str,
+        tree: &str,
+        tip: &str,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<SecretScanKey>> {
+        let prepared = match crate::git_integration::prepare_secret_scan(workspace, base, tree, tip)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                let mut store = self.inner.store.lock().await;
+                let events =
+                    store.hold_task_secret_scan(scope, SecretScanOutcome::Unavailable, now_ms())?;
+                self.publish_locked(&events);
+                return Ok(None);
+            }
+        };
+        let work = self.inner.store.lock().await.begin_secret_scan(
+            scope,
+            &prepared.key,
+            &ulid::Ulid::new().to_string(),
+            now_ms(),
+        )?;
+        let (outcome, receipt) = match work {
+            None => return Ok(None),
+            Some(SecretScanWork::Settled(outcome)) => (outcome, None),
+            Some(SecretScanWork::Interrupted(id)) => (SecretScanOutcome::Unavailable, Some(id)),
+            Some(SecretScanWork::Run(id)) => (
+                prepared.run(self.secret_policy_snapshot(), shutdown).await,
+                Some(id),
+            ),
+        };
+        let mut store = self.inner.store.lock().await;
+        if let Some(id) = receipt
+            && !store.settle_secret_scan(scope, &prepared.key, &id, outcome, now_ms())?
+        {
+            return Ok(None);
+        }
+        if outcome == SecretScanOutcome::Passed {
+            return Ok(Some(prepared.key));
+        }
+        let events = store.hold_task_secret_scan(scope, outcome, now_ms())?;
+        self.publish_locked(&events);
+        Ok(None)
     }
 
     async fn run_task_check(
         &self,
         result: &TaskResult,
         command: &eliot_core::api::ProjectPolicyCheck,
+        environment: &LocalProcessEnvironment,
+        reused: bool,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TaskCheckOutcome> {
         use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index};
@@ -328,6 +414,9 @@ impl Router {
             Ok(())
         };
         verify().await?;
+        if reused {
+            return Ok(TaskCheckOutcome::Passed);
+        }
         let outcome = run_argv_with_index(
             &command.argv,
             &input.worktree_path,
@@ -337,6 +426,7 @@ impl Router {
             CheckEnvironment {
                 task_base: Some(base),
                 artifact_root: None,
+                process: Some(environment),
             },
             None,
         )

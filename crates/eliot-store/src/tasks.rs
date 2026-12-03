@@ -824,6 +824,20 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Recheck the failed infrastructure before dispatch.",
             None,
         ),
+        "infra:secret_scan" => (
+            "infra:secret_scan",
+            "The Task stays held until its frozen range can be scanned.",
+            Some(
+                "Install Gitleaks on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
+            ),
+        ),
+        "blocked:secret_scan" => (
+            "blocked:secret_scan",
+            "The affected range is held before review, analysis, or publication.",
+            Some(
+                "Remove the secret from the candidate commit range and rotate the exposed credential.",
+            ),
+        ),
         "children" => (
             "children",
             "Recheck after child planning or a child outcome.",

@@ -51,6 +51,17 @@ Rev, gen, Candidate, текущая политика и действующий �
 
 Ключ переиспользования результата проверки — дерево, база, версия команды проверки и окружения; смена любого — новый прогон (ADA SYS-D67). Это ключ результата проверки, а не допуск: допуск кандидата (проверки, ревью, одобрение) связан с его (ревизия, gen, база, дерево) и снимается правкой задачи, даже если результат проверки переиспользуется.
 
+Secret scans add the exact range tip and effective rules digest to that key. The runner reads
+`.gitleaks.toml` from the frozen base, or selects the installed Gitleaks binary's built-in rules when
+the file is absent. The base file must be self-contained, UTF-8, and at most 16 KiB. A missing or
+unusable scanner holds the Task and creates one owner Envelope with recovery instructions. Findings
+hold the Task without retaining scanner output. A cancelled or interrupted run is reconciled from its
+own CheckRun before the Task can continue.
+
+The publication transaction uses the passing SecretScan CheckRun for its own `old_oid..new_oid`
+and corresponding tree, command, environment and rules digests. A receipt on the executor's tip
+cannot authorize a different outgoing range, including one produced by rebase or squash.
+
 ### Журнал шагов
 
 Каждый шаг (merge_test, checks, squash, push ветки, push main, PR, чистка) пишется в Store до выполнения, в одной транзакции с изменением состояния интегратора: задача, ревизия, gen, шаг, remote, ref, ожидаемый старый OID, фактически отправляемый new_oid, состояние planned, sending, done, unknown, failed или cancelled. После рестарта незавершённый шаг не повторяется вслепую. Sending относится к конкретному step: подготовка не требует результатов ещё не выполненных checks/review и не разрешает публикацию. Push main получает отдельный шаг со свежим допуском; push_branch/pr следуют собственной policy и не дают права менять main. Успешная подготовка или создание PR сами по себе не завершают Task.
