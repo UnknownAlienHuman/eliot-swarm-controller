@@ -621,8 +621,12 @@ impl Store {
     pub fn restore_agent_source_ack(
         &self,
         prepared: &PreparedSourceBatch,
+        native_producer: Option<(&str, i64)>,
     ) -> Result<Option<BatchAck>> {
         let batch = prepared.as_batch();
+        if let Some(producer) = native_producer {
+            native_children::require_retained_grant(&self.connection, producer, batch)?;
+        }
         let agent = parse_agent_id(&batch.agent_id)?;
         let Some(source) =
             load_source_state(&self.connection, agent, batch.generation, &batch.source)?
