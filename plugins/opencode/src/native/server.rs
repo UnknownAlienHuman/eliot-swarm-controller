@@ -668,6 +668,17 @@ impl OwnedServer {
             reason = "This launches the selected OpenCode MCP server session."
         )]
         let mut command = Command::new(&launch.program);
+        if launch.task_scope {
+            for (name, _) in std::env::vars_os() {
+                if name
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("ELIOT_")
+                {
+                    command.env_remove(name);
+                }
+            }
+        }
         apply_environment(
             &mut command,
             &launch.environment,
@@ -1091,7 +1102,7 @@ impl OwnedServer {
 /// host-owned `store_root` (the old `instance_dir` parent, `{data_root}/plugins`).
 /// The per-generation `instance_dir` does not affect this path. The agent id
 /// allowlist keeps the derived segment a single safe path component.
-fn stable_store_dir(store_root: &Path, agent_id: &str) -> Result<PathBuf> {
+pub(crate) fn stable_store_dir(store_root: &Path, agent_id: &str) -> Result<PathBuf> {
     if !store_root.is_absolute() || store_root.as_os_str().is_empty() {
         return Err(Error::new(
             ErrorCode::Invalid,

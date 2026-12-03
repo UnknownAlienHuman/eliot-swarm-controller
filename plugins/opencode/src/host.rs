@@ -414,8 +414,10 @@ pub(crate) async fn run_attached(
     daemon: Option<watch::Receiver<Option<PeerClient>>>,
 ) -> Result<()> {
     let detached = binding.is_some();
+    let agent_expiry = wait_for_agent_attachment_loss(binding.as_ref(), daemon.clone());
+    tokio::pin!(agent_expiry);
     let mut plugin = OpenCodePlugin {
-        binding,
+        binding: binding.clone(),
         daemon,
         ..OpenCodePlugin::default()
     };
@@ -429,13 +431,31 @@ pub(crate) async fn run_attached(
         } else {
             tokio::select! {
                 biased;
-                () = async {
+                result = &mut agent_expiry => {
+                    native_retirement = match result {
+                        Ok(()) => plugin.record_agent_retirement().await,
+                        Err(error) => Err(error),
+                    };
+                    native_endpoint_retired = true;
+                    break;
+                }
+                result = async {
                     match (plugin.session.as_mut(), plugin.task.as_mut()) {
-                        (Some(session), _) => session.server.wait_for_process_exit().await,
-                        (_, Some(session)) => session.server.wait_for_process_exit().await,
+                        (Some(session), _) => {
+                            session.server.wait_for_process_exit().await;
+                            Ok(())
+                        }
+                        (_, Some(session)) => session.wait_for_exit().await,
                         _ => std::future::pending().await,
                     }
                 } => {
+                    if let Err(error) = result {
+                        // The Runtime process owns the family. Its exit preserves
+                        // pending source frames for the next custody readback.
+                        native_retirement = Err(error);
+                        native_endpoint_retired = true;
+                        break;
+                    }
                     let owned = match (plugin.session.as_mut(), plugin.task.as_mut()) {
                         (Some(session), _) => Some((&session.events, &mut session.server)),
                         (_, Some(session)) => Some((&session.events, &mut session.server)),
@@ -517,7 +537,76 @@ pub(crate) async fn run_attached(
     }
 }
 
+async fn wait_for_agent_attachment_loss(
+    binding: Option<&Binding>,
+    daemon: Option<watch::Receiver<Option<PeerClient>>>,
+) -> Result<()> {
+    let (
+        Some(Binding {
+            scope: ExecutionScope::AgentGeneration { .. },
+            ..
+        }),
+        Some(mut daemon),
+    ) = (binding, daemon)
+    else {
+        return std::future::pending().await;
+    };
+    let limit = eliot_core::api::LimitsDefinition::default()
+        .daemon_lost_min
+        .saturating_mul(60_000);
+    loop {
+        let connected = daemon
+            .borrow_and_update()
+            .as_ref()
+            .is_some_and(|peer| !peer.is_retired());
+        if connected {
+            daemon.changed().await.map_err(|_| {
+                Error::new(
+                    ErrorCode::TransportClosed,
+                    "OpenCode Runtime attachment closed",
+                )
+            })?;
+            continue;
+        }
+        let lost_at = task::ActiveInstant::now()?;
+        loop {
+            let left = lost_at.time_left(limit)?;
+            if left == 0 {
+                return Ok(());
+            }
+            tokio::select! {
+                changed = daemon.changed() => {
+                    changed.map_err(|_| Error::new(ErrorCode::TransportClosed, "OpenCode Runtime attachment closed"))?;
+                    if daemon.borrow_and_update().as_ref().is_some_and(|peer| !peer.is_retired()) {
+                        break;
+                    }
+                }
+                () = eliot_plugin::retry::wait_until(Some(Instant::now() + std::time::Duration::from_millis(left))) => {}
+            }
+        }
+    }
+}
+
 impl OpenCodePlugin {
+    async fn record_agent_retirement(&self) -> Result<()> {
+        if let (Some(binding), Some(instance)) = (&self.binding, &self.initialized)
+            && let Some((journal, _)) = self.runtime_source(Path::new(&instance.store_root)).await?
+        {
+            journal
+                .begin(
+                    binding.start_op_id.clone(),
+                    None,
+                    "runtime.deadline.daemon_loss",
+                    &json!({}),
+                )
+                .await?;
+        }
+        Err(Error::new(
+            ErrorCode::TransportClosed,
+            "OpenCode Agent daemon-loss deadline elapsed",
+        ))
+    }
+
     fn agent_start_binding(&self, params: &AgentStartParams) -> Result<()> {
         let offered = Binding {
             scope: ExecutionScope::AgentGeneration {

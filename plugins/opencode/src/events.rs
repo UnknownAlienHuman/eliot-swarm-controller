@@ -238,6 +238,7 @@ pub(crate) struct EventConfig {
     pub task_source: Option<crate::host::task::TaskSource>,
 }
 
+#[derive(Clone)]
 pub(crate) struct EventHandle {
     actor: EventActor<Control, EventStatus>,
 }
@@ -815,6 +816,7 @@ impl EventProcessor {
                 journal,
                 daemon,
                 eliot_core::SecretPolicy::new(&config.secrets),
+                (&config.agent_id, config.generation),
             );
         }
         let (context_tx, context_rx) = mpsc::channel(16);
