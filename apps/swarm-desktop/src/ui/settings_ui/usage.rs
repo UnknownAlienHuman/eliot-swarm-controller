@@ -277,6 +277,7 @@ fn hold_row(hold: &eliot_core::ProviderHold, title: &str, now: i64) -> KeyedView
         Kind::Auth => "Sign-in needed",
         Kind::ModelRemoved => "Model no longer offered",
         Kind::ModelMismatch => "Provider served another model",
+        Kind::Breaker => "Route paused after repeated failed turns",
     };
     let note = match (hold.state, hold.next_probe_at) {
         (ProviderHoldState::Probing, _) => format!("{why} · checking now"),

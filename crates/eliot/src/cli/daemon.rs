@@ -483,7 +483,7 @@ fn provider_hold_schedule(hold: &ProviderHold, now_ms: i64) -> String {
     }
 }
 
-fn provider_timestamp(millis: i64) -> String {
+pub(super) fn provider_timestamp(millis: i64) -> String {
     // RFC 3339 uses a four-digit year.
     const LAST_RFC3339_MILLISECOND: i64 = 253_402_300_799_999;
     u64::try_from(millis)
