@@ -7,15 +7,24 @@ use crate::scripts::process::TASK_BASE_ENV;
 use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
-    SecretScanWork, TaskCheckOutcome, TaskCheckRun, TaskCheckStep, TaskForgeIntent,
-    TaskForgeOutcome, TaskIntegrationStep, TaskPublicationCandidate,
+    SecretScanWork, TaskCheckOutcome, TaskCheckRun, TaskCheckStep, TaskExternalCiWork,
+    TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPublicationCandidate,
 };
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 use ulid::Ulid;
 
 const MAX_REPOSITORIES: usize = 8;
 const RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+enum ExternalCiPreflight {
+    NotRequired,
+    Waiting,
+    Ready(i64),
+}
 
 impl Router {
     pub(crate) const TASK_PUBLICATION: &str = "task_publication";
@@ -504,6 +513,20 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let new_oid = outgoing_oid(step)?;
+        let ci_observed_at = match self
+            .external_ci_preflight(step, new_oid, shutdown.clone())
+            .await
+        {
+            Ok(ExternalCiPreflight::NotRequired) => None,
+            Ok(ExternalCiPreflight::Ready(observed_at)) => Some(observed_at),
+            Ok(ExternalCiPreflight::Waiting) => return Ok(()),
+            Err(error)
+                if error.failure_where.as_deref() == Some("publication.admission.external_ci") =>
+            {
+                return Ok(());
+            }
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        };
         let old_oid = &step.candidate.base;
         let scan = self
             .scan_integration_range(
@@ -549,6 +572,7 @@ impl Router {
             (&step.transport, &before),
             &scan,
             &sender_boot,
+            ci_observed_at,
             now_ms(),
         );
         if let Err(error) = committed {
@@ -572,6 +596,83 @@ impl Router {
         let current = self.inner.store.lock().await.integration_step(&step.id)?;
         self.read_publication(&current, &git, matches!(reply, Ok(PushReply::AccessDenied)))
             .await
+    }
+
+    async fn external_ci_preflight(
+        &self,
+        step: &TaskIntegrationStep,
+        new_oid: &str,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<ExternalCiPreflight> {
+        let work = self
+            .inner
+            .store
+            .lock()
+            .await
+            .external_ci_work(&step.id, now_ms())?;
+        let probe = match work {
+            TaskExternalCiWork::NotRequired => return Ok(ExternalCiPreflight::NotRequired),
+            TaskExternalCiWork::Waiting => return Ok(ExternalCiPreflight::Waiting),
+            TaskExternalCiWork::Probe(probe) => probe,
+        };
+
+        let timeout = Duration::from_millis(probe.timeout_ms);
+        let deadline = Instant::now() + timeout;
+        let policy = self.secret_policy_snapshot();
+        let repository_id = if timeout.is_zero() {
+            None
+        } else {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match crate::publication::task_github_repository(
+                &probe.github,
+                &step.transport.endpoint,
+                &step.transport.canonical_checkout,
+                &policy,
+                remaining,
+                shutdown.clone(),
+            )
+            .await
+            {
+                Ok(repository_id)
+                    if probe
+                        .expected_repository_id
+                        .is_none_or(|expected| expected == repository_id) =>
+                {
+                    Some(repository_id)
+                }
+                _ => None,
+            }
+        };
+        let observations = if repository_id.is_some() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                BTreeMap::new()
+            } else {
+                crate::publication::read_task_external_ci(
+                    &probe.github,
+                    new_oid,
+                    &probe.requirements,
+                    &step.transport.canonical_checkout,
+                    &policy,
+                    remaining,
+                    shutdown,
+                )
+                .await
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let observed_at = self.inner.store.lock().await.record_external_ci(
+            &step.id,
+            &probe,
+            repository_id,
+            &observations,
+            now_ms(),
+        )?;
+        Ok(match observed_at {
+            Some(observed_at) => ExternalCiPreflight::Ready(observed_at),
+            None => ExternalCiPreflight::Waiting,
+        })
     }
 
     async fn drive_branch_publication(
