@@ -1045,6 +1045,7 @@ impl CodexPlugin {
             "task.revision_changed" => self.task_revision_changed(&request.params, client).await,
             "task.revision_readback" => self.task_revision_readback(&request.params),
             "task.initial_send" => self.task_initial_send(&request.params).await,
+            "task.check_effort" => self.task_check_effort(&request.params).await,
             "task.initial_readback" => self.task_detector_readback(&request.params),
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
             "agent.command" => self.command(&request.params).await,
@@ -2153,6 +2154,38 @@ impl CodexPlugin {
         }
     }
 
+    async fn task_check_effort(&self, raw: &Value) -> Result<Value> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Check {
+            scope: CommandScope,
+            effort: String,
+        }
+        let request: Check = decode(raw, "Codex Task effort check binding is invalid")?;
+        let session = self.task_session.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "Codex TaskAttempt session has not started",
+            )
+        })?;
+        validate_task_owner_scope(&session.start_scope, &request.scope)?;
+        if session.authorized_scope.rev != request.scope.rev {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Task revision has not reached its safe boundary",
+            ));
+        }
+        let catalogue = discover_models(&session.client).await?;
+        verify_catalogue_effort(
+            catalogue
+                .iter()
+                .find(|entry| entry.id == session.selected_model),
+            &request.effort,
+            false,
+        )?;
+        Ok(json!({"scope": request.scope, "effort": request.effort}))
+    }
+
     async fn task_initial_send(&mut self, raw: &Value) -> Result<Value> {
         let params: TaskAttemptInitialSendParams =
             decode(raw, "Codex TaskAttempt initial-send params are invalid")?;
@@ -2166,7 +2199,9 @@ impl CodexPlugin {
                 "Codex TaskAttempt session has not started",
             )
         })?;
-        let input_digest = eliot_core::api::inference::sha256_hex(params.text.as_bytes());
+        let input_digest = eliot_core::api::inference::sha256_hex(
+            json!([params.text, params.config]).to_string().as_bytes(),
+        );
         if let Some(existing) = session
             .last_turn
             .as_ref()
@@ -2204,7 +2239,10 @@ impl CodexPlugin {
             ))],
             cwd: None,
             model: Some(session.selected_model.clone()),
-            effort: session.selected_effort.clone(),
+            effort: params
+                .config
+                .effort_override
+                .or_else(|| session.selected_effort.clone()),
             collaboration_mode: None,
             sandbox_policy: None,
             client_user_message_id: None,
@@ -2286,7 +2324,9 @@ impl CodexPlugin {
                 "Task detector steer scope does not match its authorized revision",
             ));
         }
-        let input_digest = eliot_core::api::inference::sha256_hex(params.text.as_bytes());
+        let input_digest = eliot_core::api::inference::sha256_hex(
+            json!([params.text, params.config]).to_string().as_bytes(),
+        );
         if let Some(existing) = session
             .last_detector_steer
             .as_ref()
@@ -2398,7 +2438,10 @@ impl CodexPlugin {
                     ))],
                     cwd: None,
                     model: Some(session.selected_model.clone()),
-                    effort: session.selected_effort.clone(),
+                    effort: params
+                        .config
+                        .effort_override
+                        .or_else(|| session.selected_effort.clone()),
                     collaboration_mode: None,
                     sandbox_policy: None,
                     client_user_message_id: None,

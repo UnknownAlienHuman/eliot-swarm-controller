@@ -2069,6 +2069,31 @@ impl Router {
         principal: &Principal,
         context: SubmissionContext<'_>,
     ) -> Result<Value> {
+        if let Some(scope) = request.task_configure_scope()? {
+            require_owner(principal)?;
+            self.reject_secret_command_args(&request)?;
+            let effort = {
+                let store = self.inner.store.lock().await;
+                if let Some(value) = store.task_configure_replay(&request)? {
+                    return Ok(json!(value));
+                }
+                self.check_command_admission_mode("configure")?;
+                store.task_configure_effort(&scope, &request)?
+            };
+            self.inner
+                .plugin_host
+                .check_task_effort(&scope, &effort)
+                .await?;
+            let change = {
+                let mut store = self.inner.store.lock().await;
+                owner_inbox::check_binding(&store)?;
+                self.check_command_admission_mode("configure")?;
+                let change = store.apply_task_config(&scope, &request, &effort, now_ms())?;
+                self.publish_locked(&change.events);
+                change
+            };
+            return Ok(json!(change.value));
+        }
         if matches!(principal, Principal::RemoteManager(_))
             && (!matches!(request.verb.as_str(), "send" | "interrupt" | "stop")
                 || request.selector.is_some()

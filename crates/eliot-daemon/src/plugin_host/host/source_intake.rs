@@ -233,6 +233,7 @@ pub(super) struct TaskEventSource {
     pub(super) state: Weak<HostState>,
     pub(super) runtime: CommandScope,
     pub(super) expected_credential: String,
+    pub(super) drained: tokio::sync::watch::Sender<bool>,
 }
 
 pub(super) enum IntakeSource {
@@ -265,6 +266,7 @@ where
         IntakeSource::Task(_) => None,
     };
     let client = connection.client();
+    let mut unsettled_source = false;
     while let Some(request) = connection.next_request().await {
         let request_id = request.id.clone();
         let reply_deadline = deadline();
@@ -284,9 +286,15 @@ where
         let result = result.map_err(|error| redact_native_error(error, credentials));
         let replied = client.respond(request_id, result, reply_deadline).await;
         if unsettled || (replied.is_err() && !client.reader_closed()) {
+            unsettled_source = true;
             let _ = client.close_input(Instant::now() + RPC_GRACE).await;
             break;
         }
+    }
+    if let IntakeSource::Task(source) = &source {
+        source
+            .drained
+            .send_replace(!unsettled_source && client.reader_drained());
     }
     if let IntakeSource::Agent(source) = &source
         && let Some(state) = source.state.upgrade()

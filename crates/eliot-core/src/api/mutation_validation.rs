@@ -8,6 +8,21 @@ use crate::{CommandState, Error, Result, is_start_verb};
 
 impl CommandSubmitRequest {
     pub fn validate_response(&self, response: &CommandSubmitResponse) -> Result<()> {
+        if self.task_configure_scope()?.is_some() {
+            if response.command_id != self.id
+                || response.agent.is_some()
+                || response.generation.is_some()
+                || response.linked_command.is_some()
+                || response
+                    .outcome
+                    .as_ref()
+                    .and_then(|value| value.get("scope"))
+                    != self.args.get("scope")
+            {
+                return Err(binding_mismatch());
+            }
+            return Ok(());
+        }
         if matches!(
             self.verb.as_str(),
             "git.fetch" | "git.integrate" | "notify" | "emit"

@@ -56,7 +56,7 @@ impl Store {
         &mut self,
         steer: &TaskDetectorSteer,
         now: i64,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<(u64, eliot_core::TaskSendConfig)>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &steer.scope.task)?;
@@ -97,14 +97,16 @@ impl Store {
                 && !unresolved
                 && usd_left.is_none_or(|left| left > 0.0)
                 && task_account_blocker_on(tx, route, Some(&steer.scope))?.is_none();
+            let config = super::super::config_overlay::task_send_config(tx, &steer.scope)?;
             let changed = db!(tx.execute(
-                "UPDATE task_detector_steers SET state=?2,updated_at=?3
+                "UPDATE task_detector_steers SET state=?2,updated_at=?3,config_revision=?5
                  WHERE op_id=?1 AND scope=?4 AND state='planned'",
                 params![
                     steer.op_id,
                     if permitted { "sending" } else { "superseded" },
                     now,
-                    scope_json
+                    scope_json,
+                    permitted.then_some(config.config_revision),
                 ]
             ));
             if !permitted || changed != 1 {
@@ -112,10 +114,11 @@ impl Store {
             }
             reserve_task_detector_turn_tx(tx, &steer.scope, wall)?;
             let (_, workflow) = super::super::tasks::budget_workflow(tx)?;
-            Ok(Some(
+            Ok(Some((
                 wall.unsigned_abs()
                     .min(workflow.limits.turn_max_min.saturating_mul(60_000)),
-            ))
+                config,
+            )))
         })
     }
 

@@ -186,7 +186,7 @@ pub(super) fn project_into(
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
     project_held_tasks(connection, now, items, None)?;
-    project_task_cleanup_waits(connection, now, items, None)?;
+    project_task_workspace_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
     project_folder_timer_waits(connection, now, items, None)?;
     project_timers(connection, now, items, &mut liveness, &[])?;
@@ -221,9 +221,11 @@ pub(crate) fn project_item(
         project_repeated_failures(db, now, &mut items, Some(cause))?;
         return Ok(items.pop());
     }
-    if kind == OwnerInboxKind::LaunchQueue && subject.starts_with("task-cleanup:") {
+    if kind == OwnerInboxKind::LaunchQueue
+        && (subject.starts_with("task-cleanup:") || subject.starts_with("task-custody:"))
+    {
         let mut items = Vec::new();
-        project_task_cleanup_waits(db, now, &mut items, Some(subject))?;
+        project_task_workspace_waits(db, now, &mut items, Some(subject))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::LaunchQueue
@@ -461,7 +463,7 @@ fn project_held_tasks(
     Ok(())
 }
 
-fn project_task_cleanup_waits(
+fn project_task_workspace_waits(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
@@ -469,13 +471,15 @@ fn project_task_cleanup_waits(
 ) -> eliot_core::Result<()> {
     let mut statement = db
         .prepare_cached(
-            "SELECT m.thread,m.delivery_id,m.admitted_at,m.text,c.task_id, EXISTS (
+            "SELECT m.thread,m.delivery_id,m.admitted_at,m.text,c.task_id,
+                    m.thread GLOB 'task-custody:*', EXISTS (
              SELECT 1 FROM integration_steps s WHERE s.task_id=c.task_id AND s.gen=c.gen
                AND s.kind='cleanup' AND s.state='unknown'
                AND json_extract(s.input,'$.scope.attempt_id')=c.attempt_id)
          FROM messages m JOIN task_attempt_custody c ON c.attempt_id=substr(m.thread,14)
          WHERE m.recipient=0 AND m.owner_wait_closed_at IS NULL
-           AND m.thread GLOB 'task-cleanup:*' AND (?1 IS NULL OR m.thread=?1)",
+           AND (m.thread GLOB 'task-cleanup:*' OR m.thread GLOB 'task-custody:*')
+           AND (?1 IS NULL OR m.thread=?1)",
         )
         .map_err(sql_error)?;
     let mut rows = statement.query([exact]).map_err(sql_error)?;
@@ -485,10 +489,11 @@ fn project_task_cleanup_waits(
         let changed_at: i64 = row.get(2).map_err(sql_error)?;
         let body: String = row.get(3).map_err(sql_error)?;
         let task: String = row.get(4).map_err(sql_error)?;
+        let custody_unknown: bool = row.get(5).map_err(sql_error)?;
         let wait: OwnerWait = serde_json::from_str(&body).map_err(|_| {
             eliot_core::Error::new(
                 ErrorCode::SourceIntegrity,
-                "Stored cleanup wait Envelope is invalid",
+                "Stored Task Workspace wait Envelope is invalid",
             )
         })?;
         let mut entry = item(
@@ -502,8 +507,8 @@ fn project_task_cleanup_waits(
             vec![action("inspect", "task.get", json!({"task_id":task}))],
         );
         apply_owner_wait(&mut entry, Some(delivery), wait);
-        entry.blocks_work = false;
-        entry.outcome_unknown = row.get(5).map_err(sql_error)?;
+        entry.blocks_work = custody_unknown;
+        entry.outcome_unknown = custody_unknown || row.get(6).map_err(sql_error)?;
         items.push(entry);
     }
     Ok(())

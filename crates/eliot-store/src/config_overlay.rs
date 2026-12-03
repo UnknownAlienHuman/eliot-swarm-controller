@@ -1,6 +1,185 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::AgentConfigView;
+use eliot_core::{
+    AcceptedRouteBinding, CommandScope,
+    api::{CommandSubmitRequest, CommandSubmitResponse},
+};
+
+pub(super) const TASK_CONFIGURE_METHOD: &str = "task.configure";
+
+pub(super) fn require_settled_native_configure(
+    conn: &Connection,
+    agent: &Agent,
+    agent_num: i64,
+) -> Result<()> {
+    let mut statement = db!(conn.prepare(
+        "SELECT id,args FROM commands WHERE target=?1 AND generation=?2
+          AND verb='configure' AND state IN ('dispatched','unknown')",
+    ));
+    let mut rows = db!(statement.query(params![agent_num, agent.generation]));
+    while let Some(row) = db!(rows.next()) {
+        let id: String = db!(row.get(0));
+        let args: String = db!(row.get(1));
+        if eliot_core::api::configure_uses_native_session(&agent.harness, &decode_json(&args)?) {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                format!(
+                    "Resume waits for readback of native configure {id} on the original session"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn task_configure_replay(
+        &self,
+        request: &CommandSubmitRequest,
+    ) -> Result<Option<CommandSubmitResponse>> {
+        self.ensure_committed_reads()?;
+        let digest = canonical::digest(&request.args)?;
+        super::tasks::replay(
+            &self.connection,
+            &request.id,
+            "owner",
+            TASK_CONFIGURE_METHOD,
+            &digest,
+        )
+    }
+}
+
+/// A Store-only configure and its replay receipt commit together.
+pub(super) fn apply_task_config_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    request: &CommandSubmitRequest,
+    route: &AcceptedRouteBinding,
+    qualified_effort: &str,
+    now: i64,
+) -> Result<Change<CommandSubmitResponse>> {
+    let digest = canonical::digest(&request.args)?;
+    validate_id_age(&request.id, now)?;
+    if command_binding(tx, &request.id)?.is_some() {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Operation ID is already bound to an Agent command",
+        ));
+    }
+    let (requested, effective, application) = task_configure_values(request, route)?;
+    if requested["effort"].as_str() != Some(qualified_effort) {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task effort did not match its qualification",
+        ));
+    }
+    let previous = task_send_config(tx, scope)?;
+    let revision = previous.config_revision + 1;
+    let value = CommandSubmitResponse {
+        command_id: scope.op_id.clone(),
+        agent: None,
+        generation: None,
+        state: CommandState::Applied,
+        outcome: Some(json!({
+            "scope": scope,
+            "config_revision": revision,
+            "requested": requested,
+            "effective": effective,
+            "application": application,
+        })),
+        linked_command: None,
+    };
+    super::tasks::insert_task_admission_tx(
+        tx,
+        &scope.op_id,
+        "owner",
+        TASK_CONFIGURE_METHOD,
+        &digest,
+        &scope.task,
+        &value,
+        now,
+    )?;
+    db!(tx.execute(
+        "INSERT INTO agent_config(scope_kind,task_id,generation,attempt_id,revision,
+                    requested,effective,application,provenance,task_op_id,created_at)
+                 VALUES('task_attempt',?1,?2,?3,?4,?5,?6,?7,'configure',?8,?9)",
+        params![
+            scope.task,
+            scope.r#gen,
+            scope.attempt_id,
+            revision,
+            encode_json(&requested)?,
+            encode_json(&effective)?,
+            application,
+            scope.op_id,
+            now
+        ],
+    ));
+    let event = insert_daemon_event(
+        tx,
+        now,
+        "task.configured",
+        "task",
+        None,
+        None,
+        json!({"scope": scope, "config_revision": revision}),
+    )?;
+    Ok(Change {
+        value,
+        events: vec![event],
+    })
+}
+
+pub(super) fn task_configure_values(
+    request: &CommandSubmitRequest,
+    route: &eliot_core::AcceptedRouteBinding,
+) -> Result<(Value, Value, &'static str)> {
+    let mut args = request.args.clone();
+    let args_object = args
+        .as_object_mut()
+        .ok_or_else(|| Error::invalid_field("args", "an object"))?;
+    args_object.remove("scope");
+    if args_object
+        .get("model")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "Changing the Task model requires a new bounded Attempt",
+        ));
+    }
+    if eliot_core::api::configure_uses_native_session(&route.harness, &args) {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "This Task runtime has no qualified mid-session effort capability",
+        ));
+    }
+    admission::resolve_configure(&args, &route.harness, &json!({"model": route.model}))
+}
+
+/// Called in each send's dispatch transaction so a later configure can only
+/// affect a later send. Revision zero uses the accepted launch snapshot.
+pub(super) fn task_send_config(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<eliot_core::TaskSendConfig> {
+    conn.query_row(
+        "SELECT revision,json_extract(effective,'$.effort') FROM agent_config
+         WHERE task_id=?1 AND generation=?2 AND attempt_id=?3
+         ORDER BY revision DESC LIMIT 1",
+        params![scope.task, scope.r#gen, scope.attempt_id],
+        |row| {
+            Ok(eliot_core::TaskSendConfig {
+                config_revision: row.get(0)?,
+                effort_override: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map(|row| row.unwrap_or_default())
+    .map_err(sql_error)
+}
 
 /// Retained model/effort overlay for one Agent generation: the requested
 /// values from one `configure` command plus the effective values the next

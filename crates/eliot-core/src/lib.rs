@@ -40,7 +40,7 @@ mod verbatim;
 
 pub use agent_start::{
     AgentStartParams, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
-    TaskRevisionAck, TaskRevisionChangedParams, task_revision_digest,
+    TaskRevisionAck, TaskRevisionChangedParams, TaskSendConfig, task_revision_digest,
 };
 pub use background_wake::{
     BACKGROUND_SERVER_TOPIC, BACKGROUND_WAKE_AMBIGUOUS_TAIL, BACKGROUND_WAKE_NOTE_KIND,

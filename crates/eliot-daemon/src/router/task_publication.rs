@@ -11,7 +11,7 @@ use eliot_store::{
     TaskIntegrationStep, TaskPublicationCandidate,
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap},
     time::Duration,
 };
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -34,7 +34,7 @@ impl Router {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let mut workers = JoinSet::new();
-        let mut running = HashSet::new();
+        let mut running = HashMap::new();
         let mut next_check = Instant::now();
         self.note_worker_task_running(Self::TASK_PUBLICATION);
         while !*shutdown.borrow() {
@@ -71,22 +71,32 @@ impl Router {
         &self,
         shutdown: &watch::Receiver<bool>,
         workers: &mut JoinSet<(String, Result<()>)>,
-        running: &mut HashSet<String>,
+        running: &mut HashMap<String, bool>,
     ) -> Result<()> {
         let (steps, candidates) = {
             let mut store = self.inner.store.lock().await;
-            let events = store.release_expired_integration_review_reservations(now_ms())?;
+            let now = now_ms();
+            let events = store.release_expired_integration_review_reservations(now)?;
             self.publish_locked(&events);
-            (store.integration_steps()?, store.integration_candidates()?)
+            // One expired-origin probe can make progress under load while
+            // leaving the other slots available for regular publication.
+            let mut steps = if running.values().any(|recovering| *recovering) {
+                Vec::new()
+            } else {
+                store.integration_steps(true, now)?
+            };
+            steps.extend(store.integration_steps(false, now)?);
+            (steps, store.integration_candidates()?)
         };
         for step in steps {
             if running.len() >= MAX_REPOSITORIES {
                 return Ok(());
             }
             let repository = step.transport.common_dir.clone();
-            if !running.insert(repository.clone()) {
+            if running.contains_key(&repository) {
                 continue;
             }
+            running.insert(repository.clone(), step.origin_wait_expired);
             let router = self.clone();
             let shutdown = shutdown.clone();
             workers.spawn(async move {
@@ -98,9 +108,10 @@ impl Router {
             if running.len() >= MAX_REPOSITORIES {
                 break;
             }
-            if !running.insert(repository.clone()) {
+            if running.contains_key(&repository) {
                 continue;
             }
+            running.insert(repository.clone(), false);
             let router = self.clone();
             let shutdown = shutdown.clone();
             workers.spawn(async move {

@@ -30,6 +30,85 @@ use eliot_core::{
 };
 use serde::{Deserialize, Serialize};
 
+impl Store {
+    pub fn task_configure_effort(
+        &self,
+        scope: &CommandScope,
+        request: &core::api::CommandSubmitRequest,
+    ) -> Result<String> {
+        self.ensure_committed_reads()?;
+        let route = task_configure_route(&self.connection, scope)?;
+        let (requested, _, _) = super::config_overlay::task_configure_values(request, &route)?;
+        requested["effort"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Validated Task configure has no requested effort",
+                )
+            })
+    }
+
+    pub fn apply_task_config(
+        &mut self,
+        scope: &CommandScope,
+        request: &core::api::CommandSubmitRequest,
+        qualified_effort: &str,
+        now: i64,
+    ) -> Result<Change<core::api::CommandSubmitResponse>> {
+        if request.task_configure_scope()?.as_ref() != Some(scope) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task configure scope changed before admission",
+            ));
+        }
+        let digest = canonical::digest(&request.args)?;
+        self.task_write(|tx| {
+            if let Some(value) = replay(
+                tx,
+                &request.id,
+                "owner",
+                super::config_overlay::TASK_CONFIGURE_METHOD,
+                &digest,
+            )? {
+                return Ok(Change {
+                    value,
+                    events: Vec::new(),
+                });
+            }
+            let route = task_configure_route(tx, scope)?;
+            super::config_overlay::apply_task_config_tx(
+                tx,
+                scope,
+                request,
+                &route,
+                qualified_effort,
+                now,
+            )
+        })
+    }
+}
+
+fn task_configure_route(conn: &Connection, scope: &CommandScope) -> Result<AcceptedRouteBinding> {
+    let state = load_task_execution_state_on(conn, &scope.task)?;
+    let attempt = state
+        .current_attempt
+        .filter(|attempt| {
+            scope.validate_for(attempt).is_ok()
+                && scope.rev == state.rev
+                && !state.pending_cancel
+                && attempt.status == AttemptStatus::Running
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task configure requires the current running Attempt",
+            )
+        })?;
+    Ok(attempt.route_binding)
+}
+
 fn reserve_task_detector_turn_tx(
     tx: &Transaction<'_>,
     scope: &CommandScope,
@@ -510,6 +589,115 @@ pub(super) fn task_source_runtime_on(
         })
 }
 
+pub(super) fn require_task_source_scope_on(
+    conn: &Connection,
+    runtime: &CommandScope,
+    batch: &CommandScope,
+) -> Result<()> {
+    if batch == runtime {
+        return Ok(());
+    }
+    let issue_matches: bool = db!(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_runtime_intents
+             WHERE op_id=?1 AND kind='revision_changed' AND state='applied'
+               AND source_runtime_id=?2 AND scope_json=?3
+         )",
+        params![batch.op_id, runtime.op_id, encode_json(batch)?],
+        |row| row.get(0),
+    ));
+    if !issue_matches {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task native facts are not bound to a recorded start or revision intent",
+        ));
+    }
+    Ok(())
+}
+
+/// Identify the last admitted native turn using the retained Runtime identity.
+/// A pending batch is evidence only under that exact source and Attempt.
+fn require_task_terminal_turn<'a>(
+    conn: &Connection,
+    scope: &CommandScope,
+    pending_source: Option<&CommandScope>,
+    pending: impl IntoIterator<Item = &'a core::TaskSourceBatch>,
+) -> Result<()> {
+    let (turn, state, runtime_id, possible_new_turn): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    ) = db!(conn.query_row(
+        "SELECT c.turn_id,c.turn_start_state,
+                 (SELECT i.op_id FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
+                  ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1),
+                 (EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.task_id=c.task_id
+                    AND s.attempt_id=c.attempt_id AND s.state IN ('sending','unknown'))
+                  OR EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='revision_changed'
+                    AND i.state IN ('sending','unknown')))
+         FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+        params![scope.task, scope.r#gen, scope.attempt_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ));
+    let missing = || {
+        Error::new(
+            ErrorCode::ProcessCustodyUnproven,
+            "The exact Task turn terminal outcome is unproven. Retain the original native session and source journal for readback",
+        )
+    };
+    if possible_new_turn || matches!(state.as_deref(), Some("sending" | "unknown")) {
+        return Err(missing());
+    }
+    let Some(turn) = turn else {
+        return if matches!(
+            state.as_deref(),
+            None | Some("planned" | "refused" | "confirmed_absent")
+        ) {
+            Ok(())
+        } else {
+            Err(missing())
+        };
+    };
+    let runtime_id = runtime_id.ok_or_else(missing)?;
+    let committed: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
+          AND runtime_id=?4 AND source='runtime' AND kind='turn.completed'
+          AND json_extract(data,'$.turn_id')=?5
+          AND json_extract(data,'$.outcome') IN ('success','failure','interrupted'))",
+        params![scope.task, scope.r#gen, scope.attempt_id, runtime_id, turn],
+        |row| row.get(0),
+    ));
+    let mut pending_terminal = false;
+    if let Some(source) = pending_source {
+        if source.op_id != runtime_id || source.execution_scope() != scope.execution_scope() {
+            return Err(missing());
+        }
+        for batch in pending {
+            require_task_source_scope_on(conn, source, &batch.scope)?;
+            pending_terminal |= batch.events.iter().any(|event| {
+                event.kind == "turn.completed"
+                    && event.data["turn_id"].as_str() == Some(turn.as_str())
+                    && matches!(
+                        event.data["outcome"].as_str(),
+                        Some("success" | "failure" | "interrupted")
+                    )
+            });
+        }
+    }
+    if committed || pending_terminal {
+        Ok(())
+    } else {
+        Err(missing())
+    }
+}
+
+fn task_custody_wait_thread(scope: &CommandScope) -> String {
+    format!("task-custody:{}", scope.attempt_id)
+}
+
 mod runtime {
     //! Exact-scope Task runtime outbox and native custody receipts.
 
@@ -566,12 +754,7 @@ mod runtime {
                 OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
                 OR (a.role='reviewer' AND t.status='review')
               )))
-            OR (i.kind='stop' AND i.state IN ('sending','unknown') AND
-                (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*'
-                 OR i.op_id GLOB 'edit-stop-*' OR i.op_id GLOB 'review-ttl-stop-*' OR
-                 (a.role='manager' AND i.op_id=t.plan_pending_id) OR
-                 CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
-                       ELSE i.reason END IN ('revision_boundary_timeout','manager_plan','cancel')))
+            OR (i.kind='stop' AND i.state IN ('sending','unknown'))
             OR (
               i.kind='start' AND i.state IN ('sending','unknown') AND i.rev<t.rev
               AND t.current_attempt_id=i.attempt_id AND t.status IN ('claimed','running')
@@ -1221,6 +1404,20 @@ mod runtime {
                     )?;
                     return Ok(events);
                 }
+                if work == TaskIntentWork::RecoverStart || (work == TaskIntentWork::Readback && kind == "stop") {
+                    super::super::coordination::sync_owner_wait_tx(
+                        tx,
+                        &task_custody_wait_thread(scope),
+                        Some(&core::api::OwnerWait {
+                            reason: "task_custody_unproven".into(),
+                            next_step: "Swarm will recheck the exact Attempt and retain its Workspace and capacity reservation until custody is proven closed.".into(),
+                            next_at_ms: Some(retry_at_ms),
+                            owner_action: Some(format!("{detail}. Preserve the Workspace, native session, and original Runtime journal for readback.")),
+                        }),
+                        now,
+                    )?;
+                    return Ok(events);
+                }
                 if failures != 0 {
                     return Ok(events);
                 }
@@ -1585,7 +1782,7 @@ mod runtime {
             scope: &CommandScope,
             turn_op_id: &str,
             now: i64,
-        ) -> Result<Option<u64>> {
+        ) -> Result<Option<(u64, eliot_core::TaskSendConfig)>> {
             scope.validate()?;
             require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
@@ -1648,6 +1845,7 @@ mod runtime {
                 let limit = wall
                     .unsigned_abs()
                     .min(workflow.limits.turn_max_min.saturating_mul(60_000));
+                let config = super::config_overlay::task_send_config(tx, scope)?;
                 let changed = tx.execute(
                     "UPDATE task_attempt_custody SET turn_start_op_id=?4,turn_start_state='sending',
                          turn_id=NULL,updated_at=?5
@@ -1662,10 +1860,10 @@ mod runtime {
                     return Ok(None);
                 }
                 db!(tx.execute(
-                    "UPDATE task_runtime_intents SET budget_wall_ms=?2 WHERE op_id=?1",
-                    params![scope.op_id, wall]
+                    "UPDATE task_runtime_intents SET budget_wall_ms=?2,turn_config_revision=?3 WHERE op_id=?1",
+                    params![scope.op_id, wall, config.config_revision]
                 ));
-                Ok(Some(limit))
+                Ok(Some((limit, config)))
             })
         }
 
@@ -1978,6 +2176,7 @@ mod runtime {
             }
             self.task_write(|tx| {
             require_stop_receipt_state(tx, scope, &["sending"])?;
+            require_task_terminal_turn(tx, scope, None, [])?;
             let (process, existing): (Option<String>, Option<String>) = tx.query_row(
                 "SELECT process_identity_json,stop_proof_json FROM task_attempt_custody
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3",
@@ -2081,6 +2280,7 @@ mod runtime {
                 params![scope.op_id, now],
             ).map_err(sql_error)?;
             retire_unknown_task_starts(tx, scope, now)?;
+            super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
             if stop_reason.as_deref() == Some("analysis_verdict") {
                 events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
             }
@@ -2102,7 +2302,8 @@ mod runtime {
         })
         }
 
-        /// Commit the exact stop operation before touching native custody.
+        /// Commit the exact stop before touching custody. A repeated operation
+        /// reads back and reaps only the originally recorded process family.
         pub fn begin_task_stop(&mut self, scope: &CommandScope, now: i64) -> Result<bool> {
             scope.validate()?;
             self.task_write(|tx| {
@@ -2110,13 +2311,7 @@ mod runtime {
                     .execute(
                         "UPDATE task_runtime_intents SET state='sending',updated_at=?2
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
-                   AND kind='stop' AND scope_json=?7
-                   AND (state='planned' OR (state IN ('sending','unknown') AND
-                       (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*'
-                        OR op_id GLOB 'edit-stop-*' OR op_id GLOB 'review-ttl-stop-*'
-                        OR CASE WHEN json_valid(reason) THEN json_extract(reason,'$.reason')
-                                ELSE reason END IN ('manager_plan','cancel')
-                        OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?3 AND t.plan_pending_id=?1))))",
+                   AND kind='stop' AND scope_json=?7 AND state IN ('planned','sending','unknown')",
                         params![
                             scope.op_id,
                             now,
@@ -2236,6 +2431,7 @@ mod runtime {
                 return self.mark_task_start_unknown(start, NativeWorkEvidence::Unknown, now);
             };
             self.task_write(|tx| {
+            require_task_terminal_turn(tx, start, None, [])?;
             let intent = load_task_runtime_intent_on(tx, start)?
                 .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task start intent was not found"))?;
             let TaskStopProof::ProcessExited { identity, .. } = &proof else {
@@ -2356,6 +2552,7 @@ mod runtime {
             ).map_err(sql_error)?;
             settle_task_readback_on(tx, start, now)?;
             retire_unknown_task_starts(tx, start, now)?;
+            super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(start), None, now)?;
             if intent.attempt.role == AttemptRole::Reviewer && stop_scope.op_id.starts_with("verdict-stop-") {
                 events.extend(super::analysis::resolve_review_stop_tx(tx, &stop_scope, now)?);
             }
@@ -4859,6 +5056,17 @@ impl Store {
     pub fn task_source_runtime(&self, scope: &CommandScope) -> Result<Option<CommandScope>> {
         self.ensure_committed_reads()?;
         task_source_runtime_on(&self.connection, scope)
+    }
+
+    pub fn prove_task_stop_turn<'a>(
+        &self,
+        scope: &CommandScope,
+        pending_source: Option<&CommandScope>,
+        pending: impl IntoIterator<Item = &'a core::TaskSourceBatch>,
+    ) -> Result<()> {
+        self.ensure_committed_reads()?;
+        scope.validate()?;
+        require_task_terminal_turn(&self.connection, scope, pending_source, pending)
     }
 
     /// Bind the digest of the runtime-only Task Attempt credential to the
