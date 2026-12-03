@@ -567,7 +567,12 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
     ) || (event.kind == "turn.notice"
         && matches!(
             event.data["code"].as_str(),
-            Some("runtime_deadline" | "task_shutdown_interrupt" | "task_turn_control_receipt")
+            Some(
+                "runtime_deadline"
+                    | "task_shutdown_interrupt"
+                    | "task_turn_control_receipt"
+                    | "task_correction_receipt"
+            )
         ))
 }
 
@@ -950,7 +955,19 @@ impl Store {
                 continue;
             }
             if event.kind == "turn.notice" && event.data["code"] == "task_turn_control_receipt" {
-                task_attempts::validate_turn_control_fact(&tx, runtime, &scope, event)?;
+                task_attempts::validate_turn_control_fact(
+                    &tx,
+                    runtime,
+                    &scope,
+                    event,
+                    current && refused.binary_search(&index).is_err(),
+                )?;
+            }
+            if event.kind == "turn.notice"
+                && event.data["code"] == "task_correction_receipt"
+                && refused.binary_search(&index).is_err()
+            {
+                task_attempts::settle_task_input_corrections(&tx, runtime, &scope, event)?;
             }
             let family = if refused.binary_search(&index).is_ok() {
                 "source"

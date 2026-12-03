@@ -12,12 +12,15 @@ use super::*;
 mod admission_gate;
 mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
+mod corrections;
 mod detector;
 mod infra;
 mod owner_control;
 mod turn_control;
 pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
+pub use corrections::TaskCorrectionReadback;
+pub(super) use corrections::settle_task_input_corrections;
 pub(super) use detector::record_task_turn_observation_tx;
 pub use detector::{TaskDetectorSteer, TaskTurnCapture};
 use eliot_core::{
@@ -1969,8 +1972,9 @@ mod runtime {
             &mut self,
             scope: &CommandScope,
             turn_op_id: &str,
+            text: &str,
             now: i64,
-        ) -> Result<Option<(u64, eliot_core::TaskSendConfig)>> {
+        ) -> Result<Option<core::TaskAttemptInitialSendParams>> {
             scope.validate()?;
             require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
@@ -2051,7 +2055,10 @@ mod runtime {
                     "UPDATE task_runtime_intents SET budget_wall_ms=?2,turn_config_revision=?3 WHERE op_id=?1",
                     params![scope.op_id, wall, config.config_revision]
                 ));
-                Ok(Some((limit, config)))
+                corrections::pick_task_corrections_tx(tx, scope, turn_op_id, core::TaskAttemptInitialSendParams {
+                    scope: scope.clone(), text: text.to_owned(), next_turn_op_id: None,
+                    previous_turn_id: None, budget_ms: limit, config, corrections: None, correction_texts: Vec::new(),
+                }).map(Some)
             })
         }
 
@@ -3267,7 +3274,7 @@ mod runtime {
         Ok(())
     }
 
-    fn require_native_key(value: &str, field: &str) -> Result<()> {
+    pub(super) fn require_native_key(value: &str, field: &str) -> Result<()> {
         require_nonempty(value, field)?;
         if value.len() > 4096 || value.chars().any(char::is_control) {
             return Err(Error::invalid_field(field, "native identity"));
@@ -4121,6 +4128,8 @@ pub(super) struct TaskOwnerWaitRow {
 struct TaskIntentReason {
     reason: Option<String>,
     wait: Option<TaskIntentWait>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corrections: Vec<corrections::CorrectionDelivery>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4147,7 +4156,10 @@ impl TaskIntentReason {
                     "Stored Task intent wait is invalid",
                 )
             }),
-            reason => Ok(Self { reason, wait: None }),
+            reason => Ok(Self {
+                reason,
+                ..Self::default()
+            }),
         }
     }
 }
@@ -4460,6 +4472,7 @@ pub(crate) fn persist_task_execution_transition_tx(
     infra::observe_local_transition_tx(tx, transition, now)?;
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    corrections::supersede_revoked_corrections_tx(tx, &transition.state.task_id)?;
     if transition
         .state
         .current_attempt
@@ -5113,7 +5126,12 @@ fn supersede_unsent_task_commands(
             now
         ],
     ));
-    Ok(())
+    let owner = core::ExecutionScope::TaskAttempt {
+        task_id: attempt.task.clone(),
+        r#gen: attempt.r#gen,
+        attempt_id: attempt.id.clone(),
+    };
+    corrections::supersede_stored_corrections_tx(tx, &owner, Some(attempt.authorized_rev))
 }
 
 fn supersede_paused_task_commands_tx(
@@ -5127,7 +5145,12 @@ fn supersede_paused_task_commands_tx(
            AND kind IN ('start','revision_changed') AND state='planned'",
         params![attempt.task, attempt.r#gen, attempt.id, now],
     ));
-    Ok(())
+    let owner = core::ExecutionScope::TaskAttempt {
+        task_id: attempt.task.clone(),
+        r#gen: attempt.r#gen,
+        attempt_id: attempt.id.clone(),
+    };
+    corrections::supersede_stored_corrections_tx(tx, &owner, None)
 }
 
 /// Require a scope to name the currently authorized, live Task Attempt.

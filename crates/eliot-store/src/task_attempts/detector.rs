@@ -55,8 +55,9 @@ impl Store {
     pub fn begin_task_detector_steer(
         &mut self,
         steer: &TaskDetectorSteer,
+        text: &str,
         now: i64,
-    ) -> Result<Option<(u64, eliot_core::TaskSendConfig)>> {
+    ) -> Result<Option<core::TaskAttemptInitialSendParams>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, &steer.scope.task)?;
@@ -114,11 +115,24 @@ impl Store {
             }
             reserve_task_detector_turn_tx(tx, &steer.scope, wall)?;
             let (_, workflow) = super::super::tasks::budget_workflow(tx)?;
-            Ok(Some((
-                wall.unsigned_abs()
-                    .min(workflow.limits.turn_max_min.saturating_mul(60_000)),
-                config,
-            )))
+            corrections::pick_task_corrections_tx(
+                tx,
+                &steer.scope,
+                &steer.op_id,
+                core::TaskAttemptInitialSendParams {
+                    scope: steer.scope.clone(),
+                    text: text.to_owned(),
+                    next_turn_op_id: Some(steer.op_id.clone()),
+                    previous_turn_id: Some(steer.previous_turn_id.clone()),
+                    budget_ms: wall
+                        .unsigned_abs()
+                        .min(workflow.limits.turn_max_min.saturating_mul(60_000)),
+                    config,
+                    corrections: None,
+                    correction_texts: Vec::new(),
+                },
+            )
+            .map(Some)
         })
     }
 
