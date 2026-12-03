@@ -223,6 +223,7 @@ fn hold_from_raw(raw: RawHold) -> Result<ProviderHold> {
         "auth" => ProviderRestrictionKind::Auth,
         "model_removed" => ProviderRestrictionKind::ModelRemoved,
         "model_mismatch" => ProviderRestrictionKind::ModelMismatch,
+        "breaker" => ProviderRestrictionKind::Breaker,
         _ => {
             return Err(Error::new(
                 ErrorCode::Internal,

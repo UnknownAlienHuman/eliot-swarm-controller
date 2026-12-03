@@ -535,6 +535,7 @@ pub enum ProviderRestrictionKind {
     Auth,
     ModelRemoved,
     ModelMismatch,
+    Breaker,
 }
 
 impl ProviderRestrictionKind {
@@ -545,6 +546,7 @@ impl ProviderRestrictionKind {
             Self::Auth => "auth",
             Self::ModelRemoved => "model_removed",
             Self::ModelMismatch => "model_mismatch",
+            Self::Breaker => "breaker",
         }
     }
 }
@@ -563,7 +565,8 @@ pub struct ProviderRestriction {
 
 impl ProviderRestriction {
     pub fn validate(&self) -> Result<()> {
-        if self.retry_after.is_some_and(|at| at < 0)
+        if self.kind == ProviderRestrictionKind::Breaker
+            || self.retry_after.is_some_and(|at| at < 0)
             || !valid_refusal_metadata(self.code.as_deref(), self.http_status)
         {
             return Err(Error::new(
@@ -744,7 +747,10 @@ impl ProviderHold {
             || (self.next_probe_at.is_some()
                 && !matches!(
                     self.kind,
-                    ProviderRestrictionKind::RateLimit | ProviderRestrictionKind::Quota
+                    ProviderRestrictionKind::RateLimit
+                        | ProviderRestrictionKind::Quota
+                        | ProviderRestrictionKind::Breaker
+                        | ProviderRestrictionKind::Auth
                 ))
             || self.probe_command.as_ref().is_some_and(|command| {
                 command.trim().is_empty()

@@ -309,6 +309,14 @@ pub enum TaskExecutionEvent {
     ResumeApplied {
         scope: CommandScope,
     },
+    ProviderHold {
+        scope: CommandScope,
+        stop_op_id: String,
+    },
+    ProviderContinue {
+        scope: CommandScope,
+        trial: bool,
+    },
     LaunchRefused {
         scope: CommandScope,
         route_failure: bool,
@@ -379,6 +387,13 @@ pub enum TaskExecutionFact {
     },
     Resumed {
         scope: CommandScope,
+    },
+    ProviderHeld {
+        scope: CommandScope,
+    },
+    ProviderContinued {
+        scope: CommandScope,
+        trial: bool,
     },
     LaunchFailed {
         scope: CommandScope,
@@ -482,6 +497,8 @@ lifecycle_rules! {
         RESUME_ROUTE: [Running] "resume_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
         RESUME_RETRY: [Running] "resume_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
         RESUME_LIMIT: [Running] "resume_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
+        PROVIDER_HOLD: [Running] "provider_hold" ["active_route_hold"] => Some(TaskStatus::Held), "provider";
+        PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
@@ -499,6 +516,8 @@ lifecycle_rules! {
         ATTEMPT_STOP: [Starting,Running,Parked,Lost] "stop_requested" ["unconditional"] => Some(AttemptStatus::Stopping);
         ATTEMPT_EXIT: [Stopping] "stop_confirmed" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_RETRY: [Stopping,Lost] "stop_confirmed" ["same_attempt_retry"] => Some(AttemptStatus::Starting);
+        ATTEMPT_PROVIDER_PARK: [Stopping,Lost] "park_confirmed" ["provider_and_spent"] => Some(AttemptStatus::Parked);
+        ATTEMPT_PROVIDER_RESUME: [Parked,Stopped] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
         ATTEMPT_GONE: [Lost] "confirmed_gone" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_TIMEOUT: [Stopping] "stop_timeout" ["unconditional"] => Some(AttemptStatus::Lost);
         ATTEMPT_RESUME_GONE: [Starting,Running] "start_readback_absent" ["running_task"] => Some(AttemptStatus::Lost);
@@ -785,6 +804,48 @@ pub fn reduce_task_execution(
                 scope: scope.clone(),
             });
         }
+        TaskExecutionEvent::ProviderHold { scope, stop_op_id } => {
+            PROVIDER_HOLD.apply_task(&mut state)?;
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.status != AttemptStatus::Running
+                || attempt.budget_charge != BudgetCharge::Spent
+            {
+                return Err(invalid_transition(
+                    "provider Hold requires a running spent Attempt",
+                ));
+            }
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, stop_op_id.clone())?,
+                reason: "provider_hold".to_owned(),
+            });
+            facts.push(TaskExecutionFact::ProviderHeld {
+                scope: scope.clone(),
+            });
+        }
+        TaskExecutionEvent::ProviderContinue { scope, trial } => {
+            if state.held_reason.as_deref() != Some("provider") {
+                return Err(invalid_transition(
+                    "provider continuation requires held(provider)",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.budget_charge != BudgetCharge::Spent {
+                return Err(invalid_transition(
+                    "provider continuation requires a spent Attempt",
+                ));
+            }
+            ATTEMPT_PROVIDER_RESUME.apply(&mut attempt.status)?;
+            PROVIDER_CONTINUE.apply_task(&mut state)?;
+            state.held_reason = None;
+            intents.push(TaskExecutionIntent::Start {
+                scope: scope.clone(),
+            });
+            facts.push(TaskExecutionFact::ProviderContinued {
+                scope: scope.clone(),
+                trial: *trial,
+            });
+        }
         TaskExecutionEvent::LaunchRefused {
             scope,
             route_failure,
@@ -921,6 +982,8 @@ pub fn reduce_task_execution(
             retry_start_op_id,
         } => {
             let retry = retry_start_op_id.is_some();
+            let provider_held = state.status == TaskStatus::Held
+                && state.held_reason.as_deref() == Some("provider");
             let deadline_ms = validate_current_attempt(&state, scope)?.deadline_ms;
             let retry_allowed = state.status == TaskStatus::Running
                 || (state.status == TaskStatus::Claimed && *now_ms < deadline_ms);
@@ -971,6 +1034,8 @@ pub fn reduce_task_execution(
                 };
                 let rule = if start_scope.is_some() {
                     ATTEMPT_RETRY
+                } else if provider_held && attempt.budget_charge == BudgetCharge::Spent {
+                    ATTEMPT_PROVIDER_PARK
                 } else if ATTEMPT_GONE.applies(attempt.status) {
                     ATTEMPT_GONE
                 } else {

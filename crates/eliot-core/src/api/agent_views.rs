@@ -171,6 +171,7 @@ pub fn agent_status_line(
             ProviderRestrictionKind::Auth => "authentication required",
             ProviderRestrictionKind::ModelRemoved => "model unavailable",
             ProviderRestrictionKind::ModelMismatch => "model mismatch",
+            ProviderRestrictionKind::Breaker => "route breaker open",
         };
         let waiting_for_provider = active_turn.is_some()
             && (matches!(

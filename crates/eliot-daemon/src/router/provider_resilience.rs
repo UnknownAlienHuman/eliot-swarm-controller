@@ -203,6 +203,12 @@ impl Router {
             if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
                 return Ok(Vec::new());
             }
+            let task_events = store.maintain_task_provider_holds(now, available)?;
+            self.publish_locked(&task_events);
+            if !task_events.is_empty() {
+                self.signal_progress();
+                self.signal_launch_arbitration();
+            }
             let candidates = store
                 .due_provider_probes(now, available.min(eliot_store::PROVIDER_PROBE_BATCH_LIMIT))?;
             let scopes = candidates

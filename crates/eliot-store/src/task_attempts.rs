@@ -3122,6 +3122,9 @@ pub(crate) fn persist_task_execution_transition_tx(
                 TaskExecutionFact::ClaimRefused { .. } => "task.claim_blocked",
                 TaskExecutionFact::LaunchApplied { .. } => "task.launch_applied",
                 TaskExecutionFact::Resumed { .. } => "task.resumed",
+                TaskExecutionFact::ProviderHeld { .. } => "task.provider_hold",
+                TaskExecutionFact::ProviderContinued { trial: true, .. } => "task.provider_probe",
+                TaskExecutionFact::ProviderContinued { trial: false, .. } => "task.hold_lifted",
                 TaskExecutionFact::LaunchFailed { .. } => "task.launch_failed",
                 TaskExecutionFact::Cancelled { .. } => "task.cancelled",
                 TaskExecutionFact::StopConfirmed { .. } => "task.stop_confirmed",
@@ -3399,8 +3402,15 @@ pub(crate) fn task_account_blocker_on(
         .query_row(
             "SELECT scope,retry_after FROM provider_holds
          WHERE (scope IN (?1,?2) OR mapped_scope IN (?1,?2)) AND state IN ('held','probing')
+           AND NOT EXISTS (
+               SELECT 1 FROM task_runtime_intents probe
+               JOIN tasks t ON t.id=probe.task_id AND t.rev=probe.rev AND t.gen=probe.gen
+                   AND t.current_attempt_id=probe.attempt_id AND t.status='running'
+               WHERE probe.op_id=provider_holds.task_probe_op AND probe.attempt_id=?3
+                 AND probe.state IN ('planned','sending','applied')
+           )
          ORDER BY CASE WHEN scope=?1 OR mapped_scope=?1 THEN 0 ELSE 1 END LIMIT 1",
-            params![route_scope, account_scope],
+            params![route_scope, account_scope, attempt_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -3440,6 +3450,174 @@ pub(crate) fn task_account_blocker_on(
         return Err(error);
     }
     Ok(None)
+}
+
+impl Store {
+    pub fn maintain_task_provider_holds(
+        &mut self,
+        now: i64,
+        available: usize,
+    ) -> Result<Vec<core::Event>> {
+        self.ensure_committed_reads()?;
+        let turns = provider_holds::read_task_turn_outcomes(&self.connection)?;
+        let waiting: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE provider_wait_scope IS NOT NULL
+               AND status='held')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if turns.is_empty() && !waiting {
+            return Ok(Vec::new());
+        }
+        self.task_write(|tx| {
+            let policy = provider_holds::task_probe_policy(tx)?;
+            let mut events = Vec::new();
+            for (seq, turn) in &turns {
+                let change = provider_holds::apply_task_turn_outcome_tx(tx, turn, &policy, now)?;
+                events.extend(change.events);
+                if let Some(hold) = change.value {
+                    events.extend(enter_task_provider_hold_tx(tx, &turn.scope, &hold, now)?);
+                }
+                provider_holds::record_task_provider_cursor_tx(tx, *seq)?;
+            }
+            if available == 0 {
+                return Ok(events);
+            }
+            let tasks = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT t.id,h.scope FROM tasks t
+                     JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                     LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
+                     WHERE t.status='held' AND t.held_reason='provider'
+                       AND t.provider_wait_scope IS NOT NULL AND a.status IN ('parked','stopped')
+                       AND (h.scope IS NULL OR (h.task_route_json IS NOT NULL
+                         AND h.next_probe_at<=?1 AND h.task_probe_op IS NULL
+                         AND h.state='held' AND h.probe_outcome_unknown=0))
+                     ORDER BY h.next_probe_at,t.updated_at,t.id LIMIT ?2",
+                    )
+                    .map_err(sql_error)?;
+                stmt.query_map(
+                    params![now, crate::PROVIDER_PROBE_BATCH_LIMIT as i64],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .map_err(sql_error)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(sql_error)?
+            };
+            let mut selected = std::collections::HashSet::new();
+            for (task, hold) in tasks {
+                if hold
+                    .as_ref()
+                    .is_some_and(|scope| selected.contains(scope) || selected.len() >= available)
+                {
+                    continue;
+                }
+                let changed = continue_task_provider_tx(tx, &task, hold.as_deref(), now)?;
+                if !changed.is_empty()
+                    && let Some(scope) = hold
+                {
+                    selected.insert(scope);
+                }
+                events.extend(changed);
+            }
+            Ok(events)
+        })
+    }
+}
+
+pub(super) fn enter_task_provider_hold_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    blocker: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, &scope.task)?;
+    if state.status != TaskStatus::Running
+        || state.current_attempt.as_ref().is_none_or(|attempt| {
+            attempt.status != AttemptStatus::Running || scope.validate_for(attempt).is_err()
+        })
+    {
+        return Ok(Vec::new());
+    }
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::ProviderHold {
+            scope: scope.clone(),
+            stop_op_id: Ulid::new().to_string(),
+        },
+    )?;
+    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    super::tasks::set_provider_wait_tx(tx, &scope.task, Some(blocker))?;
+    Ok(events)
+}
+
+pub(super) fn continue_task_provider_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    probe_hold: Option<&str>,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, task)?;
+    let Some(attempt) = state.current_attempt.as_ref() else {
+        return Ok(Vec::new());
+    };
+    if state.status != TaskStatus::Held
+        || state.held_reason.as_deref() != Some("provider")
+        || !matches!(
+            attempt.status,
+            AttemptStatus::Parked | AttemptStatus::Stopped
+        )
+        || attempt.budget_charge != core::BudgetCharge::Spent
+    {
+        return Ok(Vec::new());
+    }
+    let route = attempt.route_binding.scope()?;
+    let account = AcceptedRouteBinding::account_scope(&attempt.route_binding.account_id);
+    let blocked: bool = db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider_holds WHERE
+            (scope IN (?1,?2) OR mapped_scope IN (?1,?2)) AND scope IS NOT ?3)
+          OR NOT EXISTS(SELECT 1 FROM task_attempt_custody
+            WHERE task_id=?4 AND attempt_id=?5 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL)
+          OR EXISTS(SELECT 1 FROM tasks WHERE id=?4 AND (wall_left_min=0 OR usd_left=0))",
+        params![route, account, probe_hold, task, attempt.id],
+        |row| row.get(0)
+    ));
+    if blocked {
+        return Ok(Vec::new());
+    }
+    let scope = CommandScope {
+        op_id: Ulid::new().to_string(),
+        task: task.to_owned(),
+        r#gen: attempt.r#gen,
+        rev: state.rev,
+        attempt_id: attempt.id.clone(),
+    };
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::ProviderContinue {
+            scope: scope.clone(),
+            trial: probe_hold.is_some(),
+        },
+    )?;
+    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    if let Some(hold) = probe_hold {
+        super::provider_holds::reserve_task_probe_tx(tx, hold, &scope, now)?;
+    } else {
+        super::tasks::set_provider_wait_tx(tx, task, None)?;
+    }
+    // The terminal receipt that led to the Hold remains committed in events.
+    // Reset only the dispatch slot on this reaped endpoint.
+    db!(tx.execute(
+        "UPDATE task_attempt_custody SET stop_proof_json=NULL,process_identity_json=NULL,
+            turn_id=NULL,turn_start_op_id=NULL,turn_start_state=NULL,updated_at=?3
+         WHERE task_id=?1 AND attempt_id=?2",
+        params![task, attempt.id, now],
+    ));
+    Ok(events)
 }
 
 impl Store {
