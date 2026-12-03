@@ -1938,7 +1938,7 @@ pub(super) fn task_owner_wait_on(
         }
         wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);
     } else if reason != "queued" {
-        let detail: String = db!(conn.query_row(
+        let mut detail: String = db!(conn.query_row(
             "SELECT CASE ?2
                 WHEN 'infra' THEN CASE WHEN json_extract(t.counters,'$.launch_failures')>0
                     THEN printf('Recorded launch failures: %d.',json_extract(t.counters,'$.launch_failures'))
@@ -1958,6 +1958,28 @@ pub(super) fn task_owner_wait_on(
             params![task, reason],
             |row| row.get(0),
         ));
+        if reason == "infra" {
+            let last: Option<String> = conn
+                .query_row(
+                    "SELECT json_extract(i.reason,'$.wait.detail')
+                     FROM task_runtime_intents i JOIN tasks t ON t.id=i.task_id
+                     WHERE i.task_id=?1 AND i.kind='start' AND i.gen=t.gen
+                       AND json_valid(i.reason)
+                       AND json_extract(i.reason,'$.wait.detail') IS NOT NULL
+                     ORDER BY i.updated_at DESC,i.op_id DESC LIMIT 1",
+                    [task],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            if let Some(last) = last {
+                detail.push_str(&format!(" Last launch failure: {last}"));
+                wait.owner_action = Some(match wait.owner_action.take() {
+                    Some(action) => format!("{action} Last recorded failure: {last}"),
+                    None => format!("Last recorded failure: {last}"),
+                });
+            }
+        }
         wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);
     }
     Ok(wait)
