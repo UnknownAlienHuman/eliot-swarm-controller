@@ -79,11 +79,47 @@ impl PluginHost {
             target_environment: history_environment(&turn.profile),
             profile: turn.profile.clone(),
         };
+        self.native_turn_evidence("native.turn_evidence", request)
+            .await
+    }
+
+    pub(super) async fn task_turn_evidence(
+        &self,
+        target: &eliot_store::TaskTerminalReadback,
+    ) -> Result<Option<eliot_core::api::TurnResolveStatus>> {
+        let capabilities = HarnessCapabilities::of(&target.harness);
+        let Some(store) = capabilities.frozen_store_environment else {
+            return Ok(None);
+        };
+        let mut profile = json!({"harness": target.harness, "pass_env": store.selectors});
+        if let Some(executable) = &target.executable {
+            profile["cmd"] = json!(executable.path);
+        }
+        crate::config::capture_observation_store_inputs(
+            &mut profile,
+            self.state.stand_store_root.as_deref(),
+        )?;
+        let request = NativeTurnEvidenceRequest {
+            native_scope: target.native_scope.clone(),
+            native_ref: target.native_ref.clone(),
+            turn_id: target.turn_id.clone(),
+            target_environment: history_environment(&profile),
+            profile,
+        };
+        self.native_turn_evidence("task.turn_evidence", request)
+            .await
+    }
+
+    async fn native_turn_evidence(
+        &self,
+        method: &'static str,
+        request: NativeTurnEvidenceRequest,
+    ) -> Result<Option<eliot_core::api::TurnResolveStatus>> {
         let (id, stop, done) = self.register_metadata_reader()?;
         let host = self.clone();
         let (reply, response) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let completion = host.read_historical_turn(request, stop).await;
+            let completion = host.read_historical_turn(method, request, stop).await;
             host.finish_metadata_reader(&id, done, completion.cleanup);
             let _ = reply.send(completion.result);
         });
@@ -94,10 +130,10 @@ impl PluginHost {
 
     async fn read_historical_turn(
         &self,
+        method: &'static str,
         request: NativeTurnEvidenceRequest,
         mut stop: watch::Receiver<Option<Instant>>,
     ) -> MetadataRead<Option<eliot_core::api::TurnResolveStatus>> {
-        let method = "native.turn_evidence";
         if stop.borrow().is_some() {
             return MetadataRead {
                 result: Ok(None),

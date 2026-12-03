@@ -567,7 +567,7 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
     ) || (event.kind == "turn.notice"
         && matches!(
             event.data["code"].as_str(),
-            Some("runtime_deadline" | "task_turn_control_receipt")
+            Some("runtime_deadline" | "task_shutdown_interrupt" | "task_turn_control_receipt")
         ))
 }
 
@@ -742,10 +742,8 @@ impl Store {
     }
 
     /// Read one retained Task source fact by its native id under the exact
-    /// proven start scope, without admitting new facts. Restore proves a
-    /// Runtime-owned `turn/interrupt` against the `turn.notice` fact the
-    /// deadline path retained just before journaling the interrupt: its kind,
-    /// retained task revision and payload.
+    /// proven start scope, without admitting new facts. Restore uses the
+    /// notices retained before deadline and shutdown interrupts.
     pub fn restore_task_source_fact(
         &self,
         runtime: &core::CommandScope,
