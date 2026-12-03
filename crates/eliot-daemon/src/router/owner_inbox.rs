@@ -140,12 +140,26 @@ impl Router {
             super::now_ms(),
             &self.confirmed_stuck(),
         )?;
-        let OwnerDecisionAdmission::Action { id, mut action } = admission else {
-            return RpcReply::encode(OwnerDecideResponse {
-                snoozed: true,
-                result: None,
-            })
-            .map_err(|_| Error::new(ErrorCode::Internal, "owner decision could not be encoded"));
+        let (id, mut action) = match admission {
+            OwnerDecisionAdmission::Action { id, action } => (id, action),
+            OwnerDecisionAdmission::Snoozed => {
+                return RpcReply::encode(OwnerDecideResponse {
+                    snoozed: true,
+                    result: None,
+                })
+                .map_err(|_| {
+                    Error::new(ErrorCode::Internal, "owner decision could not be encoded")
+                });
+            }
+            OwnerDecisionAdmission::Acknowledged { delivery_id } => {
+                return RpcReply::encode(OwnerDecideResponse {
+                    snoozed: false,
+                    result: Some(json!({"acknowledged": delivery_id})),
+                })
+                .map_err(|_| {
+                    Error::new(ErrorCode::Internal, "owner decision could not be encoded")
+                });
+            }
         };
         let inspect_allowlisted = matches!(
             action.method.as_str(),
@@ -240,6 +254,10 @@ impl Router {
                             .turn_resolve(RpcParams::new(&action.args), principal)
                             .await
                             .map(RpcReply::into_value),
+                        "task.budget.approve" => self
+                            .task_budget_approve(RpcParams::new(&action.args), principal)
+                            .await
+                            .map(RpcReply::into_value),
                         "provider.clear_hold" => self
                             .provider_clear_hold(RpcParams::new(&action.args), principal)
                             .await
@@ -331,6 +349,10 @@ impl Router {
                 .map(RpcReply::into_value),
             "timer.get" => self
                 .timer_get(RpcParams::new(params), principal)
+                .await
+                .map(RpcReply::into_value),
+            "task.get" => self
+                .task_get(RpcParams::new(params))
                 .await
                 .map(RpcReply::into_value),
             "provider.holds" => self
