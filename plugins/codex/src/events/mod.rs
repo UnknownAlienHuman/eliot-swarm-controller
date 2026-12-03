@@ -1101,6 +1101,17 @@ impl EventProcessor {
                             "Codex compact item/started did not match the installed schema",
                         )
                     })?;
+                if self
+                    .observe_sub_agent_activity(
+                        method,
+                        &notification.thread_id,
+                        &notification.item,
+                        Some(&notification.turn_id),
+                    )
+                    .await?
+                {
+                    return Ok(true);
+                }
                 if let Some((site, native_tag, _)) = unclassified_native_item(&notification.item) {
                     self.record_unclassified_native(site, native_tag).await?;
                 }
@@ -1135,10 +1146,21 @@ impl EventProcessor {
                             "Codex compact item/completed did not match the installed schema",
                         )
                     })?;
-                if let Some(raw_item) = params.get("item")
-                    && let Some((site, native_tag, _)) = unclassified_native_item(raw_item)
-                {
-                    self.record_unclassified_native(site, native_tag).await?;
+                if let Some(raw_item) = params.get("item") {
+                    if self
+                        .observe_sub_agent_activity(
+                            method,
+                            &notification.thread_id,
+                            raw_item,
+                            Some(&notification.turn_id),
+                        )
+                        .await?
+                    {
+                        return Ok(true);
+                    }
+                    if let Some((site, native_tag, _)) = unclassified_native_item(raw_item) {
+                        self.record_unclassified_native(site, native_tag).await?;
+                    }
                 }
                 if let NativeThreadItem::ContextCompaction(item) = &notification.item {
                     let confirmed = {
@@ -1768,25 +1790,28 @@ impl EventProcessor {
                         .record_gap("Codex item/started was outside the exact active turn")
                         .await;
                 }
-                if let Some((site, native_tag, _)) = unclassified_native_item(&notification.item) {
-                    self.record_unclassified_native(site, native_tag).await?;
-                }
-                self.observe_spawn(&notification.item, false, &notification.turn_id)
-                    .await?;
-                // v2 child announcement: `kind: "started"` confirms the named
-                // thread; any other kind is a no-op lifecycle fact.
-                self.observe_sub_agent_activity(
-                    notification.thread_id.as_str(),
-                    &notification.item,
-                    Some(&notification.turn_id),
-                )
-                .await?;
                 let item_type = notification
                     .item
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 self.turn_has_work_or_uncertain_effects |= item_type != "userMessage";
+                if self
+                    .observe_sub_agent_activity(
+                        method,
+                        &notification.thread_id,
+                        &notification.item,
+                        Some(&notification.turn_id),
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
+                if let Some((site, native_tag, _)) = unclassified_native_item(&notification.item) {
+                    self.record_unclassified_native(site, native_tag).await?;
+                }
+                self.observe_spawn(&notification.item, false, &notification.turn_id)
+                    .await?;
                 if is_tool_type(item_type) {
                     let Some((item_id, item_type, _)) = tool_item(&notification.item) else {
                         return self
@@ -1855,6 +1880,17 @@ impl EventProcessor {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 self.turn_has_work_or_uncertain_effects |= item_type != "userMessage";
+                if self
+                    .observe_sub_agent_activity(
+                        method,
+                        &notification.thread_id,
+                        &raw_item,
+                        Some(&notification.turn_id),
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
                 if let Some((site, native_tag, suppress_tool_terminal)) =
                     unclassified_native_item(&raw_item)
                 {
@@ -1865,14 +1901,6 @@ impl EventProcessor {
                 }
                 self.observe_spawn(&raw_item, true, &notification.turn_id)
                     .await?;
-                // v2 child announcement, idempotent with the `item/started`
-                // side: `kind: "started"` confirms, anything else is a no-op.
-                self.observe_sub_agent_activity(
-                    notification.thread_id.as_str(),
-                    &raw_item,
-                    Some(&notification.turn_id),
-                )
-                .await?;
                 if let NativeThreadItem::ContextCompaction(item) = &notification.item {
                     self.commit_context_compacted(
                         &notification.thread_id,

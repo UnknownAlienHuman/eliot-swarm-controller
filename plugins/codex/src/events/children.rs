@@ -351,14 +351,10 @@ impl EventProcessor {
             return false;
         }
         let item = &params["item"];
-        let (Some((child, kind)), Some(item_id)) = (sub_agent_activity(item), item["id"].as_str())
-        else {
+        let Some(activity) = SubAgentActivity::from_item(item) else {
             return false;
         };
-        if child == producer
-            || !matches!(kind, "started" | "interacted" | "interrupted" | "completed")
-            || item_id.trim().is_empty()
-        {
+        if activity.thread == producer {
             return false;
         }
         let terminal = self
@@ -386,37 +382,14 @@ impl EventProcessor {
             return false;
         }
 
-        if kind == "started" && self.children.confirm(producer, child).is_ok() {
+        if activity.kind == "started" && self.children.confirm(producer, activity.thread).is_ok() {
             let _ = self
-                .bind_sub_agent_activity(producer, child, Some(turn), true)
+                .bind_sub_agent_activity(producer, activity.thread, Some(turn), true)
                 .await;
         }
-        // The item names a child thread. Its own turn/completed carries the
-        // exact child turn and outcome. Keep this additional observation on
-        // that child's source when registered, without settling any turn.
-        if let Ok(native_id) = event_id(child, turn, item_id, site) {
-            let data = unclassified(site, kind);
-            if let Some(state) = self
-                .child_states
-                .get_mut(child)
-                .filter(|state| state.ready_committed)
-            {
-                let _ = state
-                    .commit_event(
-                        &mut self.sink,
-                        &self.host,
-                        &self.credential,
-                        UNCLASSIFIED_NATIVE_EVENT,
-                        native_id,
-                        data,
-                    )
-                    .await;
-            } else {
-                let _ = self
-                    .commit_event(UNCLASSIFIED_NATIVE_EVENT, native_id, data)
-                    .await;
-            }
-        }
+        let _ = self
+            .record_sub_agent_activity(producer, turn, site, activity)
+            .await;
         true
     }
 
@@ -631,45 +604,81 @@ impl EventProcessor {
         }
     }
 
-    /// v2 child announcement: a `subAgentActivity` item with
-    /// `kind: "started"` on the producer thread confirms `agentThreadId` as
-    /// a native child of that producer, equivalent to a completed spawn's
-    /// receiver. The producer is the owned thread or a confirmed child;
-    /// activity from any other thread is buffered upstream and never reaches
-    /// here unconfirmed, so anything else is ignored without a gap. Any
-    /// other `kind` (`interacted` | `interrupted` | `completed`) is a
-    /// lifecycle fact with no state-machine transition: never a gap, never a
-    /// confirmation, never a fabricated terminal. Like the spawn path,
-    /// confirmation registers through `ensure_child_registered`, which flushes
-    /// the thread's buffered early frames once the ACK validates.
+    /// Route recognized v2 items before the generic item diagnostics. A start
+    /// binds the named child and flushes early frames after registration.
+    /// Other activity is advisory and leaves the child turn to its own frames.
     pub(super) async fn observe_sub_agent_activity(
         &mut self,
+        method: &str,
         producer: &str,
         item: &Value,
         turn: Option<&str>,
-    ) -> Result<()> {
-        let Some((agent_thread, kind)) = sub_agent_activity(item) else {
-            return Ok(());
+    ) -> Result<bool> {
+        let (Some(activity), Some(turn), Some(owned)) = (
+            SubAgentActivity::from_item(item),
+            turn.filter(|id| !id.trim().is_empty()),
+            self.status.thread_id.as_deref(),
+        ) else {
+            return Ok(false);
         };
-        if kind != "started" {
-            return Ok(());
+        if !self.children.is_parent(owned, producer) && !self.child_states.contains_key(producer) {
+            return Ok(false);
         }
-        let owned = self
-            .status
-            .thread_id
-            .as_deref()
-            .unwrap_or(producer)
-            .to_owned();
-        if producer != owned
-            && !self.children.is_parent(&owned, producer)
-            && !self.child_states.contains_key(producer)
+        if activity.kind == "started" {
+            if activity.thread == producer {
+                self.record_child_spawn_gap(producer, "Codex named the producer as its own child")
+                    .await?;
+            } else if let Err(reason) = self.children.confirm(owned, activity.thread) {
+                self.record_child_spawn_gap(producer, reason).await?;
+            } else {
+                self.bind_sub_agent_activity(producer, activity.thread, Some(turn), false)
+                    .await?;
+            }
+        } else {
+            let site = if method == "item/started" {
+                "codex.native_rpc.subagent.item_started"
+            } else {
+                "codex.native_rpc.subagent.item_completed"
+            };
+            self.record_sub_agent_activity(producer, turn, site, activity)
+                .await?;
+        }
+        Ok(true)
+    }
+
+    async fn record_sub_agent_activity(
+        &mut self,
+        producer: &str,
+        producer_turn: &str,
+        site: &'static str,
+        activity: SubAgentActivity<'_>,
+    ) -> Result<()> {
+        // The item carries the producer's turn. A child terminal still requires
+        // the child's own turn/completed event.
+        let native_id = event_id(activity.thread, producer_turn, activity.item_id, site)?;
+        let data = unclassified(site, activity.kind);
+        let subject = if self
+            .child_states
+            .get(activity.thread)
+            .is_some_and(|state| state.ready_committed)
         {
-            return Ok(());
+            activity.thread
+        } else {
+            producer
+        };
+        if let Some(state) = self.child_states.get_mut(subject) {
+            return state
+                .commit_event(
+                    &mut self.sink,
+                    &self.host,
+                    &self.credential,
+                    UNCLASSIFIED_NATIVE_EVENT,
+                    native_id,
+                    data,
+                )
+                .await;
         }
-        if let Err(reason) = self.children.confirm(&owned, agent_thread) {
-            return self.record_child_spawn_gap(producer, reason).await;
-        }
-        self.bind_sub_agent_activity(producer, agent_thread, turn, false)
+        self.commit_event(UNCLASSIFIED_NATIVE_EVENT, native_id, data)
             .await
     }
 
@@ -1312,6 +1321,13 @@ impl EventProcessor {
             }
             "item/started" => {
                 let raw_item = params.get("item").cloned().unwrap_or(Value::Null);
+                let turn = params["turnId"].as_str();
+                if self
+                    .observe_sub_agent_activity(method, child_thread, &raw_item, turn)
+                    .await?
+                {
+                    return Ok(());
+                }
                 if let Some((site, native_tag, _)) = unclassified_native_item(&raw_item) {
                     let host = self.host.clone();
                     let credential = self.credential.clone();
@@ -1329,16 +1345,18 @@ impl EventProcessor {
                         )
                         .await?;
                 }
-                let turn = params["turnId"].as_str();
                 self.observe_child_spawn(child_thread, &raw_item, false, turn)
-                    .await?;
-                // Depth-2 v2 announcement from a confirmed child: same
-                // confirmation as the owned thread's, idempotent on repeat.
-                self.observe_sub_agent_activity(child_thread, &raw_item, turn)
                     .await?;
             }
             "item/completed" => {
                 let raw_item = params.get("item").cloned().unwrap_or(Value::Null);
+                let turn = params["turnId"].as_str();
+                if self
+                    .observe_sub_agent_activity(method, child_thread, &raw_item, turn)
+                    .await?
+                {
+                    return Ok(());
+                }
                 if let Some((site, native_tag, _)) = unclassified_native_item(&raw_item) {
                     let host = self.host.clone();
                     let credential = self.credential.clone();
@@ -1356,10 +1374,7 @@ impl EventProcessor {
                         )
                         .await?;
                 }
-                let turn = params["turnId"].as_str();
                 self.observe_child_spawn(child_thread, &raw_item, true, turn)
-                    .await?;
-                self.observe_sub_agent_activity(child_thread, &raw_item, turn)
                     .await?;
                 let item_type = raw_item
                     .get("type")
@@ -1711,23 +1726,33 @@ fn spawn_call(item: &Value) -> Option<(String, Vec<String>)> {
     Some((item_id.to_owned(), receivers))
 }
 
-/// A v2 `subAgentActivity` thread item: the announced child thread and its
-/// lifecycle kind. Only `kind: "started"` confirms; every other kind is a
-/// fact with no transition. Malformed items (wrong type, missing thread or
-/// kind) are not activity at all and stay ignored without a gap.
-fn sub_agent_activity(item: &Value) -> Option<(&str, &str)> {
-    if item.get("type").and_then(Value::as_str) != Some("subAgentActivity") {
-        return None;
+struct SubAgentActivity<'a> {
+    thread: &'a str,
+    kind: &'a str,
+    item_id: &'a str,
+}
+
+impl<'a> SubAgentActivity<'a> {
+    fn from_item(item: &'a Value) -> Option<Self> {
+        if item["type"].as_str() != Some("subAgentActivity") {
+            return None;
+        }
+        let thread = item["agentThreadId"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())?;
+        let item_id = item["id"].as_str().filter(|id| !id.trim().is_empty())?;
+        let kind = item["kind"].as_str().filter(|kind| {
+            matches!(
+                *kind,
+                "started" | "interacted" | "interrupted" | "completed"
+            )
+        })?;
+        Some(Self {
+            thread,
+            kind,
+            item_id,
+        })
     }
-    let agent_thread = item
-        .get("agentThreadId")
-        .and_then(Value::as_str)
-        .filter(|thread| !thread.trim().is_empty())?;
-    let kind = item
-        .get("kind")
-        .and_then(Value::as_str)
-        .filter(|kind| !kind.trim().is_empty())?;
-    Some((agent_thread, kind))
 }
 
 /// Encoded size of one buffered child frame, shared by buffering,
