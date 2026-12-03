@@ -12,6 +12,8 @@ use eliot_core::api::{
 };
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
 
+pub(crate) const AUTH_LIST_ARGS: [&str; 5] = ["auth", "list", "--format", "json", "--standalone"];
+
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         launch_capabilities: Some(eliot_core::api::HarnessLaunchCapabilities {
@@ -28,16 +30,11 @@ pub fn declaration() -> HarnessCapabilities {
         ],
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::ModelPrefix,
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
-        model_login_source: Some(eliot_core::api::harness::ModelLoginSource::Files {
-            root_env: "XDG_DATA_HOME",
-            default_root: ".local/share",
-            files: &["opencode/auth.json"],
-        }),
         model_catalogue_presentation: Some(
             crate::catalog_presentation::model_catalogue_presentation,
         ),
         auth_inventory: Some(eliot_core::api::harness::NativeAuthInventory {
-            arguments: &crate::native::auth::LIST_ARGUMENTS,
+            arguments: &AUTH_LIST_ARGS,
             decode_ids: decode_auth_ids,
         }),
         native_auth: Some(NativeAuthCapability {
@@ -46,7 +43,7 @@ pub fn declaration() -> HarnessCapabilities {
             }),
             signed_in_check: Some(NativeAuthCheck {
                 command: NativeAuthCommand {
-                    resolve: || auth_command(&crate::native::auth::list_argv()),
+                    resolve: || auth_command(&AUTH_LIST_ARGS),
                 },
                 classify: classify_auth_status,
             }),

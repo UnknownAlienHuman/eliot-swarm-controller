@@ -51,12 +51,13 @@ model = "claude-opus-4-6"
 
 # OpenCode (per-Agent `serve`). Discovery selects the installed native executable,
 # not a wrapper. model is the exact provider/model-id string; auth_integration
-# is the frozen nonsecret selector naming the one native integration whose
-# credential is transferred into the isolated store (no owner global auth edit).
+# selects the native integration in the isolated launch. Allowlist the
+# provider's credential environment name for fresh stores.
 [profiles.opencode-openrouter]
 harness = "opencode"
 model = "openrouter/stealth/crouton-alpha"
 auth_integration = "openrouter"
+pass_env = ["OPENROUTER_API_KEY"]
 
 # OpenCode with a typed local provider (per-Agent `serve` against an
 # already-running OpenAI-compatible endpoint). model is the exact

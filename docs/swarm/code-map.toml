@@ -5569,6 +5569,15 @@ src = "checked"
 edits = [{ stage = 0, what = "quota_credential_for/quota_credential и импорт BoundedReadError удаляются вместе с веткой opencode-go; изоляционный код auth.rs остаётся до этапа 10", refs = ["plugins/opencode/src/native/auth.rs:43", "plugins/opencode/src/native/auth.rs:679-770", "plugins/opencode/src/quota.rs:53-55"], symbols = ["quota_credential_for", "quota_credential", "BoundedReadError"] }]
 
 [[entry]]
+path = "plugins/opencode/src/native/login.rs"
+fate = "keep"
+stage = 10
+target = "plugins/opencode.md"
+take = "Check the selected integration through bounded native auth-list metadata under the exact reader or launch environment."
+why = "OpenCode resolves the credential. Swarm consumes the integration identity and connection count."
+src = "checked"
+
+[[entry]]
 path = "plugins/opencode/src/native/client.rs"
 fate = "keep"
 stage = 6

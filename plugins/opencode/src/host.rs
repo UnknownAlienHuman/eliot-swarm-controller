@@ -2,8 +2,8 @@ use crate::local_provider::LocalProvider;
 use crate::{
     events::{self, EventConfig, EventHandle, EventStatus, InboxRecord, SteerVerdict, TurnFacts},
     native::{
-        AuthSetup, AuthTransfer, HttpOutcome, IntegrationSelector, OpenCodeHttp, OwnedServer,
-        SWARM_MCP_SERVER_NAME, ServerLaunch,
+        HttpOutcome, OpenCodeHttp, OwnedServer, SWARM_MCP_SERVER_NAME, ServerLaunch,
+        login::{IntegrationSelector, require_selected_login},
         models::{
             MAX_MODEL_ID_BYTES, ReaderContext, run_canonical_models, run_model_metadata, run_models,
         },
@@ -11,7 +11,6 @@ use crate::{
             ArchiveServerLaunch, RemoteAgentMcp, provider_config, validate_local_provider,
             validate_local_provider_environment,
         },
-        transfer_selected_integration,
         types::{
             ConfigEntry, ConfigMcpServer, InboxUser, McpServerReadback, ModelRef, NativeModelEntry,
             PermissionRule, SessionInfo, mcp_header_digests,
@@ -92,9 +91,7 @@ const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// daemon's 25 s reader deadline; cancellation kills the helper and never replays.
 const ARCHIVE_ENVELOPE: std::time::Duration = std::time::Duration::from_secs(18);
 
-/// Spawn/readiness share of the archive envelope: the retained store is
-/// already warm and no auth transfer runs, so readiness needs no credential
-/// import time.
+/// Spawn/readiness share of the archive envelope for the retained store.
 const ARCHIVE_SPAWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// Clamp one start-phase budget to the dispatch envelope: the phase gets its
@@ -130,11 +127,8 @@ fn create_deadline(cutoff: Instant) -> Instant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartPhase {
     Admission,
-    /// Credential transfer, serve spawn, or serve readiness: no HTTP write
-    /// has run and no server is necessarily up. The transfer may already
-    /// have touched the isolated credential store, so an uncertain transfer
-    /// outcome (code `unknown`) is not proven-no-effect even though no
-    /// native session or prompt exists.
+    /// Selected login readback, serve spawn, or serve readiness, before
+    /// native session creation.
     Spawn,
     /// Event subscription: read-only, before session create.
     Subscribe,
@@ -179,8 +173,8 @@ struct PhaseFailure {
 /// endpoints, or native text in the persisted outcome.
 impl StartPhase {
     /// Stable pre-session location for failed-start outcome values:
-    /// `plugin.opencode.start.<phase>`. The credential transfer shares the
-    /// `spawn` phase but reports its own `auth_transfer` step in the reason.
+    /// `plugin.opencode.start.<phase>`. Login readback shares the
+    /// `spawn` phase but reports its own `auth_list` step in the reason.
     fn as_str(self) -> &'static str {
         match self {
             StartPhase::Admission => "admission",
@@ -1029,9 +1023,8 @@ impl OpenCodePlugin {
             None
         };
         let xdg = if auth.is_some() || fragment.is_some() {
-            let empty_config = base.join("auth-config");
             let config_dir = config_home.join("opencode");
-            for dir in [&empty_config, &config_dir, &data_home] {
+            for dir in [&config_dir, &data_home] {
                 std::fs::create_dir_all(dir).map_err(|_| {
                     Error::new(
                         ErrorCode::NativeSpawn,
@@ -1049,23 +1042,6 @@ impl OpenCodePlugin {
                     "OpenCode model reader could not write its provider config",
                 )
             })?;
-            if let Some(selector) = auth.as_ref() {
-                transfer_selected_integration(
-                    &AuthTransfer {
-                        program,
-                        selector,
-                        workspace,
-                        export_environment: &[],
-                        canonical_config_home: &empty_config,
-                        import_environment: &environment,
-                        isolated_config_home: &config_home,
-                        isolated_data_home: &data_home,
-                        reuse_existing: false,
-                    },
-                    until,
-                )
-                .await?;
-            }
             Some((config_home.as_path(), data_home.as_path()))
         } else {
             None
@@ -1076,6 +1052,9 @@ impl OpenCodePlugin {
             xdg,
             local_provider: fragment.is_some(),
         };
+        if let Some(selector) = auth.as_ref() {
+            require_selected_login(program, selector, &context, until).await?;
+        }
         let models: Vec<Value> = match params.part {
             ModelListPart::Models => {
                 let ids = if xdg.is_some() {
@@ -1408,9 +1387,8 @@ impl OpenCodePlugin {
     }
 
     /// Start phase 2, launch: spawn the owned server, subscribe the event
-    /// stream, and assemble the session. The caller retains any error. A
-    /// spawn failure carries its provenance: an uncertain auth import (code
-    /// `unknown`) settles unknown, definite refusals settle failed.
+    /// stream, and assemble the session. The caller retains typed readiness
+    /// refusals and reconciles uncertain native effects through the start receipt.
     async fn launch_start_session(
         &self,
         peer: &PeerClient,
@@ -1440,10 +1418,7 @@ impl OpenCodePlugin {
                 agent_id: parsed.params.agent_id.clone(),
                 environment: parsed.environment.clone(),
                 model: parsed.requested_model.clone(),
-                auth: parsed.auth_selector.clone().map(|selector| AuthSetup {
-                    selector,
-                    reuse_existing: parsed.resume.is_some(),
-                }),
+                auth: parsed.auth_selector.clone(),
                 local_provider: parsed.local_provider.clone(),
                 owner_rules: if parsed.goal_audit_read_only {
                     None
@@ -4139,12 +4114,8 @@ impl OpenCodePlugin {
     }
 }
 
-/// The frozen profile auth selector: the one explicitly selected native
-/// integration (ID or name) whose canonical credential the pre-serve
-/// transfer prepares. Required on the cloud path and nonsecret; the
-/// capacity-only account field is never consulted for authentication. On
-/// the fragment path the selector must be absent: no canonical
-/// credential is ever imported there.
+/// The frozen, nonsecret integration ID or name. OpenCode resolves the
+/// selected connection in its launch store and process environment.
 fn start_auth_selector(
     profile: &serde_json::Map<String, Value>,
     is_fragment: bool,
@@ -4157,7 +4128,7 @@ fn start_auth_selector(
         if raw.is_some() {
             return Err(Error::new(
                 ErrorCode::ProfileError,
-                "OpenCode local provider profiles cannot name a canonical auth_integration",
+                "OpenCode local provider profiles cannot name an auth_integration",
             ));
         }
         return Ok(None);
@@ -4171,9 +4142,7 @@ fn start_auth_selector(
             "OpenCode profile requires an explicit auth_integration selector",
         ));
     };
-    IntegrationSelector::new(raw)
-        .map(Some)
-        .map_err(|error| error.with_code(ErrorCode::ProfileError))
+    IntegrationSelector::new(raw).map(Some)
 }
 
 /// Older local-provider snapshots need a new profile before they can run.
