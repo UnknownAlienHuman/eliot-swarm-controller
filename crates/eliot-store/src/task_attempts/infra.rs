@@ -1,11 +1,107 @@
 //! Recovery of one retained Task infrastructure hold.
 
 use super::super::tasks::{
-    TASK_INFRA_FIXED_METHOD, TASK_INFRA_PROBES, reset_task_infra_recovery_tx, task_result_on,
+    InfraRetry, InfraRetryKind, LEGACY_LOCAL_INFRA_KIND, TASK_INFRA_FIXED_METHOD,
+    TASK_INFRA_PROBES, TASK_INTEGRATION_RETRY_READY, reset_task_aux_restarts_tx,
+    reset_task_infra_recovery_tx, task_aux_restarts_on, task_infra_custody_open_on,
+    task_infra_probe_deadline_on, task_infra_retry_on, task_result_on, write_task_infra_retry_tx,
 };
 use super::runtime::decode_runtime_json;
 use super::*;
 use eliot_core::api::{ProjectRegistrationView, TaskInfraFixedRequest, TaskResult};
+
+pub(super) fn launch_trial(counters: &Value, rev: i64) -> Result<bool> {
+    let Some(value) = counters.get("infra_retry") else {
+        return Ok(false);
+    };
+    let retry: InfraRetry = serde_json::from_value(value.clone()).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored infrastructure retry is invalid",
+        )
+    })?;
+    Ok(retry.rev == rev && retry.kind == InfraRetryKind::Launch && retry.next_at.is_none())
+}
+
+pub(super) fn schedule_local_retry_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    rev: i64,
+    kind: InfraRetryKind,
+    now: i64,
+) -> Result<i64> {
+    let failures = task_infra_retry_on(tx, task)?
+        .filter(|retry| retry.rev == rev && retry.kind == kind)
+        .map_or(0, |retry| retry.failures.saturating_add(1));
+    let next_at =
+        provider_holds::task_probe_at(now, failures, &provider_holds::task_probe_policy(tx)?);
+    write_task_infra_retry_tx(
+        tx,
+        task,
+        Some(&InfraRetry {
+            rev,
+            kind,
+            failures,
+            next_at: Some(next_at),
+        }),
+    )?;
+    Ok(next_at)
+}
+
+pub(super) fn observe_local_transition_tx(
+    tx: &Transaction<'_>,
+    transition: &core::TaskExecutionTransition,
+    now: i64,
+) -> Result<()> {
+    let state = &transition.state;
+    let task = &state.task_id;
+    if state.status == TaskStatus::Held && state.held_reason.as_deref() == Some("infra") {
+        let previous: String = db!(tx.query_row(
+            "SELECT status FROM tasks WHERE id=?1",
+            [task],
+            |row| row.get(0)
+        ));
+        let retry = match previous.as_str() {
+            "checking" => Some(InfraRetryKind::Checking),
+            "claimed" | "running" if state.launch_failures >= 3 || state.launch_infra_trial => {
+                // Base-fetch has its own retained failure and performs the
+                // same Git readback before admitting another claim.
+                let base_wait: bool = db!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM task_runtime_intents i
+                     WHERE i.attempt_id=?1 AND i.rev=?2 AND i.kind='start' AND i.state='planned'
+                      AND CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.workspace_base')=1 ELSE 0 END)",
+                    params![state.current_attempt.as_ref().map(|a| &a.id), state.rev], |row| row.get(0),
+                ));
+                (!base_wait).then_some(InfraRetryKind::Launch)
+            }
+            _ => None,
+        };
+        if let Some(kind) = retry {
+            schedule_local_retry_tx(tx, task, state.rev, kind, now)?;
+        }
+        return Ok(());
+    }
+    if let Some(retry) = task_infra_retry_on(tx, task)?
+        && retry.next_at.is_none()
+    {
+        let finished = match retry.kind {
+            InfraRetryKind::Launch => {
+                state.status == TaskStatus::Running
+                    && state.current_attempt.as_ref().is_some_and(|attempt| {
+                        attempt.role == AttemptRole::Executor
+                            && attempt.status == AttemptStatus::Running
+                    })
+                    || state.status == TaskStatus::Held
+            }
+            InfraRetryKind::Checking => state.status != TaskStatus::Checking,
+            _ => false,
+        };
+        if finished {
+            write_task_infra_retry_tx(tx, task, None)?;
+        }
+    }
+    Ok(())
+}
 
 pub struct TaskInfraProbe {
     pub scope: CommandScope,
@@ -80,7 +176,7 @@ impl Store {
             request,
             secrets,
             now,
-            |tx| recover_task_infra_tx(tx, request, now),
+            |tx| recover_task_infra_tx(tx, request, None, now),
         )
     }
 
@@ -118,17 +214,163 @@ impl Store {
             let request = TaskInfraFixedRequest {
                 id: Ulid::generate().to_string(), task_id: probe.scope.task.clone(), expected_rev: probe.scope.rev,
             };
-            let response = recover_task_infra_tx(tx, &request, now)?;
+            let response = recover_task_infra_tx(tx, &request, Some(InfraRetryKind::Launch), now)?;
             let event = insert_daemon_event(tx, now, TASK_INFRA_FIXED_METHOD, "task", None, None,
                 json!({"task_id":response.task_id,"rev":response.rev,"status":response.status,"probe":probe.scope.op_id}))?;
             Ok(vec![event])
         })
     }
+
+    pub fn advance_task_infra_retry(&mut self, task: &str, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        // Most Task wakes are unrelated to infrastructure recovery.
+        let held: bool = db!(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND status='held')",
+            [task],
+            |row| row.get(0),
+        ));
+        if !held {
+            return Ok(Vec::new());
+        }
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, task)?;
+            if let Some(event) = super::analysis::record_analyst_exit_tx(tx, &state, now)? {
+                return Ok(vec![event]);
+            }
+            let mut retry = match task_infra_retry_on(tx, task)? {
+                Some(retry) => retry,
+                None => {
+                    let (rev, kind): (i64, Option<String>) = db!(tx.query_row(
+                        &format!("SELECT rev,{LEGACY_LOCAL_INFRA_KIND} FROM tasks t WHERE id=?1"),
+                        [task],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    ));
+                    let kind = match kind.as_deref() {
+                        Some("launch") if task_infra_probe_deadline_on(tx, task)?.is_none() => {
+                            InfraRetryKind::Launch
+                        }
+                        Some("checking") => InfraRetryKind::Checking,
+                        Some("analysis") => InfraRetryKind::Analysis,
+                        Some("children") => InfraRetryKind::Children,
+                        Some("integration") => InfraRetryKind::Integration,
+                        _ => return Ok(Vec::new()),
+                    };
+                    schedule_local_retry_tx(tx, task, rev, kind, now)?;
+                    return Ok(Vec::new());
+                }
+            };
+            if retry.next_at.is_none_or(|at| at > now)
+                || !local_retry_matches(&state, retry.kind)
+                || task_infra_custody_open_on(tx, task)?
+                || (retry.kind == InfraRetryKind::Integration
+                    && !integration_recovery_ready_on(tx, task)?)
+            {
+                return Ok(Vec::new());
+            }
+            retry.next_at = None;
+            write_task_infra_retry_tx(tx, task, Some(&retry))?;
+            let request = TaskInfraFixedRequest {
+                id: Ulid::generate().to_string(),
+                task_id: task.to_owned(),
+                expected_rev: retry.rev,
+            };
+            let response = recover_task_infra_tx(tx, &request, Some(retry.kind), now)?;
+            Ok(vec![insert_daemon_event(
+                tx,
+                now,
+                TASK_INFRA_FIXED_METHOD,
+                "task",
+                None,
+                None,
+                json!({"task_id":task,"rev":retry.rev,"status":response.status,"probe":retry.kind}),
+            )?])
+        })
+    }
+}
+
+fn local_retry_matches(state: &TaskExecutionState, kind: InfraRetryKind) -> bool {
+    state.status == TaskStatus::Held
+        && match (kind, state.held_reason.as_deref()) {
+            (InfraRetryKind::Launch | InfraRetryKind::Checking, Some("infra")) => true,
+            (InfraRetryKind::Analysis, Some("analysis")) => state.attempts_left > 0,
+            (InfraRetryKind::Children, Some("children")) => true,
+            (InfraRetryKind::Integration, Some(reason)) => reason.starts_with("integration_"),
+            _ => false,
+        }
+}
+
+fn integration_recovery_ready_on(conn: &Connection, task: &str) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        &format!("SELECT {TASK_INTEGRATION_RETRY_READY} FROM tasks t WHERE id=?1"),
+        [task],
+        |row| row.get(0),
+    )))
+}
+
+fn recover_aux_infra_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+    request: &TaskInfraFixedRequest,
+    probe: Option<InfraRetryKind>,
+    now: i64,
+) -> Result<TaskMutationResponse> {
+    let task = &state.task_id;
+    let kind = match state.held_reason.as_deref() {
+        Some("analysis") => InfraRetryKind::Analysis,
+        Some("children") => InfraRetryKind::Children,
+        Some(reason) if reason.starts_with("integration_") => InfraRetryKind::Integration,
+        _ => {
+            return Err(Error::new(
+                ErrorCode::TransitionNotAllowed,
+                "Task has no recoverable infrastructure hold",
+            ));
+        }
+    };
+    if probe.is_some_and(|probe| probe != kind) {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Infrastructure probe belongs to another hold",
+        ));
+    }
+    let ready = match kind {
+        InfraRetryKind::Analysis => db!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects WHERE task_id=?1 AND rev=?2 AND gen=?3
+              AND executor_attempt_id=?4 AND analyst_attempt_id IS NULL AND verdict IS NULL AND closed_at IS NULL)",
+            params![task,state.rev,state.r#gen,state.current_attempt.as_ref().map(|a| &a.id)], |row| row.get(0),
+        )),
+        InfraRetryKind::Children => db!(tx.query_row(
+            "SELECT plan_ready=0 AND plan_pending_id IS NULL FROM tasks WHERE id=?1", [task], |row| row.get(0),
+        )),
+        InfraRetryKind::Integration => integration_recovery_ready_on(tx, task)?,
+        _ => false,
+    };
+    if !ready {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Infrastructure retry subject or custody changed",
+        ));
+    }
+    let transition = reduce_task_execution(
+        state,
+        &TaskExecutionEvent::InfraAuxFixed {
+            aux_restarts: task_aux_restarts_on(tx, task)?,
+        },
+    )?;
+    reset_task_aux_restarts_tx(tx, task)?;
+    if probe.is_none() || kind == InfraRetryKind::Integration {
+        write_task_infra_retry_tx(tx, task, None)?;
+    }
+    persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    if kind == InfraRetryKind::Children {
+        coordination::sync_owner_wait_tx(tx, &format!("task-manager:{task}"), None, now)?;
+    }
+    task_infra_response(tx, request)
 }
 
 fn recover_task_infra_tx(
     tx: &Transaction<'_>,
     request: &TaskInfraFixedRequest,
+    probe: Option<InfraRetryKind>,
     now: i64,
 ) -> Result<TaskMutationResponse> {
     let task = &request.task_id;
@@ -139,22 +381,21 @@ fn recover_task_infra_tx(
             "Task revision changed before infrastructure recovery",
         ));
     }
-    if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("infra") {
+    if state.status != TaskStatus::Held {
         return Err(Error::new(
             ErrorCode::TransitionNotAllowed,
             "Task has no infrastructure hold",
         ));
     }
-    if !budget_stop_settled(tx, task)? || db!(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks t JOIN task_attempt_custody c ON c.attempt_id=t.current_attempt_id
-         WHERE t.id=?1 AND (c.workspace_state NOT IN ('not_reserved','ready','removed')
-           OR (c.stop_proof_json IS NULL AND EXISTS(SELECT 1 FROM task_attempts a
-                  WHERE a.attempt_id=c.attempt_id AND a.status='parked'))
-           OR EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=t.current_attempt_id
-             AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned')))))",
-        [task], |row| row.get::<_, bool>(0),
-    )) {
-        return Err(Error::new(ErrorCode::Busy, "Prior Task custody must settle before infrastructure recovery"));
+    if task_infra_custody_open_on(tx, task)? {
+        return Err(Error::new(
+            ErrorCode::Busy,
+            "Prior Task custody must settle before infrastructure recovery",
+        ));
+    }
+
+    if state.held_reason.as_deref() != Some("infra") {
+        return recover_aux_infra_tx(tx, &state, request, probe, now);
     }
 
     let saved: Option<String> = db!(tx.query_row(
@@ -174,8 +415,16 @@ fn recover_task_infra_tx(
         }
         TaskResult::Report { .. } => false,
     });
-    let previous = match saved.as_deref() {
-        Some("review")
+    let previous = match (probe, saved.as_deref()) {
+        (Some(InfraRetryKind::Launch), _) => TaskStatus::Ready,
+        (Some(InfraRetryKind::Checking), _) if !current_check => {
+            return Err(Error::new(
+                ErrorCode::StaleSubject,
+                "Check retry lost its frozen Task subject",
+            ));
+        }
+        (Some(InfraRetryKind::Checking), _) => TaskStatus::Checking,
+        (_, Some("review"))
             if result.is_some()
                 || state
                     .current_attempt
@@ -184,8 +433,8 @@ fn recover_task_infra_tx(
         {
             TaskStatus::Review
         }
-        Some("checking") | None if current_check => TaskStatus::Checking,
-        Some("running") | None
+        (_, Some("checking") | None) if current_check => TaskStatus::Checking,
+        (_, Some("running") | None)
             if state
                 .current_attempt
                 .as_ref()
@@ -215,13 +464,23 @@ fn recover_task_infra_tx(
     if previous == TaskStatus::Checking {
         super::super::check_runs::retry_task_checks_tx(tx, task, &request.id, now)?;
     }
+    if probe.is_none() {
+        write_task_infra_retry_tx(tx, task, None)?;
+    }
     reset_task_infra_recovery_tx(tx, task)?;
     persist_task_execution_transition_tx(tx, &transition, None, now)?;
-    let summary = task_summary(tx, task)?;
+    task_infra_response(tx, request)
+}
+
+fn task_infra_response(
+    tx: &Transaction<'_>,
+    request: &TaskInfraFixedRequest,
+) -> Result<TaskMutationResponse> {
+    let summary = task_summary(tx, &request.task_id)?;
     Ok(TaskMutationResponse {
         id: request.id.clone(),
-        task_id: task.clone(),
-        rev: state.rev,
+        task_id: request.task_id.clone(),
+        rev: summary.rev,
         status: summary.status,
         budget_root_id: summary.budget_root_id,
         held_reason: summary.held_reason,

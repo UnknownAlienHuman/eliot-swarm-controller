@@ -81,7 +81,7 @@
 | Термин UI | Значение | Где показывать техническую точность |
 |---|---|---|
 | Project | Зарегистрированный проект и его рабочая команда | Путь, manager assignment, capacity и worktrees на странице проекта. |
-| Task | Видимая человеку работа, связанная с Agent | `Agent ID`, generation и профиль — в Details › Technical. Новую сущность Task в backend не создавать. |
+| Task | Managed work tracked by the daemon Task record | Show Task id, revision and assigned Attempt in Details. An ordinary Agent chat keeps its own identity. `crates/eliot-core/src/api/task.rs:1009` |
 | Chat | Беседа без исполнения в зарегистрированном проекте | Расположение в Projects может быть только организационной привязкой. |
 | Agent / Worker | Управляемый Swarm исполнитель; worker подчинён manager | Native subagents отмечать `Observed`: набор допустимых действий у них иной. |
 | Turn | Один ход агента | Отличать Stop turn от Stop Agent. |
@@ -344,7 +344,7 @@ Window position, maximized state и размеры сохраняются сущ
 
 ### 7.3. Источник организации
 
-`chat.organization` возвращает группы, manager assignment, transfer, totals и capacity. Desktop не ищет Git repositories заново и не вычисляет команды из одних parent links. Пагинация групп и членов обязательна; обрезанная выдача не называется полным парком. В текущем контракте группы ограничены 200 members, проекция — 1000; authoritative значения читать из DTO/spec. [R5]
+`chat.organization` возвращает группы, manager assignment, transfer, totals и capacity. Desktop не ищет Git repositories заново и не вычисляет команды из одних parent links. Пагинация групп и членов обязательна; обрезанная выдача не называется полным парком. В текущем контракте группы ограничены 200 members, проекция — 1000; authoritative значения читать из DTO/spec. [R5] In Stage 7, group managed Tasks by the Project binding returned by the Task reads. Keep chat placement and manager leases on `chat.organization`. `crates/eliot-core/src/api/task.rs:914`, `crates/eliot-core/src/api/task.rs:919` and `crates/eliot-core/src/api/discovery.rs:497`.
 
 **Attach to project** меняет расположение чата в интерфейсе. Оно не меняет execution scope, worktree и историю. **Continue in project** запускает предусмотренное daemon продолжение в рабочем контексте проекта/активного manager. В меню это разные команды с коротким пояснением; перенос строки drag-and-drop не должен тайно менять рабочую папку. [R5], [R7]
 
@@ -488,7 +488,7 @@ Context — небольшой текст `Context 54%` при известно�
 | Approval | Понятное действие и scope: команда, файл, доступ или другой переданный native предмет. Варианты точно соответствуют запросу; `Allow once` и более широкий grant не сливаются. |
 | Question | Вопрос, native radio/checkbox options по cardinality, поле собственного ответа только если разрешено. Для нескольких вопросов — явная последовательность и прогресс. |
 | Unknown command/turn | Что известно, время последнего чтения, Check again и доступные owner-resolution варианты. Ни один вариант не означает скрытый повтор запроса. |
-| Goal blocked | Причина, оставшийся budget, действия из daemon: изменить/продолжить/остановить, если они допускаются. |
+| Task Gate or blocker | Show the exact subject, cause, next automatic action and permitted owner decision. Keep native authorization in its own row. `crates/eliot-store/src/owner_inbox.rs:2855` and `crates/eliot-store/src/tasks.rs:3650`. |
 | Provider/auth attention | Неблокирующая полоса или отдельное действие Sign in; обычный composer заменяется только при реальном блокирующем состоянии. |
 
 При нескольких блокирующих запросах показать `1 of N` и список/переключение. Не создавать стопку модальных окон. Панель не перехватывает уже набираемый Enter; текстовый draft и выделение сохраняются. Фокус переводится к решению при явном открытии запроса, а не при любом фоновом событии. Статус Waiting for you объявляется доступно один раз.

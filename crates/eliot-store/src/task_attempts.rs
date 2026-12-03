@@ -1,9 +1,10 @@
 //! Durable Task Attempt execution, runtime outbox and recovery custody.
 
 use super::tasks::{
-    BudgetGate, TASK_INFRA_PROBES, apply_budget_credit_tx, budget_balance, current_budget_gate,
-    enum_text, insert_task_admission_tx, open_budget_gate_tx, read_task_budget,
-    record_task_control_tx, refresh_budget_gate_tx, replay, task_budget_previous,
+    BudgetGate, INFRA_TASK_CUSTODY_OPEN, LEGACY_LOCAL_INFRA_KIND, TASK_INFRA_PROBES,
+    TASK_INTEGRATION_RETRY_READY, TASK_LOCAL_INFRA_RETRIES, apply_budget_credit_tx, budget_balance,
+    current_budget_gate, enum_text, insert_task_admission_tx, open_budget_gate_tx,
+    read_task_budget, record_task_control_tx, refresh_budget_gate_tx, replay, task_budget_previous,
     task_control_context, task_summary,
 };
 use super::*;
@@ -715,7 +716,7 @@ mod runtime {
     const REVISION_BOUNDARY_WAIT_MS: i64 = 30_000;
 
     const TASK_CLAIM_EXPIRATIONS: &str = "
-        SELECT i.scope_json, i.task_id, i.op_id, CASE WHEN a.role='reviewer' THEN a.deadline_ms
+        SELECT i.scope_json, i.task_id, i.op_id, CASE WHEN a.role IN ('reviewer','analyst') THEN a.deadline_ms
             ELSE MAX(a.deadline_ms, COALESCE(CASE WHEN json_valid(i.reason)
                 THEN json_extract(i.reason,'$.wait.expire_at_ms') END, 0)) END AS deadline
         FROM tasks t
@@ -726,7 +727,8 @@ mod runtime {
             AND latest.kind='start' ORDER BY latest.created_at DESC,latest.rev DESC,latest.op_id DESC LIMIT 1)
         WHERE (((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
                 AND a.status='starting')
-            OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running')))
+            OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running'))
+            OR (t.status='held' AND t.held_reason='analysis' AND a.role='analyst' AND a.status='starting'))
           AND i.state IN ('planned','sending','unknown','applied','refused')";
 
     const TASK_RUNTIME_DISPATCH: &str = "
@@ -2655,6 +2657,14 @@ mod runtime {
                         exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
                         runtime_exited: false,
                     },
+                    (TaskStatus::Held, AttemptRole::Analyst, AttemptStatus::Starting)
+                        if state.held_reason.as_deref() == Some("analysis") =>
+                    {
+                        TaskExecutionEvent::AnalystExpired {
+                            scope: scope.clone(),
+                            stop_op_id: stop_op_id.to_owned(),
+                        }
+                    }
                     _ => {
                         return Ok(Change {
                             value: false,
@@ -2743,7 +2753,8 @@ mod runtime {
                  UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
                    AND {TASK_MANAGER_AUTO}
                  UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
-                   WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL"
+                   WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
+                     AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3"
             );
             let sql = if ready_only {
                 format!("{ready} ORDER BY task_id")
@@ -2755,8 +2766,14 @@ mod runtime {
                      UNION SELECT task_id FROM dispatch
                      UNION SELECT task_id FROM task_detector_steers WHERE state IN ('planned','sending','unknown')
                      UNION SELECT task_id FROM ({TASK_WORKSPACE_CLEANUPS})
+                     UNION SELECT t.id FROM tasks t WHERE t.status='held'
+                       AND ({LEGACY_LOCAL_INFRA_KIND}) IS NOT NULL
+                       AND json_extract(t.counters,'$.infra_retry.rev') IS NOT t.rev
                      UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
                           WHERE t.held_reason='children' AND a.role='manager' AND a.status='running'
+                     UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                          WHERE t.held_reason='analysis' AND a.role='analyst'
+                            AND a.status IN ('stopped','lost')
                      UNION SELECT t.id FROM tasks t WHERE t.held_reason='budget'
                         OR ((t.status IN ('running','review') OR t.held_reason IN ('analysis','children'))
                           AND (t.wall_left_ms=0 OR t.usd_left<=0
@@ -2788,7 +2805,9 @@ mod runtime {
             self.ensure_committed_reads()?;
             self.connection.prepare_cached(
                 &format!("{TASK_RUNTIME_DISPATCH},
-                    infra_probes AS ({}),
+                    infra_probes AS ({TASK_INFRA_PROBES}),
+                    local_infra_retries AS ({TASK_LOCAL_INFRA_RETRIES} AND NOT {INFRA_TASK_CUSTODY_OPEN}
+                      AND (json_extract(t.counters,'$.infra_retry.kind')<>'integration' OR ({TASK_INTEGRATION_RETRY_READY}))),
                     claim_waits AS (
                         SELECT t.id AS task_id,r.created_at,b.value AS blocker FROM tasks t
                         JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
@@ -2810,6 +2829,8 @@ mod runtime {
                         UNION ALL SELECT task_id,deadline FROM dispatch WHERE ?4
                         UNION ALL SELECT task_id,deadline FROM infra_probes WHERE ?4 AND closed AND deadline IS NOT NULL
                           AND task_id NOT IN (SELECT value FROM json_each(?2))
+                        UNION ALL SELECT task_id,deadline FROM local_infra_retries
+                          WHERE task_id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
                           FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
@@ -2817,7 +2838,7 @@ mod runtime {
                     )
                     SELECT task_id,deadline FROM deadlines
                     WHERE task_id NOT IN (SELECT value FROM json_each(?5))
-                    ORDER BY deadline,task_id LIMIT 1", TASK_INFRA_PROBES)
+                    ORDER BY deadline,task_id LIMIT 1")
             ).map_err(sql_error)?.query_row(
                 params![now, encode_runtime_json(in_flight)?, Option::<&str>::None,
                     dispatch_capacity, encode_runtime_json(queued_or_deferred)?],
@@ -4071,6 +4092,7 @@ pub(crate) fn load_task_execution_state_on(
         r#gen: generation,
         attempts_left,
         launch_failures,
+        launch_infra_trial: infra::launch_trial(&counters, rev)?,
         false_done: counters
             .get("false_done")
             .and_then(Value::as_u64)
@@ -4093,6 +4115,7 @@ pub(crate) fn persist_task_execution_transition_tx(
     qualification: Option<&RouteQualificationBinding>,
     now: i64,
 ) -> Result<Vec<Event>> {
+    infra::observe_local_transition_tx(tx, transition, now)?;
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
     if transition
@@ -4231,11 +4254,21 @@ fn record_manager_exit_tx(
     };
     let restarts = super::tasks::record_task_manager_failure_tx(tx, &state.task_id, &attempt.id)?;
     if restarts == Some(3) {
+        let next_at = infra::schedule_local_retry_tx(
+            tx,
+            &state.task_id,
+            state.rev,
+            super::tasks::InfraRetryKind::Children,
+            now,
+        )?;
         let wait = core::api::OwnerWait {
             reason: "The manager ended three times without submitting a plan".into(),
-            next_step: "Recheck after the manager infrastructure is repaired".into(),
-            next_at_ms: None,
-            owner_action: Some("Review the manager route and its Attempt receipts".into()),
+            next_step: "Swarm will recheck manager admission after the retry interval.".into(),
+            next_at_ms: Some(next_at),
+            owner_action: Some(super::tasks::infra_fixed_owner_action(
+                &state.task_id,
+                state.rev,
+            )),
         };
         super::coordination::sync_owner_wait_tx(
             tx,
