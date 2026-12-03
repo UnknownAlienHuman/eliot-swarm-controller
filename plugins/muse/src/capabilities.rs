@@ -161,6 +161,8 @@ pub fn declaration() -> HarnessCapabilities {
         executable_stems: &["muse"],
         version_prefixes: &["muse-code", "muse"],
         session_input_includes_cache_reads: true,
+        detached_runtime: true,
+        windows_detached_stdio: true,
         ..HarnessCapabilities::default()
     }
 }

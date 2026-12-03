@@ -6101,6 +6101,15 @@ edits = [
 ]
 
 [[entry]]
+path = "plugins/muse/src/events/task.rs"
+fate = "keep"
+stage = 12
+target = "plugins/muse-code.md"
+take = "journal retention, source publication and active runtime evidence"
+why = "Scope MSP facts to the existing Task journal and publish them through the authenticated shared Runtime attachment."
+src = "checked"
+
+[[entry]]
 path = "plugins/muse/src/host/start.rs"
 fate = "rewrite"
 stage = 12
@@ -6116,6 +6125,15 @@ stage = 12
 target = "plugins/muse-code.md"
 take = "process custody/control loop, event actor binding, exact-turn send/steer/interrupt gates, no resend on unknown outcome, resume snapshot/readback and late-joiner adoption"
 why = "source-reviewed per-file donor boundaries; retain only the listed native facts while replacing the Muse-specific adapter at stage 12"
+src = "checked"
+
+[[entry]]
+path = "plugins/muse/src/host/task.rs"
+fate = "keep"
+stage = 12
+target = "plugins/muse-code.md"
+take = "Task command fencing, native start readback, and exact turn control"
+why = "Check Task Attempt commands at the MSP boundary and read back the original scoped operation."
 src = "checked"
 
 [[entry]]
