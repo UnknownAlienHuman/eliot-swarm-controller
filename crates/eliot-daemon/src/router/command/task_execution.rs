@@ -100,7 +100,8 @@ impl Router {
                     if Instant::now() >= recovery_at {
                         // A missing final broadcast has no later event to signal the gap.
                         // Probe Store at one controller-wide deadline, even when idle.
-                        if !deferred.is_empty() || self.rule_high_water().await? != cursor {
+                        let pending_control = self.inner.store.lock().await.next_task_control(0)?.is_some();
+                        if pending_control || !deferred.is_empty() || self.rule_high_water().await? != cursor {
                             cursor = self.rebuild_task_queue(&mut queue).await?;
                             deferred.clear();
                         }
@@ -141,7 +142,11 @@ impl Router {
                             let router = self.clone();
                             let dispatch_scope = scope.clone();
                             let worker = workers.spawn(async move {
-                                let intent = router.inner.store.lock().await.task_runtime_intent(&dispatch_scope)?;
+                                let intent = {
+                                    let store = router.inner.store.lock().await;
+                                    store.ensure_task_control_durable()?;
+                                    store.task_runtime_intent(&dispatch_scope)?
+                                };
                                 if let Some(intent) = intent {
                                     router.dispatch_task_intent(intent).await?;
                                 }
@@ -174,7 +179,10 @@ impl Router {
     }
 
     async fn rebuild_task_queue(&self, queue: &mut TaskQueue) -> Result<i64> {
-        let store = self.inner.store.lock().await;
+        let mut store = self.inner.store.lock().await;
+        // A failed RPC can leave a committed obligation without a wake.
+        // Retry it on the controller's existing Store rebuild schedule.
+        let _ = self.flush_task_controls(&mut store);
         store.ensure_committed_reads()?;
         let cursor = store.high_water()?;
         for key in store.task_controller_keys(now_ms(), false)? {
@@ -201,6 +209,11 @@ impl Router {
         task_id: &str,
         can_dispatch: bool,
     ) -> Result<Option<CommandScope>> {
+        self.inner
+            .store
+            .lock()
+            .await
+            .ensure_task_control_durable()?;
         self.expire_task_claim(task_id).await?;
         self.claim_ready_task(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
@@ -279,7 +292,11 @@ impl Router {
     }
 
     async fn recover_task_start(&self, scope: &CommandScope) -> Result<()> {
-        let intent = self.inner.store.lock().await.task_runtime_intent(scope)?;
+        let intent = {
+            let store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
+            store.task_runtime_intent(scope)?
+        };
         if let Some(intent) = intent {
             self.reconcile_task_start(&intent).await?;
         }
@@ -289,11 +306,11 @@ impl Router {
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
         let mut readback_scope = None;
         let proof = if intent.process_identity.is_some() {
-            let readback = self.inner.store.lock().await.plan_task_start_readback(
-                &intent.scope,
-                &operation_id(),
-                now_ms(),
-            )?;
+            let readback = {
+                let mut store = self.inner.store.lock().await;
+                store.ensure_task_control_durable()?;
+                store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
+            };
             readback_scope = Some(readback.scope.clone());
             match self.inner.plugin_host.recover_task_custody(&readback).await {
                 Ok(receipt)
@@ -351,6 +368,7 @@ impl Router {
 
     async fn expire_task_claim(&self, task_id: &str) -> Result<()> {
         let mut store = self.inner.store.lock().await;
+        store.ensure_task_control_durable()?;
         let Some(scope) = store.due_task_claim_expiration(task_id, now_ms())? else {
             return Ok(());
         };
@@ -457,12 +475,11 @@ impl Router {
     }
 
     async fn archive_stopped_task_workspaces(&self, task_id: &str) -> Result<()> {
-        let archives = self
-            .inner
-            .store
-            .lock()
-            .await
-            .pending_task_workspace_archives(task_id, now_ms(), BATCH)?;
+        let archives = {
+            let store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
+            store.pending_task_workspace_archives(task_id, now_ms(), BATCH)?
+        };
         for scope in archives {
             if let Err(error) = self.archive_task_workspace(&scope).await {
                 self.defer_task_intent(
@@ -478,7 +495,11 @@ impl Router {
     }
 
     async fn archive_task_workspace(&self, scope: &CommandScope) -> Result<()> {
-        let intent = self.inner.store.lock().await.task_runtime_intent(scope)?;
+        let intent = {
+            let store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
+            store.task_runtime_intent(scope)?
+        };
         let workspace = intent.and_then(|intent| intent.workspace).ok_or_else(|| {
             Error::new(
                 ErrorCode::SourceIntegrity,
@@ -536,12 +557,16 @@ impl Router {
             Ok(request) => request,
             Err(error) => return self.refuse_task_start(&scope, true, &error).await,
         };
-        let sending = self.inner.store.lock().await.begin_task_start(
-            &scope,
-            &request.qualification,
-            &request.executable,
-            now_ms(),
-        );
+        let sending = {
+            let mut store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
+            store.begin_task_start(
+                &scope,
+                &request.qualification,
+                &request.executable,
+                now_ms(),
+            )
+        };
         match sending {
             Ok(true) => {}
             Ok(false) => return Ok(()),
@@ -780,13 +805,12 @@ impl Router {
                 scope: scope.clone(),
                 task_md_digest: eliot_core::task_revision_digest(task_md.as_bytes()),
             };
-            if !self
-                .inner
-                .store
-                .lock()
-                .await
-                .begin_task_revision(&params, now_ms())?
-            {
+            let sending = {
+                let mut store = self.inner.store.lock().await;
+                store.ensure_task_control_durable()?;
+                store.begin_task_revision(&params, now_ms())?
+            };
+            if !sending {
                 return Ok(());
             }
             params
@@ -868,13 +892,12 @@ impl Router {
 
     async fn send_task_revision_initial_turn(&self, scope: &CommandScope) -> Result<()> {
         let turn_op_id = format!("task-turn-{}", scope.op_id);
-        if !self
-            .inner
-            .store
-            .lock()
-            .await
-            .begin_task_initial_turn(scope, &turn_op_id, now_ms())?
-        {
+        let sending = {
+            let mut store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
+            store.begin_task_initial_turn(scope, &turn_op_id, now_ms())?
+        };
+        if !sending {
             return Ok(());
         }
         let turn_id = match self
@@ -1105,6 +1128,7 @@ impl Router {
                 .push(self.task_claim_route_error(task.project_id, &error)),
         }
         let mut store = self.inner.store.lock().await;
+        store.ensure_task_control_durable()?;
         match store.claim_task(&input, now_ms()) {
             Ok(change) => self.publish_locked(&change.events),
             Err(error) if transient_admission_change(&error) => return Ok(()),

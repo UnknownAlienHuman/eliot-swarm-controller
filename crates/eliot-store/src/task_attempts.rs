@@ -3435,6 +3435,8 @@ impl Store {
                     "Task revision changed before cancellation",
                 ));
             }
+            let control =
+                super::tasks::task_control_context(tx, principal, "task.cancel", &payload)?;
             let transition = reduce_task_execution(
                 &state,
                 &TaskExecutionEvent::Cancel {
@@ -3465,6 +3467,17 @@ impl Store {
                 &digest,
                 &request.task_id,
                 &value,
+                now,
+            )?;
+            super::tasks::record_task_control_tx(
+                tx,
+                control,
+                principal,
+                "task.cancel",
+                &digest,
+                payload,
+                &value,
+                &events,
                 now,
             )?;
             Ok(Change { value, events })

@@ -442,6 +442,23 @@ async fn initialize_runtime(
         );
         Error::new(ErrorCode::Internal, "startup Store open did not complete")
     })??;
+    if let Err(error) =
+        crate::update_backup::recover_task_controls(data_dir.path(), &mut store, &policy)
+    {
+        let message = format!(
+            "{}. Dispatch is closed. Restore an unmodified matching Store backup or WAL and the complete control.log and control.head, then restart the daemon.",
+            error.message,
+        );
+        if let Err(notice) = store.record_task_control_notice(&message, now_ms()) {
+            logging::record(
+                &policy,
+                "daemon.task_control_notice_failed",
+                &[],
+                Some(&notice),
+            );
+        }
+        return Err(Error::new(error.code, message));
+    }
     store.interrupt_bulk_cleanup_jobs(now_ms())?;
     crate::config::bootstrap_definitions(data_dir.path(), &mut store, &policy)
         .map_err(startup_config_failure)?;

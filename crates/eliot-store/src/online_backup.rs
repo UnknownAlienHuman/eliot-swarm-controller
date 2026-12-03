@@ -94,6 +94,18 @@ impl Store {
             page_count(&self.connection).map_err(sql_error)?,
         )
     }
+
+    /// Read both boundaries from the already verified standalone snapshot.
+    pub fn backup_control_boundary(destination: &Path) -> Result<(i64, i64, String)> {
+        #[cfg(windows)]
+        let owned_path = eliot_core::verbatim_path(destination);
+        #[cfg(windows)]
+        let destination = owned_path.as_path();
+        let backup = Connection::open_with_flags(destination, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql_error)?;
+        let (seq, hash) = super::tasks::control_position(&backup, true)?;
+        Ok((super::event_high_water(&backup)?, seq, hash))
+    }
 }
 
 fn page_count(connection: &Connection) -> rusqlite::Result<i64> {

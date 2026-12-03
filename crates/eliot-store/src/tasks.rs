@@ -21,6 +21,27 @@ pub struct TaskExportNotice {
     pub reason: String,
 }
 
+const MAX_CONTROL_RECORD: usize = core::limits::MAX_FRAME_BYTES;
+const CONTROL_REPLAY_MISMATCH: &str = "Restored Task control differs from original admission";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlRecord {
+    version: u8,
+    seq: i64,
+    previous: String,
+    id: String,
+    principal: String,
+    method: String,
+    digest: Vec<u8>,
+    payload: Value,
+    at: i64,
+    before: i64,
+    after: i64,
+    context: String,
+    outcome: String,
+}
+
 const TASK_SUMMARY_COLUMNS: &str = "
     t.id,t.rev,t.gen,t.status,t.held_reason,t.kind,t.mode,t.review,t.budget_root_id,
     t.creation_workflow_rev,t.plan_ready,
@@ -148,6 +169,7 @@ impl Store {
                     "Task definition contains a credential",
                 ));
             }
+            let control = task_control_context(tx, principal, method, &payload)?;
             let value = apply(tx)?;
             db!(insert_write_tx(
                 tx, id, principal, method, &digest, "null", now
@@ -168,6 +190,17 @@ impl Store {
                 "task.edited"
             };
             let event = insert_daemon_event(tx, now, kind, "task", None, None, json!(value))?;
+            record_task_control_tx(
+                tx,
+                control,
+                principal,
+                method,
+                &digest,
+                payload,
+                &value,
+                std::slice::from_ref(&event),
+                now,
+            )?;
             Ok(Change {
                 value,
                 events: vec![event],
@@ -220,8 +253,7 @@ impl Store {
     /// Fetch one oldest pending revision per Task. Advance the cursor even if
     /// one repository operation fails, so it cannot starve other Tasks.
     pub fn next_task_export(&self, after: &str, retry_blocked: bool) -> Result<Option<TaskExport>> {
-        self.ensure_committed_reads()?;
-        self.ensure_writer_healthy()?;
+        self.ensure_task_control_durable()?;
         let row = self.connection.query_row(
             "SELECT p.task_id,p.rev,p.parent_rev,parent.exported_oid,p.definition
               FROM export_pending p
@@ -321,6 +353,273 @@ impl Store {
         self.fault_on_persistence_error(&result);
         result
     }
+
+    /// Store's last acknowledged journal frame. The empty digest denotes genesis.
+    pub fn task_control_watermark(&self) -> Result<(i64, String)> {
+        self.ensure_committed_reads()?;
+        control_position(&self.connection, true)
+    }
+
+    pub fn next_task_control(&self, after: i64) -> Result<Option<(i64, String, String)>> {
+        self.ensure_committed_reads()?;
+        self.connection
+            .query_row(
+                "SELECT control_seq,control_hash,control_record FROM task_admissions
+             WHERE control_record IS NOT NULL AND control_seq>?1 ORDER BY control_seq LIMIT 1",
+                [after],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error)
+    }
+
+    pub fn ensure_task_control_durable(&self) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        if let Some((seq, _, _)) = self.next_task_control(0)? {
+            return Err(Error::new(
+                ErrorCode::Unavailable,
+                format!("Task control record {seq} must reach control.log before dispatch"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn acknowledge_task_control(&mut self, seq: i64, hash: &str) -> Result<()> {
+        self.task_write(|tx| {
+            let changed = db!(tx.execute(
+                "UPDATE task_admissions SET control_record=NULL
+                 WHERE control_seq=?1 AND control_hash=?2 AND control_seq=(
+                    SELECT MIN(control_seq) FROM task_admissions WHERE control_record IS NOT NULL)",
+                params![seq, hash],
+            ));
+            if changed != 1 {
+                return Err(control_error(
+                    "journal acknowledgment differs from the first pending record",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Decode the frame before boot releases any effect. The file reader checks
+    /// its own length, checksum chain and independently stored endpoint.
+    pub fn task_control_coordinates(raw: &str) -> Result<(i64, String, i64, i64)> {
+        let record = decode_control(raw)?;
+        Ok((record.seq, record.previous, record.before, record.after))
+    }
+
+    /// Boot-only replay through normal admission. The transaction checks the
+    /// exact regenerated frame before committing any restored mutation.
+    pub fn replay_task_control(&mut self, raw: &str, secrets: &core::SecretPolicy) -> Result<()> {
+        let record = decode_control(raw)?;
+        let hash = core::task_revision_digest(raw.as_bytes());
+        self.connection
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER task_control_replay_guard
+             BEFORE UPDATE OF control_hash ON main.task_admissions
+             WHEN NEW.control_hash IS NOT '{hash}' BEGIN
+                 SELECT RAISE(ABORT, '{CONTROL_REPLAY_MISMATCH}');
+             END;"
+            ))
+            .map_err(sql_error)?;
+        let applied = (|| {
+            let policy = self.current_workflow_policy();
+            match record.method.as_str() {
+                "task.create" => self.create_task(
+                    "owner",
+                    &decode_control_payload(&record)?,
+                    policy,
+                    secrets,
+                    record.at,
+                ),
+                "task.edit" => self.edit_task(
+                    "owner",
+                    &decode_control_payload(&record)?,
+                    secrets,
+                    record.at,
+                ),
+                "task.cancel" => self.cancel_task(
+                    "owner",
+                    &decode_control_payload(&record)?,
+                    secrets,
+                    record.at,
+                ),
+                _ => return Err(control_error("unsupported owner control")),
+            }?;
+            if self
+                .next_task_control(record.seq - 1)?
+                .is_none_or(|(seq, pending, _)| seq != record.seq || pending != hash)
+            {
+                return Err(control_error(
+                    "replay did not recreate the original admission",
+                ));
+            }
+            Ok(())
+        })();
+        let cleanup = self
+            .connection
+            .execute_batch("DROP TRIGGER temp.task_control_replay_guard;")
+            .map_err(sql_error);
+        applied.and(cleanup)
+    }
+
+    pub fn record_task_control_notice(&mut self, message: &str, now: i64) -> Result<()> {
+        self.task_write(|tx| {
+            let exists: bool = db!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE kind='x.user.notify' AND source='task.control'
+                               AND json_extract(data,'$.message')=?1)",
+                [message], |row| row.get(0),
+            ));
+            if !exists {
+                insert_daemon_event(tx, now, "x.user.notify", "task.control", None, None,
+                    json!({"title":"Task dispatch paused", "message":message}))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn control_error(message: &str) -> Error {
+    Error::new(ErrorCode::SourceIntegrity, message)
+}
+
+fn decode_control(raw: &str) -> Result<ControlRecord> {
+    if raw.len() > MAX_CONTROL_RECORD {
+        return Err(control_error("owner control frame exceeds its size limit"));
+    }
+    let record: ControlRecord =
+        decode(raw).map_err(|_| control_error("invalid owner control frame"))?;
+    if record.version != 1
+        || record.seq < 1
+        || record.principal != "owner"
+        || record.before < 0
+        || record.after < record.before
+        || record.payload.get("id").and_then(Value::as_str) != Some(&record.id)
+        || canonical::digest(&record.payload)? != record.digest
+    {
+        return Err(control_error(
+            "owner control frame failed identity or ordering checks",
+        ));
+    }
+    Ok(record)
+}
+
+fn decode_control_payload<T: serde::de::DeserializeOwned>(record: &ControlRecord) -> Result<T> {
+    serde_json::from_value(record.payload.clone())
+        .map_err(|_| control_error("invalid owner control payload"))
+}
+
+pub(super) fn control_position(tx: &Connection, durable: bool) -> Result<(i64, String)> {
+    let sql = if durable {
+        "SELECT control_seq,control_hash FROM task_admissions WHERE control_seq IS NOT NULL
+         AND control_record IS NULL ORDER BY control_seq DESC LIMIT 1"
+    } else {
+        "SELECT control_seq,control_hash FROM task_admissions WHERE control_seq IS NOT NULL
+         ORDER BY control_seq DESC LIMIT 1"
+    };
+    Ok(tx
+        .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(sql_error)?
+        .unwrap_or_default())
+}
+
+pub(super) fn task_control_context(
+    tx: &Transaction<'_>,
+    principal: &str,
+    method: &str,
+    payload: &Value,
+) -> Result<Option<(i64, String)>> {
+    if principal != "owner" {
+        return Ok(None);
+    }
+    let context: Option<String> = if method == "task.create" {
+        db!(tx
+            .query_row(
+                "SELECT json_array(revision,definition) FROM accepted_definitions
+             WHERE kind='workflow' ORDER BY revision DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional())
+    } else {
+        db!(tx
+            .query_row(
+                "SELECT json_array(rev,gen,status,current_attempt_id,scope,budget_root_id,
+                              attempts_left,wall_left_min,usd_left)
+             FROM tasks WHERE id=?1",
+                [payload.get("task_id").and_then(Value::as_str)],
+                |row| row.get(0),
+            )
+            .optional())
+    };
+    Ok(Some((
+        event_high_water(tx)?,
+        core::task_revision_digest(context.unwrap_or_default().as_bytes()),
+    )))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The journal frame binds the original command to its transaction and outcome"
+)]
+pub(super) fn record_task_control_tx(
+    tx: &Transaction<'_>,
+    context: Option<(i64, String)>,
+    principal: &str,
+    method: &str,
+    digest: &[u8],
+    payload: Value,
+    response: &TaskMutationResponse,
+    events: &[Event],
+    at: i64,
+) -> Result<()> {
+    let Some((before, context)) = context else {
+        return Ok(());
+    };
+    let (previous_seq, previous) = control_position(tx, false)?;
+    let record = ControlRecord {
+        version: 1,
+        seq: previous_seq
+            .checked_add(1)
+            .ok_or_else(|| control_error("owner control sequence exhausted"))?,
+        previous,
+        id: response.id.clone(),
+        principal: principal.to_owned(),
+        method: method.to_owned(),
+        digest: digest.to_vec(),
+        payload,
+        at,
+        before,
+        after: event_high_water(tx)?,
+        context,
+        outcome: core::task_revision_digest(encode_json(&(response, events))?.as_bytes()),
+    };
+    let raw = encode_json(&record)?;
+    if raw.len() > MAX_CONTROL_RECORD {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Owner control exceeds the journal frame size limit",
+        ));
+    }
+    let changed = tx.execute(
+        "UPDATE task_admissions SET control_seq=?2,control_hash=?3,control_record=?4 WHERE id=?1",
+        params![
+            record.id,
+            record.seq,
+            core::task_revision_digest(raw.as_bytes()),
+            raw
+        ],
+    ).map_err(|error| match &error {
+        rusqlite::Error::SqliteFailure(_, Some(message)) if message == CONTROL_REPLAY_MISMATCH => {
+            control_error(CONTROL_REPLAY_MISMATCH)
+        }
+        _ => sql_error(error),
+    })?;
+    if changed != 1 {
+        return Err(control_error("owner control has no admission receipt"));
+    }
+    Ok(())
 }
 
 pub(super) fn replay<T: serde::de::DeserializeOwned>(

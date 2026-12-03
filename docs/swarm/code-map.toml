@@ -64,6 +64,7 @@ why = "The daemon owns scheduling and recovers prior start effects before it ope
 src = "checked"
 edits = [
   { stage = 3, what = "Run the supervised Task controller on keyed Event wakes and Store deadlines. Rebuild pending work on boot or a missing wake, using the same scoped dispatch and exact readback paths.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:53-249", "crates/eliot-daemon/src/router/command/task_execution.rs:1245-1303"], symbols = ["run_task_controller", "rebuild_task_queue", "reconcile_task", "recover_task_starts", "next_task_wake"] },
+  { stage = 3, what = "Gate Task dispatch on the Store journal watermark and use the controller rebuild to retry pending owner records.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:180", "crates/eliot-daemon/src/router/command/task_execution.rs:204"], symbols = ["rebuild_task_queue", "reconcile_task"] },
   { stage = 3, what = "Drive fenced continuation and retirement from completed Task evidence, leaving unresolved effects on the old scope and preserving revision delivery and custody.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:241-353", "crates/eliot-daemon/src/router/command/task_execution.rs:563-756"], symbols = ["dispatch_task_intent", "archive_stopped_task_workspaces", "dispatch_task_revision"] },
 ]
 
@@ -1360,6 +1361,7 @@ edits = [
   { stage = 12, what = "при подключении структурных ACP quota-событий удалить retired_text_quota_holds capability, clear_retired_text_quota_holds и его startup/maintenance вызывающих; новые структурные Hold не очищать как legacy text warnings" },
   { stage = 2, what = "Start recovery from committed Task export and runtime intents, using the same Store and existing process custody. Keep legacy provider Hold attribution at boot when migrating scopes.", refs = ["crates/eliot-daemon/src/daemon.rs:412", "crates/eliot-daemon/src/daemon.rs:448"], symbols = ["initialize_runtime"] },
   { stage = 3, what = "Replace the supervised tool-failure worker with Task detector consumption of committed scoped evidence. Keep ordinary Agent attention and start the Task controller over the existing scheduler and custody path.", refs = ["crates/eliot-daemon/src/daemon.rs:785-801", "crates/eliot-daemon/src/daemon.rs:841-859"], symbols = ["run_tool_failure_attention"] },
+  { stage = 3, what = "Recover and verify the owner control journal before starting workers or accepting RPCs.", refs = ["crates/eliot-daemon/src/daemon.rs:446"], symbols = ["initialize_runtime"] },
   { stage = 4, what = "Retain the Goal driver for legacy Agent Goals while the Task controller takes new folder Task completion and continuation.", refs = ["crates/eliot-daemon/src/daemon.rs:1023-1047"] },
 ]
 
@@ -2479,7 +2481,7 @@ why = "Binding handlers authorize retained Agent work and read the Store work-re
 src = "checked"
 edits = [
   { stage = 2, what = "Keep binding.list and binding.get on the retained Agent queries with their authority and paging. Route Task list/get to the current Store Task snapshot, including when Git export lags.", refs = ["crates/eliot-daemon/src/router/task_records.rs:8", "crates/eliot-daemon/src/router/task_records.rs:36"], symbols = ["binding_list", "binding_get"] },
-  { stage = 3, what = "Use authenticated Task admission and committed receipts for result and manager commands. Owner edit and cancel must finish control-log durability before replying or admitting dependent effects.", refs = ["crates/eliot-daemon/src/router/task_records.rs:10", "crates/eliot-daemon/src/router/task_records.rs:32", "crates/eliot-daemon/src/router/task_records.rs:45", "crates/eliot-daemon/src/router/task_records.rs:68"], symbols = ["task_create", "task_edit", "task_cancel", "task_get"] },
+  { stage = 3, what = "Flush owner Task create, edit and cancel records before publishing wakes or replying. Use authenticated Task admission and committed receipts for result and manager commands.", refs = ["crates/eliot-daemon/src/router/task_records.rs:10", "crates/eliot-daemon/src/router/task_records.rs:34", "crates/eliot-daemon/src/router/task_records.rs:49", "crates/eliot-daemon/src/router/task_records.rs:74"], symbols = ["task_create", "task_edit", "task_cancel", "flush_task_controls"] },
 ]
 
 [[entry]]
@@ -2664,7 +2666,7 @@ take = "без правок"
 why = "откат обновления и граница копии Store"
 src = "checked"
 edits = [
-  { stage = 3, what = "Integrate the committed command log boundary and ordered receipt replay into backup publication and restore, and open dispatch only after completeness and external readback are established.", refs = ["crates/eliot-daemon/src/update_backup.rs:69", "crates/eliot-daemon/src/update_backup.rs:105", "crates/eliot-daemon/src/update_backup.rs:122"], symbols = ["lock_update_publication", "restore_update_backup"] },
+  { stage = 3, what = "Publish the owner journal boundary in update backup manifests. Drain committed records and replay only a witnessed, ordered tail at boot.", refs = ["crates/eliot-daemon/src/update_backup.rs:127", "crates/eliot-daemon/src/update_backup.rs:180"], symbols = ["drain_task_controls", "recover_task_controls", "BackupControlManifest"] },
 ]
 
 [[entry]]
@@ -3393,7 +3395,7 @@ take = "online backup (126 строк) как есть"
 why = "восстановление после порчи Store по online backup"
 src = "checked"
 edits = [
-  { stage = 3, what = "Capture replay source cursors and binding/fence evidence with the same SQLite backup snapshot; include the ordered control-log boundary in the manifest.", refs = ["crates/eliot-store/src/online_backup.rs:14", "crates/eliot-store/src/online_backup.rs:33", "crates/eliot-store/src/online_backup.rs:103"], symbols = ["online_backup", "verify_backup"] },
+  { stage = 3, what = "Read the Event high-water and durable Task control sequence and hash from the verified SQLite backup snapshot.", refs = ["crates/eliot-store/src/online_backup.rs:33", "crates/eliot-store/src/online_backup.rs:99"], symbols = ["online_backup", "backup_control_boundary"] },
 ]
 
 [[entry]]
@@ -3659,6 +3661,7 @@ why = "Task admission commits the definition, receipt and export intent through 
 src = "checked"
 edits = [
   { stage = 3, what = "Use the existing serialized Task write, admission replay, definition revision and export transaction for manager plan application. Allocate children and parent budget only after exact manager drain and final usage.", refs = ["crates/eliot-store/src/tasks.rs:34", "crates/eliot-store/src/tasks.rs:108", "crates/eliot-store/src/tasks.rs:300", "crates/eliot-store/src/tasks.rs:319", "crates/eliot-store/src/tasks.rs:366", "crates/eliot-store/src/tasks.rs:392", "crates/eliot-store/src/tasks.rs:491", "crates/eliot-store/src/tasks.rs:611"], symbols = ["admit_task", "task_write", "insert_task_admission_tx", "apply_task_execution_state_tx"] },
+  { stage = 3, what = "Record ordered owner control obligations with Task admission and require exact admission evidence on replay.", refs = ["crates/eliot-store/src/tasks.rs:357", "crates/eliot-store/src/tasks.rs:413", "crates/eliot-store/src/tasks.rs:566"], symbols = ["task_control_watermark", "replay_task_control", "record_task_control_tx"] },
   { stage = 4, what = "Use the existing serialized Task write, admission replay, definition revision and export transaction for source-bound folder admission.", refs = ["crates/eliot-store/src/tasks.rs:34", "crates/eliot-store/src/tasks.rs:108", "crates/eliot-store/src/tasks.rs:300", "crates/eliot-store/src/tasks.rs:319", "crates/eliot-store/src/tasks.rs:366", "crates/eliot-store/src/tasks.rs:392", "crates/eliot-store/src/tasks.rs:491", "crates/eliot-store/src/tasks.rs:611"], symbols = ["admit_task", "task_write", "insert_task_admission_tx", "apply_task_execution_state_tx"] },
 ]
 
