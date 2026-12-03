@@ -1,4 +1,4 @@
-//! Heavy-work, session-growth and harness-doctor readbacks. The daemon owns
+//! Heavy-work and harness-doctor readbacks. The daemon owns
 //! detection and commit; these DTOs only shape the fleet and per-Agent views.
 
 use super::native_profile::SandboxPermissions;
@@ -74,35 +74,6 @@ impl HeavySummaryView {
             ));
         }
         Ok(())
-    }
-}
-
-/// Session-growth state for one Agent generation. `warn` is true exactly
-/// while the retained signal crosses a configured threshold; basis and
-/// message name the crossing.
-#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionGrowthView {
-    pub warn: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub basis: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
-impl SessionGrowthView {
-    pub fn validate(&self) -> Result<()> {
-        match (&self.basis, &self.message) {
-            (Some(basis), Some(message)) if self.warn => {
-                text(basis, "growth basis")?;
-                message_text(message, "growth")?;
-                Ok(())
-            }
-            (None, None) if !self.warn => Ok(()),
-            _ => Err(Error::new(
-                ErrorCode::Invalid,
-                "observe growth warning needs its basis and message together",
-            )),
-        }
     }
 }
 

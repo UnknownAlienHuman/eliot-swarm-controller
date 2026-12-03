@@ -103,7 +103,7 @@ pub fn input_before_owner_rules(command: &Command) -> Option<&str> {
 
 use eliot_core::api::{
     HeavySummaryView, InstructionDeliveryView, OwnerRulesDeliveryStatus, OwnerRulesDeliveryView,
-    SessionGrowthView, agent_state_name, is_git_oid,
+    agent_state_name, is_git_oid,
 };
 use eliot_core::limits::{MAX_COMMAND_ID_BYTES, MAX_EVENT_BYTES, MAX_FRAME_BYTES, MAX_TEXT_BYTES};
 use eliot_core::{
@@ -6934,34 +6934,6 @@ impl Store {
         episodes.truncate(limit);
         Ok((episodes, truncated))
     }
-    /// Live session-growth state for one Agent generation from the retained
-    /// snapshot: `Some` exactly while the signal crosses `thresholds`. File
-    /// bytes stay unset where the harness exposes no documented size source.
-    pub fn session_growth_view(
-        &self,
-        harness: &str,
-        agent: &str,
-        generation: i64,
-        thresholds: &core::SessionGrowthThresholds,
-    ) -> Result<Option<SessionGrowthView>> {
-        let usage = self.get_session_usage(agent, generation)?;
-        Ok(project_session_growth(harness, usage.as_ref(), thresholds))
-    }
-}
-
-fn project_session_growth(
-    harness: &str,
-    usage: Option<&SessionUsage>,
-    thresholds: &core::SessionGrowthThresholds,
-) -> Option<SessionGrowthView> {
-    let session_bytes = usage.and_then(|usage| usage.session_file_bytes);
-    core::evaluate_session_growth(harness, usage, session_bytes, thresholds).map(|warn| {
-        SessionGrowthView {
-            warn: true,
-            basis: Some(warn.basis_name().to_owned()),
-            message: Some(warn.message),
-        }
-    })
 }
 
 fn agent_config_from_row(

@@ -27,10 +27,11 @@ pub enum OwnerInboxKind {
     ArtifactCapacity,
     CleanupWorktrees,
     ProjectCheck,
+    TaskWait,
 }
 
 impl OwnerInboxKind {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::HarnessRequest,
         Self::UnknownCommand,
         Self::UnknownTurn,
@@ -46,6 +47,7 @@ impl OwnerInboxKind {
         Self::ArtifactCapacity,
         Self::CleanupWorktrees,
         Self::ProjectCheck,
+        Self::TaskWait,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -65,6 +67,7 @@ impl OwnerInboxKind {
             Self::ArtifactCapacity => "artifact_capacity",
             Self::CleanupWorktrees => "cleanup_worktrees",
             Self::ProjectCheck => "project_check",
+            Self::TaskWait => "task_wait",
         }
     }
 }
@@ -100,6 +103,10 @@ pub struct OwnerInboxItem {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<OwnerWaitEnvelope>,
+    /// Current blocker guidance when it differs from the delivered Envelope,
+    /// or when the blocker has no delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<super::OwnerWait>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<OwnerInboxGroup>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -116,6 +123,9 @@ pub struct OwnerWaitEnvelope {
     pub id: String,
     #[serde(flatten)]
     pub wait: super::OwnerWait,
+    /// Explicitly acknowledged by the Owner. The wait can still be active.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seen: bool,
 }
 
 /// One bounded audit cycle as shown to the Owner with the blocked Goal.
@@ -135,6 +145,12 @@ pub struct OwnerInboxGroup {
 }
 
 impl OwnerInboxItem {
+    pub fn owner_wait(&self) -> Option<&super::OwnerWait> {
+        self.wait
+            .as_ref()
+            .or_else(|| self.envelope.as_ref().map(|envelope| &envelope.wait))
+    }
+
     pub fn waiting_over_24h(&self) -> bool {
         self.age_ms > 24 * 60 * 60 * 1_000
     }
@@ -234,6 +250,7 @@ pub struct OwnerInboxResponse {
 pub struct OwnerDecideRequest {
     pub id: String,
     pub item: OwnerInboxItemRef,
+    /// Use `acknowledge` to mark this revision's open Envelope as seen.
     pub choice: String,
     pub args: Option<Value>,
 }

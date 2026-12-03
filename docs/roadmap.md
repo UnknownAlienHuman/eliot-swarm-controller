@@ -393,7 +393,7 @@ sections, and [OpenCodex](harnesses/opencodex.md) only for the proxy task.
       reconciliation. Commit ownership/cursor boundaries before publication; keep
       private history private and never replay an uncertain external effect.
 - [x] **L3.3d Observe what matters.** `activity.heavy` episodes with basename-only
-      categories, `session.growth` warnings, and harness version facts
+      categories and harness version facts
       surface in `swarm top` (`OBS`), `swarm stats`,
       `swarm heavy`, `swarm doctor` and the desktop Details Observe section.
       The `harness.drift`-against-pinned-contracts event is superseded by the

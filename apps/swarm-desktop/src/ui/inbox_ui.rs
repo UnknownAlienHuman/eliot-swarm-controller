@@ -157,6 +157,7 @@ fn kind_title(kind: OwnerInboxKind) -> &'static str {
         OwnerInboxKind::ArtifactCapacity => "Artifact capacity",
         OwnerInboxKind::CleanupWorktrees => "Worktrees awaiting a decision",
         OwnerInboxKind::ProjectCheck => "Project checks with unknown outcome",
+        OwnerInboxKind::TaskWait => "Waiting Tasks",
     }
 }
 
@@ -177,6 +178,7 @@ fn kind_word(kind: OwnerInboxKind) -> &'static str {
         OwnerInboxKind::ArtifactCapacity => "Capacity",
         OwnerInboxKind::CleanupWorktrees => "Worktree cleanup",
         OwnerInboxKind::ProjectCheck => "Check outcome unknown",
+        OwnerInboxKind::TaskWait => "Task wait",
     }
 }
 
@@ -194,6 +196,7 @@ fn kind_count(kind: OwnerInboxKind, count: usize) -> String {
         OwnerInboxKind::Stuck => ("stuck", "stuck"),
         OwnerInboxKind::Handoff => ("handoff to check", "handoffs to check"),
         OwnerInboxKind::WorkNotInGit => ("item not in Git", "items not in Git"),
+        OwnerInboxKind::TaskWait => ("waiting Task", "waiting Tasks"),
         OwnerInboxKind::HarnessAuth => ("sign-in", "sign-ins"),
         OwnerInboxKind::ArtifactCapacity => ("capacity warning", "capacity warnings"),
         OwnerInboxKind::CleanupWorktrees => ("cleanup sweep", "cleanup sweeps"),
@@ -1230,6 +1233,20 @@ impl DesktopApp {
                     )),
             ));
         }
+        if item
+            .envelope
+            .as_ref()
+            .is_some_and(|envelope| !envelope.seen)
+        {
+            actions.push(KeyedView::new(
+                "acknowledge",
+                controls::outlined()
+                    .is_enabled(!busy)
+                    .automation_name(format!("Acknowledge notification: {subject}"))
+                    .on_click(decide("acknowledge", "Acknowledge"))
+                    .content(controls::label("Acknowledge")),
+            ));
+        }
         actions.push(KeyedView::new(
             "snooze",
             controls::icon_button()
@@ -1289,6 +1306,22 @@ impl DesktopApp {
         ];
         if let Some(audits) = self.goal_audits(item) {
             text.push(KeyedView::new("audits", audits));
+        }
+        if let Some(wait) = item.owner_wait() {
+            let mut next = wait.next_step.clone();
+            if let Some(at) = wait.next_at_ms {
+                next.push_str(&format!("\nDue {}", crate::config_view::local_time(at)));
+            }
+            if let Some(action) = &wait.owner_action {
+                next.push('\n');
+                next.push_str(action);
+            }
+            text.push(KeyedView::new(
+                "wait",
+                controls::secondary(next)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .is_text_selection_enabled(true),
+            ));
         }
         if let Some(commands) = &item.instructions {
             text.push(KeyedView::new(

@@ -28,6 +28,7 @@ pub use work_not_in_git::{MissingWork, WorkCommitProof, WorkCommitRequest};
 #[derive(Serialize, Deserialize)]
 pub enum OwnerDecisionAdmission {
     Snoozed,
+    Acknowledged { delivery_id: String },
     Action { id: String, action: OwnerAction },
 }
 
@@ -552,7 +553,21 @@ impl Store {
         if !is_reportable(&item, now, confirmed) {
             return Err(stale_item());
         }
-        let admission = if request.choice == "snooze" {
+        let admission = if request.choice == "acknowledge" {
+            if request.args.is_some() {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "Envelope acknowledgement accepts no arguments",
+                ));
+            }
+            let envelope = item.envelope.ok_or_else(|| {
+                Error::new(ErrorCode::Invalid, "This item has no open Owner Envelope")
+            })?;
+            super::coordination::acknowledge_owner_wait_tx(&tx, &envelope, now)?;
+            OwnerDecisionAdmission::Acknowledged {
+                delivery_id: envelope.id,
+            }
+        } else if request.choice == "snooze" {
             if request.args.is_some() {
                 return Err(Error::new(
                     ErrorCode::Invalid,

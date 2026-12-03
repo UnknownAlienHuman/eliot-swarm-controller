@@ -453,7 +453,7 @@ pub(super) fn hold_task_budget_tx(
     Ok(events)
 }
 
-fn budget_stop_settled(conn: &Connection, task_id: &str) -> Result<bool> {
+pub(super) fn budget_stop_settled(conn: &Connection, task_id: &str) -> Result<bool> {
     Ok(db!(conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM tasks t JOIN task_attempts a
         ON a.attempt_id=t.current_attempt_id WHERE t.id=?1 AND (a.status IN ('starting','running','stopping')
            OR (a.status='lost' AND a.native_work<>'confirmed_absent')))",
@@ -3785,9 +3785,15 @@ pub struct TaskClaimCandidate {
     pub rev: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskOwnerWaitRow {
+pub(super) struct TaskStateWait {
+    pub reason: String,
+    pub delivery_id: Option<String>,
+    pub since_ms: i64,
+    pub hold_due_ms: Option<i64>,
+    pub hold_probe_active: bool,
+}
+
+pub(super) struct TaskOwnerWaitRow {
     pub task_id: String,
     pub project_id: String,
     pub rev: i64,
@@ -3805,6 +3811,7 @@ pub struct TaskOwnerWaitRow {
     pub intent_id: Option<String>,
     pub intent_kind: Option<TaskIntentKind>,
     pub dispatch_state: Option<TaskDispatchState>,
+    pub state_wait: Option<TaskStateWait>,
 }
 
 // Runtime intents already retain their operation reason. Keep retry metadata
@@ -3865,10 +3872,8 @@ pub struct TaskWorkspaceCustodyRow {
     pub custody: TaskWorkspaceCustody,
 }
 
-/// Read the current Task claim blocker and unresolved launch wait without
-/// crossing the task_attempts writer boundary. `after` and `task_id` are
-/// mutually compatible filters; results are keyset ordered by Task id.
-pub(crate) fn owner_inbox_task_waits(
+/// Read one committed wait per Task, keyset ordered by Task id.
+pub(super) fn owner_inbox_task_waits(
     conn: &Connection,
     after: Option<&str>,
     task_id: Option<&str>,
@@ -3877,11 +3882,32 @@ pub(crate) fn owner_inbox_task_waits(
     if !(1..=MAX_PAGE_ENTRIES).contains(&limit) {
         return Err(Error::invalid_field("limit", "Task inbox page size"));
     }
-    let sql = "SELECT t.id,t.project_id,t.rev,t.status,receipt.receipt,
+    let filter = if task_id.is_some() {
+        "t.id=?2"
+    } else {
+        "t.id>COALESCE(?1,'')"
+    };
+    let sql = format!("SELECT t.id,t.project_id,t.rev,t.status,
+          CASE WHEN t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
+            AND json_extract(receipt.receipt,'$.task.status')='ready' THEN receipt.receipt END,
           a.attempt_id,a.gen,i.op_id,i.kind,i.state,
-          COALESCE(i.updated_at,t.updated_at),i.reason
+          COALESCE(i.updated_at,t.updated_at),i.reason,
+          CASE WHEN t.status='held' THEN COALESCE(t.held_reason,'provider')
+            WHEN t.status='running' AND h.task_probe_op IS NOT NULL THEN 'provider'
+            WHEN t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL
+              THEN t.status END,
+          COALESCE(manager.delivery_id,m.delivery_id),
+          COALESCE(manager.admitted_at,m.admitted_at,t.updated_at),
+          COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
         FROM tasks t
-        LEFT JOIN task_admissions receipt ON receipt.id=(
+        LEFT JOIN messages m ON m.thread='task:' || t.id
+          AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
+        LEFT JOIN messages manager ON manager.thread='task-manager:' || t.id
+          AND manager.recipient=0 AND manager.owner_wait_closed_at IS NULL
+          AND t.status='held' AND t.held_reason='children'
+          AND json_extract(t.counters,'$.aux_restarts')>=3
+        LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
+        LEFT JOIN task_admissions receipt ON t.status='ready' AND receipt.id=(
           SELECT a2.id FROM task_admissions a2 WHERE a2.task_id=t.id AND a2.method='task.claim'
           ORDER BY a2.created_at DESC,a2.id DESC LIMIT 1)
         LEFT JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen AND a.attempt_id=t.current_attempt_id
@@ -3898,13 +3924,15 @@ pub(crate) fn owner_inbox_task_waits(
                      ))
           )
           ORDER BY ri.updated_at DESC,ri.op_id LIMIT 1)
-        WHERE (?1 IS NULL OR t.id>?1) AND (?2 IS NULL OR t.id=?2)
-          AND (i.op_id IS NOT NULL OR
+        WHERE {filter}
+          AND (i.op_id IS NOT NULL OR t.status='held'
+               OR (t.status='running' AND h.task_probe_op IS NOT NULL)
+               OR (t.status IN ('queued','review','integrating','checking') AND m.delivery_id IS NOT NULL) OR
                (t.status='ready' AND json_extract(receipt.receipt,'$.task.rev')=t.rev
                 AND json_extract(receipt.receipt,'$.task.status')='ready'
                 AND json_extract(receipt.receipt,'$.claim_blocker.reason') IS NOT NULL))
-        ORDER BY t.id LIMIT ?3";
-    let mut statement = conn.prepare_cached(sql).map_err(sql_error)?;
+        ORDER BY t.id LIMIT ?3");
+    let mut statement = conn.prepare_cached(&sql).map_err(sql_error)?;
     let rows = statement
         .query_map(params![after, task_id, limit as i64], |row| {
             Ok((
@@ -3920,6 +3948,17 @@ pub(crate) fn owner_inbox_task_waits(
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, i64>(10)?,
                 row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?
+                    .map(|reason| {
+                        Ok::<_, rusqlite::Error>(TaskStateWait {
+                            reason,
+                            delivery_id: row.get(13)?,
+                            since_ms: row.get(14)?,
+                            hold_due_ms: row.get(15)?,
+                            hold_probe_active: row.get(16)?,
+                        })
+                    })
+                    .transpose()?,
             ))
         })
         .map_err(sql_error)?;
@@ -3941,6 +3980,7 @@ pub(crate) fn owner_inbox_task_waits(
                 dispatch_state,
                 changed_at_ms,
                 intent_reason,
+                state_wait,
             )| {
                 let outcome = receipt
                     .as_deref()
@@ -4009,6 +4049,7 @@ pub(crate) fn owner_inbox_task_waits(
                         .map(read_task_enum_value)
                         .transpose()
                         .map_err(sql_error)?,
+                    state_wait,
                 })
             },
         )

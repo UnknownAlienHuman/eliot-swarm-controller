@@ -1244,27 +1244,16 @@ impl Default for SwitchAttentionConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SessionGrowthAttentionConfig {
-    #[serde(default = "default_attention_enabled")]
-    pub(crate) enabled: bool,
-    /// Automatic switching after session-growth attention is opt-in.
-    #[serde(default)]
-    pub(crate) switch: bool,
-}
-
-impl Default for SessionGrowthAttentionConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            switch: false,
-        }
-    }
-}
-
 fn default_attention_enabled() -> bool {
     true
+}
+
+// Keep only presence for the cutover notice. The old values have no policy effect.
+fn retired_growth_setting<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 fn ignore_legacy_repeated_command_failure<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -1289,8 +1278,12 @@ pub(crate) struct AttentionConfig {
     pub(crate) agent_lost: SwitchAttentionConfig,
     #[serde(default)]
     pub(crate) provider_refusal: SwitchAttentionConfig,
-    #[serde(default)]
-    pub(crate) session_growth: SessionGrowthAttentionConfig,
+    #[serde(
+        default,
+        rename = "session_growth",
+        deserialize_with = "retired_growth_setting"
+    )]
+    legacy_session_growth: bool,
     /// Retained only so existing deny-unknown-fields configuration continues to load.
     #[serde(
         rename = "repeated_command_failure",
@@ -1368,14 +1361,18 @@ pub(crate) struct DaemonConfig {
     pub(crate) heavy_cpu_secs: i64,
     #[serde(default = "default_heavy_rss_bytes")]
     pub(crate) heavy_rss_bytes: i64,
-    /// Context occupancy that warns, in thousandths (800 is 0.8). Integer
-    /// for TOML simplicity; validated to the (0, 1000] range.
-    #[serde(default = "default_session_growth_ratio_permille")]
-    pub(crate) session_growth_ratio_permille: i64,
-    /// Native session file size that warns, in bytes, where the harness
-    /// exposes a documented size source.
-    #[serde(default = "default_session_file_bytes")]
-    pub(crate) session_file_bytes: i64,
+    #[serde(
+        default,
+        rename = "session_growth_ratio_permille",
+        deserialize_with = "retired_growth_setting"
+    )]
+    legacy_growth_ratio: bool,
+    #[serde(
+        default,
+        rename = "session_file_bytes",
+        deserialize_with = "retired_growth_setting"
+    )]
+    legacy_growth_file_size: bool,
     /// Maximum seconds Swarm waits after turn end for an Agent-started
     /// background process to exit before delivering a still-running Swarm note.
     #[serde(default = "default_background_wake_max_wait_secs")]
@@ -1425,8 +1422,8 @@ impl Default for DaemonConfig {
             heavy_wall_secs: default_heavy_wall_secs(),
             heavy_cpu_secs: default_heavy_cpu_secs(),
             heavy_rss_bytes: default_heavy_rss_bytes(),
-            session_growth_ratio_permille: default_session_growth_ratio_permille(),
-            session_file_bytes: default_session_file_bytes(),
+            legacy_growth_ratio: false,
+            legacy_growth_file_size: false,
             background_wake_max_wait_secs: default_background_wake_max_wait_secs(),
             checkpoint_max_file_bytes: default_checkpoint_max_file_bytes(),
             checkpoint_max_total_bytes: default_checkpoint_max_total_bytes(),
@@ -1456,14 +1453,6 @@ fn default_heavy_cpu_secs() -> i64 {
 
 fn default_heavy_rss_bytes() -> i64 {
     core::DEFAULT_HEAVY_RSS_BYTES as i64
-}
-
-fn default_session_growth_ratio_permille() -> i64 {
-    (core::DEFAULT_SESSION_GROWTH_RATIO * 1000.0) as i64
-}
-
-fn default_session_file_bytes() -> i64 {
-    core::DEFAULT_SESSION_FILE_BYTES as i64
 }
 
 fn default_background_wake_max_wait_secs() -> i64 {
@@ -1537,18 +1526,6 @@ impl DaemonConfig {
                 "config.toml: daemon.heavy_rss_bytes must be a positive integer",
             ));
         }
-        if self.session_growth_ratio_permille <= 0 || self.session_growth_ratio_permille > 1000 {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.session_growth_ratio_permille must be within (0, 1000]",
-            ));
-        }
-        if self.session_file_bytes <= 0 {
-            return Err(core::Error::new(
-                ErrorCode::ProfileError,
-                "config.toml: daemon.session_file_bytes must be a positive integer",
-            ));
-        }
         if self.background_wake_max_wait_secs <= 0
             || self.background_wake_max_wait_secs > core::MAX_BACKGROUND_WAKE_MAX_WAIT_SECS
         {
@@ -1584,8 +1561,8 @@ impl DaemonConfig {
             heavy_wall_secs: self.heavy_wall_secs,
             heavy_cpu_secs: self.heavy_cpu_secs,
             heavy_rss_bytes: self.heavy_rss_bytes,
-            session_growth_ratio_permille: self.session_growth_ratio_permille,
-            session_file_bytes: self.session_file_bytes,
+            legacy_growth_ratio: self.legacy_growth_ratio,
+            legacy_growth_file_size: self.legacy_growth_file_size,
             background_wake_max_wait_secs: self.background_wake_max_wait_secs,
             checkpoint_max_file_bytes: self.checkpoint_max_file_bytes,
             checkpoint_max_total_bytes: self.checkpoint_max_total_bytes,
@@ -1619,22 +1596,6 @@ impl DaemonConfig {
                 core::Error::new(
                     ErrorCode::ConfigError,
                     "observe heavy RSS threshold is out of range",
-                )
-            })?,
-        };
-        thresholds.validate()?;
-        Ok(thresholds)
-    }
-
-    pub(crate) fn session_growth_thresholds(&self) -> core::Result<core::SessionGrowthThresholds> {
-        let thresholds = core::SessionGrowthThresholds {
-            context_ratio: f64::from(
-                i32::try_from(self.session_growth_ratio_permille).unwrap_or(1000),
-            ) / 1000.0,
-            file_bytes: u64::try_from(self.session_file_bytes).map_err(|_| {
-                core::Error::new(
-                    ErrorCode::ConfigError,
-                    "observe session file threshold is out of range",
                 )
             })?,
         };
@@ -1746,8 +1707,12 @@ struct ProfileEntry {
     account: Option<String>,
     #[serde(default, rename = "max_live")]
     legacy_max_live: Option<u64>,
-    #[serde(default)]
-    context_ceiling_tokens: Option<i64>,
+    #[serde(
+        default,
+        rename = "context_ceiling_tokens",
+        deserialize_with = "retired_growth_setting"
+    )]
+    legacy_context_ceiling: bool,
     #[serde(default, rename = "quota_reserve_percent")]
     _legacy_quota_reserve: Option<serde::de::IgnoredAny>,
     #[serde(default, rename = "quota_unknown")]
@@ -2044,9 +2009,6 @@ fn resolve_profile_in(config: &FileConfig, source: &str, name: &str) -> core::Re
         offset: entry.span().start,
     };
     let mut snapshot = snapshot_from_entry(name, entry.get_ref(), site.offset, source)?;
-    if let Some(ceiling) = entry.get_ref().context_ceiling_tokens {
-        snapshot["context_ceiling_tokens"] = json!(ceiling);
-    }
     // Freeze the configured cloud MCP hostname (if any) beside the MCP
     // policy so harness plugins can apply the owner-identity HTTP arm
     // without reading owner config. Snapshots that predate the field read
@@ -2569,7 +2531,26 @@ pub(crate) fn load_daemon_config(data_root: &Path) -> core::Result<DaemonConfig>
     let Some((config, _)) = read_config(data_root)? else {
         return Ok(DaemonConfig::default());
     };
-    config.daemon.validate()
+    let daemon = config.daemon.validate()?;
+    if daemon.legacy_growth_ratio
+        || daemon.legacy_growth_file_size
+        || daemon.attention.legacy_session_growth
+        || config
+            .profiles
+            .values()
+            .any(|profile| profile.get_ref().legacy_context_ceiling)
+    {
+        static NOTICE: std::sync::Once = std::sync::Once::new();
+        NOTICE.call_once(|| {
+            crate::logging::record(
+                &core::SecretPolicy::default(),
+                "config.retired_session_growth_settings_ignored",
+                &[],
+                None,
+            );
+        });
+    }
+    Ok(daemon)
 }
 
 /// Current Owner capacity policy for admission and overview readback.
@@ -2737,16 +2718,6 @@ fn snapshot_from_entry(
     let harness = entry.harness.trim();
     if !core::api::is_supported_harness(harness) {
         return Err(site.error("harness", "unsupported harness", ErrorCode::Unsupported));
-    }
-    if entry
-        .context_ceiling_tokens
-        .is_some_and(|ceiling| ceiling <= 0)
-    {
-        return Err(site.error(
-            "context_ceiling_tokens",
-            "must be a positive token count",
-            ErrorCode::ProfileError,
-        ));
     }
     reject_unmapped(
         site,

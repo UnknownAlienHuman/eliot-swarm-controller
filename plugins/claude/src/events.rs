@@ -3806,26 +3806,21 @@ impl EventProcessor {
         // The stream binds the latest assistant message. Its finalized
         // transcript entry provides occupancy and the result supplies capacity.
         let session_id = self.status.session_id.clone().unwrap_or_default();
-        let roots = transcript_config_roots();
         let latest_message = self.latest_context_message.take();
         let latest_model = latest_message.as_ref().map(|(model, _)| model.clone());
         if let Some(model) = &latest_model {
             data["effective_model"] = json!(model);
         }
-        let transcript = tokio::task::spawn_blocking(move || {
-            transcript_usage_in(&roots, &session_id, latest_message)
-        })
-        .await
-        .ok()
-        .flatten();
-        let mut session_usage = result_session_usage(
-            record,
-            latest_model.as_deref(),
-            transcript.and_then(|(_, context)| context),
-        );
-        if let Some(usage) = session_usage.as_mut() {
-            usage.session_file_bytes = transcript.map(|(size, _)| size);
-        }
+        let context_used = if let Some(message) = latest_message {
+            let roots = transcript_config_roots();
+            tokio::task::spawn_blocking(move || transcript_usage_in(&roots, &session_id, message))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let session_usage = result_session_usage(record, latest_model.as_deref(), context_used);
         let final_text = self.final_text.take();
         if self.empty_after_tool_hooks > 0 {
             data["empty_after_tool_hooks"] =

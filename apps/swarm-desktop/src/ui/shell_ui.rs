@@ -526,6 +526,10 @@ impl DesktopApp {
                         // read again from the daemon.
                         self.set_status("Swarm is running again.");
                         self.load_queue(context);
+                        if self.main == Main::Inbox {
+                            self.read_inbox(context);
+                            self.read_inbox_counts(context);
+                        }
                         if self.chat.convo.is_some() {
                             self.start_snapshot(context);
                         }
@@ -570,6 +574,9 @@ impl DesktopApp {
                         self.load_projects(context);
                     }
                     self.load_agents(context, None);
+                    if self.main == Main::Inbox {
+                        self.read_inbox(context);
+                    }
                 }
             }
             ShellMsg::QueueLoaded(read) => {

@@ -20,6 +20,7 @@ pub(super) use recovery::{
 const METHOD: &str = "swarm.switch";
 const PROVIDER_FAILURE: &str = "provider_failure";
 const PROVIDER_AUTHORITY: &str = "provider_authority";
+// Decode historical reservations so the original switch worker can settle them.
 const SESSION_GROWTH_AUTHORITY: &str = "session_growth_authority";
 const OWNER_AUTOMATION: &str = "owner_automation";
 const CONTINUATION: &str = "continuation";
@@ -31,7 +32,6 @@ pub type SwitchLiveCheckout = (String, i64, String, String);
 
 pub struct SwitchReservation<'a> {
     pub owner_process: Option<&'a OwnerProcess>,
-    pub profile_authority: Option<[u8; 32]>,
     pub audit_revision: Option<i64>,
     pub source_checkout: Option<(&'a str, &'a str)>,
     pub live_checkouts: &'a [SwitchLiveCheckout],
@@ -1520,12 +1520,10 @@ impl Store {
     ) -> Result<Change<SwitchResponse>> {
         let SwitchReservation {
             owner_process,
-            profile_authority,
             audit_revision,
             source_checkout,
             live_checkouts,
         } = reservation;
-        let charge_switch = principal != "owner" || profile_authority.is_some();
         if let Some(value) = self.replay_switch(principal, request)? {
             return Ok(Change {
                 value,
@@ -1538,9 +1536,6 @@ impl Store {
             if let Some((root, key)) = source_checkout {
                 args[SOURCE_CHECKOUT_ROOT] = json!(root);
                 args[SOURCE_CHECKOUT_KEY] = json!(key);
-            }
-            if let Some(authority) = profile_authority {
-                args[SESSION_GROWTH_AUTHORITY] = json!(authority);
             }
             let tx = self
                 .connection
@@ -1580,7 +1575,7 @@ impl Store {
                 &digest,
                 now,
                 Some(live_checkouts),
-                charge_switch,
+                principal != "owner",
             )?;
             annotate_owner_events(&tx, &mut change.events, owner_process)?;
             commit_transaction(tx, &self.write_faulted)?;

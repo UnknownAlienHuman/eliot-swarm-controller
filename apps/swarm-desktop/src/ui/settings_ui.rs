@@ -138,7 +138,7 @@ const INDEX: &[(Page, &str, &str)] = &[
     (
         Page::Attention,
         "Attention",
-        "no progress stuck lost refusal session growth monitoring reaction",
+        "no progress stuck lost refusal monitoring reaction",
     ),
     (
         Page::Accounts,

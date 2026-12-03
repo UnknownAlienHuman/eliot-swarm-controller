@@ -443,14 +443,11 @@ fn open_transcript(roots: &[PathBuf], session_id: &str) -> Option<File> {
 pub(crate) fn transcript_usage_in(
     roots: &[PathBuf],
     session_id: &str,
-    latest_message: Option<(String, String)>,
-) -> Option<(u64, Option<i64>)> {
+    (model, message_id): (String, String),
+) -> Option<i64> {
     let mut file = open_transcript(roots, session_id)?;
     let size = file.metadata().ok()?.len();
-    let context = latest_message.and_then(|(model, message_id)| {
-        transcript_context(&mut file, size, session_id, &model, &message_id)
-    });
-    Some((size, context))
+    transcript_context(&mut file, size, session_id, &model, &message_id)
 }
 
 fn transcript_context(
@@ -494,9 +491,7 @@ fn transcript_context(
 /// included) and estimated, so they map to a session-scoped snapshot with
 /// source `claude:result`, never to turn expenditure and never converted.
 /// Any mapped value yields a fact; only when all are absent is there no
-/// session fact, so completion proceeds without one. The transcript file
-/// size is filled by the caller (it needs the retained session id), never
-/// guessed here.
+/// session fact, so completion proceeds without one.
 pub(crate) fn result_session_usage(
     record: &Value,
     latest_model: Option<&str>,
@@ -521,7 +516,6 @@ pub(crate) fn result_session_usage(
             amount: Some(amount),
             unit: Some("usd_estimate".to_owned()),
         }),
-        session_file_bytes: None,
         source: Some("claude:result".to_owned()),
         observed_at: None,
     };
