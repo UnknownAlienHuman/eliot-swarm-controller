@@ -187,7 +187,7 @@ pub(super) fn project_into(
     project_launch_intents(connection, now, items, &mut liveness, &[])?;
     project_task_owner_waits(connection, now, items, None)?;
     project_task_scoped_waits(connection, now, items, None, None)?;
-    project_runtime_journal_waits(connection, now, items, None)?;
+    project_supervisor_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
     project_folder_timer_waits(connection, now, items, None)?;
     project_timers(connection, now, items, &mut liveness, &[])?;
@@ -225,10 +225,11 @@ pub(crate) fn project_item(
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
+            || subject.starts_with("daemon-restart:")
             || subject.starts_with("update-stop:"))
     {
         let mut items = Vec::new();
-        project_runtime_journal_waits(db, now, &mut items, Some(subject))?;
+        project_supervisor_waits(db, now, &mut items, Some(subject))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::LaunchQueue
@@ -621,7 +622,7 @@ fn project_task_scoped_waits(
     Ok(())
 }
 
-fn project_runtime_journal_waits(
+fn project_supervisor_waits(
     db: &Connection,
     now: i64,
     items: &mut dyn OwnerInboxItemSink,
@@ -632,7 +633,7 @@ fn project_runtime_journal_waits(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
-                OR thread GLOB 'update-stop:*')
+                OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*')
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error)?;
@@ -643,9 +644,9 @@ fn project_runtime_journal_waits(
         let admitted = row.get(2).map_err(sql_error)?;
         let raw: String = row.get(3).map_err(sql_error)?;
         let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
-            crate::Error::new(ErrorCode::Corrupt, "Runtime wait Envelope is invalid")
+            crate::Error::new(ErrorCode::Corrupt, "Supervisor wait Envelope is invalid")
         })?;
-        let (retention, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
+        let (informational, actions) = match subject.split(':').collect::<Vec<_>>().as_slice() {
             [_, "agent", agent_id, _] => (
                 false,
                 vec![action("inspect", "agent.get", json!({"id": agent_id}))],
@@ -655,6 +656,7 @@ fn project_runtime_journal_waits(
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             ),
             [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
+            ["daemon-restart", id] if ulid::Ulid::from_string(id).is_ok() => (true, Vec::new()),
             ["update-stop", id] if !id.is_empty() => (
                 false,
                 vec![action("inspect", "command.get", json!({"id": id}))],
@@ -662,7 +664,7 @@ fn project_runtime_journal_waits(
             _ => {
                 return Err(crate::Error::new(
                     ErrorCode::Corrupt,
-                    "Runtime wait scope is invalid",
+                    "Supervisor wait scope is invalid",
                 ));
             }
         };
@@ -677,7 +679,7 @@ fn project_runtime_journal_waits(
             actions,
         );
         apply_owner_wait(db, &mut entry, Some(delivery), wait)?;
-        entry.blocks_work = !retention;
+        entry.blocks_work = !informational;
         items.push(entry);
     }
     Ok(())

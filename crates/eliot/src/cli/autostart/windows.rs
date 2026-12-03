@@ -3,22 +3,23 @@ use eliot_daemon::DataDir;
 use serde_json::Value;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 #[expect(
     clippy::disallowed_types,
     reason = "Windows CLI autostart launches the owner-selected PowerShell helper."
 )]
 use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: usize = 16 * 1024;
-const RESTART_COUNT: u32 = 3;
 
 // Fixed code only. Canonical paths and the already-quoted action arguments enter
 // through the child environment, never through script interpolation.
 const TASK_SCHEDULER_SCRIPT: &str = r##"
 $ErrorActionPreference = 'Stop'
+$restartCount = [int]$env:SWARM_AUTOSTART_RESTART_COUNT
+$restartInterval = [string]$env:SWARM_AUTOSTART_RESTART_INTERVAL
 
 function Test-TaskUser($UserId, $Sid) {
     if ([string]::Equals([string]$UserId, $Sid, [StringComparison]::OrdinalIgnoreCase)) { return $true }
@@ -58,7 +59,7 @@ function Test-ExpectedTask($Task, $TaskName, $Description, $Sid, $Executable, $A
     if (-not $settings.Enabled -or -not $settings.StartWhenAvailable) { return $false }
     if ($settings.DisallowStartIfOnBatteries -or $settings.StopIfGoingOnBatteries) { return $false }
     if ([int]$settings.MultipleInstances -ne 2) { return $false }
-    if ([int]$settings.RestartCount -ne 3 -or [string]$settings.RestartInterval -ne 'PT1M') { return $false }
+    if ([int]$settings.RestartCount -ne $restartCount -or [string]$settings.RestartInterval -ne $restartInterval) { return $false }
     if ([string]$settings.ExecutionTimeLimit -ne 'PT0S') { return $false }
     return $true
 }
@@ -69,7 +70,7 @@ function Write-Result($State, $Name) {
         task = $Name
         scope = 'current_user'
         trigger = 'logon'
-        restart_on_failure = @{ interval_seconds = 60; max_restarts = 3 }
+        restart_on_failure = @{ interval_seconds = [int]$env:SWARM_AUTOSTART_RESTART_INTERVAL_SECONDS; max_restarts = $restartCount }
     }))
 }
 
@@ -82,7 +83,7 @@ function Write-Plan($Operation, $Would, $Action, $Xml) {
         description = $description
         scope = 'current_user'
         trigger = 'logon'
-        restart_on_failure = @{ interval_seconds = 60; max_restarts = 3 }
+        restart_on_failure = @{ interval_seconds = [int]$env:SWARM_AUTOSTART_RESTART_INTERVAL_SECONDS; max_restarts = $restartCount }
         action = $Action
         task_xml = $Xml
         os_mutations = $false
@@ -109,8 +110,8 @@ function New-DaemonTask($Service, $Description, $Sid, $Executable, $Arguments) {
     $settings.DisallowStartIfOnBatteries = $false
     $settings.StopIfGoingOnBatteries = $false
     $settings.MultipleInstances = 2
-    $settings.RestartCount = 3
-    $settings.RestartInterval = 'PT1M'
+    $settings.RestartCount = $restartCount
+    $settings.RestartInterval = $restartInterval
     $settings.ExecutionTimeLimit = 'PT0S'
 
     $action = $definition.Actions.Create(0)
@@ -226,6 +227,111 @@ pub(super) async fn install(
     let result = run_task_scheduler(operation, &root, Some((&executable, &arguments))).await?;
     report_result(&result, json_output);
     Ok(0)
+}
+
+pub(in crate::cli) async fn run_scheduled_daemon(data_dir: &Path) -> Result<u8, Failure> {
+    use eliot_daemon::crash::{
+        DAEMON_RESTART_LIMIT, DaemonRestartBudget, RestartManager, record_restart_failure,
+    };
+
+    let data = eliot_client::DataDir::open_existing(data_dir)
+        .map_err(|_| Failure::new(1, "scheduled daemon data directory is unavailable"))?;
+    let root = data.path().to_path_buf();
+
+    let executable = std::env::current_exe()
+        .map_err(|_| Failure::new(1, "scheduled daemon executable is unavailable"))?;
+    if !executable.is_file() {
+        return Err(Failure::new(
+            1,
+            "scheduled daemon executable is unavailable",
+        ));
+    }
+
+    let owner_stop_before = owner_stop_stamp(&root)?;
+    let mut budget = DaemonRestartBudget::default();
+    loop {
+        if owner_stop_changed(&root, owner_stop_before)? || another_daemon_owns_root(&root)? {
+            return Ok(0);
+        }
+        budget.record_start();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The Windows scheduled action supervises the exact installed Swarm executable."
+        )]
+        #[expect(
+            clippy::disallowed_types,
+            reason = "The Windows scheduled action owns this foreground daemon child."
+        )]
+        let mut command = Command::new(&executable);
+        let child = command
+            .arg("--data-dir")
+            .arg(&root)
+            .args(["daemon", "--foreground"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+
+        if let Ok(mut child) = child {
+            let status = child.wait().await.map_err(|_| {
+                Failure::new(
+                    1,
+                    "scheduled daemon child outcome is unknown; automatic retry stopped",
+                )
+            })?;
+            if status.success() {
+                return Ok(0);
+            }
+        }
+
+        if owner_stop_changed(&root, owner_stop_before)? || another_daemon_owns_root(&root)? {
+            return Ok(0);
+        }
+        if budget.exhausted() {
+            record_restart_failure(
+                &root,
+                ulid::Ulid::generate(),
+                RestartManager::WindowsTaskScheduler,
+            )
+            .map_err(|_| Failure::new(1, "could not persist daemon restart exhaustion evidence"))?;
+            return Err(Failure::new(
+                1,
+                "Windows scheduled daemon restart limit reached; see swarm status for recovery",
+            ));
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The scheduled action waits for the shared daemon restart interval."
+        )]
+        sleep(DAEMON_RESTART_LIMIT.retry_delay()).await;
+    }
+}
+
+fn another_daemon_owns_root(root: &Path) -> Result<bool, Failure> {
+    let info = eliot_client::daemon_info(root)
+        .map_err(|_| Failure::new(1, "could not verify scheduled daemon ownership"))?;
+    let Some(info) = info else {
+        return Ok(false);
+    };
+    eliot_client::daemon_alive(&info)
+        .map_err(|_| Failure::new(1, "could not verify scheduled daemon ownership"))
+}
+
+fn owner_stop_stamp(root: &Path) -> Result<Option<SystemTime>, Failure> {
+    match fs::metadata(root.join(eliot_client::data_dir::OWNER_STOP_FILE)) {
+        Ok(metadata) => metadata
+            .modified()
+            .map(Some)
+            .map_err(|_| Failure::new(1, "could not inspect owner stop evidence")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Failure::new(1, "could not inspect owner stop evidence")),
+    }
+}
+
+fn owner_stop_changed(root: &Path, before: Option<SystemTime>) -> Result<bool, Failure> {
+    let after = owner_stop_stamp(root)?;
+    Ok(after.is_some() && after != before)
 }
 
 pub(super) async fn uninstall(
@@ -400,7 +506,7 @@ fn daemon_arguments(root: &Path) -> Result<String, Failure> {
             "data directory cannot be represented losslessly for Task Scheduler",
         )
     })?;
-    let arguments = ["--data-dir", root, "daemon", "--foreground"]
+    let arguments = ["--data-dir", root, "daemon", "run-scheduled-daemon"]
         .iter()
         .map(|argument| quote_windows_argument(argument))
         .collect::<Vec<_>>()
@@ -441,6 +547,13 @@ async fn run_task_scheduler(
     root: &Path,
     action: Option<(&Path, &str)>,
 ) -> Result<Value, Failure> {
+    let limit = eliot_daemon::crash::DAEMON_RESTART_LIMIT;
+    let retry_delay = limit.retry_delay();
+    let restart_interval = if retry_delay.as_secs().is_multiple_of(60) {
+        format!("PT{}M", retry_delay.as_secs() / 60)
+    } else {
+        format!("PT{}S", retry_delay.as_secs())
+    };
     let powershell = powershell_executable()?;
     #[expect(
         clippy::disallowed_methods,
@@ -461,6 +574,15 @@ async fn run_task_scheduler(
         ])
         .env("SWARM_AUTOSTART_OPERATION", operation)
         .env("SWARM_AUTOSTART_DATA_DIR", root)
+        .env(
+            "SWARM_AUTOSTART_RESTART_COUNT",
+            limit.burst.saturating_sub(1).to_string(),
+        )
+        .env("SWARM_AUTOSTART_RESTART_INTERVAL", restart_interval)
+        .env(
+            "SWARM_AUTOSTART_RESTART_INTERVAL_SECONDS",
+            retry_delay.as_secs().to_string(),
+        )
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -568,9 +690,16 @@ fn report_result(result: &Value, json_output: bool) {
                 outln!("{xml}");
             }
         }
-        "installed" => outln!(
-            "installed current-user logon task {task}; retries up to {RESTART_COUNT} failures at one-minute intervals"
-        ),
+        "installed" => {
+            let limit = eliot_daemon::crash::DAEMON_RESTART_LIMIT;
+            outln!(
+                "installed current-user logon task {task}; Task Scheduler retries up to {} action-start failures at {}-second intervals, and the action stops daemon restarts after {} starts within {} seconds",
+                limit.burst.saturating_sub(1),
+                limit.retry_delay().as_secs(),
+                limit.burst,
+                limit.interval.as_secs(),
+            )
+        }
         "already_installed" => {
             outln!("daemon autostart already installed for the current user: {task}")
         }
