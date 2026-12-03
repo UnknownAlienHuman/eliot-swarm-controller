@@ -828,11 +828,15 @@ async fn replay_agent_source(
     };
     let mut retained = false;
     for (frame, digest, batch) in journal.pending().await? {
-        let Batch::Agent { mut batch, refused } = batch else {
-            return Err(Error::new(
-                ErrorCode::SourceIntegrity,
-                "Agent journal contains an unrelated source",
-            ));
+        let (mut batch, refused, child) = match batch {
+            Batch::Agent { batch, refused } => (batch, refused, false),
+            Batch::Child { batch, .. } => (batch, Vec::new(), true),
+            Batch::Task(_) => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Agent journal contains an unrelated source",
+                ));
+            }
         };
         let batch = if journal.is_producer_source(frame).await? {
             if !producer_exited {
@@ -864,7 +868,11 @@ async fn replay_agent_source(
         };
         {
             let mut store = host.store.lock().await;
-            let commit = store.put_batch(batch, now_ms())?;
+            let commit = if child {
+                store.put_native_child_batch(agent_id, generation, batch, now_ms())?
+            } else {
+                store.put_batch(batch, now_ms())?
+            };
             host.bus.publish(&commit.events);
             drop(store);
             journal.ack(frame, digest, &commit.ack).await?;
