@@ -287,13 +287,108 @@ struct AssignmentActionDefinition {
     goal: Option<eliot_core::api::AssignmentGoal>,
 }
 
+#[derive(Clone)]
 pub(crate) struct FolderTaskChecks {
     pub(crate) revision: i64,
     pub(crate) required: Vec<(String, ProjectPolicyCheck)>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct FolderTaskTarget {
+    pub(crate) key: String,
+    pub(crate) folder: String,
+    pub(crate) goal: AssignmentGoal,
+    pub(crate) project_id: String,
+    pub(crate) project_scope: Vec<String>,
+    pub(crate) check_name: String,
+    pub(crate) workflow_revision: i64,
+    pub(crate) project_revision: i64,
+}
+
+/// Validate the typed launch projection used by the later folder-to-Task cutover.
+/// This deliberately shares the doctor mapping rules above; callers still decide
+/// whether the assignment has crossed its durable cutover fence.
+pub(crate) fn folder_task_target(
+    action: &SubmitCommand,
+    projects: &[ProjectRegistrationConfig],
+    workflow: &Result<FolderTaskChecks, Error>,
+) -> Result<Option<FolderTaskTarget>, Error> {
+    let Some(assignment) = action.args.get("assignment") else {
+        return Ok(None);
+    };
+    let key = assignment
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment key is missing"))?;
+    let folder = assignment
+        .get("folder")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment folder is missing"))?;
+    let workspace = action
+        .args
+        .get("workspace")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment workspace is missing"))?;
+    if action.args.get("goal").is_some() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "an inline launch Goal override has no folder Task mapping",
+        ));
+    }
+    let goal = assignment
+        .get("goal")
+        .cloned()
+        .ok_or_else(|| Error::new(ErrorCode::Unsupported, "folder assignment has no Goal"))
+        .and_then(|value| {
+            serde_json::from_value::<AssignmentGoal>(value)
+                .map_err(|_| Error::new(ErrorCode::Invalid, "assignment goal is invalid"))
+        })?;
+    goal.validate()?;
+    let (check_name, workflow_revision) = goal_check_mapping(&goal, workspace, projects, workflow)
+        .map_err(|reason| Error::new(ErrorCode::Unsupported, reason))?;
+    let canonical_workspace = std::fs::canonicalize(workspace).map_err(|_| {
+        Error::new(
+            ErrorCode::Unavailable,
+            "assignment project checkout is unavailable",
+        )
+    })?;
+    let project = projects
+        .iter()
+        .find(|project| {
+            std::fs::canonicalize(&project.path)
+                .ok()
+                .is_some_and(|path| path == canonical_workspace)
+        })
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Unsupported,
+                "assignment workspace is not a configured project",
+            )
+        })?;
+    Ok(Some(FolderTaskTarget {
+        key: key.to_owned(),
+        folder: folder.to_owned(),
+        goal,
+        project_id: project.id.clone(),
+        project_scope: project
+            .policy
+            .as_ref()
+            .map(|policy| {
+                if policy.scope.is_empty() {
+                    vec!["**".to_owned()]
+                } else {
+                    policy.scope.clone()
+                }
+            })
+            .unwrap_or_else(|| vec!["**".to_owned()]),
+        check_name: check_name.to_owned(),
+        workflow_revision,
+        project_revision: 0,
+    }))
+}
+
 /// Classify the configured legacy contract for the later admission switch.
-pub(super) fn folder_compatibility(
+pub(crate) fn folder_compatibility(
     rules: &[RuleDefinition],
     config: &AutomationConfig,
     projects: &[ProjectRegistrationConfig],
@@ -317,6 +412,9 @@ pub(super) fn folder_compatibility(
             };
             if launch.goal.is_some() {
                 result.blockers.push("An inline launch Goal override has no folder Task mapping.".into());
+            }
+            if launch.no_policy.is_some() || timer.limit.is_some() || timer.once_per.is_some() {
+                result.blockers.push("A launch policy override or timer-specific limit requires the legacy folder timer.".into());
             }
             if !Path::new(&assignment.folder).is_absolute() {
                 result.blockers.push("The brief folder must be an absolute path.".into());

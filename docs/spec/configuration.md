@@ -891,7 +891,9 @@ Child completion cleanup uses the worktree removal quiet period. The age-based
 sweep leaves direct-child worktree retirement to the guarded completion path.
 `auto_cleanup_after` defaults to seven days and accepts a positive duration
 such as `"14d"`. It does not delay verified Cargo caches of quiescent terminal
-Agents. Every automatic apply uses the
+Agents or clean stopped-Agent worktrees whose exact tip is reachable from
+origin's freshly verified default branch. The sweep archives that tip before
+early worktree removal. Every automatic apply uses the
 [cleanup retention policy](coordination.md#registered-artifacts-and-cleanup-k69) through
 the same guarded plan and apply path as the cleanup UI and CLI.
 

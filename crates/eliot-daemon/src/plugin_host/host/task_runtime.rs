@@ -855,7 +855,7 @@ impl PluginHost {
             }
             return Err(Error::new(
                 ErrorCode::NativeNotDispatched,
-                "Task initial turn was already dispatched or superseded",
+                "Task initial turn was not admitted",
             ));
         };
         let send = TaskAttemptInitialSendParams {
@@ -972,28 +972,24 @@ impl PluginHost {
             }
             .ok_or_else(|| Error::new(ErrorCode::NotFound, "Task stop intent was not found"))?;
             receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
-            let Some(identity) = intent.process_identity.clone() else {
-                let proof = eliot_store::TaskStopProof::ConfirmedAbsent {
+            receipt.process = intent.process_identity;
+            let proof = if let Some(proof) = intent.workspace.and_then(|work| work.stop_proof) {
+                // A parked Attempt can already have closed custody from a different stop operation.
+                proof
+            } else if let Some(identity) = &receipt.process {
+                let exit_code = self
+                    .prove_task_plugin_exit(&scope, &intent.custody_namespace, identity)
+                    .await?;
+                self.recover_task_pending_source(&scope).await?;
+                eliot_store::TaskStopProof::ProcessExited {
+                    identity: identity.clone(),
+                    exit_code,
                     observed_at_ms: now_ms(),
-                };
-                let change = self.state.store.lock().await.record_task_stop_proof(
-                    &scope,
-                    &proof,
-                    now_ms(),
-                )?;
-                self.state.bus.publish(&change.events);
-                receipt.state = TaskRuntimeState::Stopped;
-                return Ok(());
-            };
-            receipt.process = Some(identity.clone());
-            receipt.exit_code = self
-                .prove_task_plugin_exit(&scope, &intent.custody_namespace, &identity)
-                .await?;
-            self.recover_task_pending_source(&scope).await?;
-            let proof = eliot_store::TaskStopProof::ProcessExited {
-                identity: identity.clone(),
-                exit_code: receipt.exit_code,
-                observed_at_ms: now_ms(),
+                }
+            } else {
+                eliot_store::TaskStopProof::ConfirmedAbsent {
+                    observed_at_ms: now_ms(),
+                }
             };
             let change =
                 self.state
@@ -1002,7 +998,15 @@ impl PluginHost {
                     .await
                     .record_task_stop_proof(&scope, &proof, now_ms())?;
             self.state.bus.publish(&change.events);
-            self.retire_task_plugin(&scope, &identity);
+            if let eliot_store::TaskStopProof::ProcessExited {
+                identity,
+                exit_code,
+                ..
+            } = proof
+            {
+                receipt.exit_code = exit_code;
+                self.retire_task_plugin(&scope, &identity);
+            }
             receipt.state = TaskRuntimeState::Stopped;
             Ok(())
         }

@@ -6,7 +6,7 @@
 - `python3 -I check.py ../implementation/automata.md` — актуальные канонические автоматы по таблицам. Архивная v2.6 не содержит всех обязательных полей нового checker.
 - `python3 -I deps.py <корень репозитория>` — запрещённые рёбра крейтов.
 - `python3 -I scc.py <src-dir> [предел]` — все SCC размера ≥ 2 и максимальный размер; `--json` даёт машинный результат, `--revision <git-ref>` читает источник из Git без второго worktree.
-- `python3 -I docs/swarm/tools/codemap.py` из корня репозитория — манифест судьбы старого кода [code-map.toml](../code-map.toml), подробно в разделе «codemap.py» ниже. Без аргументов проверяются закрытые этапы и наименьший незакрытый этап. `--stage N` печатает и проверяет этап N как preview; `--open-stage N` перед открытием проверяет, что N — следующий незакрытый этап.
+- `python3 -I docs/swarm/tools/codemap.py` из корня репозитория — манифест судьбы старого кода [code-map.toml](../code-map.toml), подробно в разделе «codemap.py» ниже. The default checks closed stages, the earliest unfinished stage and any stage whose backlog section says `Open alongside earlier stages.` Use `--stage N` to preview and `--open-stage N` to audit an open stage.
 - `python3 -I docs/swarm/tools/target_docs.py` из корня репозитория — ссылки на текущий Rust-код в целевых документах.
 - `python3 -I docs/swarm/tools/ratchet.py` из корня репозитория — все проверки и сравнение порогов с базовой веткой (`GITHUB_BASE_REF`, `SWARM_RATCHET_BASE_REF` или локальный `main`). CI загружает полную историю, чтобы база была доступна.
 - Пересборка документов: `python3 -I split_v26.py ../archive/spec-v2.6.md ..`, затем `build_index.py` и `build_backlog.py` с теми же аргументами, затем `coverage.py`. Пересборка затирает ручные правки в собранных файлах: после того как документы начали жить своей жизнью, правьте их напрямую, а скрипты сборки оставьте как историю.
@@ -82,7 +82,7 @@ On first registration, the checker derives the baseline from Git source. Existin
 - `edits = [{ stage = N, what = "...", refs = ["crates/name/src/file.rs:12-14"], symbols = ["module::name"] }]`. Нужны непустые stage (0..12) и what; refs и symbols необязательны для описания, но без них edit не закрывает ребро. `what` — пояснение для человека, не машинное доказательство. `refs` указывает строку/диапазон, `symbols` — Rust-имя или путь имён; одиночный символ совпадает с последним сегментом ссылки.
 - `whole_file = true` разрешён для fate rewrite или donor, у которых есть target. Поле означает, что меняется целый исходный файл, поэтому все его старые исходящие ссылки исчезают. Fate rewrite/donor без этой отметки не закрывает несвязанные рёбра автоматически; fate delete закрывает их, когда исходный файл удалён.
 - Закрытый этап (все пункты backlog.md отмечены) и файл с fate delete или donor этого этапа в дереве — ошибка.
-- Обычный запуск проверяет рёбра закрытых этапов и наименьшего незакрытого этапа. `--stage N` добавляет N к проверке и печатает судьбы/edits этапа как preview; `--open-stage N` проверяет, что N — следующий незакрытый этап.
+- `--open-stage N` accepts the earliest unfinished stage or an explicitly opened parallel stage. Both are covered by the default edge audit. Completion still follows the backlog checkboxes.
 
 Границы:
 

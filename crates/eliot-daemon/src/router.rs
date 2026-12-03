@@ -5298,6 +5298,29 @@ impl Router {
         Ok(Some(admission))
     }
 
+    pub(crate) async fn commit_folder_timer_slot(
+        &self,
+        state: &TimerStateView,
+        slot: TimerSlotCommit,
+        rule_revision: i64,
+        input: eliot_store::FolderTaskInput,
+        now: i64,
+    ) -> Result<Option<TimerSlotAdmission>> {
+        let secrets = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        if !self.rule_firings_open() {
+            return Ok(None);
+        }
+        self.flush_task_controls(&mut store)?;
+        let admission =
+            store.commit_folder_timer_slot(state, slot, rule_revision, input, &secrets, now)?;
+        self.publish_locked(&admission.events);
+        if admission.is_new {
+            self.signal_progress();
+        }
+        Ok(Some(admission))
+    }
+
     pub(crate) fn subscribe_rule_events(&self) -> broadcast::Receiver<Event> {
         self.inner.bus.subscribe()
     }

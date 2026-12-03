@@ -12,6 +12,12 @@ use eliot_plugin::native_child::ChildLifecycle;
 pub(super) const MAX_CHILD_THREADS: usize = 256;
 const MAX_EARLY_FRAMES_PER_CHILD: usize = 128;
 const MAX_CHILD_BUFFER_BYTES: usize = 256 * 1024;
+
+pub(super) enum UnavailableChild {
+    Unresolved,
+    Retired,
+}
+
 pub(super) struct ChildState {
     binding: ChildBinding,
     writes_blocked: bool,
@@ -509,8 +515,11 @@ impl EventProcessor {
                 self.child_pending.remove(&id);
                 self.release_child_buffer(&id);
                 self.child_early_lost.remove(&id);
-                if self.children.is_bound(&id) && self.child_unknown.len() < MAX_CHILD_THREADS {
-                    self.child_unknown.insert(id);
+                if self.children.is_bound(&id)
+                    && self.unavailable_children.len() < MAX_CHILD_THREADS
+                {
+                    self.unavailable_children
+                        .insert(id, UnavailableChild::Unresolved);
                 }
             }
             self.collect_orphan_child_state();
@@ -766,7 +775,7 @@ impl EventProcessor {
             return;
         }
         if self.child_pending.contains_key(child_thread)
-            || self.child_unknown.contains(child_thread)
+            || self.unavailable_children.contains_key(child_thread)
         {
             return;
         }
@@ -781,6 +790,12 @@ impl EventProcessor {
         let Some(child_thread) = frame_thread_id(&params).map(str::to_owned) else {
             return;
         };
+        if matches!(
+            self.unavailable_children.get(&child_thread),
+            Some(UnavailableChild::Retired)
+        ) {
+            return;
+        }
         if method == "thread/started" {
             if let Err(error) = self.observe_thread_started(&params).await {
                 self.handle_thread_started_error(&child_thread, error).await;
@@ -806,6 +821,7 @@ impl EventProcessor {
             .child_states
             .get(&child_thread)
             .is_some_and(|state| state.writes_blocked)
+            || self.unavailable_children.contains_key(&child_thread)
         {
             return;
         }
@@ -813,15 +829,6 @@ impl EventProcessor {
             && !self.children.is_bound(&child_thread)
             && !self.children.is_unconfirmed(&child_thread)
             && !self.child_pending.contains_key(&child_thread)
-            && !self.child_unknown.contains(&child_thread)
-        {
-            return;
-        }
-        if !self
-            .child_states
-            .get(&child_thread)
-            .is_some_and(|state| state.ready_committed)
-            && self.child_unknown.contains(&child_thread)
         {
             return;
         }
@@ -836,36 +843,24 @@ impl EventProcessor {
                 return;
             }
             if self.child_pending.contains_key(&child_thread) {
-                match self.ensure_child_registered(&child_thread).await {
-                    Ok(()) => {
-                        if !self
-                            .child_states
-                            .get(&child_thread)
-                            .is_some_and(|state| state.ready_committed)
-                        {
-                            self.buffer_child_frame(
-                                &child_thread,
-                                BufferedNativeFrame::Notification {
-                                    method: method.to_owned(),
-                                    params,
-                                },
-                            );
-                            return;
-                        }
-                    }
-                    Err(_) => {
-                        if self.child_unknown.contains(&child_thread) {
-                            return;
-                        }
-                        self.buffer_child_frame(
-                            &child_thread,
-                            BufferedNativeFrame::Notification {
-                                method: method.to_owned(),
-                                params,
-                            },
-                        );
-                        return;
-                    }
+                let registered = self.ensure_child_registered(&child_thread).await.is_ok();
+                if self.unavailable_children.contains_key(&child_thread) {
+                    return;
+                }
+                if !registered
+                    || !self
+                        .child_states
+                        .get(&child_thread)
+                        .is_some_and(|state| state.ready_committed)
+                {
+                    self.buffer_child_frame(
+                        &child_thread,
+                        BufferedNativeFrame::Notification {
+                            method: method.to_owned(),
+                            params,
+                        },
+                    );
+                    return;
                 }
             } else {
                 self.buffer_child_frame(
@@ -950,7 +945,7 @@ impl EventProcessor {
             .child_buffers
             .keys()
             .chain(self.child_early_lost.iter())
-            .chain(self.child_unknown.iter())
+            .chain(self.unavailable_children.keys())
             .chain(self.child_pending.keys())
             .filter(|id| {
                 !self.child_states.contains_key(id.as_str())
@@ -974,7 +969,7 @@ impl EventProcessor {
             }
             self.child_early_lost.remove(&id);
             if !self.children.is_bound(&id) {
-                self.child_unknown.remove(&id);
+                self.unavailable_children.remove(&id);
             }
         }
     }
@@ -992,11 +987,15 @@ impl EventProcessor {
         if self.child_states.contains_key(child_thread) {
             return Ok(());
         }
-        if self.child_unknown.contains(child_thread) {
-            return Err(Error::new(
-                ErrorCode::NotAllowed,
-                "Codex child registration was rejected",
-            ));
+        match self.unavailable_children.get(child_thread) {
+            Some(UnavailableChild::Retired) => return Ok(()),
+            Some(UnavailableChild::Unresolved) => {
+                return Err(Error::new(
+                    ErrorCode::NotAllowed,
+                    "Codex child registration was rejected",
+                ));
+            }
+            None => {}
         }
         if let Some(retained) = self.child_pending.get(child_thread).cloned() {
             return self
@@ -1080,7 +1079,18 @@ impl EventProcessor {
                 self.child_pending.remove(child_thread);
                 self.release_child_buffer(child_thread);
                 self.child_early_lost.remove(child_thread);
-                self.child_unknown.insert(child_thread.to_owned());
+                if error.code == ErrorCode::IdConflict
+                    && error.failure_where.as_deref()
+                        == Some("store.native_child.retired_producer_generation")
+                {
+                    // Parent-side activity can still be recorded on the live
+                    // parent. The retired child's stream cannot accept events.
+                    self.unavailable_children
+                        .insert(child_thread.to_owned(), UnavailableChild::Retired);
+                    return Ok(());
+                }
+                self.unavailable_children
+                    .insert(child_thread.to_owned(), UnavailableChild::Unresolved);
                 if !late {
                     self.record_gap("Codex child registration was rejected")
                         .await?;

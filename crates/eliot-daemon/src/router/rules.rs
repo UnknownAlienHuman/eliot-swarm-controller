@@ -27,7 +27,11 @@ use eliot_core::{
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::{RuleCatchUpAction, RuleCatchUpAdmission, TimerSlotAdmission};
-use std::{collections::HashSet, path::Path, sync::atomic::Ordering};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
 
 pub(super) fn timer_readback(
     store: &eliot_store::Store,
@@ -47,6 +51,69 @@ pub(super) fn timer_readback(
 }
 
 impl Router {
+    pub(crate) async fn folder_task_context(
+        &self,
+        key: &str,
+    ) -> Result<(bool, Result<crate::automation::FolderTaskChecks>, PathBuf)> {
+        let store = self.inner.store.lock().await;
+        let cutover = store.assignment_task_cutover(key)?;
+        let workflow = store.current_workflow_policy().and_then(|policy| {
+            let revision = policy.workflow_rev;
+            let required = store.required_task_checks_for_workflow(revision)?;
+            Ok(crate::automation::FolderTaskChecks { revision, required })
+        });
+        Ok((cutover, workflow, self.inner.data_root.clone()))
+    }
+
+    pub(crate) async fn verify_folder_task_project(
+        &self,
+        id: &str,
+    ) -> Result<ProjectRegistrationView> {
+        let registration = self
+            .inner
+            .store
+            .lock()
+            .await
+            .get_project_registration("owner", id)?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::Unavailable,
+                    "Folder Task project is not registered",
+                )
+            })?;
+        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
+            .await?;
+        let origin = registration
+            .git
+            .as_ref()
+            .and_then(|git| git.publication.as_ref())
+            .and_then(|publication| publication.remotes.get("origin"))
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "Folder Task project needs an approved origin publication target",
+                )
+            })?;
+        crate::git_actions::validate_approved_endpoint(origin)?;
+        Ok(registration)
+    }
+
+    pub(crate) async fn folder_task_id(&self, key: &str, brief: &str) -> Result<Option<String>> {
+        self.inner.store.lock().await.folder_task_id(key, brief)
+    }
+
+    pub(crate) async fn sync_folder_timer_wait(
+        &self,
+        rule: &str,
+        wait: Option<&eliot_core::api::OwnerWait>,
+    ) -> Result<()> {
+        self.inner
+            .store
+            .lock()
+            .await
+            .sync_folder_timer_wait(rule, wait, now_ms())
+    }
+
     pub(crate) async fn require_assignment_slot(&self, key: &str, max_busy: u64) -> Result<()> {
         self.inner
             .store
@@ -412,6 +479,31 @@ impl Router {
             }
         };
         let is_assignment = command.args.get("assignment").is_some();
+        if is_assignment && rule_principal == "owner" {
+            match crate::automation::assignment::task_source_plan(self, &definition, &command).await
+            {
+                Ok(Some(plan)) => {
+                    let result = self
+                        .run_folder_timer(&request, &timer, expected_rule_revision, plan)
+                        .await;
+                    return match result {
+                        Ok(parent) => RpcReply::encode(parent).map_err(|_| {
+                            Error::new(ErrorCode::Internal, "timer.run result could not be encoded")
+                        }),
+                        Err(error) => {
+                            self.timer_run_error_after_replay(&rule_principal, &request, error)
+                                .await
+                        }
+                    };
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return self
+                        .timer_run_error_after_replay(&rule_principal, &request, error)
+                        .await;
+                }
+            }
+        }
         let prepared_result = if request.include.is_some() && !is_assignment {
             Err(Error::new(
                 ErrorCode::Invalid,
@@ -497,6 +589,54 @@ impl Router {
         request.validate_response(&parent)?;
         RpcReply::encode(parent)
             .map_err(|_| Error::new(ErrorCode::Internal, "timer.run result could not be encoded"))
+    }
+
+    async fn run_folder_timer(
+        &self,
+        request: &TimerRunRequest,
+        state: &TimerStateView,
+        rule_revision: i64,
+        plan: crate::automation::assignment::FolderTaskPlan,
+    ) -> Result<Command> {
+        if self.rule_has_open_actions("owner", &request.rule).await? {
+            self.sync_folder_timer_wait(
+                &request.rule,
+                Some(&crate::automation::folder_timer_readback_wait()),
+            )
+            .await?;
+            return Err(Error::new(
+                ErrorCode::Busy,
+                "Waiting for legacy folder timer readback",
+            ));
+        }
+        self.sync_folder_timer_wait(&request.rule, None).await?;
+        let task = crate::automation::assignment::prepare_task_source(
+            self,
+            plan,
+            request.include.as_deref(),
+        )
+        .await?;
+        let secrets = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        if !self.rule_firings_open() {
+            return Err(Error::new(ErrorCode::Unavailable, "automation is draining"));
+        }
+        self.flush_task_controls(&mut store)?;
+        let admission = store.admit_manual_folder_timer_run(
+            request,
+            state,
+            rule_revision,
+            task,
+            &secrets,
+            now_ms(),
+        )?;
+        self.publish_locked(&admission.events);
+        if admission.is_new {
+            self.signal_progress();
+        }
+        admission
+            .parent
+            .ok_or_else(|| Error::new(ErrorCode::Busy, "Waiting for legacy folder timer readback"))
     }
 
     async fn replay_timer_run(
