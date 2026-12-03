@@ -105,6 +105,8 @@ struct AgentJournalSource {
     journal: journal::Journal,
     daemon: watch::Receiver<Option<PeerClient>>,
     policy: eliot_core::SecretPolicy,
+    agent_id: String,
+    generation: i64,
 }
 
 impl<R> Peer<R>
@@ -407,11 +409,15 @@ impl CommitSink {
         journal: journal::Journal,
         daemon: watch::Receiver<Option<PeerClient>>,
         policy: eliot_core::SecretPolicy,
+        owner: (&str, i64),
     ) {
+        self.client = self.client.clone().following(daemon.clone());
         self.agent_journal = Some(AgentJournalSource {
             journal,
             daemon,
             policy,
+            agent_id: owner.0.to_owned(),
+            generation: owner.1,
         });
     }
 
@@ -457,13 +463,28 @@ impl CommitSink {
             .filter(|event| event.kind == eliot_core::UNCLASSIFIED_NATIVE_EVENT)
             .count() as i64;
         let expected_cursor = batch.cursor.clone();
-        let (ack, retained) = if let Some(source) = &self.agent_journal {
-            let (ack, frame, digest) = self
-                .put_producer_agent_batch(source, batch, deadline)
-                .await?;
-            (ack, Some((&source.journal, frame, digest)))
-        } else {
-            (self.put_batch(batch, deadline).await?, None)
+        let (ack, retained) = match &self.agent_journal {
+            Some(source)
+                if batch.agent_id == source.agent_id && batch.generation == source.generation =>
+            {
+                let (ack, frame, digest) = self
+                    .put_producer_agent_batch(source, batch, deadline)
+                    .await?;
+                (ack, Some((&source.journal, frame, digest)))
+            }
+            Some(source) => {
+                // The daemon checks that a projected child belongs to the
+                // authenticated parent before admitting its batch.
+                let peer = source.daemon.borrow().clone().ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::TransportClosed,
+                        "Runtime has no daemon attachment",
+                    )
+                })?;
+                let sink = CommitSink::new(peer, self.credential.clone());
+                (sink.put_batch(batch, deadline).await?, None)
+            }
+            None => (self.put_batch(batch, deadline).await?, None),
         };
         let actual_count = match (ack.first_seq, ack.last_seq) {
             (0, 0) => Some(0),

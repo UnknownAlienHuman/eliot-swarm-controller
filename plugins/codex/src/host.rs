@@ -39,8 +39,8 @@ use eliot_plugin::{
     DiscoverParams, InitializeParams, MAX_EVENT_BYTES, MAX_TEXT_BYTES, ObserverAttachParams,
     ObserverDetachParams, ObserverSnapshotParams, Peer, PeerClient, PluginManifest, RpcRequest,
     protocol::{
-        AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, ProfileStoreParams,
-        stream_sources,
+        AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, NativeTurnEvidenceRequest,
+        ProfileStoreParams, stream_sources,
     },
     resume::ResumePreflight,
     session::{
@@ -64,7 +64,7 @@ use std::{
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
-    time::{Instant, MissedTickBehavior, interval},
+    time::{Instant, MissedTickBehavior, interval, timeout_at},
 };
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -134,9 +134,9 @@ impl TaskSession {
         Ok(())
     }
 
-    async fn settle_turn_for_shutdown(&mut self) -> Result<()> {
+    async fn settle_turn_for_shutdown(&mut self, stop: &CommandScope) -> Result<()> {
         let turn = self.event_turn.borrow().clone();
-        let turn_id = match turn {
+        let (scope, turn_id) = match turn {
             TaskEventTurn::Idle => return Ok(()),
             TaskEventTurn::Pending { .. } => {
                 return Err(Error::new(
@@ -144,25 +144,55 @@ impl TaskSession {
                     "Codex Task shutdown could not identify the dispatched turn",
                 ));
             }
-            TaskEventTurn::Bound { turn_id, .. } => turn_id,
+            TaskEventTurn::Bound { scope, turn_id, .. } => (scope, turn_id),
         };
         if self.completed_turn.borrow().as_ref() == Some(&turn_id) {
             return Ok(());
         }
+        let params = task_interrupt_params(&self.native_ref, &turn_id)?;
         let until = Instant::now() + RPC_TIMEOUT;
-        let params = serde_json::to_value(NativeTurnInterruptParams {
-            thread_id: self.native_ref.clone(),
-            turn_id: turn_id.clone(),
-        })
-        .map_err(|_| Error::new(ErrorCode::Internal, "Task interrupt could not be encoded"))?;
-        // An interrupt response can race a natural completion or be lost.
-        // Only the exact terminal fact committed by source intake closes the turn.
-        let _ = self.client.call("turn/interrupt", params, until).await;
-        tokio::time::timeout_at(
-            until,
+        let interrupt = async {
+            self.fact_sink
+                .retain(
+                    &scope,
+                    eliot_core::NativeEvent {
+                        kind: "turn.notice".to_owned(),
+                        native_id: stop.op_id.clone(),
+                        data: json!({"code":"task_shutdown_interrupt", "turn_id":turn_id, "stop":stop}),
+                        ts: None,
+                    },
+                )
+                .await?;
+            if self
+                .fact_sink
+                .begin_interrupt(&stop.op_id, stop.rev, &params)
+                .await?
+            {
+                let _ = self.client.call("turn/interrupt", params, until).await;
+            }
+            Ok::<_, Error>(())
+        };
+        // A native reply can be lost. Only source acknowledgement closes the turn.
+        let settled = async {
             self.completed_turn
-                .wait_for(|completed| completed.as_ref() == Some(&turn_id)),
-        )
+                .wait_for(|completed| completed.as_ref() == Some(&turn_id))
+                .await
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Unknown,
+                        "Codex Task source closed before terminal turn acknowledgement",
+                    )
+                })?;
+            Ok(())
+        };
+        tokio::pin!(settled);
+        tokio::time::timeout_at(until, async {
+            tokio::select! {
+                biased;
+                result = &mut settled => result,
+                result = interrupt => { result?; settled.await }
+            }
+        })
         .await
         .map_err(|_| {
             Error::new(
@@ -170,14 +200,15 @@ impl TaskSession {
                 "Codex Task shutdown timed out waiting for terminal turn acknowledgement",
             )
         })?
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::Unknown,
-                "Codex Task source closed before terminal turn acknowledgement",
-            )
-        })?;
-        Ok(())
     }
+}
+
+fn task_interrupt_params(thread_id: &str, turn_id: &str) -> Result<Value> {
+    serde_json::to_value(NativeTurnInterruptParams {
+        thread_id: thread_id.to_owned(),
+        turn_id: turn_id.to_owned(),
+    })
+    .map_err(|_| Error::new(ErrorCode::Internal, "Task interrupt could not be encoded"))
 }
 
 #[derive(Clone)]
@@ -958,43 +989,18 @@ async fn observe_task_facts(
                         ErrorCode::Timeout,
                         "Task deadline elapsed before the native turn was bound. Read back the original command.",
                     ))?;
-                    let encoded = serde_json::to_value(NativeTurnInterruptParams {
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.to_owned(),
-                    })
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::Internal,
-                            "Task deadline interrupt could not be encoded",
-                        )
-                    })?;
-                    let recorded = tokio::time::timeout(
-                        RPC_TIMEOUT,
-                        source.runtime.journal.begin(
-                            op,
-                            Some(scope.rev),
-                            "turn/interrupt",
-                            &encoded,
-                        ),
-                    )
-                    .await
-                    .map_err(|_| {
-                        Error::new(
-                            ErrorCode::PlatformIo,
-                            "Task Runtime could not establish a durable deadline interrupt intent",
-                        )
-                    })?;
-                    if let Err(error) = recorded {
-                        return Err(source.report_journal_error(error).await);
-                    }
+                    let encoded = task_interrupt_params(&thread_id, turn_id)?;
+                    let send = source.begin_interrupt(&op, scope.rev, &encoded).await?;
                     interrupted_at = Some(events::task_clock_now()?);
-                    let client = native.clone();
-                    tokio::spawn(async move {
-                        // Only a native terminal fact closes the interrupt boundary.
-                        let _ = client
-                            .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
-                            .await;
-                    });
+                    if send {
+                        let client = native.clone();
+                        tokio::spawn(async move {
+                            // Only a native terminal fact closes the interrupt boundary.
+                            let _ = client
+                                .call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT)
+                                .await;
+                        });
+                    }
                     continue;
                 }
                 Some(remaining)
@@ -1364,6 +1370,26 @@ async fn retain_task_notification(
 }
 
 impl TaskFactSink {
+    async fn begin_interrupt(&self, operation: &str, rev: i64, params: &Value) -> Result<bool> {
+        let recorded = tokio::time::timeout(
+            RPC_TIMEOUT,
+            self.runtime
+                .journal
+                .begin_task_interrupt(operation.to_owned(), rev, params),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                "Task Runtime could not establish a durable interrupt intent",
+            )
+        })?;
+        match recorded {
+            Ok(send) => Ok(send),
+            Err(error) => Err(self.report_journal_error(error).await),
+        }
+    }
+
     async fn retain_deadline(
         &self,
         scope: &CommandScope,
@@ -1903,6 +1929,7 @@ impl CodexPlugin {
             "native.archive" => self.native_archive(&request.params).await,
             "native.unarchive" => self.native_unarchive(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
+            "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
             "agent.attach" => self.attach(&request.params).await,
             "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
@@ -1920,7 +1947,7 @@ impl CodexPlugin {
             "agent.command" => self.command(&request.params).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
             "agent.stop" => self.stop(&request.params).await,
-            "shutdown" => self.shutdown().await,
+            "shutdown" => self.shutdown(&request.params).await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
                 "Codex plugin method is not implemented",
@@ -1936,6 +1963,23 @@ impl CodexPlugin {
             |error| session.native_client.diagnostic_error(error),
             |_| Error::new(ErrorCode::Unknown, ""),
         )
+    }
+
+    async fn task_turn_evidence(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some()
+                || self.task_session.is_some()
+                || self.failed_start.is_some()
+                || self.failed_attach.is_some()
+                || self.observer.is_some(),
+            "Codex",
+            "task.turn_evidence",
+        )?;
+        let request: NativeTurnEvidenceRequest =
+            decode(raw, "Codex task.turn_evidence params are invalid")?;
+        let (launch, secrets, metadata_secrets) =
+            self.reader_launch(&request.profile, &request.target_environment)?;
+        crate::history::task_read(request, launch, metadata_secrets, secrets).await
     }
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
@@ -3092,27 +3136,33 @@ impl CodexPlugin {
                                 text.clone(),
                             ))],
                             thread_id: session.native_ref.clone(),
-                        }),
+                        })
+                        .map_err(|_| {
+                            Error::new(ErrorCode::Internal, "Codex Task steer could not be encoded")
+                        })?,
                     ),
                     TaskTurnAction::Interrupt => (
                         "turn/interrupt",
-                        serde_json::to_value(NativeTurnInterruptParams {
-                            thread_id: session.native_ref.clone(),
-                            turn_id: command.turn_id.clone(),
-                        }),
+                        task_interrupt_params(&session.native_ref, &command.turn_id)?,
                     ),
                 };
-                let params = params.map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Codex Task turn control could not be encoded",
-                    )
-                })?;
-                match session
-                    .client
-                    .call(method, params, Instant::now() + RPC_TIMEOUT)
-                    .await
+                let reply = if command.action == TaskTurnAction::Interrupt
+                    && !session
+                        .fact_sink
+                        .begin_interrupt(&command.scope.op_id, command.scope.rev, &params)
+                        .await?
                 {
+                    Err(Error::new(
+                        ErrorCode::Unknown,
+                        "Task turn already has a journaled interrupt",
+                    ))
+                } else {
+                    session
+                        .client
+                        .call(method, params, Instant::now() + RPC_TIMEOUT)
+                        .await
+                };
+                match reply {
                     Ok(value) => {
                         let confirmed = match command.action {
                             TaskTurnAction::Steer { .. } => {
@@ -5162,6 +5212,60 @@ impl CodexPlugin {
         }
     }
 
+    async fn send_event_status(session: &AgentSession) -> Result<events::EventStatus> {
+        let published = session.events.status();
+        if published.failure.is_some() || published.active_turn_id.is_none() {
+            return Ok(published);
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        // Store can release a send as soon as it commits the terminal event.
+        // Ask the event actor after that commit, before trusting its snapshot.
+        let status = session.events.current_status(until).await?;
+        let Some((thread_id, turn_id)) = session
+            .thread_id
+            .as_deref()
+            .zip(status.active_turn_id.as_deref())
+            .filter(|_| status.failure.is_none())
+        else {
+            return Ok(status);
+        };
+        if !session
+            .current_turn
+            .as_ref()
+            .is_some_and(|(command, turn)| {
+                turn == turn_id && status.active_command_id.as_deref() == Some(command.as_str())
+            })
+        {
+            return Ok(status);
+        }
+        let Some(turn) = find_owned_turn(&session.native_client, thread_id, turn_id, until).await?
+        else {
+            return Ok(status);
+        };
+        if !matches!(
+            turn["status"].as_str(),
+            Some("completed" | "interrupted" | "failed")
+        ) {
+            return Ok(status);
+        }
+        let final_text = timeout_at(
+            until,
+            read_final_text(&session.native_client, thread_id, turn_id, &session.secrets),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Codex terminal readback timed out",
+            )
+        })??;
+        session
+            .events
+            .settle_readback(thread_id.to_owned(), turn, final_text, until)
+            .await?;
+        session.events.current_status(until).await
+    }
+
     async fn send_command(&mut self, params: AgentCommandParams) -> Result<Value> {
         let session = self.session.as_mut().ok_or_else(|| {
             Error::new(ErrorCode::BadState, "Codex Agent session has not started")
@@ -5188,7 +5292,17 @@ impl CodexPlugin {
                 "Codex input exceeds 512 KiB",
             ));
         }
-        let event_status = session.events.status();
+        let event_status = Self::send_event_status(session).await.map_err(|error| {
+            contextual_error(
+                error,
+                ErrorCode::NativeNotDispatched,
+                format!(
+                    "Codex could not reconcile the previous turn. Run swarm interrupt {} before sending again.",
+                    session.agent_id
+                ),
+            )
+            .with_where("plugin.codex.command.send")
+        })?;
         if let Some(reason) = event_status.failure {
             return Err(Error::new(ErrorCode::NativeNotDispatched, reason)
                 .with_where(crate::capabilities::SEND_SOURCE_GATE_LOCATION)
@@ -5199,7 +5313,13 @@ impl CodexPlugin {
         }
         if event_status.active_turn_id.is_some() {
             return Err(
-                Error::new(ErrorCode::Busy, "Codex already has an active turn")
+                Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    format!(
+                        "Codex still has an unresolved active turn. Run swarm interrupt {} before sending again.",
+                        session.agent_id
+                    ),
+                )
                     .with_where("plugin.codex.command.send")
                     .with_origin(
                         eliot_core::FailureOrigin::Swarm,
@@ -5504,19 +5624,8 @@ impl CodexPlugin {
             return Ok(result);
         };
         let Some(turn_id) = bound_turn else {
-            if event_status.active_turn_id.is_some() {
-                return Err(Error::new(
-                    ErrorCode::NativeNotDispatched,
-                    "Codex is running a turn that this interrupt did not capture",
-                ));
-            }
-            let thread = read_owned_thread(&session.native_client, &thread_id)
-                .await
-                .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
-            return eliot_plugin::session::idle_interrupt_result(
-                &params.command_id,
-                thread_state(&thread) == "idle",
-            );
+            return Self::interrupt_owned_native_turn(session, &thread_id, &params.command_id)
+                .await;
         };
         let interrupt_params = NativeTurnInterruptParams {
             thread_id,
@@ -5558,6 +5667,84 @@ impl CodexPlugin {
                 Ok(result)
             }
         }
+    }
+
+    async fn interrupt_owned_native_turn(
+        session: &AgentSession,
+        thread_id: &str,
+        command_id: &str,
+    ) -> Result<Value> {
+        // Leave time within the daemon's ten-second Owner interrupt budget
+        // to deliver the reply. A timeout after the native call stays unknown.
+        let until = Instant::now() + Duration::from_secs(8);
+        let (thread, latest) = timeout_at(until, async {
+            let thread = read_owned_thread(&session.native_client, thread_id).await?;
+            let latest = if matches!(thread_state(&thread), "busy" | "waiting") {
+                read_latest_native_turn_status(&session.native_client, thread_id).await?
+            } else {
+                None
+            };
+            Ok::<_, Error>((thread, latest))
+        })
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex active turn readback timed out",
+            )
+        })?
+        .map_err(|error| error.with_code(ErrorCode::NativeNotDispatched))?;
+        if thread_state(&thread) == "idle" {
+            return eliot_plugin::session::idle_interrupt_result(command_id, true);
+        }
+        let Some((turn_id, _)) = latest.filter(|(_, status)| status == "inProgress") else {
+            return Ok(rejected_control(
+                "Codex could not verify an exact active turn. Use swarm stop to end the session.",
+            ));
+        };
+        let params = serde_json::to_value(NativeTurnInterruptParams {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.clone(),
+        })
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Codex interrupt params could not be encoded",
+            )
+        })?;
+        let result = session
+            .native_client
+            .call("turn/interrupt", params, until)
+            .await;
+        let terminal = find_owned_turn(&session.native_client, thread_id, &turn_id, until)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|turn| {
+                matches!(
+                    turn["status"].as_str(),
+                    Some("completed" | "interrupted" | "failed")
+                )
+            });
+        if terminal {
+            return Ok(json!({
+                "state": "applied",
+                "command_id": command_id,
+                "turn_id": null,
+                "native_turn_id": turn_id,
+                "interrupt_confirmed": true,
+            }));
+        }
+        if let Err(error) = result
+            && native_no_write(error.code.as_str())
+        {
+            return Ok(rejected_control(
+                "Codex refused the verified native interrupt",
+            ));
+        }
+        Ok(unknown_control(
+            "Codex could not confirm that the interrupted turn ended. Use swarm stop if it remains active.",
+        ))
     }
 
     async fn reply_request(&mut self, params: AgentCommandParams) -> Result<Value> {
@@ -5793,15 +5980,28 @@ impl CodexPlugin {
         Ok(json!({"state": "applied"}))
     }
 
-    async fn shutdown(&mut self) -> Result<Value> {
-        self.shutdown_all(false).await
+    async fn shutdown(&mut self, raw: &Value) -> Result<Value> {
+        let stop = if let Some(session) = &self.task_session {
+            let scope: CommandScope =
+                decode(raw, "Codex Task shutdown requires the original Stop scope")?;
+            scope.validate()?;
+            validate_task_owner_scope(&session.start_scope, &scope)?;
+            Some(scope)
+        } else {
+            None
+        };
+        self.shutdown_all(stop.as_ref(), false).await
     }
 
     async fn shutdown_owned(&mut self) {
-        let _ = self.shutdown_all(true).await;
+        let _ = self.shutdown_all(None, true).await;
     }
 
-    async fn shutdown_all(&mut self, best_effort: bool) -> Result<Value> {
+    async fn shutdown_all(
+        &mut self,
+        stop: Option<&CommandScope>,
+        best_effort: bool,
+    ) -> Result<Value> {
         if let Some(observer) = self.observer.as_mut() {
             let result = observer
                 .shutdown(Instant::now() + crate::discovery::READ_TIMEOUT)
@@ -5812,8 +6012,8 @@ impl CodexPlugin {
         }
         self.observer = None;
         if let Some(mut session) = self.task_session.take() {
-            if !best_effort {
-                session.settle_turn_for_shutdown().await?;
+            if let Some(stop) = stop {
+                session.settle_turn_for_shutdown(stop).await?;
             }
             let until = Instant::now() + RPC_TIMEOUT;
             let result = session.native.terminate(best_effort, until).await;
@@ -6008,7 +6208,7 @@ async fn discover_models(client: &NativeClient) -> Result<Vec<NativeModelEntry>>
     Ok(entries)
 }
 
-async fn read_owned_thread(client: &NativeClient, thread_id: &str) -> Result<Value> {
+pub(super) async fn read_owned_thread(client: &NativeClient, thread_id: &str) -> Result<Value> {
     let response: ThreadReadback = serde_json::from_value(
         client
             .call(

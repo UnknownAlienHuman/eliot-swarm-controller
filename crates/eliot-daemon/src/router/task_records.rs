@@ -238,6 +238,18 @@ impl Router {
         {
             return Err(unsupported("the launch selects a native route or checkout"));
         }
+        if let Some((field, _)) = [
+            ("max_turns", goal.max_turns),
+            ("max_rounds", goal.max_rounds),
+            ("max_without_progress", goal.max_without_progress),
+        ]
+        .into_iter()
+        .find(|(_, bound)| bound.is_some())
+        {
+            return Err(unsupported(&format!(
+                "the Task workflow does not enforce the Goal's {field} limit"
+            )));
+        }
         if goal.check_cwd.is_some()
             || goal.check_timeout_retry_safe
             || goal.cadence_ms.is_some()

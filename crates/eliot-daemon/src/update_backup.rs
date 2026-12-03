@@ -902,32 +902,68 @@ fn prove_runtime_command(
                 && intent.initial_turn_state.is_some_and(witnessed)
         }));
     }
-    // A deadline interrupt is proven against the notice fact retained just
-    // before it was journaled: the command revision must match the fact's
-    // retained task revision, and the payload digest must match the
-    // interrupt params rebuilt from the start intent's native thread ref
-    // and the notice's turn id. The outcome itself stays on the normal
-    // pending readback path.
+    // Prove the original intent and rebuild its exact native parameters.
+    // The sending frame itself does not prove a terminal turn outcome.
     if command.method == "turn/interrupt" {
         let Some(rev) = command.rev else {
             return Ok(false);
         };
-        let Some((kind, fact_rev, data)) = store.restore_task_source_fact(start, &command.op_id)?
-        else {
-            return Ok(false);
-        };
-        let Some(turn_id) = data["turn_id"].as_str().filter(|turn| !turn.is_empty()) else {
-            return Ok(false);
-        };
-        if rev != fact_rev || kind != "turn.notice" || data["code"] != "runtime_deadline" {
-            return Ok(false);
-        }
         let Some(thread_id) = store
             .task_runtime_intent(start)?
             .and_then(|intent| intent.native_ref)
         else {
             return Ok(false);
         };
+        let turn_id =
+            if let Some(admission) = store.task_turn_admission(&start.task, &command.op_id)? {
+                let Some(turn) = admission.interrupt_turn(start, rev) else {
+                    return Ok(false);
+                };
+                if terminal {
+                    let receipt = store.task_turn_control_receipt(&admission, None)?;
+                    if receipt.terminal_outcome.is_none()
+                        && receipt.state == eliot_core::api::TaskTurnControlState::Unknown
+                    {
+                        return Ok(false);
+                    }
+                }
+                turn.to_owned()
+            } else {
+                let Some((kind, fact_rev, data)) =
+                    store.restore_task_source_fact(start, &command.op_id)?
+                else {
+                    return Ok(false);
+                };
+                if kind != "turn.notice" {
+                    return Ok(false);
+                }
+                match data["code"].as_str() {
+                    Some("runtime_deadline") if rev == fact_rev => {}
+                    Some("task_shutdown_interrupt") => {
+                        let scope = eliot_core::CommandScope {
+                            op_id: command.op_id.clone(),
+                            rev,
+                            ..start.clone()
+                        };
+                        if serde_json::from_value::<eliot_core::CommandScope>(data["stop"].clone())
+                            .ok()
+                            .as_ref()
+                            != Some(&scope)
+                            || !store.task_runtime_intent(&scope)?.is_some_and(|intent| {
+                                intent.intent_kind == TaskIntentKind::Stop
+                                    && witnessed(intent.dispatch_state)
+                            })
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    _ => return Ok(false),
+                }
+                let Some(turn) = data["turn_id"].as_str().filter(|turn| !turn.is_empty()) else {
+                    return Ok(false);
+                };
+                turn.to_owned()
+            };
         let expected = journal::digest(&serde_json::json!({
             "threadId": thread_id,
             "turnId": turn_id,
