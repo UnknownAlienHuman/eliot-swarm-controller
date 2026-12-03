@@ -8,7 +8,7 @@ use eliot_core::api::{
     TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
     TaskInfraFixedRequest, TaskInterruptRequest, TaskKind, TaskListRequest, TaskListResponse,
     TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest,
-    TaskPlanResponse, TaskResult, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
+    TaskPlanResponse, TaskResult, TaskResumeRequest, TaskStatus, TaskSteerRequest, TaskStopRequest,
     TaskTurnAction, TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_store::{
@@ -55,7 +55,7 @@ impl Router {
     ) -> Result<RpcReply<TaskGateGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        task_reply(self.inner.store.lock().await.task_gate(&request.task_id)?)
+        task_reply(self.inner.store.lock().await.task_gate(&request)?)
     }
 
     pub(super) async fn task_gate_decide(
@@ -651,10 +651,20 @@ impl Router {
                 if let Some(reason) = stop.as_mut().and_then(|stop| stop.reason.as_mut()) {
                     *reason = policy.redact_bounded(reason, 4096);
                 }
+                let gate = if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                    None
+                } else {
+                    store
+                        .task_gate(&TaskGateGetRequest {
+                            task_id: request.task_id.clone(),
+                            workspace_id: None,
+                        })?
+                        .gate
+                };
                 Some(eliot_core::api::TaskDetailState {
                     stop,
                     budget: store.task_budget(&request.task_id)?,
-                    gate: store.task_gate(&request.task_id)?.gate,
+                    gate,
                     wait: store.task_current_wait(&request.task_id, now_ms())?,
                     decisions: store.task_decisions(&request.task_id, now_ms())?,
                     edit_goal: (definition.goal.len() <= 12 * 1024

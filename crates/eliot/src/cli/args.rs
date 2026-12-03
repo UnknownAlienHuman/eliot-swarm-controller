@@ -1101,6 +1101,9 @@ pub(crate) enum TaskCommand {
     Gate {
         #[arg(long)]
         task_id: String,
+        /// Select the cleanup Gate for this Task Workspace (Attempt id).
+        #[arg(long)]
+        workspace_id: Option<String>,
     },
     /// Decide the current Owner gate at the expected Task revision.
     GateDecide {
@@ -1735,6 +1738,12 @@ pub(crate) struct DaemonArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum DaemonAction {
+    #[cfg(windows)]
+    #[command(hide = true)]
+    RunScheduledDaemon,
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ReportRestartFailure,
     /// Shut down the running daemon.
     Stop(ShutdownArgs),
     /// Install current-user daemon autostart.

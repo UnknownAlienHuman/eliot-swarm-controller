@@ -23,6 +23,7 @@ edits = [
   { stage = 5, what = "Extend the existing journal and sending admission for selected target qualification, exact forge evidence and terminal Workspace cleanup. Preserve scope, FIFO, sender custody and settlement.", refs = ["crates/eliot-store/src/task_integration.rs:197", "crates/eliot-store/src/task_integration.rs:474", "crates/eliot-store/src/task_integration.rs:549", "crates/eliot-store/src/task_integration.rs:729", "crates/eliot-store/src/task_integration.rs:755"], symbols = ["plan_task_integration", "begin_integration_push", "settle_task_integration", "verify_admission"] },
   { stage = 7, what = "Bind main and terminal Workspace removal approval at the existing sending transactions and reconcile the original Step.", refs = ["crates/eliot-store/src/task_integration.rs:984", "crates/eliot-store/src/task_integration.rs:1656", "crates/eliot-store/src/task_integration.rs:1693", "crates/eliot-store/src/task_integration.rs:2092", "crates/eliot-store/src/task_integration.rs:2223", "crates/eliot-store/src/task_integration.rs:2266"] },
   { stage = 7, what = "Commit the verified Gate with sending evidence, or settle the approved matching origin tree without launching a sender.", refs = ["crates/eliot-store/src/task_integration.rs:720", "crates/eliot-store/src/task_integration.rs:1194", "crates/eliot-store/src/task_integration.rs:1134"] },
+  { stage = 7, what = "Read and decide each terminal Workspace Gate from the cleanup Step, revalidate it at sending and sender admission, and settle the original Step from readback.", refs = ["crates/eliot-store/src/task_integration.rs:2241", "crates/eliot-store/src/task_integration.rs:2307", "crates/eliot-store/src/task_integration.rs:2370", "crates/eliot-store/src/task_integration.rs:2399", "crates/eliot-store/src/task_integration.rs:2562"], symbols = ["begin_task_cleanup_effect", "settle_task_cleanup_effect", "task_cleanup_gate_on", "decide_cleanup_gate_tx", "require_cleanup_sender_tx"] },
 ]
 
 [[entry]]
@@ -33,6 +34,7 @@ target = "integrator.md"
 take = "Verify and archive the exact Workspace, remove its linked checkout and branch, and reconcile Git effects."
 why = "The Workspace port owns filesystem and Git custody for terminal Task cleanup."
 src = "checked"
+edits = [{ stage = 7, what = "Run each destructive effect only after Gate admission and read back the original sender, checkout and refs.", refs = ["crates/eliot-daemon/src/workspaces/task/cleanup.rs:42", "crates/eliot-daemon/src/workspaces/task/cleanup.rs:428"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/task_publication.rs"
@@ -190,6 +192,7 @@ edits = [
   { stage = 6, what = "Extend the existing start/revision/stop intent owner with adopted Runtime identity and exact receipts. Keep the Task rev, Workspace, capacity and source fences.", refs = ["crates/eliot-store/src/task_attempts.rs:85", "crates/eliot-store/src/task_attempts.rs:881", "crates/eliot-store/src/task_attempts.rs:996", "crates/eliot-store/src/task_attempts.rs:1234", "crates/eliot-store/src/task_attempts.rs:1274", "crates/eliot-store/src/task_attempts.rs:1446", "crates/eliot-store/src/task_attempts.rs:1562", "crates/eliot-store/src/task_attempts.rs:1951", "crates/eliot-store/src/task_attempts.rs:2088", "crates/eliot-store/src/task_attempts.rs:2206", "crates/eliot-store/src/task_attempts.rs:2477", "crates/eliot-store/src/task_attempts.rs:5428"] },
   { stage = 7, what = "Reuse budget approval, claim admission, scoped revision and custody receipt owners for Task controls.", refs = ["crates/eliot-store/src/task_attempts.rs:332", "crates/eliot-store/src/task_attempts.rs:1072", "crates/eliot-store/src/task_attempts.rs:1497", "crates/eliot-store/src/task_attempts.rs:2172", "crates/eliot-store/src/task_attempts.rs:3850", "crates/eliot-store/src/task_attempts.rs:5826"] },
   { stage = 7, what = "Reuse scope, capacity, budget and parked native custody when a merge rejection can continue the prior executor.", refs = ["crates/eliot-store/src/task_attempts.rs:4502"] },
+  { stage = 7, what = "Check claim and replacement authority while admitting the original start and refund a proven unsent start after supersession.", refs = ["crates/eliot-store/src/task_attempts.rs:1538", "crates/eliot-store/src/task_attempts.rs:6078"], symbols = ["begin_task_start", "claim_task", "settle_task_launch_refused"] },
 ]
 
 [[entry]]
@@ -1167,6 +1170,7 @@ edits = [
   { stage = 4, what = "Project the existing queued, integrating and terminal Task statuses from the Stage 4 transitions. Keep legacy Task definition and admission identity while adding committed pending-edit and settlement readback where required by Owner callers.", refs = ["crates/eliot-core/src/api/task.rs:31", "crates/eliot-core/src/api/task.rs:46", "crates/eliot-daemon/src/router/task_records.rs:34", "crates/eliot-daemon/src/router/task_records.rs:49"], symbols = ["TaskDefinition::validate"] },
   { stage = 7, what = "Use stable Task identity and the typed paged list and detail responses in Fluent.", refs = ["crates/eliot-core/src/api/task.rs:914", "crates/eliot-core/src/api/task.rs:919", "crates/eliot-core/src/api/task.rs:1009"] },
   { stage = 7, what = "Bind decisions to Task revision and the exact Gate id, and return the committed Gate view.", refs = ["crates/eliot-core/src/api/task.rs:320", "crates/eliot-core/src/api/task.rs:272"] },
+  { stage = 7, what = "Read a specific Workspace Gate and expose its exact cleanup subject through the typed Task API.", refs = ["crates/eliot-core/src/api/task.rs:336", "crates/eliot-core/src/api/task.rs:359"] },
 ]
 
 [[entry]]
@@ -2850,6 +2854,7 @@ edits = [
   { stage = 3, what = "Read Task wait and Hold Envelopes under current Owner authorization. Route budget approval through the Task Gate admission path. Keep legacy paging, read binding and other Owner operations.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:45", "crates/eliot-daemon/src/router/owner_inbox.rs:60", "crates/eliot-daemon/src/router/owner_inbox.rs:77", "crates/eliot-daemon/src/router/owner_inbox.rs:122", "crates/eliot-daemon/src/router/owner_inbox.rs:310"], symbols = ["read_owner_projection", "owner_inbox_inspect"] },
   { stage = 4, what = "Move the WorkCommitProof/WorkCommitRequest caller of the donor with its exact same-ID receipt, missing-work lookup and Git verification. Preserve the retained Owner resolution until its replacement is wired.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:13", "crates/eliot-daemon/src/router/owner_inbox.rs:287-290", "crates/eliot-daemon/src/router/owner_inbox.rs:293"], symbols = ["WorkCommitProof", "WorkCommitRequest", "Store::work_commit_receipt", "Store::missing_work"] },
   { stage = 7, what = "Use the shared Inbox and exact current owner action binding.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:77", "crates/eliot-daemon/src/router/owner_inbox.rs:122"] },
+  { stage = 7, what = "Route scoped Workspace Gate choices through the existing Task mutation and retained Inbox action id.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:262", "crates/eliot-daemon/src/router/task_records.rs:58"] },
 ]
 
 [[entry]]
@@ -4313,6 +4318,7 @@ edits = [
   { stage = 4, what = "Move recorded_missing_work and its reconciliation predicate with the proof donor. Keep legacy unresolved-work projection tied to authoritative retained evidence.", refs = ["crates/eliot-store/src/owner_inbox.rs:1418", "crates/eliot-store/src/owner_inbox.rs:1425"], symbols = ["owner_decisions::recorded_missing_work"] },
   { stage = 5, what = "Keep unknown legacy obligation waits visible after moving the worker.", refs = ["crates/eliot-store/src/owner_inbox.rs:407"] },
   { stage = 7, what = "Read Task waits, Holds and Envelopes in their committed projection.", refs = ["crates/eliot-store/src/owner_inbox.rs:169", "crates/eliot-store/src/owner_inbox.rs:413", "crates/eliot-store/src/owner_inbox.rs:475", "crates/eliot-store/src/owner_inbox.rs:526", "crates/eliot-store/src/owner_inbox.rs:1793", "crates/eliot-store/src/owner_inbox.rs:2855"] },
+  { stage = 7, what = "Project each terminal Workspace Gate from its scoped wait and exact archived subject.", refs = ["crates/eliot-store/src/owner_inbox.rs:423"], symbols = ["project_task_scoped_waits"] },
 ]
 
 [[entry]]
@@ -4799,6 +4805,7 @@ edits = [
   { stage = 4, what = "Reuse the Store Workspace owner for integration worktree preparation, removal eligibility and recovery. The daemon workspaces and cleanup workers already consume this boundary. Bind journal use to exact Workspace custody and keep existing Agent and Task Attempt owners intact.", refs = ["crates/eliot-store/src/workspace.rs:1592", "crates/eliot-store/src/workspace.rs:2102", "crates/eliot-daemon/src/workspaces.rs:567", "crates/eliot-daemon/src/router/cleanup.rs:2168"], symbols = ["admit_workspace_preparation", "workspace_removal_eligibility"] },
   { stage = 12, what = "Remove legacy rule dispatch and catch-up bookkeeping after the trigger producer moves to the single checkpoint and ordinary admission with a stable firing id.", refs = ["crates/eliot-store/src/workspace.rs:3539"], symbols = ["rules::gate_rule_action_dispatch_tx"] },
   { stage = 5, what = "Use the Workspace owner for terminal Task cleanup custody and readback. Retain the legacy state writer for its existing Agent callers.", refs = ["crates/eliot-store/src/workspace.rs:1413", "crates/eliot-store/src/workspace.rs:1508", "crates/eliot-store/src/workspace.rs:1578"], symbols = ["apply_removed_workspace"] },
+  { stage = 7, what = "Reuse the Git source drain check inside the cleanup journal transaction and keep the existing Agent cleanup read path.", refs = ["crates/eliot-store/src/workspace.rs:2157"], symbols = ["has_open_git_sources_within_on"] },
 ]
 
 [[entry]]
@@ -6529,6 +6536,7 @@ src = "checked"
 target = "cli-mcp.md"
 take = "Open and refresh the exact Task through the committed detail read."
 why = "Read the committed Task in one Fluent detail route shared by the Project and Owner Inbox."
+edits = [{ stage = 7, what = "Render the committed Task-wide Gate with its subject evidence and decision state.", refs = ["apps/swarm-desktop/src/ui/task_ui.rs:328"], symbols = ["gate_panel"] }]
 
 [[entry]]
 path = "crates/eliot-store/src/task_integration/merge_gate.rs"
@@ -6538,3 +6546,13 @@ target = "integrator.md"
 take = "Bind retained owner decisions to the exact prepared main Step and recheck the basis before effect."
 why = "The existing Task admission writer journals decisions. The integration journal records the decision applied to the outgoing Step."
 src = "checked"
+
+[[entry]]
+path = "crates/eliot-store/src/task_attempts/admission_gate.rs"
+fate = "keep"
+stage = 7
+target = "task-controller.md"
+take = "Bind executor claim and replacement Gates to the selected route, proposal, custody and policy. Recheck the committed decision before start."
+why = "The Task controller uses the existing claim transaction and original Start intent for effects and recovery."
+src = "checked"
+edits = [{ stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:129", "crates/eliot-store/src/task_attempts/admission_gate.rs:816", "crates/eliot-store/src/task_attempts/admission_gate.rs:1136"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }]

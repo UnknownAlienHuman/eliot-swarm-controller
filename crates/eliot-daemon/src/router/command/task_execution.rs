@@ -4,8 +4,8 @@ use crate::common::now_ms;
 use crate::router::Router;
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
 use eliot_core::api::{
-    HarnessCapabilities, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
-    RouteQualifyRequest, TaskManagerStartRequest, TaskManagerStartResponse, TaskStatus,
+    RouteDefinition, RouteQualificationBinding, RouteQualificationStatus, RouteQualifyRequest,
+    TaskManagerStartRequest, TaskManagerStartResponse, TaskStatus,
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
@@ -289,6 +289,7 @@ impl Router {
             self.publish_locked(&events);
         }
         self.expire_task_claim(task_id).await?;
+        self.reconcile_task_executor_replacement(task_id).await?;
         self.claim_ready_task(task_id).await?;
         self.reconcile_task_manager(task_id).await?;
         self.claim_task_aggregate_reviewer(task_id).await?;
@@ -951,6 +952,23 @@ impl Router {
         ) && self.edited_start_is_superseded(&intent).await?
         {
             return self.reconcile_edited_task_start(&intent).await;
+        }
+        if intent.attempt.role == AttemptRole::Executor
+            && intent.dispatch_state == TaskDispatchState::Planned
+        {
+            let gate_current = self
+                .inner
+                .store
+                .lock()
+                .await
+                .executor_start_gate_current(&intent)?;
+            if !gate_current {
+                let error = Error::new(
+                    ErrorCode::ProfileError,
+                    "Executor Gate basis changed before start",
+                );
+                return self.refuse_task_start(&scope, true, &error).await;
+            }
         }
         let (qualification, project, task_md) = match self.task_start_inputs(&intent).await {
             Ok(inputs) => inputs,
@@ -1670,6 +1688,27 @@ impl Router {
         Ok(())
     }
 
+    async fn reconcile_task_executor_replacement(&self, task_id: &str) -> Result<()> {
+        let Some(task) = self
+            .inner
+            .store
+            .lock()
+            .await
+            .task_replacement_candidate(task_id)?
+        else {
+            return Ok(());
+        };
+        let input = self.task_claim_input(&task).await;
+        let events = self
+            .inner
+            .store
+            .lock()
+            .await
+            .reconcile_task_replacement(&input, now_ms())?;
+        self.publish_locked(&events);
+        Ok(())
+    }
+
     async fn reconcile_task_manager(&self, task_id: &str) -> Result<()> {
         let task = {
             let mut store = self.inner.store.lock().await;
@@ -1746,7 +1785,10 @@ impl Router {
             qualification_binding: None,
             external_blockers: Vec::new(),
         };
-        match self.select_task_route(&task.project_id).await {
+        match self
+            .select_task_route(&task.task_id, &task.project_id)
+            .await
+        {
             Ok(Some((revision, route))) => {
                 match self.task_route_qualification(&route, true).await {
                     Ok(qualification) => {
@@ -1782,46 +1824,16 @@ impl Router {
         }
     }
 
-    async fn select_task_route(&self, project_id: &str) -> Result<Option<(i64, RouteDefinition)>> {
-        if project_id.is_empty() {
-            return Ok(None);
-        }
-        let store = self.inner.store.lock().await;
-        let Some(project) = store.get_project_registration("owner", project_id)? else {
-            return Ok(None);
-        };
-        let accepted = store.routes_definition()?;
-        let Some(routes) = accepted.definition else {
-            return Ok(None);
-        };
-        // Only explicit Stage 2 executor routes participate. A tie requires a
-        // configuration decision so a refusal cannot silently select a fallback.
-        let eligible = routes.route.into_iter().filter(|route| {
-            route.legacy_profile.is_none()
-                && HarnessCapabilities::of(&route.harness)
-                    .task_route_minimum
-                    .is_some()
-                && (project.profiles.is_empty()
-                    || project
-                        .profiles
-                        .iter()
-                        .any(|profile| profile == route.qualification_profile()))
-        });
-        let mut selected: Option<RouteDefinition> = None;
-        let mut tied = false;
-        for route in eligible {
-            match selected.as_ref() {
-                Some(previous) if route.priority < previous.priority => {}
-                Some(previous) if route.priority == previous.priority => tied = true,
-                _ => {
-                    selected = Some(route);
-                    tied = false;
-                }
-            }
-        }
-        Ok(selected
-            .filter(|_| !tied)
-            .map(|route| (accepted.routes_rev, route)))
+    async fn select_task_route(
+        &self,
+        task_id: &str,
+        project_id: &str,
+    ) -> Result<Option<(i64, RouteDefinition)>> {
+        self.inner
+            .store
+            .lock()
+            .await
+            .select_task_executor_route(task_id, project_id)
     }
 
     /// Reinspect file and profile identity through the selected route doctor.

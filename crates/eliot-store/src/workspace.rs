@@ -2151,9 +2151,15 @@ impl Store {
 
     /// Physical cleanup must wait for every containing workspace's Git source to drain.
     pub fn has_open_git_sources_within(&self, worktree_path: &str) -> Result<bool> {
+        Self::has_open_git_sources_within_on(&self.connection, worktree_path)
+    }
+
+    pub(crate) fn has_open_git_sources_within_on(
+        conn: &Connection,
+        worktree_path: &str,
+    ) -> Result<bool> {
         require_absolute_workspace_path(worktree_path)?;
-        let mut statement = self
-            .connection
+        let mut statement = conn
             .prepare(
                 "SELECT COALESCE(
                  (SELECT json_extract(e.data, '$.workspace') FROM events e

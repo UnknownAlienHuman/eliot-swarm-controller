@@ -34,6 +34,70 @@ struct LaunchTaskReceipt {
     launch_digest: Vec<u8>,
 }
 
+pub(super) fn require_open_task_gate(
+    request: &TaskGateDecisionRequest,
+    gate: &TaskGateView,
+) -> Result<()> {
+    if request.task_id == gate.task_id
+        && request.gate_id == gate.id
+        && request.expected_rev == gate.rev
+        && gate.state == TaskGateState::Open
+    {
+        return Ok(());
+    }
+    Err(stale_task_gate())
+}
+
+pub(super) fn stale_task_gate() -> Error {
+    Error::new(
+        ErrorCode::StaleSubject,
+        "Gate changed. Read the current Task Gate.",
+    )
+}
+
+pub(super) fn open_task_gate_on(
+    conn: &Connection,
+    task: &TaskSummary,
+    workflow_rev: i64,
+    subject: TaskGateSubject,
+) -> Result<TaskGateView> {
+    Ok(TaskGateView {
+        id: ulid::Ulid::generate().to_string(),
+        task_id: task.task_id.clone(),
+        rev: task.rev,
+        r#gen: task.r#gen,
+        workflow_rev,
+        policy_rev: task_gate_policy_revision(conn, &task.task_id)?,
+        subject,
+        state: TaskGateState::Open,
+    })
+}
+
+pub(super) fn task_gate_policy_revision(conn: &Connection, task: &str) -> Result<i64> {
+    Ok(db!(conn.query_row(
+        "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0),
+    )))
+}
+
+pub(super) fn task_gate_event(
+    tx: &Transaction<'_>,
+    gate: &TaskGateView,
+    kind: &str,
+    now: i64,
+) -> Result<Event> {
+    insert_daemon_event(
+        tx,
+        now,
+        kind,
+        "task",
+        None,
+        None,
+        json!({"task_id":gate.task_id,"gate_id":gate.id,"rev":gate.rev,"gen":gate.r#gen,"subject":gate.subject}),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum InfraRetryKind {
@@ -2198,6 +2262,26 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Wait for the claim decision before assigning the executor.",
             Some("Review the proposed Task claim."),
         ),
+        "claim_gate_approved" => (
+            reason,
+            "Swarm will recheck the approved route, dependencies, writer scope, budget and capacity before claiming.",
+            None,
+        ),
+        "claim_gate_rejected" => (
+            reason,
+            "Swarm will wait for a changed claim basis or a Task edit.",
+            None,
+        ),
+        "replacement_gate_rejected" => (
+            reason,
+            "Swarm will wait for a changed replacement basis.",
+            None,
+        ),
+        "replacement_route" => (
+            reason,
+            "Swarm will recheck the configured replacement route and prior writer custody.",
+            None,
+        ),
         "review_custody" => (
             "review_custody",
             "Swarm will assign a reviewer when the previous Runtime has drained.",
@@ -3941,11 +4025,20 @@ pub(super) fn set_task_merge_gate_tx(
     task: &str,
     gate: Option<&str>,
 ) -> Result<()> {
+    set_task_gate_wait_tx(tx, task, "merge", gate, gate.map(|_| "integrating"))
+}
+
+pub(super) fn set_task_gate_wait_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    kind: &str,
+    gate: Option<&str>,
+    wait_from: Option<&str>,
+) -> Result<()> {
     let updated = db!(tx.execute(
-        "UPDATE tasks SET gate_wait=?2,
-         prev_status=CASE WHEN json_extract(?2,'$.state')='open' THEN 'integrating' ELSE NULL END
-         WHERE id=?1 AND (gate_wait IS NULL OR json_extract(gate_wait,'$.subject.kind')='merge')",
-        params![task, gate],
+        "UPDATE tasks SET gate_wait=?2,prev_status=CASE WHEN json_extract(?2,'$.state')='open' THEN ?4 ELSE NULL END
+         WHERE id=?1 AND (gate_wait IS NULL OR json_extract(gate_wait,'$.subject.kind')=?3)",
+        params![task, gate, kind, wait_from],
     ));
     if updated == 0 && gate.is_some() {
         return Err(Error::new(
@@ -3953,6 +4046,19 @@ pub(super) fn set_task_merge_gate_tx(
             "Task is waiting on another Gate",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn set_executor_replacement_authority_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    authority: Option<&str>,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET counters=CASE WHEN ?2 IS NULL THEN json_remove(counters,'$.executor_replacement')
+         ELSE json_set(counters,'$.executor_replacement',json(?2)) END WHERE id=?1",
+        params![task,authority],
+    ));
     Ok(())
 }
 
