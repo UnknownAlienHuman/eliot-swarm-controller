@@ -481,7 +481,7 @@ struct RetainedTaskEvent {
 }
 
 fn replay_task_batch(
-    connection: &Transaction<'_>,
+    connection: &Connection,
     runtime: &core::CommandScope,
     scope: &core::CommandScope,
     cursor: Option<&str>,
@@ -580,7 +580,150 @@ fn task_batch_ack(
     })
 }
 
+fn prepare_task_source(
+    runtime: &core::CommandScope,
+    batch: core::TaskSourceBatch,
+    exact_secrets: &[String],
+) -> Result<(core::CommandScope, PreparedSourceBatch)> {
+    let prepared = PreparedSourceBatch::new(
+        SourceBatch {
+            batch_id: batch.batch_id,
+            agent_id: runtime.task.clone(),
+            generation: runtime.r#gen,
+            source: TASK_RUNTIME_SOURCE.to_owned(),
+            events: batch.events,
+            cursor: batch.cursor,
+        },
+        exact_secrets,
+    )?;
+    Ok((batch.scope, prepared))
+}
+
 impl Store {
+    /// Read an exact committed ACK without letting backup recovery admit new facts.
+    pub fn restore_agent_source_ack(
+        &self,
+        prepared: &PreparedSourceBatch,
+    ) -> Result<Option<BatchAck>> {
+        let batch = prepared.as_batch();
+        let agent = parse_agent_id(&batch.agent_id)?;
+        let Some(source) =
+            load_source_state(&self.connection, agent, batch.generation, &batch.source)?
+        else {
+            return Ok(None);
+        };
+        let digest = batch.semantic_digest().map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "invalid Agent journal batch digest",
+            )
+        })?;
+        if source.last_batch_id.as_deref() == Some(&batch.batch_id) {
+            let (Some(first_seq), Some(last_seq)) =
+                (source.last_batch_first_seq, source.last_batch_last_seq)
+            else {
+                return Ok(None);
+            };
+            if source.cursor != batch.cursor
+                || source.last_batch_digest.as_deref() != Some(digest.as_slice())
+            {
+                return Ok(None);
+            }
+            return Ok(Some(BatchAck {
+                first_seq,
+                last_seq,
+                cursor: batch.cursor.clone(),
+                dropped_unclassified: 0,
+                refused_native_fields: prepared.refused.clone(),
+                permission_refusal: None,
+                native_wake_cancel: None,
+            }));
+        }
+        let mut first = None;
+        let mut last = None;
+        let mut lookup = self
+            .connection
+            .prepare_cached(
+                "SELECT seq, payload_digest, cursor FROM events
+             WHERE agent=?1 AND generation=?2 AND source=?3 AND native_id=?4",
+            )
+            .map_err(sql_error)?;
+        for (index, event) in batch.events.iter().enumerate() {
+            if prepared.refused.binary_search(&index).is_ok() {
+                return Ok(None);
+            }
+            let retained: Option<(i64, Option<Vec<u8>>, Option<String>)> = lookup
+                .query_row(
+                    params![agent, batch.generation, batch.source, event.native_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            let Some((seq, digest, cursor)) = retained else {
+                return Ok(None);
+            };
+            if digest.as_deref() != Some(canonical::digest(&event.semantic_value())?.as_slice())
+                || index + 1 == batch.events.len() && cursor != batch.cursor
+                || last.is_some_and(|previous| seq <= previous)
+            {
+                return Ok(None);
+            }
+            first.get_or_insert(seq);
+            last = Some(seq);
+        }
+        Ok(first.zip(last).map(|(first_seq, last_seq)| BatchAck {
+            first_seq,
+            last_seq,
+            cursor: batch.cursor.clone(),
+            dropped_unclassified: 0,
+            refused_native_fields: Vec::new(),
+            permission_refusal: None,
+            native_wake_cancel: None,
+        }))
+    }
+
+    pub fn restore_task_source_ack(
+        &self,
+        runtime: &core::CommandScope,
+        batch: core::TaskSourceBatch,
+    ) -> Result<Option<BatchAck>> {
+        if runtime.execution_scope() != batch.scope.execution_scope() {
+            return Ok(None);
+        }
+        let (scope, prepared) = prepare_task_source(runtime, batch, &[])?;
+        let intent = task_start_intent(&self.connection, runtime)?;
+        task_attempts::require_task_source_scope_on(&self.connection, runtime, &scope)?;
+        let batch = prepared.as_batch();
+        let semantic: Vec<_> = batch
+            .events
+            .iter()
+            .map(NativeEvent::semantic_value)
+            .collect();
+        let digest = canonical::digest(&json!({"scope": scope, "events": semantic}))?;
+        if intent.source_last_batch_id.as_deref() == Some(&batch.batch_id) {
+            if intent.source_cursor != batch.cursor
+                || intent.source_last_batch_digest.as_deref() != Some(digest.as_slice())
+            {
+                return Ok(None);
+            }
+            return task_batch_ack(&intent, batch.cursor.clone(), prepared.refused.clone())
+                .map(Some);
+        }
+        let event_payload_digests = semantic
+            .iter()
+            .map(|event| canonical::digest(&json!({"scope": scope, "event": event})))
+            .collect::<Result<Vec<_>>>()?;
+        replay_task_batch(
+            &self.connection,
+            runtime,
+            &scope,
+            batch.cursor.as_deref(),
+            &batch.events,
+            &event_payload_digests,
+            &prepared.refused,
+        )
+    }
+
     /// Commit native facts from an authenticated Task runtime. Only source
     /// receipt state and immutable Event rows are changed here. Task reducer
     /// transitions remain owned by task_attempts and its callers.
@@ -655,17 +798,7 @@ impl Store {
         // Reuse the mature source-boundary redaction and refusal rules. The
         // Task source has no Agent id, so the task id is used only as a
         // bounded, non-persisted preparation binding.
-        let prepared = PreparedSourceBatch::new(
-            SourceBatch {
-                batch_id: batch.batch_id.clone(),
-                agent_id: runtime.task.clone(),
-                generation: runtime.r#gen,
-                source: TASK_RUNTIME_SOURCE.to_owned(),
-                events: batch.events,
-                cursor: batch.cursor,
-            },
-            exact_secrets,
-        )?;
+        let (scope, prepared) = prepare_task_source(runtime, batch, exact_secrets)?;
         let safe_batch = prepared.as_batch();
         if encode_json(safe_batch)?.len() > core::limits::MAX_SOURCE_BATCH_BYTES {
             return Err(Error::new(
@@ -681,12 +814,11 @@ impl Store {
                 .map(NativeEvent::semantic_value)
                 .collect::<Vec<_>>(),
         );
-        let batch_digest =
-            canonical::digest(&json!({"scope": batch.scope, "events": replay_payload}))?;
+        let batch_digest = canonical::digest(&json!({"scope": scope, "events": replay_payload}))?;
         let event_payload_digests = events
             .iter()
             .map(|event| {
-                canonical::digest(&json!({"scope": batch.scope, "event": event.semantic_value()}))
+                canonical::digest(&json!({"scope": scope, "event": event.semantic_value()}))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut ids = HashSet::with_capacity(events.len());
@@ -720,11 +852,10 @@ impl Store {
                 "Task source was not opened before native facts",
             ));
         }
-        task_attempts::require_task_source_scope_on(&tx, runtime, &batch.scope)?;
-        let current = match super::task_attempts::require_current_task_scope_on(&tx, &batch.scope) {
+        task_attempts::require_task_source_scope_on(&tx, runtime, &scope)?;
+        let current = match super::task_attempts::require_current_task_scope_on(&tx, &scope) {
             Ok(()) => {
-                super::task_attempts::task_source_runtime_on(&tx, &batch.scope)?.as_ref()
-                    == Some(runtime)
+                super::task_attempts::task_source_runtime_on(&tx, &scope)?.as_ref() == Some(runtime)
             }
             Err(error)
                 if matches!(
@@ -736,7 +867,7 @@ impl Store {
             }
             Err(error) => return Err(error),
         };
-        if intent.source_last_batch_id.as_deref() == Some(batch.batch_id.as_str()) {
+        if intent.source_last_batch_id.as_deref() == Some(safe_batch.batch_id.as_str()) {
             if intent.source_cursor == safe_batch.cursor
                 && intent
                     .source_last_batch_digest
@@ -759,7 +890,7 @@ impl Store {
         if let Some(ack) = replay_task_batch(
             &tx,
             runtime,
-            &batch.scope,
+            &scope,
             safe_batch.cursor.as_deref(),
             events,
             &event_payload_digests,
@@ -803,7 +934,7 @@ impl Store {
                     cause: None,
                     data: event.data.clone(),
                 },
-                &batch.scope,
+                &scope,
                 &runtime.op_id,
                 !stale,
             )?;
@@ -811,7 +942,7 @@ impl Store {
                 observation_events.extend(super::task_attempts::record_task_turn_observation_tx(
                     &tx,
                     runtime,
-                    &batch.scope,
+                    &scope,
                     &stored,
                     turn_capture,
                     now,
@@ -824,10 +955,7 @@ impl Store {
         let mut budget_events = Vec::new();
         for event in &committed {
             budget_events.extend(super::task_attempts::settle_task_budget_receipt_tx(
-                &tx,
-                &batch.scope,
-                event,
-                now,
+                &tx, &scope, event, now,
             )?);
         }
         committed.extend(budget_events);
@@ -844,7 +972,7 @@ impl Store {
             &tx,
             runtime,
             &ack,
-            &batch.batch_id,
+            &safe_batch.batch_id,
             &batch_digest,
         )?;
         commit_transaction(tx, &self.write_faulted)?;

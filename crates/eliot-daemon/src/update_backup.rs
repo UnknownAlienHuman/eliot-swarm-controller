@@ -5,8 +5,10 @@ use crate::platform::data_dir::{
 };
 use eliot_core::ErrorCode;
 use eliot_core::{Error, Result};
-use eliot_store::Store;
+use eliot_plugin::peer::journal::{self, Batch, Binding, Journal, RestoreRecord};
+use eliot_store::{RuntimeSourceWatermark, Store};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +18,9 @@ use eliot_client::DaemonInfo;
 
 const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
+const RUNTIME_RESTORE: &str = "runtime-restore";
+const BACKUP_MANIFEST_VERSION: u8 = 2;
+const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -371,9 +376,15 @@ pub(crate) fn create(root: &Path, id: &str, store: &Store) -> Result<()> {
     copy_database(root, id, store)?;
     let result = (|| {
         let path = update_backup_path(root, id)?;
-        let manifest = BackupControlManifest::read_snapshot(&path)?;
+        let manifest = BackupControlManifest::read_snapshot(&path, BACKUP_MANIFEST_VERSION)?;
         let raw = serde_json::to_vec(&manifest)
             .map_err(|_| control_gap("could not encode backup manifest"))?;
+        if raw.len() as u64 > MAX_BACKUP_MANIFEST_BYTES {
+            return Err(Error::new(
+                ErrorCode::BackupIntegrity,
+                "Store backup manifest exceeds its size limit",
+            ));
+        }
         // Atomic publication of this fsynced manifest completes the backup.
         replace_file_atomically(root, &backup_manifest_name(id), &raw, true)
     })();
@@ -397,11 +408,38 @@ struct BackupControlManifest {
     event_high_water: i64,
     control_seq: i64,
     control_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_sources: Option<Vec<RuntimeSourceWatermark>>,
 }
 
 impl BackupControlManifest {
-    fn read_snapshot(path: &Path) -> Result<Self> {
-        let (event_high_water, control_seq, control_hash) = Store::backup_control_boundary(path)?;
+    fn read(path: &Path) -> Result<Self> {
+        validate_private_file(path)?;
+        let mut raw = Vec::new();
+        File::open(path)
+            .and_then(|file| {
+                file.take(MAX_BACKUP_MANIFEST_BYTES + 1)
+                    .read_to_end(&mut raw)
+            })
+            .map_err(|error| io_error("read Store backup manifest", error))?;
+        if raw.len() as u64 > MAX_BACKUP_MANIFEST_BYTES {
+            return Err(Error::new(
+                ErrorCode::BackupIntegrity,
+                "Store backup manifest exceeds its size limit",
+            ));
+        }
+        serde_json::from_slice(&raw)
+            .map_err(|_| Error::new(ErrorCode::BackupIntegrity, "invalid Store backup manifest"))
+    }
+
+    fn read_snapshot(path: &Path, version: u8) -> Result<Self> {
+        if !matches!(version, 1 | BACKUP_MANIFEST_VERSION) {
+            return Err(Error::new(
+                ErrorCode::BackupIntegrity,
+                "unsupported Store backup manifest version",
+            ));
+        }
+        let boundary = Store::backup_boundary(path, version == BACKUP_MANIFEST_VERSION)?;
         let file =
             File::open(path).map_err(|error| io_error("open Store backup for hashing", error))?;
         let mut reader = BufReader::new(file);
@@ -418,21 +456,384 @@ impl BackupControlManifest {
             reader.consume(length);
         }
         Ok(Self {
-            version: 1,
+            version,
             backup_hash: sha
                 .finalize()
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect(),
-            event_high_water,
-            control_seq,
-            control_hash,
+            event_high_water: boundary.event_high_water,
+            control_seq: boundary.control_seq,
+            control_hash: boundary.control_hash,
+            runtime_sources: boundary.runtime_sources,
         })
     }
 }
 
 fn backup_manifest_name(id: &str) -> String {
     format!("control-backup-{id}.json")
+}
+
+/// Check restore evidence before ordinary restart recovery can replay a source
+/// or publish the daemon endpoint. A source frame proves what was offered;
+/// a Store receipt proves what actually committed and where it committed.
+pub(crate) fn recover_runtime_restore(
+    root: &Path,
+    store: &mut Store,
+    policy: &eliot_core::SecretPolicy,
+) -> Result<()> {
+    let marker = root.join(RUNTIME_RESTORE);
+    if !existing_store_file(&marker)? {
+        return Ok(());
+    }
+    let id = match recover_runtime_restore_inner(root, &marker, store) {
+        Ok(id) => id,
+        Err(error) => {
+            let wait = eliot_core::api::OwnerWait {
+                reason: policy.redact_bounded(&error.message, 1024),
+                next_step: "Dispatch stays closed. Startup will recheck the retained restore evidence.".to_owned(),
+                next_at_ms: None,
+                owner_action: Some("Preserve the Runtime journals. Restore a matching Store backup or WAL with the original start and committed source receipts, then restart Swarm.".to_owned()),
+            };
+            store.sync_runtime_restore_wait(Some(&wait), crate::common::now_ms())?;
+            return Err(Error::new(
+                error.code,
+                format!("{} {}", wait.reason, wait.next_step),
+            ));
+        }
+    };
+    store.sync_runtime_restore_wait(None, crate::common::now_ms())?;
+    fs::remove_file(marker).map_err(|error| io_error("finish Runtime restore", error))?;
+    sync_directory(root)?;
+    discard_update_backup(root, &id)
+}
+
+fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> Result<String> {
+    validate_private_file(marker)?;
+    let mut id = String::new();
+    File::open(marker)
+        .and_then(|file| file.take(27).read_to_string(&mut id))
+        .map_err(|error| io_error("read pending Runtime restore", error))?;
+    if existing_store_file(&update_backup_path(root, &id)?)? {
+        return Err(restore_gap(
+            "Store replacement for the Runtime restore did not complete",
+        ));
+    }
+    let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(&id)))?;
+    let sources = store.runtime_source_watermarks()?;
+    if manifest.version != BACKUP_MANIFEST_VERSION
+        || manifest.runtime_sources.as_ref() != Some(&sources)
+        || store.high_water()? != manifest.event_high_water
+        || store.task_control_watermark()? != (manifest.control_seq, manifest.control_hash)
+    {
+        return Err(restore_gap(
+            "restored Store does not match the Runtime source backup boundary",
+        ));
+    }
+    let plugins = root.join("plugins");
+    if !plugins
+        .try_exists()
+        .map_err(|error| io_error("inspect Runtime journal folder", error))?
+    {
+        return Ok(id);
+    }
+    let plugins = crate::platform::data_dir::ensure_private_data_dir(&plugins)?;
+    let mut journals = BTreeMap::new();
+    for entry in fs::read_dir(&plugins).map_err(|error| io_error("list Runtime journals", error))? {
+        let entry = entry.map_err(|error| io_error("enumerate Runtime journals", error))?;
+        let file = entry.file_name();
+        let Some(name) = file.to_str() else { continue };
+        if runtime_journal_name(name) || legacy_task_source_name(name) {
+            journals.entry(name.to_owned()).or_insert(Some(0));
+        } else if let Some((base, suffix)) = name.rsplit_once('.')
+            && runtime_journal_name(base)
+            && !suffix.is_empty()
+            && suffix.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            let part = suffix
+                .parse::<u64>()
+                .ok()
+                .filter(|_| !suffix.starts_with('0'));
+            let last = journals.entry(base.to_owned()).or_insert(Some(0));
+            *last = last
+                .zip(part)
+                .map(|(previous, number)| previous.max(number));
+        }
+        if let Some(original) = name.strip_suffix(".quarantine")
+            && (runtime_journal_name(original) || legacy_task_source_name(original))
+            && !existing_store_file(&plugins.join(original))?
+        {
+            return Err(restore_gap(format!(
+                "Quarantined Runtime journal {original} is missing"
+            )));
+        }
+    }
+    for (name, last_part) in journals {
+        let recovered = if legacy_task_source_name(&name) {
+            Err(restore_gap(
+                "Legacy Task source has no ordered restore receipt",
+            ))
+        } else if let Some(last_part) = last_part {
+            recover_runtime_journal(
+                &plugins.join(&name),
+                last_part,
+                &sources,
+                manifest.event_high_water,
+                store,
+            )
+        } else {
+            Err(restore_gap("Runtime journal segment number is invalid"))
+        };
+        if let Err(error) = recovered {
+            // Quarantine in place. Retaining the original bytes and pathname
+            // keeps the evidence available for an exact subsequent restore.
+            replace_file_atomically(
+                &plugins,
+                &format!("{name}.quarantine"),
+                error.code.as_str().as_bytes(),
+                true,
+            )?;
+            return Err(restore_gap(format!(
+                "Runtime journal {name} is quarantined. {}",
+                error.message
+            )));
+        }
+        let quarantine = plugins.join(format!("{name}.quarantine"));
+        if existing_store_file(&quarantine)? {
+            validate_private_file(&quarantine)?;
+            fs::remove_file(quarantine)
+                .map_err(|error| io_error("close Runtime journal quarantine", error))?;
+            sync_directory(&plugins)?;
+        }
+    }
+    Ok(id)
+}
+
+fn recover_runtime_journal(
+    path: &Path,
+    last_part: u64,
+    sources: &[RuntimeSourceWatermark],
+    high_water: i64,
+    store: &Store,
+) -> Result<()> {
+    let mut start = None;
+    let mut identity = String::new();
+    Journal::reconcile_restore(
+        path,
+        last_part,
+        validate_runtime_journal,
+        |binding, record| match record {
+            RestoreRecord::Start => {
+                identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
+                if binding.path(path.parent().expect("journal has a parent"))? != path {
+                    return Err(restore_gap(format!(
+                        "journal filename differs from its binding ({identity})"
+                    )));
+                }
+                start = prove_runtime_start(store, binding, &identity)?;
+                Ok(None)
+            }
+            RestoreRecord::Command(command) => {
+                if !prove_runtime_command(store, binding, start.as_ref(), command)? {
+                    return Err(restore_gap(format!(
+                        "backup cannot prove original dispatch of {} ({identity}, operation {})",
+                        command.method, command.op_id,
+                    )));
+                }
+                Ok(None)
+            }
+            RestoreRecord::Source { batch, range } => {
+                let (source, batch_id) = match batch {
+                    Batch::Agent { batch, .. } => (batch.source.as_str(), batch.batch_id.as_str()),
+                    Batch::Task(batch) => ("runtime", batch.batch_id.as_str()),
+                };
+                let missing_receipt = || {
+                    restore_gap(format!(
+                        "backup cannot prove source {source} batch {batch_id} at its original Store position ({identity})"
+                    ))
+                };
+                let bound = sources.iter().any(|entry| {
+                    entry.scope == binding.scope
+                        && entry.start_op_id == binding.start_op_id
+                        && entry.start_rev == binding.start_rev
+                        && entry.source == source
+                });
+                if !bound || range.is_some_and(|(_, last)| last > high_water) {
+                    return Err(missing_receipt());
+                }
+                let ack = match batch {
+                    Batch::Agent { batch, refused } => store.restore_agent_source_ack(
+                        &eliot_store::PreparedSourceBatch::from_source_journal(
+                            batch.clone(),
+                            refused.clone(),
+                        )?,
+                    )?,
+                    Batch::Task(batch) => store.restore_task_source_ack(
+                        start
+                            .as_ref()
+                            .ok_or_else(|| restore_gap("Task journal lacks a Task start"))?,
+                        batch.clone(),
+                    )?,
+                }
+                .filter(|ack| {
+                    ack.last_seq <= high_water
+                        && range.is_none_or(|expected| expected == (ack.first_seq, ack.last_seq))
+                })
+                .ok_or_else(missing_receipt)?;
+                Ok(Some(ack))
+            }
+        },
+    )
+}
+
+fn validate_runtime_journal(path: &Path) -> Result<()> {
+    if !existing_store_file(path)? {
+        return Err(restore_gap("Runtime journal is missing its base file"));
+    }
+    // Runtime journals are created inside the already verified private
+    // plugins directory and have its inherited owner-only DACL on Windows.
+    #[cfg(windows)]
+    return crate::platform::windows::validate_store_file(path);
+    #[cfg(not(windows))]
+    return validate_private_file(path);
+}
+
+fn prove_runtime_start(
+    store: &Store,
+    binding: &Binding,
+    identity: &str,
+) -> Result<Option<eliot_core::CommandScope>> {
+    use eliot_core::ExecutionScope;
+    match (&binding.scope, binding.start_rev) {
+        (
+            ExecutionScope::AgentGeneration {
+                agent_id,
+                generation,
+            },
+            None,
+        ) => {
+            if store
+                .generation_start_command(agent_id, *generation)?
+                .is_some_and(|start| {
+                    start.id == binding.start_op_id
+                        && !matches!(
+                            start.state,
+                            eliot_core::CommandState::Accepted | eliot_core::CommandState::Queued
+                        )
+                })
+            {
+                return Ok(None);
+            }
+        }
+        (
+            ExecutionScope::TaskAttempt {
+                task_id,
+                r#gen,
+                attempt_id,
+            },
+            Some(rev),
+        ) => {
+            let scope = eliot_core::CommandScope {
+                op_id: binding.start_op_id.clone(),
+                task: task_id.clone(),
+                rev,
+                r#gen: *r#gen,
+                attempt_id: attempt_id.clone(),
+            };
+            if store.task_runtime_intent(&scope)?.is_some_and(|intent| {
+                intent.intent_kind == eliot_store::TaskIntentKind::Start
+                    && intent.dispatch_state != eliot_store::TaskDispatchState::Planned
+            }) {
+                return Ok(Some(scope));
+            }
+        }
+        _ => {}
+    }
+    Err(restore_gap(format!(
+        "backup is missing the original start binding ({identity})"
+    )))
+}
+
+fn prove_runtime_command(
+    store: &Store,
+    binding: &Binding,
+    start: Option<&eliot_core::CommandScope>,
+    command: &journal::Sending,
+) -> Result<bool> {
+    use eliot_core::{CommandState, ExecutionScope};
+    use eliot_store::{TaskDispatchState, TaskIntentKind};
+    if let ExecutionScope::AgentGeneration {
+        agent_id,
+        generation,
+    } = &binding.scope
+    {
+        return Ok(store.get_command(&command.op_id)?.is_some_and(|record| {
+            let method_matches = match command.method.as_str() {
+                "agent.start" | "native.unarchive" | "agent.start.continue" => {
+                    record.id == binding.start_op_id
+                        && matches!(record.verb.as_str(), "launch" | "resume")
+                }
+                "agent.stop" => record.verb == "stop",
+                "agent.command" => !matches!(record.verb.as_str(), "launch" | "resume"),
+                _ => false,
+            };
+            method_matches
+                && record.target.as_ref() == Some(agent_id)
+                && record.generation == Some(*generation)
+                && !matches!(record.state, CommandState::Accepted | CommandState::Queued)
+        }));
+    }
+    let Some(start) = start else { return Ok(false) };
+    let dispatched = |state| {
+        !matches!(
+            state,
+            TaskDispatchState::Planned | TaskDispatchState::Superseded
+        )
+    };
+    if command.method == "task.initial_send" {
+        return Ok(store.task_runtime_intent(start)?.is_some_and(|intent| {
+            intent.initial_turn_op_id.as_ref() == Some(&command.op_id)
+                && intent.initial_turn_state.is_some_and(dispatched)
+        }));
+    }
+    let Some(rev) = command.rev else {
+        return Ok(false);
+    };
+    let scope = eliot_core::CommandScope {
+        op_id: command.op_id.clone(),
+        rev,
+        ..start.clone()
+    };
+    let kind = match command.method.as_str() {
+        "task.start" => TaskIntentKind::Start,
+        "task.stop" => TaskIntentKind::Stop,
+        "task.revision_changed" => TaskIntentKind::RevisionChanged,
+        _ => return Ok(false),
+    };
+    Ok(store
+        .task_runtime_intent(&scope)?
+        .is_some_and(|intent| intent.intent_kind == kind && dispatched(intent.dispatch_state)))
+}
+
+fn runtime_journal_name(name: &str) -> bool {
+    name.strip_prefix("runtime-")
+        .and_then(|tail| tail.strip_suffix(".journal"))
+        .and_then(|hashes| hashes.split_once('-'))
+        .is_some_and(|(scope, start)| {
+            [scope, start]
+                .into_iter()
+                .all(|part| part.len() == 64 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        })
+}
+
+fn legacy_task_source_name(name: &str) -> bool {
+    name.strip_prefix("task-source-")
+        .and_then(|name| name.strip_suffix(".pending"))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn restore_gap(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::SourceIntegrity, message)
 }
 
 fn copy_database(root: &Path, id: &str, store: &Store) -> Result<()> {
@@ -511,21 +912,18 @@ pub fn restore_update_backup(
     let backup = update_backup_path(root, id)?;
     validate_private_file(&backup)?;
     let manifest_path = root.join(backup_manifest_name(id));
-    if existing_store_file(&manifest_path)? {
-        validate_private_file(&manifest_path)?;
-        let mut raw = Vec::new();
-        File::open(&manifest_path)
-            .and_then(|file| file.take(4096).read_to_end(&mut raw))
-            .map_err(|error| io_error("read Store backup manifest", error))?;
-        let manifest: BackupControlManifest = serde_json::from_slice(&raw)
-            .map_err(|_| Error::new(ErrorCode::BackupIntegrity, "invalid Store backup manifest"))?;
-        if manifest != BackupControlManifest::read_snapshot(&backup)? {
+    let runtime_restore = if existing_store_file(&manifest_path)? {
+        let manifest = BackupControlManifest::read(&manifest_path)?;
+        if manifest != BackupControlManifest::read_snapshot(&backup, manifest.version)? {
             return Err(Error::new(
                 ErrorCode::BackupIntegrity,
                 "Store backup differs from its manifest",
             ));
         }
-    }
+        manifest.runtime_sources.is_some()
+    } else {
+        false
+    };
     let live = root.join("eliot.db");
     existing_store_file(&live)?;
     let mut parked = Vec::new();
@@ -545,6 +943,10 @@ pub fn restore_update_backup(
             }
         }
         sync_directory(root)?;
+        if runtime_restore {
+            // A crash across replacement must not turn restore into an ordinary boot.
+            replace_file_atomically(root, RUNTIME_RESTORE, id.as_bytes(), true)?;
+        }
         replace_file(&backup, &live).map_err(|error| {
             Error::new(error.code, format!("replace live Store: {}", error.message))
         })
@@ -563,7 +965,7 @@ pub fn restore_update_backup(
             )
         })?;
     }
-    if existing_store_file(&manifest_path)? {
+    if !runtime_restore && existing_store_file(&manifest_path)? {
         fs::remove_file(&manifest_path)
             .map_err(|error| io_error("remove restored backup manifest", error))?;
     }

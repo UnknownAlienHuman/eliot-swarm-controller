@@ -442,6 +442,19 @@ async fn initialize_runtime(
         );
         Error::new(ErrorCode::Internal, "startup Store open did not complete")
     })??;
+    let restore_root = data_dir.path().to_owned();
+    let restore_policy = policy.clone();
+    store = tokio::task::spawn_blocking(move || {
+        crate::update_backup::recover_runtime_restore(&restore_root, &mut store, &restore_policy)?;
+        Ok::<_, Error>(store)
+    })
+    .await
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "Runtime restore worker did not complete",
+        )
+    })??;
     if let Err(error) =
         crate::update_backup::recover_task_controls(data_dir.path(), &mut store, &policy)
     {

@@ -47,10 +47,10 @@ impl From<&CommandScope> for Binding {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct Sending {
-    op_id: String,
-    rev: Option<i64>,
-    method: String,
+pub struct Sending {
+    pub op_id: String,
+    pub rev: Option<i64>,
+    pub method: String,
     digest: [u8; 32],
 }
 
@@ -112,6 +112,23 @@ enum Record {
 #[derive(Clone)]
 pub struct Journal(Arc<Mutex<State>>);
 
+pub enum RestoreRecord<'a> {
+    Start,
+    Command(&'a Sending),
+    Source {
+        batch: &'a Batch,
+        range: Option<(i64, i64)>,
+    },
+}
+
+type RestoreProof<'a> = dyn FnMut(&Binding, RestoreRecord<'_>) -> Result<Option<BatchAck>> + 'a;
+
+struct RestoreScan<'a> {
+    last_part: u64,
+    validate_file: &'a dyn Fn(&Path) -> Result<()>,
+    prove: &'a mut RestoreProof<'a>,
+}
+
 struct State {
     root: File,
     path: PathBuf,
@@ -134,6 +151,52 @@ struct PendingSource {
 }
 
 impl Journal {
+    /// Verify the whole chain without truncation before repairing lost ACKs.
+    /// The base lock excludes writers from the same chain throughout recovery.
+    pub fn reconcile_restore(
+        path: &Path,
+        last_part: u64,
+        validate_file: impl Fn(&Path) -> Result<()>,
+        mut prove: impl FnMut(&Binding, RestoreRecord<'_>) -> Result<Option<BatchAck>>,
+    ) -> Result<()> {
+        validate_file(path)?;
+        let mut root = private_file().open(path).map_err(|_| journal_io())?;
+        root.try_lock().map_err(|_| journal_io())?;
+        let length = root.metadata().map_err(|_| journal_io())?.len();
+        let Some((Record::Binding { binding }, _)) = read_frame(&mut root, length, 0, 1)? else {
+            return Err(integrity("Runtime journal starts without a scope binding"));
+        };
+        binding.scope.validate()?;
+        eliot_core::validate_command_id(&binding.start_op_id)?;
+
+        let mut state = State::new(root, path, binding);
+        prove(&state.binding, RestoreRecord::Start)?;
+        state.refresh(Some(&mut RestoreScan {
+            last_part,
+            validate_file: &validate_file,
+            prove: &mut prove,
+        }))?;
+        for command in state.commands.values() {
+            prove(&state.binding, RestoreRecord::Command(command))?;
+        }
+        let mut acknowledgements = Vec::new();
+        for (&seq, pending) in &state.pending {
+            let ack = prove(
+                &state.binding,
+                RestoreRecord::Source {
+                    batch: &pending.batch,
+                    range: None,
+                },
+            )?
+            .ok_or_else(|| integrity("Runtime restore is missing an exact source ACK"))?;
+            acknowledgements.push((seq, pending.digest, ack));
+        }
+        for (seq, digest, ack) in acknowledgements {
+            state.append(ack_record(seq, digest, &ack))?;
+        }
+        Ok(())
+    }
+
     pub async fn open(path: PathBuf, binding: Binding, create: bool) -> Result<Option<Self>> {
         blocking(move || {
             State::open(&path, binding, create)
@@ -185,13 +248,7 @@ impl Journal {
 
     /// Record which batch the Store committed before advancing local progress.
     pub async fn ack(&self, source_frame: u64, digest: [u8; 32], ack: &BatchAck) -> Result<()> {
-        let record = Record::Ack {
-            source_frame,
-            digest,
-            cursor: ack.cursor.clone(),
-            first_seq: ack.first_seq,
-            last_seq: ack.last_seq,
-        };
+        let record = ack_record(source_frame, digest, ack);
         self.access(move |state| state.append(record).map(|_| ()))
             .await
     }
@@ -259,20 +316,7 @@ impl State {
             .create(create)
             .open(path)
             .map_err(|_| journal_io())?;
-        let mut state = Self {
-            root,
-            path: path.to_path_buf(),
-            part: None,
-            part_number: 0,
-            binding,
-            end: 0,
-            seq: 0,
-            rolled: false,
-            commands: HashMap::new(),
-            pending: BTreeMap::new(),
-            pending_bytes: 0,
-            faulted: false,
-        };
+        let mut state = Self::new(root, path, binding);
         state.locked(|state| {
             if state.seq == 0 {
                 if !create {
@@ -288,13 +332,30 @@ impl State {
         Ok(Some(state))
     }
 
+    fn new(root: File, path: &Path, binding: Binding) -> Self {
+        Self {
+            root,
+            path: path.to_path_buf(),
+            part: None,
+            part_number: 0,
+            binding,
+            end: 0,
+            seq: 0,
+            rolled: false,
+            commands: HashMap::new(),
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+            faulted: false,
+        }
+    }
+
     fn locked<T>(&mut self, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.faulted {
             return Err(integrity("Runtime journal needs recovery before dispatch"));
         }
         // Keep the original lock carrier even when the writer changes parts.
         self.root.lock().map_err(|_| journal_io())?;
-        let result = self.refresh().and_then(|()| action(self));
+        let result = self.refresh(None).and_then(|()| action(self));
         if self.root.unlock().is_err() {
             self.faulted = true;
             return Err(journal_io());
@@ -302,15 +363,31 @@ impl State {
         result
     }
 
-    fn refresh(&mut self) -> Result<()> {
+    fn refresh(&mut self, mut restore: Option<&mut RestoreScan<'_>>) -> Result<()> {
         loop {
-            self.read_part()?;
+            self.read_part(restore.as_deref_mut())?;
             if !self.rolled {
+                if let Some(scan) = restore
+                    && self.part_number < scan.last_part
+                {
+                    // Rollover durably creates an empty next file before linking it.
+                    let path = self.next_part_path();
+                    if scan.last_part != self.part_number + 1 || part_length(&path)? != Some(0) {
+                        return Err(integrity("Runtime journal has an unlinked segment"));
+                    }
+                    (scan.validate_file)(&path)?;
+                }
                 return Ok(());
             }
             let path = self.next_part_path();
             let length = part_length(&path)?
                 .ok_or_else(|| integrity("Runtime journal is missing a linked segment"))?;
+            if let Some(scan) = restore.as_deref() {
+                if self.part_number >= scan.last_part {
+                    return Err(integrity("Runtime journal segment appeared during restore"));
+                }
+                (scan.validate_file)(&path)?;
+            }
             self.attach_part(&path, length)?;
         }
     }
@@ -357,7 +434,7 @@ impl State {
         self.write_binding()
     }
 
-    fn read_part(&mut self) -> Result<()> {
+    fn read_part(&mut self, mut restore: Option<&mut RestoreScan<'_>>) -> Result<()> {
         let length = self.active().metadata().map_err(|_| journal_io())?.len();
         // A legacy segment can already occupy MAX_BYTES when linked.
         let physical_limit = MAX_BYTES + (HEADER_BYTES + ROLLOVER.len()) as u64;
@@ -371,39 +448,19 @@ impl State {
             .seek(SeekFrom::Start(offset))
             .map_err(|_| journal_io())?;
         while self.end < length {
-            if length - self.end < HEADER_BYTES as u64 {
+            let seq = self.seq + 1;
+            let start = self.end;
+            let Some((record, frame_end)) = read_frame(self.active(), length, start, seq)? else {
+                if restore.is_some() {
+                    return Err(integrity("Runtime restore journal has an incomplete frame"));
+                }
                 return self.cut_incomplete_tail();
-            }
-            let mut header = [0; HEADER_BYTES];
-            self.active()
-                .read_exact(&mut header)
-                .map_err(|_| journal_io())?;
-            let seq = u64::from_le_bytes(header[8..16].try_into().expect("fixed frame sequence"));
-            let size =
-                u32::from_le_bytes(header[16..20].try_into().expect("fixed frame length")) as usize;
-            if &header[..8] != MAGIC || seq != self.seq + 1 || !(1..=MAX_FRAME).contains(&size) {
-                return Err(integrity(
-                    "Runtime journal frame format or sequence is invalid",
-                ));
-            }
-            let frame_end = self.end + (HEADER_BYTES + size) as u64;
-            if frame_end > length {
-                return self.cut_incomplete_tail();
-            }
-            let mut payload = vec![0; size];
-            self.active()
-                .read_exact(&mut payload)
-                .map_err(|_| journal_io())?;
-            if header[20..] != checksum(&header[..20], &payload).to_le_bytes() {
-                return Err(integrity("Runtime journal frame checksum does not match"));
-            }
-            let record: Record = serde_json::from_slice(&payload)
-                .map_err(|_| integrity("Runtime journal frame could not be decoded"))?;
+            };
             let rollover = matches!(record, Record::Rollover);
             if (rollover && frame_end != length) || (!rollover && frame_end > MAX_BYTES) {
                 return Err(integrity("Runtime journal segment boundary is invalid"));
             }
-            self.observe(seq, record, frame_end - self.end)?;
+            self.observe(seq, record, frame_end - start, restore.as_deref_mut())?;
             self.seq = seq;
             self.end = frame_end;
         }
@@ -455,7 +512,7 @@ impl State {
         let size = payload.len();
         let bytes = (HEADER_BYTES + size) as u64;
         let seq = self.seq + 1;
-        self.observe(seq, record, bytes)?;
+        self.observe(seq, record, bytes, None)?;
         let mut header = [0; HEADER_BYTES];
         header[..8].copy_from_slice(MAGIC);
         header[8..16].copy_from_slice(&seq.to_le_bytes());
@@ -479,7 +536,13 @@ impl State {
         Ok(seq)
     }
 
-    fn observe(&mut self, seq: u64, record: Record, bytes: u64) -> Result<()> {
+    fn observe(
+        &mut self,
+        seq: u64,
+        record: Record,
+        bytes: u64,
+        restore: Option<&mut RestoreScan<'_>>,
+    ) -> Result<()> {
         match record {
             Record::Binding { binding } if self.end == 0 && binding == self.binding => Ok(()),
             Record::Binding { .. } => Err(integrity(
@@ -536,6 +599,15 @@ impl State {
                         "Runtime journal ACK does not identify its exact batch",
                     ));
                 }
+                if let Some(scan) = restore {
+                    (scan.prove)(
+                        &self.binding,
+                        RestoreRecord::Source {
+                            batch: &self.pending[&source_frame].batch,
+                            range: Some((first_seq, last_seq)),
+                        },
+                    )?;
+                }
                 self.settle_source(source_frame);
                 Ok(())
             }
@@ -562,6 +634,48 @@ impl State {
         let pending = self.pending.remove(&frame).expect("matched source frame");
         self.pending_bytes -= pending.bytes;
     }
+}
+
+fn ack_record(source_frame: u64, digest: [u8; 32], ack: &BatchAck) -> Record {
+    Record::Ack {
+        source_frame,
+        digest,
+        cursor: ack.cursor.clone(),
+        first_seq: ack.first_seq,
+        last_seq: ack.last_seq,
+    }
+}
+
+fn read_frame(
+    file: &mut File,
+    length: u64,
+    start: u64,
+    expected_seq: u64,
+) -> Result<Option<(Record, u64)>> {
+    if length - start < HEADER_BYTES as u64 {
+        return Ok(None);
+    }
+    let mut header = [0; HEADER_BYTES];
+    file.read_exact(&mut header).map_err(|_| journal_io())?;
+    let seq = u64::from_le_bytes(header[8..16].try_into().expect("fixed frame sequence"));
+    let size = u32::from_le_bytes(header[16..20].try_into().expect("fixed frame length")) as usize;
+    if &header[..8] != MAGIC || seq != expected_seq || !(1..=MAX_FRAME).contains(&size) {
+        return Err(integrity(
+            "Runtime journal frame format or sequence is invalid",
+        ));
+    }
+    let end = start + (HEADER_BYTES + size) as u64;
+    if end > length {
+        return Ok(None);
+    }
+    let mut payload = vec![0; size];
+    file.read_exact(&mut payload).map_err(|_| journal_io())?;
+    if header[20..] != checksum(&header[..20], &payload).to_le_bytes() {
+        return Err(integrity("Runtime journal frame checksum does not match"));
+    }
+    let record = serde_json::from_slice(&payload)
+        .map_err(|_| integrity("Runtime journal frame could not be decoded"))?;
+    Ok(Some((record, end)))
 }
 
 fn encode_record(record: &Record) -> Result<Vec<u8>> {
