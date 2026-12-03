@@ -127,6 +127,7 @@ impl PluginEndpoint {
 fn current_task_input_context(
     store: &Store,
     scope: &CommandScope,
+    runtime: &ProcessIdentity,
 ) -> Result<(CommandScope, TaskDefinition)> {
     let unauthorized = || {
         Error::new(
@@ -142,6 +143,7 @@ fn current_task_input_context(
     };
     if task.rev != intent.scope.rev
         || task.r#gen != intent.scope.r#gen
+        || intent.process_identity.as_ref() != Some(runtime)
         || intent.scope.validate_for(&attempt).is_err()
         || !attempt
             .role
@@ -496,8 +498,8 @@ impl PluginHost {
             })
     }
 
-    /// Codex's Task route uses the next authorized input for compaction
-    /// recovery. Keep the context in that input's original effect journal.
+    /// Restore context on the next authorized input for Task routes without a
+    /// qualified context reply. Keep the original input operation and journal.
     async fn send_task_input_with_context(
         &self,
         op_id: &str,
@@ -506,7 +508,18 @@ impl PluginHost {
         const METHOD: &str = "task.initial_send";
         let deadline = Instant::now() + Duration::from_secs(90);
         request.validate()?;
-        let client = self.retained_task_plugin(&request.scope)?;
+        let (client, runtime) = {
+            let running = self.state.running.lock_recover();
+            let entry = running
+                .task(&request.scope.execution_scope())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::NativeNotDispatched,
+                        "Task context Runtime is no longer attached",
+                    )
+                })?;
+            (entry.endpoint.clone(), entry.identity.clone())
+        };
         let policy = SecretPolicy::new(
             self.state
                 .secrets
@@ -517,7 +530,8 @@ impl PluginHost {
         tokio::time::timeout_at(deadline, async {
             let (scope, definition, evidence) = {
                 let store = self.state.store.lock().await;
-                let (scope, definition) = current_task_input_context(&store, &request.scope)?;
+                let (scope, definition) =
+                    current_task_input_context(&store, &request.scope, &runtime)?;
                 let evidence = store.task_result(&scope.task)?;
                 (scope, definition, evidence)
             };
@@ -541,7 +555,7 @@ impl PluginHost {
             // An edit or revoke can win while the effect journal is being synced.
             {
                 let store = self.state.store.lock().await;
-                current_task_input_context(&store, &scope)?;
+                current_task_input_context(&store, &scope, &runtime)?;
             }
             client.call(METHOD, params, deadline).await
         })

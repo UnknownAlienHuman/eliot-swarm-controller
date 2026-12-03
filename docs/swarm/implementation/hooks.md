@@ -20,11 +20,12 @@
 3. A qualified post-compaction context event rereads the current committed Task packet for the authorized revision. Use one context path per route. If the event or bounded response is unavailable, include that packet in the next eligible input. Recheck its revision before release and reread after revision acknowledgement. Preserve native compaction and history. Codex currently prepares Task instructions at start and resume and fences revision changes on a terminal turn. Explicit ordinary Agent compaction retains its own readback.
 
 Codex `PostCompact` supplies no model context reply on the installed Task
-surface. Its context path is the next admitted continuation input, including
-the first new turn after resuming the exact native session. The daemon renders
+surface. OpenCode's Task Runtime also lacks a qualified context callback.
+Both use the next admitted continuation input, including the first new turn
+after resuming the exact native session. The daemon renders
 the packet from the committed definition and current Attempt evidence, journals
 it with the existing input operation, and rechecks the revision before dispatch.
-The callback remains an observation. [Codex 0.172.0 runtime](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/hook_runtime.rs)
+Codex `PostCompact` remains an observation. [Codex 0.172.0 runtime](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/hook_runtime.rs)
 
 ## Bounded Task Stop decision
 

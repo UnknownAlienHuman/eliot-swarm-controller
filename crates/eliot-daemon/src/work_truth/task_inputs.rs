@@ -89,7 +89,7 @@ pub(crate) fn render_task_input_context(
                 )
             })?;
             Ok::<_, Error>(format!(
-                "\n\n# Current Task result evidence\n{}",
+                "\n\n# Current Task result evidence excerpt\n{}",
                 policy.redact_bounded(&encoded, EVIDENCE_BYTES)
             ))
         })
