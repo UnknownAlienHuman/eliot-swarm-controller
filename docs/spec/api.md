@@ -2006,7 +2006,7 @@ launch. Admission reserves the name within the repository before any Git write.
 A bare `--worktree` generates a branch.
 Same-harness children inherit native authority and captured credential bindings
 verbatim. An approved
-same-harness profile can set its model, effort, and daemon context ceiling.
+same-harness profile can set its model and effort.
 An allow-listed different harness is an explicit Owner grant of that
 profile's own native policy and bindings; parent credential/native-store bindings
 are never copied across harnesses. Capacity scopes keep every non-profile scope

@@ -1845,20 +1845,6 @@ impl DesktopApp {
                 .text_wrapping(TextWrapping::Wrap)
                 .is_text_selection_enabled(true),
         ));
-        if let Some(growth) = read.and_then(|read| read.agent.session_growth.as_ref()) {
-            context_rows.push(KeyedView::new(
-                "growth",
-                controls::body(format!(
-                    "The session grows fast: {}",
-                    growth
-                        .message
-                        .as_deref()
-                        .unwrap_or("its size crossed the warning threshold")
-                ))
-                .foreground(ThemeBrush::SystemCritical)
-                .text_wrapping(TextWrapping::Wrap),
-            ));
-        }
         if let Some(rules) = read.and_then(|read| read.agent.owner_rules_delivery.as_ref()) {
             context_rows.push(KeyedView::new(
                 "rules",

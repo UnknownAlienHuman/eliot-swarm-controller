@@ -51,7 +51,6 @@ mod quota;
 mod resolution;
 mod routing;
 mod rules;
-mod session_growth;
 mod sources;
 mod status;
 mod swarm_usage;
@@ -86,7 +85,7 @@ use crate::{
     bus::Bus,
     common::{now_ms, valid_environment_name},
     config::OnRestart,
-    monitor::{Monitoring, ObservationFacts, ObserveThresholds},
+    monitor::{Monitoring, ObservationFacts},
     scripts::auth::{RunCredentialGuard, RunCredentialRegistry, SavedRunPrincipal},
     workspaces::WorkspaceManager,
 };
@@ -114,11 +113,10 @@ use eliot_core::{
         ObserveHeavyResponse, ProcessPageCursor, ProjectCheckConfiguration, ProjectCheckPassed,
         ProjectDiscoverRequest, ProjectRegistrationView, ProviderClearHoldRequest,
         ProviderHoldsRequest, RuleGetRequest, RuleStateView, SWITCH_BLANK_SCOPE_ARG,
-        SWITCH_PROJECT_REVISION_ARG, SessionGrowthView, ShutdownMode, SourceState,
-        SwarmWaitRequest, SwarmWaitResponse, TimerGetRequest, TimerStateView, TurnGetRequest,
-        UsageScopeView, UsageSummaryRequest, UsageSummaryResponse, WaitEntryResult,
-        WorkSummaryView, WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap,
-        is_supported_harness,
+        SWITCH_PROJECT_REVISION_ARG, ShutdownMode, SourceState, SwarmWaitRequest,
+        SwarmWaitResponse, TimerGetRequest, TimerStateView, TurnGetRequest, UsageScopeView,
+        UsageSummaryRequest, UsageSummaryResponse, WaitEntryResult, WorkSummaryView,
+        WorkerTaskHealth, WorkerTaskStatus, fair_excerpt_cap, is_supported_harness,
     },
 };
 use eliot_plugin::{MAX_EVENT_BYTES, sync::LockExt};
@@ -286,7 +284,6 @@ struct RouterInner {
     var_worker: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     plugin_host: PluginHost,
     monitoring: Monitoring,
-    observe: Mutex<ObserveThresholds>,
     workspaces: WorkspaceManager,
     workspace_recovery_error: Mutex<Option<String>>,
     plugin_crashes: Mutex<PluginCrashStatus>,
@@ -713,9 +710,6 @@ macro_rules! rpc_argument {
     (current, $request:ident, $principal:ident, $context:ident, $name:expr) => {
         false
     };
-    (no_profile_authority, $request:ident, $principal:ident, $context:ident, $name:expr) => {
-        None
-    };
 }
 
 macro_rules! await_rpc {
@@ -853,7 +847,6 @@ impl Router {
                 var_worker: AsyncMutex::new(None),
                 plugin_host,
                 monitoring,
-                observe: Mutex::new(ObserveThresholds::default()),
                 workspaces,
                 workspace_recovery_error: Mutex::new(None),
                 plugin_crashes: Mutex::new(PluginCrashStatus::default()),
@@ -1270,13 +1263,6 @@ impl Router {
 
     pub(crate) fn monitoring(&self) -> Monitoring {
         self.inner.monitoring.clone()
-    }
-
-    /// Install the [daemon] observe thresholds once at startup, on the
-    /// Router readbacks and the monitor sweeps together.
-    pub(crate) fn set_observe_thresholds(&self, thresholds: ObserveThresholds) {
-        *self.inner.observe.lock_recover() = thresholds;
-        self.inner.monitoring.set_observe_thresholds(thresholds);
     }
 
     pub(crate) fn set_git_base_notice_config(&self, config: crate::config::GitBaseNoticeConfig) {
@@ -6154,7 +6140,7 @@ impl Router {
             })
             .collect::<Result<Vec<_>>>()?;
         let session_usage = self.session_usage(&agent).await?;
-        let (heavy, session_growth, work) = self.advisory_agent_readbacks(&agent).await;
+        let (heavy, work) = self.advisory_agent_readbacks(&agent).await;
         // Current model/effort overlay for `swarm show`: the latest
         // retained revision with its effective values plus the original
         // frozen profile values and provenance. `profile` repeats the
@@ -6205,7 +6191,6 @@ impl Router {
             session_usage,
             config,
             heavy,
-            session_growth,
             work,
             provider_hold,
             native_notice,
@@ -6239,24 +6224,16 @@ impl Router {
         store.get_session_usage(&agent.id, agent.generation)
     }
 
-    /// Heavy-work, session-growth and work readbacks are advisory: a degraded
+    /// Heavy-process and work readbacks are advisory: a degraded
     /// journal yields `None` instead of failing the Agent view.
     async fn advisory_agent_readbacks(
         &self,
         agent: &Agent,
-    ) -> (
-        Option<HeavySummaryView>,
-        Option<SessionGrowthView>,
-        Option<WorkSummaryView>,
-    ) {
-        let growth = self.inner.observe.lock_recover().growth;
+    ) -> (Option<HeavySummaryView>, Option<WorkSummaryView>) {
         let store = self.inner.store.lock().await;
         (
             store
                 .heavy_rollup(&agent.id, agent.generation)
-                .unwrap_or(None),
-            store
-                .session_growth_view(&agent.harness, &agent.id, agent.generation, &growth)
                 .unwrap_or(None),
             store
                 .work_summary(
@@ -6458,14 +6435,13 @@ impl Router {
         }
         let observation = self.observation_view(&agent).await;
         let session_usage = self.session_usage(&agent).await?;
-        let (heavy, session_growth, work) = self.advisory_agent_readbacks(&agent).await;
+        let (heavy, work) = self.advisory_agent_readbacks(&agent).await;
         RpcReply::encode(AgentStatsResponse {
             agent: agent.id,
             generation: agent.generation,
             observation,
             session_usage,
             heavy,
-            session_growth,
             work,
         })
         .map_err(|_| Error::new(ErrorCode::Internal, "stats view could not be encoded"))
@@ -6585,15 +6561,14 @@ impl Router {
         after: Option<&str>,
         limit: usize,
         now: i64,
-        growth: &eliot_core::SessionGrowthThresholds,
     ) -> Result<eliot_store::AgentListPage> {
         match agent_caller {
-            None => store.list_agent_summaries(filter, after, limit, now, growth),
+            None => store.list_agent_summaries(filter, after, limit, now),
             Some(id) => {
                 let caller = store.get_agent(id)?.ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, format!("Agent {id} was not found"))
                 })?;
-                store.list_agent_summaries_scoped(&caller, filter, after, limit, now, growth)
+                store.list_agent_summaries_scoped(&caller, filter, after, limit, now)
             }
         }
     }
@@ -6640,7 +6615,6 @@ impl Router {
         let limit = request.limit;
         let observations = request.observations;
         let after = request.after.clone();
-        let growth = self.inner.observe.lock_recover().growth;
         let page = if !observations {
             let permit = self
                 .inner
@@ -6661,7 +6635,6 @@ impl Router {
                         after.as_deref(),
                         limit,
                         now_ms(),
-                        &growth,
                     )
                 })
             })
@@ -6676,7 +6649,6 @@ impl Router {
                 after.as_deref(),
                 limit,
                 now_ms(),
-                &growth,
             )?
         };
         if !observations {

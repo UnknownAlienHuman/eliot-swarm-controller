@@ -1403,7 +1403,7 @@ are per kind under [daemon attention](configuration.md#automatic-attention-setti
 | `no_code_progress` | Ask once with the duration since the last worktree change and the available tool and message counts, then route one attention notice. |
 | Process loss | After exact custody exit and reader drain, reopen the retained idle session without input once. Startup uses the existing promptless restart reconciliation and honors `on_restart`. Unresolved work stays fenced. |
 | Provider refusal | Keep the existing provider hold, opt-in next-preset routing and bounded due probes. If the hold's automatic probe budget is exhausted or a probe stays unresolved, send one Owner notice. |
-| `session.growth` | At an idle boundary, a configured profile context ceiling compares the latest actual per-call `context_used_tokens` sample with its absolute token limit. Allow one automatic native compaction per generation, claimed in retained `turn_attention_steps` before dispatch. If native compaction is unavailable, use the existing same-profile switch and A6 brief when the source is safe and its task succeeded, even when legacy `switch = false`. A retained ceiling action claim authorizes one notice claim even after occupancy falls. The action claim also prevents a repeated ceiling action or an overlapping legacy reaction. Without a ceiling claim, legacy ratio/file-size switch fallback stays opt-in. |
+
 | Repeated command failure | Three matching failures of the same command and output in one turn put one concise fact and question into that turn. |
 | `children_unattended` | Queue one report for the manager. |
 
@@ -1853,10 +1853,9 @@ retention does not delete Agent or turn rows. Explicit Agent deletion removes
 the Agent and its dependent history, so the policy, usage, and executor rows
 describe the retained fleet. Event-dependent rows also report known event gaps.
 
-## Heavy work, session growth and harness checks
+## Heavy work and harness checks
 
-Two event families capture heavy work and session growth, plus the durable
-harness self-check fact.
+Process episodes and harness checks have separate readbacks.
 
 - `activity.heavy`: one event per command whose wall time, CPU or peak RSS
   crossed a `daemon.heavy_*` threshold. Attribution walks the observed tree to
@@ -1867,28 +1866,7 @@ harness self-check fact.
   and a closing tail waits while the same category still runs. The commitment
   keeps the program
   basename plus one safe subcommand token (for example `cargo build`), never full
-  argv, paths or environment. Levels stay `debug`/`standard`; the pending log-level
-  integration owns any promotion.
-- `session.growth`: one warning per basis (context occupancy at
-  `daemon.session_growth_ratio_permille`, native session file size at
-  `daemon.session_file_bytes`, or a configured profile's absolute
-  `context_ceiling_tokens`). A context ceiling uses the latest actual
-  `context_used_tokens` count and does not require a known window; ratio warnings
-  still require a valid used/window pair. A warning clears when its signal
-  drops below threshold, becomes unavailable, or yields to a higher-priority
-  growth basis. A new ceiling action requires a current qualifying sample. A
-  retained ratio or file-size event can authorize that reaction only when its
-  own measurement is valid and its basis matches the current warning. An
-  absent or invalid context count cannot trigger or sustain a context reaction.
-  Retained journal rows remain available as recorded. Harness-native sources include Codex
-  `thread/tokenUsage/updated` (latest context occupancy against `modelContextWindow`
-  for the same turn or model), Claude's finalized per-message transcript usage
-  with that exact model's terminal `modelUsage` window and transcript file size,
-  Muse `session/contextUsage`, Antigravity ACP `usage_update`, and OpenCode's
-  latest assistant-message input, cache reads, cache writes, output, and reasoning
-  from terminal readback. OpenCode has no capacity or
-  session-file-size source, and the Muse event log exposes no size; those signals
-  remain unavailable rather than guessed.
+  argv, paths or environment. The episode payload carries the `debug` level.
 - `harness_checks`: one durable fact per harness, not an event: the installed
    version and when that version last passed Swarm's own scenario
    (`crates/eliot-store/src/harness_checks.rs`, #932). A new installed version
@@ -1923,7 +1901,7 @@ harness self-check fact.
 
 Readbacks: `observe.heavy` (windowed rollup, also `swarm heavy`), `harness.doctor`
 (per-harness installed version plus its self-check record, also `swarm doctor`),
-`heavy`/`session_growth` on `agent.stats`, the `OBS` column of `swarm top`, and
-the Heavy work section of the desktop Details panel (shown only when an episode
-or growth signal was recorded).
+`heavy` on `agent.stats`, the `OBS` column of `swarm top`, and
+the Heavy work section of the desktop Details panel (shown when an episode
+was recorded).
 Readbacks degrade to `None`/quiet text rather than failing the view.

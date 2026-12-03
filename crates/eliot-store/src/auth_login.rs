@@ -612,6 +612,7 @@ pub(super) fn project_harness_auth(
             choices,
             instructions: None,
             envelope: None,
+            wait: None,
             group: None,
             blocks_work: false,
             outcome_unknown: phase == "unknown",

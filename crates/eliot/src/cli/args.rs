@@ -1050,6 +1050,23 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         gate_id: String,
     },
+    /// Read the current Owner gate for one Task.
+    Gate {
+        #[arg(long)]
+        task_id: String,
+    },
+    /// Decide the current Owner gate at the expected Task revision.
+    GateDecide {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long)]
+        gate_id: String,
+        /// Reject the gate with this required reason; omit to approve.
+        #[arg(long)]
+        reject: Option<String>,
+    },
     /// List durable Tasks after an opaque cursor.
     List {
         #[arg(long, default_value_t = 50)]

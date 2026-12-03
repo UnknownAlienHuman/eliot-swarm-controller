@@ -218,7 +218,7 @@ impl Router {
                 ..SwitchLaunch::default()
             },
         };
-        self.swarm_switch_inner(&request, &Principal::Owner, None, None, Some(revision))
+        self.swarm_switch_inner(&request, &Principal::Owner, None, Some(revision))
             .await?;
         Ok(())
     }
@@ -228,7 +228,6 @@ impl Router {
         params: RpcParams<'_, SwitchRequest>,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
-        profile_authority: Option<[u8; 32]>,
     ) -> Result<RpcReply<SwitchResponse>> {
         if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
             return Err(Error::new(
@@ -237,7 +236,7 @@ impl Router {
             ));
         }
         let request = params.decode()?;
-        self.swarm_switch_inner(&request, principal, owner_process, profile_authority, None)
+        self.swarm_switch_inner(&request, principal, owner_process, None)
             .await
     }
 
@@ -246,7 +245,6 @@ impl Router {
         request: &SwitchRequest,
         principal: &Principal,
         owner_process: Option<&OwnerProcess>,
-        profile_authority: Option<[u8; 32]>,
         audit_revision: Option<i64>,
     ) -> Result<RpcReply<SwitchResponse>> {
         if !matches!(principal, Principal::Owner | Principal::Agent { .. }) {
@@ -301,7 +299,6 @@ impl Router {
                     &policy,
                     SwitchReservation {
                         owner_process,
-                        profile_authority,
                         audit_revision,
                         source_checkout: source_identity
                             .as_ref()

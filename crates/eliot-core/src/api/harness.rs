@@ -531,7 +531,7 @@ pub struct HarnessCapabilities {
     pub native_access_bounds: Option<NativeAccessReader>,
     /// Workspace-write sessions need extra Git metadata roots to commit.
     pub workspace_write_commit_roots: bool,
-    /// Accepts the `compact` verb and emits a compact hint on session growth.
+    /// Accepts the explicit `compact` verb.
     pub compact: bool,
     /// Native compaction exposes a recoverable boundary after a stream gap.
     pub compaction_gap_recovery: bool,
