@@ -71,6 +71,9 @@ const TURN_PAGE_SIZE: u32 = 1000;
 const MAX_TURN_PAGES: usize = 16;
 const ITEM_PAGE_SIZE: u32 = 1000;
 const MAX_ITEM_PAGES: usize = 16;
+const TASK_REPORTING_INSTRUCTIONS: &str = r#"Report progress with `swarm task note "<text>"`, completion with `swarm task done "<summary>"`, and a blocker with `swarm task blocked "<reason>"`. These commands inherit this Attempt's authority.
+
+If your shell sandbox denies access to the daemon, use this Attempt's managed Swarm MCP server. Call `swarm_run` with `{"command":"task.note","args":{"text":"<text>"}}` or use `task.done` or `task.blocked` with the same argument shape. Keep the returned receipt and operation ID."#;
 
 #[derive(Default)]
 struct CodexPlugin {
@@ -1742,7 +1745,7 @@ impl CodexPlugin {
                 cwd: Some(workspace.to_string_lossy().into_owned()),
                 sandbox: Some(sandbox_mode),
                 approval_policy: Some(json!(approval_policy)),
-                developer_instructions: None,
+                developer_instructions: Some(TASK_REPORTING_INSTRUCTIONS.to_owned()),
                 config: NativeThreadConfigOverrides::from_profile(
                     selected.effort.clone(),
                     fields.native_subagents.as_deref(),
@@ -1758,7 +1761,7 @@ impl CodexPlugin {
                 model_provider: Some(route.provider().to_owned()),
                 sandbox: Some(sandbox_mode),
                 approval_policy: Some(json!(approval_policy)),
-                developer_instructions: None,
+                developer_instructions: Some(TASK_REPORTING_INSTRUCTIONS.to_owned()),
                 config: NativeThreadConfigOverrides::from_profile(
                     selected.effort.clone(),
                     fields.native_subagents.as_deref(),
@@ -1796,6 +1799,24 @@ impl CodexPlugin {
                 "Codex TaskAttempt thread identity did not match its exact binding",
             ));
         }
+        // The native shell sandbox can deny local IPC. Verify that the
+        // separate managed reporting path is usable before sending Task input.
+        Self::read_mcp_status(
+            &client,
+            &native_ref,
+            (mcp_policy == McpPolicy::Minimal).then_some(mcp_allow.as_slice()),
+            Some(&server),
+            &["swarm_search", "swarm_run"],
+            &metadata_secrets,
+        )
+        .await
+        .map_err(|error| {
+            let message = format!(
+                "Codex Task reporting could not be qualified: {}. Check the managed Swarm MCP configuration for this route",
+                error.message
+            );
+            error.with_message(message)
+        })?;
         let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
         let event_actor = tokio::spawn(serve_task_facts(
             frames,
@@ -2855,8 +2876,9 @@ impl CodexPlugin {
             match Self::read_mcp_status(
                 &session.native_client,
                 &readback.thread.id,
-                &plan.mcp_allow,
+                Some(&plan.mcp_allow),
                 (!plan.provider_probe).then_some(plan.mcp_server_name.as_str()),
+                &[],
                 &plan.metadata_secrets,
             )
             .await
@@ -3255,14 +3277,16 @@ impl CodexPlugin {
     async fn read_mcp_status(
         client: &NativeClient,
         thread_id: &str,
-        allow: &[String],
+        allow: Option<&[String]>,
         own_mcp_server: Option<&str>,
+        required_own_tools: &[&str],
         metadata_secrets: &[String],
     ) -> Result<McpReadback> {
         let mut accumulated: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         let mut incomplete = true;
+        let mut own_tools_ready = required_own_tools.is_empty();
         for _ in 0..crate::mcp::MAX_MCP_STATUS_PAGES {
             let mut params = json!({
                 "detail": "toolsAndAuthOnly",
@@ -3284,7 +3308,23 @@ impl CodexPlugin {
                         "Codex mcpServerStatus/list read failed; no input was sent",
                     )
                 })?;
-            let page = parse_status_page(&response, allow, own_mcp_server.unwrap_or_default())?;
+            let page = parse_status_page(
+                &response,
+                allow.unwrap_or_default(),
+                own_mcp_server.unwrap_or_default(),
+            )?;
+            if !own_tools_ready && let Some(entries) = response["data"].as_array() {
+                own_tools_ready = entries.iter().any(|entry| {
+                    entry["name"].as_str() == own_mcp_server
+                        && entry["runtimeStatus"].as_str() == Some("connected")
+                        && entry["toolsError"].is_null()
+                        && entry["tools"].as_object().is_some_and(|tools| {
+                            required_own_tools
+                                .iter()
+                                .all(|tool| tools.contains_key(*tool))
+                        })
+                });
+            }
             let names = Value::Array(page.effective.iter().cloned().map(Value::String).collect());
             if SecretPolicy::new(metadata_secrets.iter().cloned()).contains_value(&names) {
                 return Err(Error::new(
@@ -3292,7 +3332,7 @@ impl CodexPlugin {
                     "Codex MCP inventory contains a known secret",
                 ));
             }
-            cursor = merge_status_page(&mut accumulated, &mut seen, page, true)?;
+            cursor = merge_status_page(&mut accumulated, &mut seen, page, allow.is_some())?;
             if cursor.is_none() {
                 incomplete = false;
                 break;
@@ -3304,11 +3344,13 @@ impl CodexPlugin {
                 "Codex MCP inventory is paginated beyond its bound",
             ));
         }
-        // The completed thread-scoped inventory must show Eliot's own
-        // Agent-scoped server as present and enabled; an empty inventory or
-        // a disabled own entry proves nothing and fails closed here, before
-        // any input. The empty thread is retained like any stopped Agent's
-        // thread; it never receives input.
+        if !own_tools_ready {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "Codex did not connect the managed Swarm MCP server with its reporting tools",
+            ));
+        }
+        // The thread-scoped inventory must show Eliot's own server enabled.
         if let Some(server) = own_mcp_server {
             require_minimal_own_server(&accumulated, server)?;
         } else if !accumulated.is_empty() {
