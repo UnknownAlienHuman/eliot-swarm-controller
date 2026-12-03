@@ -300,6 +300,10 @@ pub(in crate::cli) async fn run_scheduled_daemon(data_dir: &Path) -> Result<u8, 
                 "Windows scheduled daemon restart limit reached; see swarm status for recovery",
             ));
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The scheduled action waits for the shared daemon restart interval."
+        )]
         sleep(DAEMON_RESTART_LIMIT.retry_delay()).await;
     }
 }
