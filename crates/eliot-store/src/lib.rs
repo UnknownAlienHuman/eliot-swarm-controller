@@ -390,8 +390,9 @@ pub use switch::{
 mod check_runs;
 mod swarm_usage;
 pub use check_runs::{
-    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun,
-    TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+    ExternalCiObservation, ExternalCiState, SecretScanOutcome, SecretScanWork, TaskCheckOutcome,
+    TaskCheckReceipt, TaskCheckRun, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
+    TaskDoneSubmission,
 };
 pub(crate) mod task_attempts;
 mod task_integration;
@@ -404,8 +405,8 @@ pub use task_attempts::{
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
-    TaskCleanupStep, TaskForgeIntent, TaskForgeOutcome, TaskIntegrationStep, TaskPrIntent,
-    TaskPrReceipt, TaskPublicationCandidate,
+    TaskCleanupStep, TaskExternalCiProbe, TaskExternalCiWork, TaskForgeIntent, TaskForgeOutcome,
+    TaskIntegrationStep, TaskPrIntent, TaskPrReceipt, TaskPublicationCandidate,
 };
 pub use tasks::{TaskAggregateReview, TaskExport, TaskExportNotice};
 mod work_truth;
