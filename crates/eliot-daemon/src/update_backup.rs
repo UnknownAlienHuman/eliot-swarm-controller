@@ -21,6 +21,7 @@ pub(crate) use retention::sweep_runtime_retention;
 
 const CONTROL_LOG: &str = "control.log";
 const CONTROL_HEAD: &str = "control.head";
+const STORE_REPLACEMENT: &str = "store-replacement";
 const RUNTIME_RESTORE: &str = "runtime-restore";
 const BACKUP_MANIFEST_VERSION: u8 = 2;
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
@@ -572,11 +573,7 @@ pub(crate) fn recover_runtime_restore(
 }
 
 fn recover_runtime_restore_inner(root: &Path, marker: &Path, store: &Store) -> Result<String> {
-    validate_private_file(marker)?;
-    let mut id = String::new();
-    File::open(marker)
-        .and_then(|file| file.take(27).read_to_string(&mut id))
-        .map_err(|error| io_error("read pending Runtime restore", error))?;
+    let id = read_runtime_restore_id(marker)?;
     if existing_store_file(&update_backup_path(root, &id)?)? {
         return Err(restore_gap(
             "Store replacement for the Runtime restore did not complete",
@@ -1118,13 +1115,98 @@ pub fn restore_update_backup(
     root: &Path,
     id: &str,
     previous: &DaemonInfo,
+    previous_release_sha256: &str,
     lock: &DaemonLock,
 ) -> Result<()> {
     let data = DataDir::open_existing(root)?;
     data.check_lock(lock)?;
-    // daemon.json is written before any boot recovery worker or RPC can admit
-    // work. Under the exclusive daemon lock it cannot change during restore.
-    if eliot_client::DataDir::open_existing(data.path())?
+    require_unpublished_candidate(root, previous)?;
+    if !eliot_core::is_lowercase_hex(previous_release_sha256, 64) {
+        return Err(restore_gap("previous release identity cannot be verified"));
+    }
+    let intent_path = root.join(STORE_REPLACEMENT);
+    require_absent(&intent_path)?;
+    require_absent(&root.join(RUNTIME_RESTORE))?;
+    let backup = update_backup_path(root, id)?;
+    validate_private_file(&backup)?;
+    let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(id)))?;
+    if manifest.version != BACKUP_MANIFEST_VERSION || manifest.runtime_sources.is_none() {
+        return Err(restore_gap(
+            "Store backup lacks ordered Runtime restore evidence",
+        ));
+    }
+    let intent = StoreReplacement {
+        id: id.to_owned(),
+        previous: previous.clone(),
+        previous_release_sha256: previous_release_sha256.to_owned(),
+        backup_hash: manifest.backup_hash,
+    };
+    let bytes = serde_json::to_vec(&intent)
+        .map_err(|_| restore_gap("could not encode Store replacement intent"))?;
+    replace_file_atomically(root, STORE_REPLACEMENT, &bytes, true)?;
+    finish_store_replacement(root, &intent)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoreReplacement {
+    id: String,
+    previous: DaemonInfo,
+    previous_release_sha256: String,
+    backup_hash: String,
+}
+
+fn read_runtime_restore_id(path: &Path) -> Result<String> {
+    let raw = crate::platform::data_dir::read_private_bytes(path, 26)?;
+    String::from_utf8(raw)
+        .map_err(|_| restore_gap("Runtime restore marker has an invalid update id"))
+}
+
+fn read_store_replacement(root: &Path) -> Result<Option<StoreReplacement>> {
+    let path = root.join(STORE_REPLACEMENT);
+    if !existing_store_file(&path)? {
+        return Ok(None);
+    }
+    let bytes = crate::platform::data_dir::read_private_bytes(&path, 4096)?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| restore_gap("Store replacement intent is invalid"))
+}
+
+/// Resume filesystem work before SQLite can create or attach any sidecars.
+pub(crate) fn resume_store_replacement(
+    data: &DataDir,
+    lock: &DaemonLock,
+    release_sha256: Option<&str>,
+) -> Result<()> {
+    data.check_lock(lock)?;
+    let root = data.path();
+    if let Some(intent) = read_store_replacement(root)? {
+        if !eliot_core::is_lowercase_hex(&intent.previous_release_sha256, 64)
+            || release_sha256 != Some(intent.previous_release_sha256.as_str())
+        {
+            return Err(restore_gap(
+                "start the previously verified release to finish the pending Store replacement",
+            ));
+        }
+        return finish_store_replacement(root, &intent);
+    }
+    let marker = root.join(RUNTIME_RESTORE);
+    if existing_store_file(&marker)? {
+        let id = read_runtime_restore_id(&marker)?;
+        if existing_store_file(&update_backup_path(root, &id)?)? {
+            return Err(restore_gap(
+                "Store replacement is incomplete and has no recoverable intent. Preserve the Store backup and parked sidecars for recovery",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_unpublished_candidate(root: &Path, previous: &DaemonInfo) -> Result<()> {
+    // Publication precedes dispatch. Holding the daemon lock keeps this
+    // witness stable through the replacement and any replay of it.
+    if eliot_client::DataDir::open_existing(root)?
         .read_daemon_info()?
         .as_ref()
         != Some(previous)
@@ -1134,60 +1216,85 @@ pub fn restore_update_backup(
             "replacement admission cannot be ruled out; Store backup retained",
         ));
     }
-    let backup = update_backup_path(root, id)?;
-    validate_private_file(&backup)?;
-    let manifest_path = root.join(backup_manifest_name(id));
-    let runtime_restore = if existing_store_file(&manifest_path)? {
-        let manifest = verified_backup_manifest(root, id, &backup)?;
-        manifest.runtime_sources.is_some()
-    } else {
-        false
-    };
+    Ok(())
+}
+
+fn finish_store_replacement(root: &Path, intent: &StoreReplacement) -> Result<()> {
+    require_unpublished_candidate(root, &intent.previous)?;
+    let backup = update_backup_path(root, &intent.id)?;
+    let manifest = BackupControlManifest::read(&root.join(backup_manifest_name(&intent.id)))?;
+    if manifest.version != BACKUP_MANIFEST_VERSION
+        || manifest.runtime_sources.is_none()
+        || manifest.backup_hash != intent.backup_hash
+    {
+        return Err(restore_gap(
+            "Store replacement backup no longer matches its recorded evidence",
+        ));
+    }
     let live = root.join("eliot.db");
     existing_store_file(&live)?;
-    let mut parked = Vec::new();
-    let replacement = (|| {
-        for (name, kind) in [
-            ("eliot.db-wal", "wal"),
-            ("eliot.db-shm", "shm"),
-            ("eliot.db-journal", "journal"),
-        ] {
-            let path = root.join(name);
-            let aside = backup.with_extension(format!("tmp.aside-{kind}"));
-            require_absent(&aside)?;
-            if existing_store_file(&path)? {
-                fs::rename(&path, &aside)
-                    .map_err(|error| io_error("park replacement Store sidecar", error))?;
-                parked.push((path, aside));
+    let marker = root.join(RUNTIME_RESTORE);
+    let needs_replace = existing_store_file(&backup)?;
+    if existing_store_file(&marker)? {
+        if read_runtime_restore_id(&marker)? != intent.id {
+            return Err(restore_gap(
+                "Runtime restore marker belongs to a different Store replacement",
+            ));
+        }
+    } else if needs_replace {
+        // Publish the existing Runtime guard before the first sidecar move.
+        replace_file_atomically(root, RUNTIME_RESTORE, intent.id.as_bytes(), true)?;
+    } else {
+        return Err(restore_gap(
+            "Store replacement lost its Runtime restore marker",
+        ));
+    }
+
+    let sidecars = ["wal", "shm", "journal"].map(|kind| {
+        (
+            root.join(format!("eliot.db-{kind}")),
+            backup.with_extension(format!("tmp.aside-{kind}")),
+        )
+    });
+    if needs_replace {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut file = backup.as_os_str().to_owned();
+            file.push(suffix);
+            require_absent(Path::new(&file))?;
+        }
+        if manifest != verified_backup_manifest(root, &intent.id, &backup)? {
+            return Err(restore_gap("Store backup differs from its manifest"));
+        }
+        for (path, aside) in &sidecars {
+            if existing_store_file(path)? {
+                require_absent(aside)?;
+                replace_file(path, aside)?;
+            } else {
+                existing_store_file(aside)?;
             }
         }
         sync_directory(root)?;
-        if runtime_restore {
-            // A crash across replacement must not turn restore into an ordinary boot.
-            replace_file_atomically(root, RUNTIME_RESTORE, id.as_bytes(), true)?;
-        }
-        replace_file(&backup, &live).map_err(|error| {
-            Error::new(error.code, format!("replace live Store: {}", error.message))
-        })
-    })();
-    if let Err(error) = replacement {
-        return Err(restore_sidecars(root, parked, error));
+        replace_file(&backup, &live)?;
+    } else if hash_file(&live, "verify replaced Store")? != intent.backup_hash {
+        return Err(restore_gap(
+            "Store replacement outcome cannot be proven from the live file",
+        ));
     }
-    // After replacement, these sidecars belong to the displaced database.
-    // Keep them until the new directory entry is durable.
+    // The source backup is gone only after the atomic replacement. A
+    // current sidecar at this phase is ambiguous and must not be removed.
+    for (path, _) in &sidecars {
+        require_absent(path)?;
+    }
     sync_directory(root)?;
-    for (_, aside) in parked {
-        fs::remove_file(&aside).map_err(|error| {
-            io_error(
-                &format!("remove parked Store sidecar {}", aside.display()),
-                error,
-            )
-        })?;
+    for (_, aside) in sidecars {
+        if existing_store_file(&aside)? {
+            fs::remove_file(aside)
+                .map_err(|error| io_error("remove parked Store sidecar", error))?;
+        }
     }
-    if !runtime_restore && existing_store_file(&manifest_path)? {
-        fs::remove_file(&manifest_path)
-            .map_err(|error| io_error("remove restored backup manifest", error))?;
-    }
+    sync_directory(root)?;
+    fs::remove_file(root.join(STORE_REPLACEMENT))
+        .map_err(|error| io_error("finish Store replacement", error))?;
     sync_directory(root)
 }
 
@@ -1199,33 +1306,6 @@ fn require_absent(path: &Path) -> Result<()> {
             format!("Store sidecar path already exists: {}", path.display()),
         )),
         Err(error) => Err(io_error("inspect Store sidecar path", error)),
-    }
-}
-
-fn restore_sidecars(root: &Path, parked: Vec<(PathBuf, PathBuf)>, error: Error) -> Error {
-    let mut failures = Vec::new();
-    for (path, aside) in parked.into_iter().rev() {
-        let restored = require_absent(&path).and_then(|()| {
-            fs::rename(&aside, &path).map_err(|error| io_error("restore Store sidecar", error))
-        });
-        if let Err(failure) = restored {
-            failures.push(format!("{} retained: {failure}", aside.display()));
-        }
-    }
-    if let Err(failure) = sync_directory(root) {
-        failures.push(failure.to_string());
-    }
-    if failures.is_empty() {
-        error
-    } else {
-        Error::new(
-            error.code,
-            format!(
-                "{}; could not fully restore sidecars: {}",
-                error.message,
-                failures.join("; ")
-            ),
-        )
     }
 }
 
@@ -1257,6 +1337,15 @@ fn existing_store_file(path: &Path) -> Result<bool> {
 
 pub fn discard_update_backup(root: &Path, id: &str) -> Result<()> {
     let path = update_backup_path(root, id)?;
+    let runtime_marker = root.join(RUNTIME_RESTORE);
+    if read_store_replacement(root)?.is_some_and(|intent| intent.id == id)
+        || (existing_store_file(&runtime_marker)?
+            && read_runtime_restore_id(&runtime_marker)? == id)
+    {
+        return Err(restore_gap(
+            "backup cleanup cannot overtake a pending Store restore",
+        ));
+    }
     let mut removed = false;
     for suffix in ["-wal", "-shm", "-journal", ""] {
         let mut file = path.as_os_str().to_os_string();
