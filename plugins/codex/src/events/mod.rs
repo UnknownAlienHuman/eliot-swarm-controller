@@ -2671,7 +2671,7 @@ pub(crate) fn task_native_fact(
                     data["origin_evidence"] =
                         json!("CodexErrorInfo reports a structured upstream failure");
                 }
-                if let Some(restriction) = error.provider_restriction() {
+                if let Some(restriction) = error.task_provider_restriction() {
                     let value = serde_json::to_value(restriction).map_err(|_| {
                         Error::new(
                             ErrorCode::Internal,

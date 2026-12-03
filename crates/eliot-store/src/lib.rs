@@ -353,14 +353,9 @@ mod native_session_failure;
 mod observer;
 mod owner_decisions;
 mod owner_inbox;
-mod repeat_failure_alerts;
 pub use owner_decisions::{
     MissingWork, OwnerDecisionAdmission, OwnerInboxPage, OwnerProjection, StuckStates,
     WorkCommitProof, WorkCommitRequest,
-};
-pub use repeat_failure_alerts::{
-    MAX_REPEAT_FAILURE_ALERTS, REPEAT_ALERT_OVERFLOW_MESSAGE, RepeatAlertBatch, RepeatAlertGoal,
-    RepeatAlertUpdate,
 };
 mod observer_live;
 mod organization;
@@ -382,13 +377,18 @@ pub use switch::{
     PROVIDER_SWITCH_SETTLED, PreparedSwitchBrief, SwitchContinuation, SwitchLaunchCheckout,
     SwitchLiveCheckout, SwitchReservation, SwitchWork,
 };
+mod check_runs;
 mod swarm_usage;
+pub use check_runs::{
+    TaskCheckOutcome, TaskCheckRun, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+};
 pub(crate) mod task_attempts;
 mod tasks;
 pub use task_attempts::{
-    TaskClaimBlockerTransition, TaskClaimCandidate, TaskClaimInput, TaskClaimOutcome,
-    TaskDispatchState, TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
-    TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
+    TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
+    TaskClaimInput, TaskClaimOutcome, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
+    TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTurnCapture, TaskWorkspaceCustody,
+    TaskWorkspaceCustodyRow,
 };
 pub use tasks::{TaskExport, TaskExportNotice};
 mod work_truth;

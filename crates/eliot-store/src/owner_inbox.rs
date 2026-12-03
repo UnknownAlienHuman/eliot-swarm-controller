@@ -333,12 +333,14 @@ fn project_held_tasks(
 ) -> eliot_core::Result<()> {
     let mut stmt = db
         .prepare_cached(
-        "SELECT t.id,COALESCE(t.held_reason,'provider'),t.updated_at,m.delivery_id,m.admitted_at,
+        "SELECT t.id,CASE WHEN t.status='queued' THEN 'queued' ELSE COALESCE(t.held_reason,'provider') END,
+                t.updated_at,m.delivery_id,m.admitted_at,
                 COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
          FROM tasks t LEFT JOIN messages m ON m.thread='task:' || t.id
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
          LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
-         WHERE (t.status='held' OR (t.status='running' AND h.task_probe_op IS NOT NULL))
+         WHERE (t.status='held' OR (t.status='running' AND h.task_probe_op IS NOT NULL)
+                               OR (t.status='queued' AND m.delivery_id IS NOT NULL))
            AND (?1 IS NULL OR t.id=?1)",
         )
         .map_err(sql_error)?;
@@ -1577,7 +1579,8 @@ fn project_holds(
                   AND e.kind IN ('provider.hold_updated','provider.hold_probe_started','provider.hold_probe_budget_exhausted',
                     'provider.hold_probe_outcome_unknown','provider.hold_cleared','provider.hold_probe_deferred')),0),
                 EXISTS(SELECT 1 FROM commands c WHERE c.id=h.probe_command AND c.state IN ('accepted','queued','dispatched')),
-                h.source, m.delivery_id, h.task_probe_op IS NOT NULL
+                h.source, m.delivery_id, h.task_probe_op IS NOT NULL,
+                CASE WHEN h.task_only=1 AND h.kind='model_removed' THEN m.text END
          FROM provider_holds h
          LEFT JOIN messages m ON m.thread='hold:' || h.scope
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
@@ -1600,6 +1603,7 @@ fn project_holds(
                 r.get::<_, Option<String>>(12)?,
                 r.get::<_, Option<String>>(13)?,
                 r.get::<_, bool>(14)?,
+                r.get::<_, Option<String>>(15)?,
             ))
         })
         .map_err(sql_error)?;
@@ -1620,6 +1624,7 @@ fn project_holds(
             source,
             delivery,
             task_probe,
+            model_removed_wait,
         ) = row.map_err(sql_error)?;
         let state = match raw_state.as_str() {
             "held" => eliot_core::ProviderHoldState::Held,
@@ -1685,6 +1690,11 @@ fn project_holds(
                 automatic_probes: u32::try_from(attempts).unwrap_or_default(),
                 probe_outcome_unknown: unknown,
             });
+            if let Some(model_removed_wait) = model_removed_wait {
+                wait = serde_json::from_str(&model_removed_wait).map_err(|_| {
+                    crate::Error::new(ErrorCode::Corrupt, "invalid model removal Hold Envelope")
+                })?;
+            }
             if task_probe && !unknown {
                 wait.next_step = "Read the result of the in-flight Task probe.".to_owned();
                 wait.owner_action = None;

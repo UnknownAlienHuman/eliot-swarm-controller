@@ -596,9 +596,8 @@ fn print_status_summary(response: &DaemonStatusResponse, data_dir: &Path) {
     );
     if let Some(health) = &response.health {
         outln!(
-            "Health: {} Goals without progress · {} active repeat windows · {} repeated-failure inbox items",
+            "Health: {} Goals without progress · {} repeated-failure inbox items",
             health.goals_without_progress,
-            health.active_repeat_windows,
             health
                 .repeated_failure_inbox_items
                 .map_or_else(|| "unavailable".to_owned(), |count| count.to_string())

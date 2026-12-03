@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_BUDGET_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -61,6 +61,8 @@ const TASK_CONTROL_LOG_VERSION: i64 = 167;
 const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
 const TASK_PROVIDER_RECOVERY_VERSION: i64 = 169;
 const TASK_BUDGET_VERSION: i64 = 170;
+const TASK_CHECK_RUNS_VERSION: i64 = 171;
+const TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION: i64 = 172;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3176,7 +3178,15 @@ impl Store {
                 Some(TASK_RUNTIME_SOURCE_FACTS_VERSION),
             )?;
         }
-        if current < TASK_PROVIDER_RECOVERY_VERSION {
+        let has_provider_recovery: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
+                [TASK_PROVIDER_RECOVERY_VERSION],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if !has_provider_recovery {
             self.migrate_sql(
                 "ALTER TABLE messages ADD COLUMN owner_wait_closed_at INTEGER;
                  CREATE UNIQUE INDEX messages_open_owner_wait ON messages(thread)
@@ -3251,6 +3261,88 @@ impl Store {
                  ALTER TABLE task_runtime_intents ADD COLUMN budget_terminal_seq INTEGER;
                  ALTER TABLE task_runtime_intents ADD COLUMN budget_unknown_usd INTEGER NOT NULL DEFAULT 0;",
                 Some(TASK_BUDGET_VERSION),
+            )?;
+        }
+        if current < TASK_CHECK_RUNS_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE tasks ADD COLUMN done_seq INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE tasks ADD COLUMN result TEXT CHECK (result IS NULL OR json_valid(result));
+                 CREATE INDEX events_task_done ON events(json_extract(data,'$.task_id'),seq)
+                     WHERE kind='task.done_submitted';
+                 CREATE TABLE check_runs (
+                     id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     attempt_id TEXT NOT NULL,
+                     subject_key TEXT NOT NULL,
+                     check_id TEXT NOT NULL,
+                     attempt_n INTEGER NOT NULL CHECK (attempt_n > 0),
+                     status TEXT NOT NULL CHECK (status IN
+                         ('queued','running','passed','failed','error','superseded')),
+                     command TEXT NOT NULL CHECK (json_valid(command)),
+                     exit_code INTEGER,
+                     output_digest TEXT,
+                     findings TEXT,
+                     reason TEXT,
+                     started_at INTEGER,
+                     finished_at INTEGER,
+                     UNIQUE(task_id,rev,gen,subject_key,check_id,attempt_n),
+                     FOREIGN KEY(task_id,gen,attempt_id) REFERENCES task_attempts(task_id,gen,attempt_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX check_runs_pending ON check_runs(task_id, status)
+                     WHERE status IN ('queued','running');",
+                Some(TASK_CHECK_RUNS_VERSION),
+            )?;
+        }
+        if current < TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE task_attempts ADD COLUMN independence TEXT CHECK (
+                     independence IN ('other_family','other_model','same_model'));
+                 ALTER TABLE check_runs ADD COLUMN detector_fingerprint TEXT;
+                 CREATE TABLE task_counter_observations (
+                     attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     runtime_id TEXT NOT NULL,
+                     native_turn_id TEXT NOT NULL,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     source_seq INTEGER NOT NULL UNIQUE,
+                     digest BLOB NOT NULL,
+                     snapshot TEXT CHECK(snapshot IS NULL OR json_valid(snapshot)),
+                     applied INTEGER NOT NULL CHECK(applied IN (0,1)),
+                     outcome TEXT NOT NULL CHECK(json_valid(outcome)),
+                     PRIMARY KEY(attempt_id,runtime_id,native_turn_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_counter_observations_baseline
+                   ON task_counter_observations(task_id,gen,source_seq DESC)
+                   WHERE applied=1 AND snapshot IS NOT NULL;
+                 CREATE TABLE task_detector_steers (
+                     op_id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     source_seq INTEGER NOT NULL UNIQUE REFERENCES task_counter_observations(source_seq),
+                     scope TEXT NOT NULL CHECK(json_valid(scope)),
+                     state TEXT NOT NULL CHECK(state IN ('planned','sending','applied','refused','unknown','superseded')),
+                     updated_at INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_detector_steers_pending ON task_detector_steers(task_id)
+                   WHERE state='planned';
+                 CREATE TABLE task_analysis_subjects (
+                     packet_digest TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     subject TEXT NOT NULL CHECK(json_valid(subject)),
+                     evidence TEXT NOT NULL CHECK(json_valid(evidence)),
+                     executor_attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     analyst_attempt_id TEXT REFERENCES task_attempts(attempt_id),
+                     verdict TEXT CHECK(verdict IS NULL OR json_valid(verdict)),
+                     closed_at INTEGER
+                 ) WITHOUT ROWID;
+                 CREATE UNIQUE INDEX task_analysis_active ON task_analysis_subjects(task_id)
+                   WHERE closed_at IS NULL;",
+                Some(TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION),
             )?;
         }
         Ok(())

@@ -3,9 +3,10 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskListRequest,
-    TaskListResponse, TaskMutationResponse,
+    TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskKind, TaskListRequest,
+    TaskListResponse, TaskMutationResponse, TaskResult,
 };
+use eliot_store::{TaskCheckOutcome, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission};
 
 impl Router {
     pub(super) async fn task_budget_get(
@@ -98,6 +99,43 @@ impl Router {
         task_reply(change.value)
     }
 
+    pub(super) async fn task_verdict(
+        &self,
+        params: RpcParams<'_, eliot_core::api::TaskVerdictRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        let Principal::Attempt(scope, credential_digest) = principal else {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Task verdict requires an Attempt",
+            ));
+        };
+        let request = params.decode()?;
+        request.validate()?;
+        let policy = self.secret_policy_snapshot();
+        if policy.contains_text(&request.id)
+            || request
+                .note
+                .as_deref()
+                .is_some_and(|text| policy.contains_native_secret(text))
+            || request
+                .evidence
+                .as_deref()
+                .is_some_and(|text| policy.contains_native_secret(text))
+        {
+            return Err(Error::new(
+                ErrorCode::SecretInPayload,
+                "Task verdict contains a credential",
+            ));
+        }
+        let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
+        let change = store.submit_task_verdict(scope, credential_digest, &request, now_ms())?;
+        self.flush_task_controls(&mut store)?;
+        self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
     pub(super) async fn task_list(
         &self,
         params: RpcParams<'_, TaskListRequest>,
@@ -126,21 +164,244 @@ impl Router {
     ) -> Result<RpcReply<TaskGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        let (task, definition, attempt, claim_blocker) = {
+        let (task, definition, attempt, claim_blocker, result) = {
             let store = self.inner.store.lock().await;
             let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
-            (task, definition, attempt, claim_blocker)
+            let result = if request.section == "result" {
+                store.task_result(&request.task_id)?
+            } else {
+                None
+            };
+            (task, definition, attempt, claim_blocker, result)
         };
         let response = crate::work_truth::task_record_reads::read_task_definition_section(
             task,
             &definition,
             attempt,
             claim_blocker,
+            result.as_ref(),
             &request,
             &self.secret_policy_snapshot(),
         )?;
         task_reply(response)
+    }
+
+    pub(super) async fn drive_task_result(
+        &self,
+        task_id: &str,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        let (submission, work) = {
+            let mut store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
+            store.supersede_stale_task_checks(task_id, now_ms())?;
+            (
+                store.next_task_done_submission(task_id)?,
+                store.task_check_work(task_id)?,
+            )
+        };
+        if let Some(submission) = submission {
+            let observation = match self.observe_task_done(&submission).await {
+                Ok(observation) => observation,
+                Err(error) => TaskDoneObservation::Unavailable(self.safe_task_check_error(&error)),
+            };
+            let mut store = self.inner.store.lock().await;
+            let events = store.record_task_done_observation(&submission, observation, now_ms())?;
+            self.publish_locked(&events);
+        } else if let Some(work) = work {
+            self.drive_task_check(task_id, work, shutdown).await?;
+        }
+        Ok(())
+    }
+
+    async fn observe_task_done(
+        &self,
+        submission: &TaskDoneSubmission,
+    ) -> Result<TaskDoneObservation> {
+        let scope = &submission.scope;
+        let (definition, input, registration) = {
+            let store = self.inner.store.lock().await;
+            let (_, definition) = store.task_definition(&scope.task)?;
+            if definition.kind == TaskKind::Report {
+                return Ok(
+                    if submission
+                        .request
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                    {
+                        TaskDoneObservation::Report
+                    } else {
+                        TaskDoneObservation::Unavailable(
+                            "The report submission has no artifact.".to_owned(),
+                        )
+                    },
+                );
+            }
+            let input = store.task_result_workspace(scope)?;
+            let registration = store
+                .get_project_registration("owner", &definition.project_id)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::Unavailable,
+                        "The Task project registration is unavailable",
+                    )
+                })?;
+            (definition, input, registration)
+        };
+        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
+            .await?;
+        let workspace = self
+            .inner
+            .workspaces
+            .inspect_task_workspace_result(scope, &input, false)
+            .await?;
+        if workspace.paths.is_empty() {
+            return Ok(TaskDoneObservation::MissingChange);
+        }
+        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
+            .into_iter()
+            .find(|project| project.id == registration.id)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotAllowed,
+                    "The Task project is no longer configured",
+                )
+            })?;
+        if let Some(finding) = super::goal_scope::task_result_finding(
+            &workspace.paths,
+            &definition.scope,
+            project.policy.as_ref(),
+        ) {
+            return Ok(TaskDoneObservation::Unavailable(
+                self.secret_policy_snapshot().redact_text(&finding),
+            ));
+        }
+        let command = project.policy.and_then(|policy| policy.check);
+        if command.as_ref().is_some_and(|check| {
+            self.secret_policy_snapshot()
+                .contains_value(&json!(check.argv))
+        }) {
+            return Err(Error::new(
+                ErrorCode::SecretInConfig,
+                "The Task check command contains a known credential",
+            ));
+        }
+        Ok(TaskDoneObservation::Change {
+            base: input.base_oid,
+            detector_fingerprint: crate::git_monitor::clean_task_turn_fingerprint(&workspace.tree),
+            tree: workspace.tree,
+            commit: workspace.commit,
+            command,
+        })
+    }
+
+    async fn drive_task_check(
+        &self,
+        task_id: &str,
+        work: TaskCheckWork,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        let outcome = match work.run.as_ref() {
+            None => TaskCheckOutcome::Passed {
+                output_digest: None,
+            },
+            Some(run) if run.running => TaskCheckOutcome::Error(
+                "The daemon lost the outcome of this check. The command was not run again."
+                    .to_owned(),
+            ),
+            Some(run) => {
+                if !self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .begin_task_check(task_id, run, now_ms())?
+                {
+                    return Ok(());
+                }
+                match self
+                    .run_task_check(&work.result, &run.command, shutdown)
+                    .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(error) => TaskCheckOutcome::Error(self.safe_task_check_error(&error)),
+                }
+            }
+        };
+        let mut store = self.inner.store.lock().await;
+        let events = store.settle_task_check(task_id, work.run.as_ref(), outcome, now_ms())?;
+        self.publish_locked(&events);
+        Ok(())
+    }
+
+    async fn run_task_check(
+        &self,
+        result: &TaskResult,
+        command: &eliot_core::api::ProjectPolicyCheck,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<TaskCheckOutcome> {
+        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
+        let TaskResult::Change {
+            scope,
+            base,
+            tree,
+            commit,
+            ..
+        } = result
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "A project check requires a frozen change",
+            ));
+        };
+        let input = self.inner.store.lock().await.task_result_workspace(scope)?;
+        let verify = || async {
+            let actual = self
+                .inner
+                .workspaces
+                .inspect_task_workspace_result(scope, &input, true)
+                .await?;
+            if &actual.commit != commit || &actual.tree != tree || &input.base_oid != base {
+                return Err(Error::new(
+                    ErrorCode::IdentityChanged,
+                    "The Task check Workspace differs from the frozen subject",
+                ));
+            }
+            Ok(())
+        };
+        verify().await?;
+        let (outcome, output_digest) = run_argv_with_index_evidence(
+            &command.argv,
+            &input.worktree_path,
+            command.fixed_deadline_ms(),
+            self.secret_policy_snapshot(),
+            shutdown,
+            CheckEnvironment {
+                task_base: Some(base),
+                artifact_root: None,
+            },
+            None,
+        )
+        .await?;
+        Ok(match outcome {
+            CheckOutcome::Passed => {
+                verify().await?;
+                TaskCheckOutcome::Passed { output_digest }
+            }
+            CheckOutcome::Failed { exit_code, output } => TaskCheckOutcome::Failed {
+                exit_code,
+                findings: output,
+                output_digest,
+            },
+            CheckOutcome::Unknown(reason) => TaskCheckOutcome::Error(reason),
+        })
+    }
+
+    fn safe_task_check_error(&self, error: &Error) -> String {
+        let detail = self.secret_policy_snapshot().redact_text(&error.message);
+        eliot_core::api::truncate_bytes(&detail, 4096).0.to_owned()
     }
 
     pub(super) async fn binding_list(
