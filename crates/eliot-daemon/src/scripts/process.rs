@@ -1,3 +1,5 @@
+pub(crate) mod retained;
+
 #[cfg(any(windows, target_os = "linux"))]
 use crate::daemon_process::wait_family_empty;
 use crate::platform::{CustodyGuarantee, CustodyObserver, OwnedChild, custody::AgentSpawnError};
@@ -271,7 +273,7 @@ struct CapturedOutput {
 }
 
 #[derive(Clone)]
-enum ProcessLease {
+pub(crate) enum ProcessLease {
     Integration(IntegrationLease),
     Check(CheckProcessLease),
 }
@@ -406,23 +408,24 @@ pub(crate) async fn run_integration_process(
 
 #[expect(
     clippy::disallowed_types,
-    reason = "Task checks run in the same owned process supervisor."
+    reason = "Local checks run in the same owned process supervisor."
 )]
 pub(crate) async fn run_check_process(
     command: Command,
+    stdin: Vec<u8>,
     timeout: Duration,
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
-    lease: CheckProcessLease,
+    lease: Option<ProcessLease>,
 ) -> ProcessOutcome {
     run_supervised_process(
         command,
-        Vec::new(),
+        stdin,
         timeout,
         policy,
         cancellation,
         StderrExcerpt::Tail,
-        Some(ProcessLease::Check(lease)),
+        lease,
     )
     .await
 }
@@ -1282,7 +1285,7 @@ async fn wait_for_quiescence(
     }
 }
 
-async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_for_cancellation(cancellation: &mut watch::Receiver<bool>) {
     loop {
         if *cancellation.borrow_and_update() {
             return;

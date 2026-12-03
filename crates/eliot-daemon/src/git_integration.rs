@@ -8,7 +8,9 @@ mod custody;
 use crate::{
     git_monitor::{GitProbe, git_path_argument},
     scripts::process::{
-        LocalProcessEnvironment, ProcessFailure, ProcessOutcome, run_owned_process,
+        LocalProcessEnvironment, ProcessFailure, ProcessOutcome,
+        retained::{CheckEnvironment, CheckOutcome, run_retained_check},
+        run_owned_process,
     },
     workspace_git::WorkspaceGit,
 };
@@ -881,24 +883,24 @@ async fn run_policy_check(
     index: &Path,
     base_oid: &str,
     run: GitRun<'_>,
-) -> Result<crate::router::project_checks::CheckOutcome> {
+) -> Result<CheckOutcome> {
     let remaining_ms = run
         .deadline
         .saturating_duration_since(Instant::now())
         .as_millis()
         .min(i64::MAX as u128) as i64;
     if remaining_ms < 1_000 {
-        return Ok(crate::router::project_checks::CheckOutcome::Unknown(
+        return Ok(CheckOutcome::Unknown(
             "git.integrate total deadline elapsed".to_owned(),
         ));
     }
-    crate::router::project_checks::run_argv_with_index(
+    run_retained_check(
         argv,
         path_text(root)?,
         configured_timeout_ms.min(remaining_ms),
         Arc::clone(run.policy),
         run.cancellation.clone(),
-        crate::router::project_checks::CheckEnvironment {
+        CheckEnvironment {
             task_base: Some(base_oid),
             // `local_process_command` clears ambient variables, so leaving this
             // unset selects build/check.py's worktree-local target/project-check.
@@ -984,11 +986,11 @@ async fn isolate_failed_branches(
                 )
                 .await
                 {
-                    Ok(crate::router::project_checks::CheckOutcome::Passed) => {}
-                    Ok(crate::router::project_checks::CheckOutcome::Failed { .. }) => {
+                    Ok(CheckOutcome::Passed) => {}
+                    Ok(CheckOutcome::Failed { .. }) => {
                         result.failed.push(pin.branch.clone());
                     }
-                    Ok(crate::router::project_checks::CheckOutcome::Unknown(_)) => {
+                    Ok(CheckOutcome::Unknown(_)) => {
                         return Err("git_integrate_isolation_check_unknown");
                     }
                     Err(_) => result.unknown.push(pin.branch.clone()),
@@ -1408,7 +1410,6 @@ async fn execute_in_scratch(
     scratch: &Scratch,
     run: GitRun<'_>,
 ) -> GitIntegrateExecution {
-    use crate::router::project_checks::CheckOutcome;
     let mut result = outcome(frozen, GitIntegrateStatus::Unknown);
     let repo = Path::new(&frozen.canonical_checkout);
     let root = &scratch.worktree;

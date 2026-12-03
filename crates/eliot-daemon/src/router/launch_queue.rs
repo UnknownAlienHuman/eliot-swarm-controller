@@ -241,7 +241,7 @@ impl Router {
         authorize_command(principal, &mut request)?;
         self.check_command_admission_mode("launch")?;
         reject_launch_derived_keys(&request.args)?;
-        super::project_checks::validate_launch_inputs(
+        super::goals::launch::validate_launch_inputs(
             &request.args,
             matches!(principal, Principal::Owner),
         )?;

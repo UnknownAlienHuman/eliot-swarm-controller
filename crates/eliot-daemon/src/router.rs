@@ -46,7 +46,6 @@ mod owner_rules_doctor;
 mod patch_digest;
 mod project_assignment;
 mod project_broadcast;
-pub(crate) mod project_checks;
 mod provider_resilience;
 mod quota;
 mod resolution;
@@ -77,8 +76,7 @@ pub(crate) use context_notes::run_context_notes;
 pub(crate) use coordination::run_mail_reoffer;
 pub(crate) use digests::run_completion_digest;
 use eliot_core::{is_attachment_verb, is_start_verb, is_user_event_verb};
-pub(crate) use goals::{real_goal_check, run_goal_driver};
-pub(crate) use project_checks::run_project_checks;
+pub(crate) use goals::{real_goal_check, run_goal_driver, run_project_checks};
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
 
@@ -749,6 +747,24 @@ macro_rules! dispatch_rpc {
 }
 
 impl Router {
+    fn workspace_check_lock(&self, workspace: &str) -> Arc<AsyncMutex<()>> {
+        let path = eliot_core::display_path(workspace);
+        let key = if cfg!(windows) {
+            path.replace('/', "\\").to_ascii_lowercase()
+        } else {
+            path.to_string()
+        };
+        let key = eliot_client::normalize_identity_data_dir(std::path::Path::new(&key));
+        let mut locks = self.inner.workspace_check_locks.lock_recover();
+        if let Some(lock) = locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
     /// Build the Router with the Owner settings captured at daemon startup.
     pub(crate) fn new(
         data_root: std::path::PathBuf,
@@ -3798,7 +3814,7 @@ impl Router {
                         )
                         .await?;
                     if !defer_launch_goal {
-                        project_checks::freeze_launch_goal(self, &mut request, principal).await?;
+                        goals::launch::freeze_launch_goal(self, &mut request, principal).await?;
                     }
                     Ok(input)
                 }
@@ -8863,7 +8879,7 @@ fn validate_rule_launch_action(
             "rule launch accepts profile or role, workspace, text, assignment, goal and no_policy",
         ));
     }
-    project_checks::validate_launch_inputs(&request.args, project.is_none())?;
+    goals::launch::validate_launch_inputs(&request.args, project.is_none())?;
     let profile = args
         .get("profile")
         .map(|value| {
@@ -9590,7 +9606,7 @@ fn normalize_launch(request: &mut SubmitCommand, principal: &Principal) -> Resul
         return Ok(());
     }
     reject_launch_derived_keys(&request.args)?;
-    project_checks::validate_launch_inputs(&request.args, matches!(principal, Principal::Owner))?;
+    goals::launch::validate_launch_inputs(&request.args, matches!(principal, Principal::Owner))?;
     let launch = LaunchCommandArgs::read(&request.args)?;
     check_named_launch_selectors(&request.args, &launch, principal)?;
     if request.args.get("role").is_some() {
