@@ -1,7 +1,7 @@
 //! Owner admission and read contracts for durable Task definitions.
 
 use super::agent_lifecycle::validate_ulid;
-use super::{normalize_claim_glob, TASK_RECORD_TEXT_PAGE_BYTES};
+use super::{TASK_RECORD_TEXT_PAGE_BYTES, normalize_claim_glob};
 use crate::{Error, ErrorCode, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

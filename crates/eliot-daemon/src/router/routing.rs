@@ -2,11 +2,8 @@
 use super::*;
 use eliot_core::ErrorCode;
 use eliot_core::api::HandoffReason;
+use eliot_core::api::{RouteDefinition, RouteQualificationBinding};
 use eliot_core::{RouteQuotaStatus, RouteSkip, RouteSkipReason, RoutingDecision};
-use eliot_core::api::{
-    RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
-    RouteQualifyRequest,
-};
 
 /// A qualified route candidate for an auxiliary Task role.  Capacity, Holds,
 /// and the final admission transaction deliberately remain Store concerns.
@@ -187,6 +184,7 @@ impl Router {
         &self,
         project_id: &str,
         executor: &eliot_core::AcceptedRouteBinding,
+        executor_family: Option<&str>,
     ) -> Result<Vec<TaskAnalysisRouteCandidate>> {
         if project_id.is_empty() {
             return Ok(Vec::new());
@@ -203,7 +201,6 @@ impl Router {
             (project.profiles, accepted.routes_rev, routes)
         };
 
-        let executor_family = eliot_core::api::model_family(&executor.model);
         let mut candidates = Vec::new();
         for route in routes.route.into_iter().filter(|route| {
             route.legacy_profile.is_none()
@@ -215,55 +212,16 @@ impl Router {
                         .iter()
                         .any(|profile| profile == route.qualification_profile()))
         }) {
-            let independence = if executor_family.as_deref() != Some(route.family.as_str()) {
-                eliot_core::RouteIndependence::OtherFamily
-            } else if route.model != executor.model {
-                eliot_core::RouteIndependence::OtherModel
-            } else {
-                eliot_core::RouteIndependence::SameModel
+            let independence = eliot_core::RouteIndependence::compare(
+                &executor.model,
+                executor_family,
+                &route.model,
+                &route.family,
+            );
+            let Ok(qualification) = self.task_route_qualification(&route, false).await else {
+                continue;
             };
-            let qualification = {
-                let saved = self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .route_qualification(&route.id)?;
-                if let Some(saved) = saved {
-                    if self
-                        .inner
-                        .store
-                        .lock()
-                        .await
-                        .check_route_qualification(&saved.binding)?
-                        == RouteQualificationStatus::Qualified
-                    {
-                        saved.binding
-                    } else {
-                        self.requalify_route(
-                            &RouteQualifyRequest {
-                                id: operation_id(),
-                                route_id: route.id.clone(),
-                            },
-                            None,
-                        )
-                        .await?
-                        .binding
-                    }
-                } else {
-                    self.requalify_route(
-                        &RouteQualifyRequest {
-                            id: operation_id(),
-                            route_id: route.id.clone(),
-                        },
-                        None,
-                    )
-                    .await?
-                    .binding
-                }
-            };
-            if qualification.version.is_none()
-                || qualification.target.process_profile_rev.is_none()
+            if qualification.version.is_none() || qualification.target.process_profile_rev.is_none()
             {
                 continue;
             }
@@ -278,10 +236,7 @@ impl Router {
                     model: target.model.clone(),
                     account_id: target.account_id.clone(),
                     process_profile_id: target.process_profile_id.clone(),
-                    process_profile_rev: target
-                        .process_profile_rev
-                        .clone()
-                        .expect("checked above"),
+                    process_profile_rev: target.process_profile_rev.clone().expect("checked above"),
                 },
                 qualification,
                 independence,
@@ -295,7 +250,7 @@ impl Router {
             };
             (
                 independence_rank,
-                candidate.definition.priority,
+                std::cmp::Reverse(candidate.definition.priority),
                 candidate.definition.id.clone(),
             )
         });

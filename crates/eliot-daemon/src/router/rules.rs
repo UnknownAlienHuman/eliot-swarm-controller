@@ -840,7 +840,6 @@ impl Router {
         {
             self.schedule_rule_admission(child);
         }
-        self.note_rule_refusals(principal, &admission.events);
         self.signal_progress();
         Ok(Some(admission))
     }
@@ -927,7 +926,6 @@ impl Router {
             if let Some(child) = admission.children.first() {
                 self.schedule_rule_admission(child);
             }
-            self.note_rule_refusals(principal, &admission.events);
             self.signal_progress();
         }
         Ok(Some(admission))

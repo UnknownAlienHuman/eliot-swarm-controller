@@ -742,15 +742,7 @@ async fn dispatch_task_request(
             if let Some(state) = source.state.upgrade() {
                 exact_secrets.extend(state.secrets.lock_recover().iter().cloned());
             }
-            put_task_events(
-                &source.store,
-                &source.bus,
-                params,
-                &source.runtime,
-                &exact_secrets,
-                request_deadline,
-            )
-            .await
+            put_task_events(source, params, &exact_secrets, request_deadline).await
         }
     };
     let unsettled = result
@@ -779,13 +771,12 @@ fn authenticate_plugin_params(params: Value, expected_credential: &str) -> Resul
 }
 
 async fn put_task_events(
-    store: &StoreHandle,
-    bus: &Bus,
+    source: &TaskEventSource,
     params: Value,
-    runtime: &CommandScope,
     exact_secrets: &[String],
     until: Instant,
 ) -> Result<Value> {
+    let runtime = &source.runtime;
     runtime.validate()?;
     let batch: TaskSourceBatch = serde_json::from_value(params)
         .map_err(|_| Error::new(ErrorCode::Invalid, "Task events.put params are malformed"))?;
@@ -811,34 +802,48 @@ async fn put_task_events(
         .find(|event| event.kind == "turn.completed")
         .and_then(|event| event.data.get("turn_id").and_then(Value::as_str))
     {
-        let boundary = match timeout_at(until, store.lock()).await {
-            Ok(mut store) => store
+        let boundary = match timeout_at(until, source.store.lock()).await {
+            Ok(store) => store
                 .task_turn_capture_boundary(runtime, &batch.scope, turn_id)
                 .ok()
                 .flatten(),
             Err(_) => None,
         };
-        if let Some((turn_op_id, path)) = boundary {
-            match GitProbe::new() {
-                Ok(probe) => timeout_at(until - RPC_GRACE, probe.task_turn_fingerprint(&path))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-                    .map(|fingerprint| TaskTurnCapture {
-                        turn_id: turn_id.to_owned(),
-                        turn_op_id,
-                        fingerprint,
-                    }),
-                Err(_) => None,
-            }
+        let project_check = boundary.as_ref().and_then(|(_, _, project)| {
+            let state = source.state.upgrade()?;
+            let projects =
+                crate::config::load_project_registration_config(&state.data_root).ok()?;
+            let project = projects
+                .iter()
+                .find(|configured| configured.id == *project)?;
+            Some(
+                project
+                    .policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.check.is_some()),
+            )
+        });
+        if let (Some((turn_op_id, path, _)), Some(project_check_required), Ok(probe)) =
+            (boundary, project_check, GitProbe::new())
+        {
+            timeout_at(until - RPC_GRACE, probe.task_turn_fingerprint(&path))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .map(|fingerprint| TaskTurnCapture {
+                    turn_id: turn_id.to_owned(),
+                    turn_op_id,
+                    fingerprint,
+                    project_check_required,
+                })
         } else {
             None
         }
     } else {
         None
     };
-    let change = match timeout_at(until, store.lock()).await {
+    let change = match timeout_at(until, source.store.lock()).await {
         Ok(mut store) => store.put_task_batch_with_turn_capture(
             runtime,
             batch,
@@ -851,7 +856,7 @@ async fn put_task_events(
             "Store lock deadline elapsed for Task events.put",
         )),
     }?;
-    bus.publish(&change.events);
+    source.bus.publish(&change.events);
     serde_json::to_value(change.value).map_err(|_| {
         Error::new(
             ErrorCode::Internal,

@@ -125,7 +125,6 @@ callers = [
     "src/router/status.rs",
     "src/router/switch.rs",
     "src/router/task_card.rs",
-    "src/router/tool_incident.rs",
     "src/router/turn_preview.rs",
     "src/router/update_health.rs",
     "src/router/wake.rs",
@@ -299,7 +298,6 @@ callers = [
     "src/router/session_growth.rs",
     "src/router/status.rs",
     "src/router/task_card.rs",
-    "src/router/tool_incident.rs",
     "src/router/wake.rs",
     "src/router/work_truth.rs",
     "src/workspaces.rs",
@@ -365,7 +363,6 @@ callers = [
     "src/router/resolution.rs",
     "src/router/rules.rs",
     "src/router/session_growth.rs",
-    "src/router/tool_incident.rs",
     "src/router/wake.rs",
     "src/router/work_truth.rs",
     "src/update_backup.rs",
@@ -714,9 +711,9 @@ callers = ["src/router/provider_resilience.rs"]
 
 [[table]]
 name = "repeat_failure_alerts"
-owner = "src/repeat_failure_alerts.rs"
+owner = "src/schema.rs"
 legacy_writers = []
-callers = ["src/router/repeat_failures.rs"]
+callers = ["src/router/owner_inbox.rs"]
 
 [[table]]
 name = "restart_deferred_sends"
@@ -859,7 +856,6 @@ callers = [
     "src/router/diagnose.rs",
     "src/router/loss_recovery.rs",
     "src/router/session_growth.rs",
-    "src/router/tool_incident.rs",
 ]
 
 [[table]]
@@ -883,8 +879,8 @@ callers = ["src/router/command/task_execution.rs", "src/router/task_records.rs"]
 [[table]]
 name = "task_analysis_subjects"
 owner = "src/task_attempts/analysis.rs"
-legacy_writers = ["src/task_attempts/detector.rs"]
-callers = ["src/task_attempts/detector.rs", "src/router/command/task_execution.rs"]
+legacy_writers = []
+callers = ["src/router/command/task_execution.rs", "src/router/task_records.rs"]
 
 [[table]]
 name = "task_counter_observations"

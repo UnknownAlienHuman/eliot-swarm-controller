@@ -9,14 +9,15 @@ use super::*;
 
 mod analysis;
 mod detector;
+pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
-pub use detector::{TaskDetectorSteer, TaskTurnCapture};
 pub(super) use detector::record_task_turn_observation_tx;
+pub use detector::{TaskDetectorSteer, TaskTurnCapture};
 use eliot_core::{
-    AcceptedRouteBinding, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason,
-    ClaimFacts, CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskEditRuntime,
-    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskFactKind,
-    TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
+    AcceptedRouteBinding, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker,
+    ClaimBlockerReason, ClaimFacts, CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt,
+    TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
+    TaskExecutionState, TaskFactKind, TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
         TaskBudgetApproveRequest, TaskBudgetView, TaskCancelRequest, TaskDefinition,
@@ -33,6 +34,42 @@ fn task_role_authorized(status: TaskStatus, held_reason: Option<&str>, role: Att
         AttemptRole::Reviewer => status == TaskStatus::Review,
         AttemptRole::Manager => false,
     }
+}
+
+fn reserve_task_detector_turn_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    wall: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET budget_wall_ms=?2,budget_terminal_seq=NULL,budget_unknown_usd=0
+         WHERE op_id=?1 AND scope_json=?3",
+        params![scope.op_id,wall,encode_json(scope)?],
+    ));
+    Ok(())
+}
+
+fn settle_task_detector_turn_tx(
+    tx: &Transaction<'_>,
+    steer: &TaskDetectorSteer,
+    outcome: TaskDispatchState,
+    turn_id: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    if let Some(turn_id) = turn_id {
+        db!(tx.execute(
+            "UPDATE task_attempt_custody SET turn_id=?2,updated_at=?3 WHERE attempt_id=?1 AND turn_id=?4",
+            params![steer.scope.attempt_id,turn_id,now,steer.previous_turn_id],
+        ));
+    }
+    if outcome == TaskDispatchState::Refused {
+        db!(tx.execute(
+            "UPDATE task_runtime_intents SET budget_wall_ms=NULL
+             WHERE op_id=?1 AND budget_terminal_seq IS NULL",
+            [&steer.scope.op_id]
+        ));
+    }
+    Ok(())
 }
 
 const TASK_WORKSPACE_ARCHIVES: &str = "
@@ -1487,14 +1524,18 @@ mod runtime {
                         .current_attempt
                         .as_ref()
                         .is_none_or(|attempt| attempt.id != scope.attempt_id)
-                    || (state.status == TaskStatus::Claimed && now >= intent.attempt.deadline_ms)
+                    || (state.status != TaskStatus::Running && now >= intent.attempt.deadline_ms)
                 {
                     return Ok(None);
                 }
                 let command_allowed = match intent.intent_kind {
                     TaskIntentKind::Start => {
                         intent.dispatch_state == TaskDispatchState::Sending
-                            && matches!(state.status, TaskStatus::Claimed | TaskStatus::Running)
+                            && super::task_role_authorized(
+                                state.status,
+                                state.held_reason.as_deref(),
+                                intent.attempt.role,
+                            )
                             && intent.attempt.status == AttemptStatus::Starting
                     }
                     TaskIntentKind::RevisionChanged => {
@@ -1939,7 +1980,7 @@ mod runtime {
                         && (attempt.status == AttemptStatus::Stopping
                             || result_stop && attempt.status == AttemptStatus::Lost));
             let event = if park && result_stop { TaskExecutionEvent::ResultParked { scope: scope.clone() } }
-                else if park { TaskExecutionEvent::BudgetParked { scope: scope.clone() } }
+                else if park && state.current_attempt.as_ref().is_some_and(|attempt| attempt.role == core::AttemptRole::Executor) { TaskExecutionEvent::BudgetParked { scope: scope.clone() } }
                 else { TaskExecutionEvent::StopConfirmed {
                 scope: scope.clone(),
                 native_work: if native_session { NativeWorkEvidence::Observed } else { NativeWorkEvidence::Unknown },
@@ -1954,6 +1995,9 @@ mod runtime {
                 params![scope.op_id, now],
             ).map_err(sql_error)?;
             retire_unknown_task_starts(tx, scope, now)?;
+            if stop_reason.as_deref() == Some("analysis_verdict") {
+                events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
+            }
             if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
                 let continuation = park.then(|| core::TaskCheckContinuation {
                     op_id: format!("continue-{}",scope.op_id),
@@ -2325,7 +2369,9 @@ mod runtime {
         /// work with a future deadline. Shared wakes only need the ready set.
         pub fn task_controller_keys(&self, now: i64, ready_only: bool) -> Result<Vec<String>> {
             self.ensure_committed_reads()?;
-            let ready = "SELECT id AS task_id FROM tasks WHERE status='ready' AND mode='direct'";
+            let ready = "SELECT id AS task_id FROM tasks WHERE status='ready' AND mode='direct'
+                UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
+                  WHERE t.held_reason='analysis' AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL";
             let sql = if ready_only {
                 format!("{ready} ORDER BY task_id")
             } else {
@@ -2334,6 +2380,7 @@ mod runtime {
                      {ready}
                      UNION SELECT task_id FROM ({TASK_CLAIM_EXPIRATIONS})
                      UNION SELECT task_id FROM dispatch
+                     UNION SELECT task_id FROM task_detector_steers WHERE state IN ('planned','sending','unknown')
                      UNION SELECT task_id FROM ({TASK_WORKSPACE_ARCHIVES})
                      UNION SELECT t.id FROM tasks t WHERE t.held_reason='budget'
                         OR ((t.status IN ('running','review') OR t.held_reason IN ('analysis','children'))
@@ -2385,6 +2432,8 @@ mod runtime {
                           WHERE json_extract(w.blocker,'$.reason')='hold' AND h.state='held'
                             AND COALESCE(h.retry_after,h.next_probe_at)>w.created_at
                         UNION ALL SELECT task_id,deadline FROM dispatch WHERE ?4
+                        UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
+                          FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_ARCHIVES})
                     )
                     SELECT task_id,deadline FROM deadlines
@@ -2704,8 +2753,11 @@ mod runtime {
         let Some((status, attempt_id, held_reason)) = current else {
             return Ok(false);
         };
-        if !super::task_role_authorized(read_runtime_enum(&status)?, held_reason.as_deref(), intent.attempt.role)
-            || attempt_id.as_deref() != Some(scope.attempt_id.as_str())
+        if !super::task_role_authorized(
+            read_runtime_enum(&status)?,
+            held_reason.as_deref(),
+            intent.attempt.role,
+        ) || attempt_id.as_deref() != Some(scope.attempt_id.as_str())
             || (status != "running" && intent.attempt.deadline_ms <= now)
         {
             return Ok(false);
@@ -2981,11 +3033,11 @@ mod workspaces {
     ) -> Result<TaskRuntimeIntent> {
         scope.validate()?;
         let intent = load_task_runtime_intent_on(conn, scope)?.ok_or_else(stale_workspace)?;
-        let task_status = conn
+        let task_state = conn
         .query_row(
-            "SELECT status FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
+            "SELECT status,held_reason FROM tasks WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
             params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-            |row| row.get::<_, String>(0),
+            |row| Ok((read_task_enum::<TaskStatus>(row,0)?,row.get::<_,Option<String>>(1)?)),
         )
         .optional()
         .map_err(sql_error)?;
@@ -2993,8 +3045,10 @@ mod workspaces {
             || intent.dispatch_state != TaskDispatchState::Planned
             || intent.attempt.status != AttemptStatus::Starting
             || intent.attempt.authorized_rev != scope.rev
-            || !matches!(task_status.as_deref(), Some("claimed" | "running"))
-            || (task_status.as_deref() == Some("claimed") && intent.attempt.deadline_ms <= now)
+            || task_state.is_none_or(|(status, reason)| {
+                !super::task_role_authorized(status, reason.as_deref(), intent.attempt.role)
+                    || (status != TaskStatus::Running && intent.attempt.deadline_ms <= now)
+            })
         {
             return Err(stale_workspace());
         }
@@ -3782,51 +3836,43 @@ fn supersede_unsent_task_commands(
 /// generation/revision input cannot reach a reducer or become a replay.
 pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandScope) -> Result<()> {
     scope.validate()?;
-    let current: Option<(i64, i64, String, i64, TaskStatus, String, Option<String>, AttemptRole)> = conn
+    let current = conn
         .query_row(
-            "SELECT t.rev,t.gen,t.current_attempt_id,a.authorized_rev,t.status,a.status,t.held_reason,a.role
+            "SELECT t.rev=?4 AND a.authorized_rev=?4,t.status,a.status,t.held_reason,a.role
              FROM tasks t
              JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
                 AND a.attempt_id=t.current_attempt_id
              WHERE t.id=?1 AND t.gen=?2 AND t.current_attempt_id=?3",
-            params![scope.task, scope.r#gen, scope.attempt_id],
+            params![scope.task, scope.r#gen, scope.attempt_id, scope.rev],
             |row| {
                 Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
+                    row.get::<_, bool>(0)?,
+                    read_task_enum(row, 1)?,
+                    read_task_enum(row, 2)?,
+                    row.get::<_, Option<String>>(3)?,
                     read_task_enum(row, 4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    read_task_enum(row, 7)?,
                 ))
             },
         )
         .optional()
         .map_err(sql_error)?;
-    let Some((task_rev, task_gen, attempt_id, authorized_rev, task_status, attempt_status, held_reason, role)) =
-        current
-    else {
+    let Some((current_revision, task_status, attempt_status, held_reason, role)) = current else {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
             "Task command scope no longer names the current Attempt",
         ));
     };
-    if task_gen != scope.r#gen || attempt_id != scope.attempt_id {
-        return Err(Error::new(
-            ErrorCode::StaleGeneration,
-            "Task command scope no longer names the current Attempt",
-        ));
-    }
-    if task_rev != scope.rev || authorized_rev != scope.rev {
+    if !current_revision {
         return Err(Error::new(
             ErrorCode::StaleRevision,
             "Task command scope no longer names the current revision",
         ));
     }
     if !task_role_authorized(task_status, held_reason.as_deref(), role)
-        || !matches!(attempt_status.as_str(), "starting" | "running")
+        || !matches!(
+            attempt_status,
+            AttemptStatus::Starting | AttemptStatus::Running
+        )
     {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
@@ -4958,7 +5004,11 @@ impl Store {
                         deadline_ms,
                         status: read_task_enum_value(&status).map_err(sql_error)?,
                         native_work: read_task_enum_value(&native_work).map_err(sql_error)?,
-                        independence: independence.as_deref().map(read_task_enum_value).transpose().map_err(sql_error)?,
+                        independence: independence
+                            .as_deref()
+                            .map(read_task_enum_value)
+                            .transpose()
+                            .map_err(sql_error)?,
                     })
                 },
             )

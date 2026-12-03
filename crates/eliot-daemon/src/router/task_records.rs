@@ -110,7 +110,10 @@ impl Router {
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         if policy.contains_text(&request.id)
-            || request.note.as_deref().is_some_and(|text| policy.contains_native_secret(text))
+            || request
+                .note
+                .as_deref()
+                .is_some_and(|text| policy.contains_native_secret(text))
             || request
                 .evidence
                 .as_deref()
@@ -283,6 +286,7 @@ impl Router {
         }
         Ok(TaskDoneObservation::Change {
             base: input.base_oid,
+            detector_fingerprint: crate::git_monitor::clean_task_turn_fingerprint(&workspace.tree),
             tree: workspace.tree,
             commit: workspace.commit,
             command,
@@ -296,7 +300,9 @@ impl Router {
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         let outcome = match work.run.as_ref() {
-            None => TaskCheckOutcome::Passed,
+            None => TaskCheckOutcome::Passed {
+                output_digest: None,
+            },
             Some(run) if run.running => TaskCheckOutcome::Error(
                 "The daemon lost the outcome of this check. The command was not run again."
                     .to_owned(),
@@ -332,7 +338,7 @@ impl Router {
         command: &eliot_core::api::ProjectPolicyCheck,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TaskCheckOutcome> {
-        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index};
+        use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
         let TaskResult::Change {
             scope,
             base,
@@ -362,7 +368,7 @@ impl Router {
             Ok(())
         };
         verify().await?;
-        let outcome = run_argv_with_index(
+        let (outcome, output_digest) = run_argv_with_index_evidence(
             &command.argv,
             &input.worktree_path,
             command.fixed_deadline_ms(),
@@ -378,11 +384,12 @@ impl Router {
         Ok(match outcome {
             CheckOutcome::Passed => {
                 verify().await?;
-                TaskCheckOutcome::Passed
+                TaskCheckOutcome::Passed { output_digest }
             }
             CheckOutcome::Failed { exit_code, output } => TaskCheckOutcome::Failed {
                 exit_code,
                 findings: output,
+                output_digest,
             },
             CheckOutcome::Unknown(reason) => TaskCheckOutcome::Error(reason),
         })

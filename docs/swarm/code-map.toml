@@ -3784,14 +3784,10 @@ src = "checked"
 
 [[entry]]
 path = "crates/eliot-store/src/repeat_failure_alerts.rs"
-fate = "rewrite"
+fate = "delete"
 stage = 3
-target = "task-controller.md"
-why = "The router flush, owner inbox and owner decisions use this legacy alert store. Move Task stops and reminders to Envelopes, preserving history required by retained readback."
+why = "Task detector stops and owner Envelopes replace the legacy alert writer. Existing alert rows remain available to the inbox and decision read paths."
 src = "checked"
-edits = [
-  { stage = 3, what = "Switch new Task stops and notifications to the Store transaction that records the transition and Envelope. Keep occurrence dedupe and bounded evidence.", refs = ["crates/eliot-store/src/repeat_failure_alerts.rs:61-124", "crates/eliot-store/src/repeat_failure_alerts.rs:134-167"] },
-]
 
 [[entry]]
 path = "crates/eliot-store/src/resolution.rs"

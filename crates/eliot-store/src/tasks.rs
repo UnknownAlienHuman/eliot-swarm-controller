@@ -816,6 +816,11 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Park the executor, then assign an analyst when custody and route capacity permit.",
             None,
         ),
+        "gate:analysis_verdict" | "gate:replace_executor" | "gate:accept_review" => (
+            reason,
+            "Drain the assigned role and retain the verdict for a gate decision.",
+            Some("Review the proposed verdict."),
+        ),
         "budget" => (
             "budget",
             "Recheck the Task budget.",
@@ -1418,7 +1423,8 @@ pub(super) fn settle_task_submission_tx(
     result: Option<&eliot_core::api::TaskResult>,
 ) -> Result<()> {
     let changed = db!(tx.execute(
-        "UPDATE tasks SET done_seq=?4,result=?5
+        "UPDATE tasks SET done_seq=?4,result=?5,counters=CASE WHEN ?5 IS NOT NULL THEN
+             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0) ELSE counters END
          WHERE id=?1 AND rev=?2 AND gen=?3 AND done_seq<?4",
         params![
             scope.task,
@@ -1434,6 +1440,17 @@ pub(super) fn settle_task_submission_tx(
             "Task submission fence changed",
         ));
     }
+    Ok(())
+}
+
+pub(super) fn mark_task_hard_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET hard=1 WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id]
+    ));
     Ok(())
 }
 
@@ -1458,11 +1475,21 @@ pub(super) fn set_task_detector_counters_tx(
         "UPDATE tasks SET counters=json_set(counters, '$.no_progress_turns',?5,
              '$.no_progress',?6,'$.stop_blocks',?7)
          WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4",
-        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id,
-            counters.no_progress_turns, counters.no_progress, counters.stop_blocks],
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            counters.no_progress_turns,
+            counters.no_progress,
+            counters.stop_blocks
+        ],
     ));
     if changed != 1 {
-        return Err(Error::new(ErrorCode::StaleRevision, "Task detector scope changed"));
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task detector scope changed",
+        ));
     }
     Ok(())
 }

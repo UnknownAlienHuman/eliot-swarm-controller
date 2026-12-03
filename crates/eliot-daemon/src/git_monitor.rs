@@ -2766,6 +2766,10 @@ fn work_fingerprint_from_parts(head: Option<&str>, dirty_digest: &str) -> String
     hex_digest(hasher.finalize().as_slice())
 }
 
+pub(crate) fn clean_task_turn_fingerprint(tree: &str) -> String {
+    work_fingerprint_from_parts(Some(tree), &hex_digest(&Sha256::digest([])))
+}
+
 fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

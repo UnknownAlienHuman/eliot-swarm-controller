@@ -3299,6 +3299,7 @@ impl Store {
             self.migrate_sql(
                 "ALTER TABLE task_attempts ADD COLUMN independence TEXT CHECK (
                      independence IN ('other_family','other_model','same_model'));
+                 ALTER TABLE check_runs ADD COLUMN detector_fingerprint TEXT;
                  CREATE TABLE task_counter_observations (
                      attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
                      runtime_id TEXT NOT NULL,

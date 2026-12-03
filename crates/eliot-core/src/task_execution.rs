@@ -203,12 +203,31 @@ pub enum AttemptRole {
     Manager,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, JsonSchema, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, JsonSchema, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteIndependence {
     OtherFamily,
     OtherModel,
     SameModel,
+}
+
+impl RouteIndependence {
+    pub fn compare(
+        author_model: &str,
+        author_family: Option<&str>,
+        model: &str,
+        family: &str,
+    ) -> Self {
+        if author_model == model {
+            Self::SameModel
+        } else if author_family.is_some_and(|author| author != family) {
+            Self::OtherFamily
+        } else {
+            Self::OtherModel
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -254,7 +273,8 @@ impl TaskDetectorCounters {
             self.no_progress = 0;
         }
         let (previous, snapshot) = previous.zip(snapshot)?;
-        if previous.fingerprint != snapshot.fingerprint && previous.check_key != snapshot.check_key {
+        if previous.fingerprint != snapshot.fingerprint && previous.check_key != snapshot.check_key
+        {
             self.stop_blocks = 0;
         }
         if previous != snapshot {
@@ -438,6 +458,20 @@ pub enum TaskExecutionEvent {
     AssignAnalyst {
         attempt: TaskAttempt,
         start_op_id: String,
+    },
+    AnalysisVerdictAccepted {
+        scope: CommandScope,
+        stop_op_id: String,
+        gate: Option<String>,
+    },
+    ReviewVerdictAccepted {
+        scope: CommandScope,
+        stop_op_id: String,
+    },
+    AnalysisResolved {
+        scope: CommandScope,
+        cancelled: bool,
+        resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
     LaunchRefused {
         scope: CommandScope,
@@ -678,7 +712,8 @@ lifecycle_rules! {
         CHECK_RED_RESUME: [Checking] "checks_red" ["resumable"] => Some(TaskStatus::Running);
         CHECK_RED_READY: [Checking] "checks_red" ["no_session"] => Some(TaskStatus::Ready);
         CHECK_RED_ANALYSIS: [Checking] "checks_red" ["analysis"] => Some(TaskStatus::Held), "analysis";
-        CHECK_RED_BUDGET: [Checking] "checks_red" ["budget"] => Some(TaskStatus::Held), "budget";
+        CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
+        CHECK_RED_CONTINUATION_BUDGET: [Checking] "checks_red" ["continuation_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
@@ -821,8 +856,14 @@ pub fn reduce_task_execution(
         } => {
             validate_current_attempt(&state, scope)?;
             let rule = match outcome {
-                TaskCheckTransition::GreenQueue => CHECK_GREEN_QUEUE,
-                TaskCheckTransition::GreenReview => CHECK_GREEN_REVIEW,
+                TaskCheckTransition::GreenQueue => {
+                    state.false_done = 0;
+                    CHECK_GREEN_QUEUE
+                }
+                TaskCheckTransition::GreenReview => {
+                    state.false_done = 0;
+                    CHECK_GREEN_REVIEW
+                }
                 TaskCheckTransition::Error => CHECK_ERROR,
                 TaskCheckTransition::Red => {
                     state.false_done = state.false_done.saturating_add(1);
@@ -830,14 +871,14 @@ pub fn reduce_task_execution(
                         if state.attempts_left > 0 {
                             CHECK_RED_ANALYSIS
                         } else {
-                            CHECK_RED_BUDGET
+                            CHECK_RED_ANALYSIS_BUDGET
                         }
                     } else if continuation.is_some() {
                         CHECK_RED_RESUME
                     } else if state.attempts_left > 0 {
                         CHECK_RED_READY
                     } else {
-                        CHECK_RED_BUDGET
+                        CHECK_RED_CONTINUATION_BUDGET
                     }
                 }
             };
@@ -1178,17 +1219,32 @@ pub fn reduce_task_execution(
                     });
                 }
                 AttemptStatus::Parked | AttemptStatus::Stopping => {}
-                _ => return Err(invalid_transition("analysis lacks executor custody evidence")),
+                _ => {
+                    return Err(invalid_transition(
+                        "analysis lacks executor custody evidence",
+                    ));
+                }
             }
             state.status = TaskStatus::Held;
-            state.held_reason = Some(if state.attempts_left > 0 { "analysis" } else { "budget" }.into());
+            state.held_reason = Some(
+                if state.attempts_left > 0 {
+                    "analysis"
+                } else {
+                    "budget"
+                }
+                .into(),
+            );
         }
-        TaskExecutionEvent::AssignAnalyst { attempt, start_op_id } => {
+        TaskExecutionEvent::AssignAnalyst {
+            attempt,
+            start_op_id,
+        } => {
             if state.status != TaskStatus::Held
                 || state.held_reason.as_deref() != Some("analysis")
                 || state.attempts_left <= 0
                 || state.current_attempt.as_ref().is_none_or(|current| {
-                    current.status != AttemptStatus::Parked && current.status != AttemptStatus::Stopped
+                    current.status != AttemptStatus::Parked
+                        && current.status != AttemptStatus::Stopped
                 })
                 || attempt.task != state.task_id
                 || attempt.r#gen != state.r#gen
@@ -1204,6 +1260,98 @@ pub fn reduce_task_execution(
             state.current_attempt = Some(attempt.clone());
             state.attempts_left -= 1;
             intents.push(TaskExecutionIntent::Start { scope });
+        }
+        TaskExecutionEvent::AnalysisVerdictAccepted {
+            scope,
+            stop_op_id,
+            gate,
+        } => {
+            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("analysis")
+            {
+                return Err(invalid_transition(
+                    "Task is not awaiting an analysis verdict",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.role != AttemptRole::Analyst || attempt.status != AttemptStatus::Running {
+                return Err(invalid_transition(
+                    "analysis verdict requires a running analyst",
+                ));
+            }
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, stop_op_id.clone())?,
+                reason: "analysis_verdict".to_owned(),
+            });
+            if let Some(gate) = gate {
+                state.held_reason = Some(format!("gate:{gate}"));
+            }
+        }
+        TaskExecutionEvent::AnalysisResolved {
+            scope,
+            cancelled,
+            resume,
+        } => {
+            let analyst = validate_current_attempt(&state, scope)?;
+            if state.status != TaskStatus::Held
+                || state.held_reason.as_deref() != Some("analysis")
+                || analyst.role != AttemptRole::Analyst
+                || analyst.status != AttemptStatus::Stopped
+            {
+                return Err(invalid_transition(
+                    "analysis verdict requires drained analyst custody",
+                ));
+            }
+            state.held_reason = None;
+            state.status = if *cancelled {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Ready
+            };
+            if *cancelled {
+                facts.push(TaskExecutionFact::Cancelled {
+                    task_id: state.task_id.clone(),
+                });
+            }
+            if let Some((executor, continuation)) = resume {
+                if *cancelled
+                    || executor.role != AttemptRole::Executor
+                    || executor.task != state.task_id
+                    || executor.r#gen != state.r#gen
+                    || executor.authorized_rev != state.rev
+                    || executor.status != AttemptStatus::Parked
+                {
+                    return Err(invalid_transition(
+                        "analysis resume requires the parked executor",
+                    ));
+                }
+                let executor_scope = stop_scope(executor, continuation.op_id.clone())?;
+                state.current_attempt = Some(executor.clone());
+                state.status = TaskStatus::Running;
+                intents.push(check_continuation(
+                    &mut state,
+                    &executor_scope,
+                    continuation,
+                )?);
+            }
+        }
+        TaskExecutionEvent::ReviewVerdictAccepted { scope, stop_op_id } => {
+            if state.status != TaskStatus::Review {
+                return Err(invalid_transition("Task is not awaiting a review verdict"));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.role != AttemptRole::Reviewer || attempt.status != AttemptStatus::Running {
+                return Err(invalid_transition(
+                    "review verdict requires a running reviewer",
+                ));
+            }
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, stop_op_id.clone())?,
+                reason: "review_verdict".to_owned(),
+            });
+            state.status = TaskStatus::Held;
+            state.held_reason = Some("gate:accept_review".to_owned());
         }
         TaskExecutionEvent::LaunchRefused {
             scope,
@@ -1346,7 +1494,10 @@ pub fn reduce_task_execution(
         } => {
             let retry = retry_start_op_id.is_some();
             let parked_hold = state.status == TaskStatus::Held
-                && matches!(state.held_reason.as_deref(), Some("provider" | "analysis" | "budget"));
+                && matches!(
+                    state.held_reason.as_deref(),
+                    Some("provider" | "analysis" | "budget")
+                );
             let deadline_ms = validate_current_attempt(&state, scope)?.deadline_ms;
             let retry_allowed = state.status == TaskStatus::Running
                 || (state.status == TaskStatus::Claimed && *now_ms < deadline_ms);
@@ -1397,8 +1548,10 @@ pub fn reduce_task_execution(
                 };
                 let rule = if start_scope.is_some() {
                     ATTEMPT_RETRY
-                } else if parked_hold && attempt.role == AttemptRole::Executor
-                    && attempt.budget_charge == BudgetCharge::Spent {
+                } else if parked_hold
+                    && attempt.role == AttemptRole::Executor
+                    && attempt.budget_charge == BudgetCharge::Spent
+                {
                     ATTEMPT_PROVIDER_PARK
                 } else if ATTEMPT_GONE.applies(attempt.status) {
                     ATTEMPT_GONE

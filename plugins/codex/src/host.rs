@@ -108,6 +108,7 @@ struct TaskSession {
     revision_ack: Option<TaskRevisionAck>,
     launch: TaskAttemptStartParams,
     event_turn: watch::Sender<TaskEventTurn>,
+    completed_turn: watch::Receiver<Option<String>>,
     event_actor: JoinHandle<Result<()>>,
 }
 
@@ -635,17 +636,17 @@ async fn serve_task_facts(
     credential: String,
     thread_id: String,
     mut turns: watch::Receiver<TaskEventTurn>,
-    publication: (PathBuf, SecretPolicy),
+    publication: (PathBuf, SecretPolicy, watch::Sender<Option<String>>),
 ) -> Result<()> {
     let sink = eliot_plugin::CommitSink::new(peer, credential);
-    let (journal, secrets) = publication;
+    let (journal, secrets, completed_turn) = publication;
     // A notification may precede the turn/start response. Hold it while the
     // exact turn ID is unknown and release it only after binding succeeds.
     let mut pending = VecDeque::new();
     let mut pending_bytes = 0;
     let mut fact_state = None;
     let mut deadline = None;
-    let mut bound_scope = None;
+    let mut bound_turn = None;
     loop {
         let turn = turns.borrow_and_update().clone();
         if let TaskEventTurn::Bound {
@@ -655,8 +656,11 @@ async fn serve_task_facts(
             ..
         } = &turn
         {
-            if bound_scope.as_ref() != Some(scope) {
-                bound_scope = Some(scope.clone());
+            if bound_turn
+                .as_ref()
+                .is_none_or(|(bound_scope, bound_id)| bound_scope != scope || bound_id != turn_id)
+            {
+                bound_turn = Some((scope.clone(), turn_id.clone()));
                 fact_state = Some(events::TaskFactState::new(*started_at));
                 deadline = Some(Instant::now());
             }
@@ -672,6 +676,7 @@ async fn serve_task_facts(
                 .await?
                 {
                     deadline = None;
+                    completed_turn.send_replace(Some(turn_id.clone()));
                 }
             }
             pending_bytes = 0;
@@ -805,6 +810,7 @@ async fn serve_task_facts(
                 .await?
                 {
                     deadline = None;
+                    completed_turn.send_replace(Some(turn_id.clone()));
                 }
             }
         }
@@ -1836,6 +1842,7 @@ impl CodexPlugin {
             error.with_message(message)
         })?;
         let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
+        let (commit_boundary, completed_turn) = watch::channel(None);
         let event_actor = tokio::spawn(serve_task_facts(
             frames,
             client.clone(),
@@ -1843,7 +1850,7 @@ impl CodexPlugin {
             initialized.credential.clone(),
             native_ref.clone(),
             turns,
-            (journal, SecretPolicy::new(secrets.iter())),
+            (journal, SecretPolicy::new(secrets.iter()), commit_boundary),
         ));
         Ok(TaskSession {
             start_scope: params.scope.clone(),
@@ -1861,6 +1868,7 @@ impl CodexPlugin {
             revision_ack: None,
             launch: params,
             event_turn,
+            completed_turn,
             event_actor,
         })
     }
@@ -1909,13 +1917,14 @@ impl CodexPlugin {
     }
 
     async fn task_turn_is_terminal(session: &TaskSession) -> Result<Option<bool>> {
-        let status = if let Some(last) = &session.last_turn {
-            let Some(turn_id) = last.turn_id.as_ref() else {
-                return Err(Error::new(
-                    ErrorCode::Unknown,
-                    "Codex Task initial turn outcome is unresolved",
-                ));
-            };
+        let current = session.event_turn.borrow().clone();
+        if matches!(current, TaskEventTurn::Pending) {
+            return Err(Error::new(
+                ErrorCode::Unknown,
+                "Codex Task turn outcome is unresolved",
+            ));
+        }
+        let status = if let TaskEventTurn::Bound { turn_id, .. } = &current {
             let thread_id = session.native_ref.clone();
             let Some(turn) = find_owned_turn(
                 &session.client,
@@ -1950,7 +1959,12 @@ impl CodexPlugin {
             return Ok(None);
         };
         match status.as_str() {
-            "completed" | "interrupted" | "failed" => Ok(Some(true)),
+            "completed" | "interrupted" | "failed" => Ok(Some(match current {
+                TaskEventTurn::Bound { turn_id, .. } => {
+                    session.completed_turn.borrow().as_ref() == Some(&turn_id)
+                }
+                _ => true,
+            })),
             "inProgress" => Ok(Some(false)),
             _ => Err(Error::new(
                 ErrorCode::NativeReadback,
@@ -2125,10 +2139,8 @@ impl CodexPlugin {
     }
 
     fn task_detector_readback(&self, raw: &Value) -> Result<Value> {
-        let params: TaskDetectorReadbackParams = decode(
-            raw,
-            "Codex Task detector readback params are invalid",
-        )?;
+        let params: TaskDetectorReadbackParams =
+            decode(raw, "Codex Task detector readback params are invalid")?;
         params.scope.validate()?;
         if params.op_id.trim().is_empty() || params.previous_turn_id.trim().is_empty() {
             return Err(Error::new(
@@ -2274,10 +2286,16 @@ impl CodexPlugin {
             )
         })?;
         let op_id = params.next_turn_op_id.clone().ok_or_else(|| {
-            Error::new(ErrorCode::Invalid, "Task detector steer omitted operation ID")
+            Error::new(
+                ErrorCode::Invalid,
+                "Task detector steer omitted operation ID",
+            )
         })?;
         let previous_turn_id = params.previous_turn_id.clone().ok_or_else(|| {
-            Error::new(ErrorCode::Invalid, "Task detector steer omitted prior turn ID")
+            Error::new(
+                ErrorCode::Invalid,
+                "Task detector steer omitted prior turn ID",
+            )
         })?;
         validate_task_owner_scope(&session.start_scope, &params.scope)?;
         if session.authorized_scope != params.scope {
@@ -2287,7 +2305,11 @@ impl CodexPlugin {
             ));
         }
         let input_digest = eliot_core::api::inference::sha256_hex(params.text.as_bytes());
-        if let Some(existing) = session.last_detector_steer.as_ref() {
+        if let Some(existing) = session
+            .last_detector_steer
+            .as_ref()
+            .filter(|receipt| receipt.op_id == op_id)
+        {
             if existing.scope != params.scope
                 || existing.op_id != op_id
                 || existing.previous_turn_id != previous_turn_id
@@ -2327,26 +2349,55 @@ impl CodexPlugin {
                 "Task detector prior turn was not found in native readback",
             )
         })?;
-        let status = prior
-            .get("status")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    "Task detector prior turn omitted native status",
-                )
-            })?;
+        let status = prior.get("status").and_then(Value::as_str).ok_or_else(|| {
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Task detector prior turn omitted native status",
+            )
+        })?;
         if !matches!(status, "completed" | "interrupted" | "failed") {
             return Err(Error::new(
                 ErrorCode::BadState,
                 "Task detector prior turn is not terminal",
             ));
         }
+        let previous = session.event_turn.borrow().clone();
+        if !matches!(&previous,TaskEventTurn::Bound { turn_id, .. } if turn_id == &previous_turn_id)
+        {
+            return Err(Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Task detector steer no longer names the current turn",
+            ));
+        }
+        tokio::time::timeout_at(
+            Instant::now() + RPC_TIMEOUT,
+            session
+                .completed_turn
+                .wait_for(|finished| finished.as_ref() == Some(&previous_turn_id)),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Task prior completion was not acknowledged",
+            )
+        })?
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::NativeNotDispatched,
+                "Task source closed before acknowledging completion",
+            )
+        })?;
         let started_at = events::task_clock_now()?;
         session
             .event_turn
             .send(TaskEventTurn::Pending)
-            .map_err(|_| Error::new(ErrorCode::NativeNotDispatched, "Task fact source closed before detector steer"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::NativeNotDispatched,
+                    "Task fact source closed before detector steer",
+                )
+            })?;
         session.last_detector_steer = Some(TaskDetectorSteer {
             scope: params.scope.clone(),
             op_id,
@@ -2360,7 +2411,9 @@ impl CodexPlugin {
                 "turn/start",
                 serde_json::to_value(NativeTurnStartParams {
                     thread_id: session.native_ref.clone(),
-                    input: vec![NativeUserInput::Text(NativeTextUserInput::text(params.text))],
+                    input: vec![NativeUserInput::Text(NativeTextUserInput::text(
+                        params.text,
+                    ))],
                     cwd: None,
                     model: Some(session.selected_model.clone()),
                     effort: session.selected_effort.clone(),
@@ -2368,15 +2421,26 @@ impl CodexPlugin {
                     sandbox_policy: None,
                     client_user_message_id: None,
                 })
-                .map_err(|_| Error::new(ErrorCode::Internal, "Task detector steer params could not be encoded"))?,
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Task detector steer params could not be encoded",
+                    )
+                })?,
                 Instant::now() + RPC_TIMEOUT,
             )
             .await?;
         let turn: NativeTurnStartResponse = serde_json::from_value(turn).map_err(|_| {
-            Error::new(ErrorCode::NativeReadback, "Task detector steer omitted its exact turn identity")
+            Error::new(
+                ErrorCode::NativeReadback,
+                "Task detector steer omitted its exact turn identity",
+            )
         })?;
         if turn.turn.id.trim().is_empty() {
-            return Err(Error::new(ErrorCode::NativeReadback, "Task detector steer returned an empty identity"));
+            return Err(Error::new(
+                ErrorCode::NativeReadback,
+                "Task detector steer returned an empty identity",
+            ));
         }
         let turn_id = turn.turn.id;
         session
@@ -2392,7 +2456,12 @@ impl CodexPlugin {
                 started_at,
                 budget_ms: params.budget_ms,
             })
-            .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source closed after detector dispatch"))?;
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unknown,
+                    "Task fact source closed after detector dispatch",
+                )
+            })?;
         Ok(json!({"turn_id": turn_id}))
     }
 

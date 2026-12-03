@@ -304,6 +304,7 @@ impl PluginHost {
         scope: &CommandScope,
         op_id: &str,
         previous_turn_id: &str,
+        budget_ms: u64,
         text: &str,
     ) -> Result<String> {
         let request = TaskAttemptInitialSendParams {
@@ -311,7 +312,7 @@ impl PluginHost {
             text: text.to_owned(),
             next_turn_op_id: Some(op_id.to_owned()),
             previous_turn_id: Some(previous_turn_id.to_owned()),
-            budget_ms: 90_000,
+            budget_ms,
         };
         request.validate()?;
         let client = self.retained_task_plugin(scope)?;

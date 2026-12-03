@@ -132,10 +132,11 @@ pub use secrets::SecretPolicy;
 pub use source_handoff::{SourceHandoff, SourceHandoffAck, SourceHandoffGap};
 pub use task_execution::{
     AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, ClaimBlocker, ClaimBlockerReason,
-    ClaimFacts, CommandScope, ExecutionScope, NativeWorkEvidence, RecoveryEvidence, RouteIndependence, TaskAttempt,
-    TaskCheckContinuation, TaskCheckTransition, TaskDetectorAction, TaskDetectorCounters, TaskEditRuntime, TaskExecutionEvent,
-    TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskExecutionTransition,
-    TaskFactKind, TaskFactReceipt, TaskFactRequest, TaskResultTransition, TaskSourceBatch, TaskTurnSnapshot,
+    ClaimFacts, CommandScope, ExecutionScope, NativeWorkEvidence, RecoveryEvidence,
+    RouteIndependence, TaskAttempt, TaskCheckContinuation, TaskCheckTransition, TaskDetectorAction,
+    TaskDetectorCounters, TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact,
+    TaskExecutionIntent, TaskExecutionState, TaskExecutionTransition, TaskFactKind,
+    TaskFactReceipt, TaskFactRequest, TaskResultTransition, TaskSourceBatch, TaskTurnSnapshot,
     reduce_task_execution, task_execution_transition_table, task_source_pending_name,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
@@ -2326,6 +2327,7 @@ error_codes! {
     StaleItem => "stale_item",
     StaleRevision => "stale_revision",
     StaleRound => "stale_round",
+    StaleSubject => "stale_subject",
     StaleTurn => "stale_turn",
     StaleWorkspace => "stale_workspace",
     StandCodexLoginUnsupported => "stand_codex_login_unsupported",
