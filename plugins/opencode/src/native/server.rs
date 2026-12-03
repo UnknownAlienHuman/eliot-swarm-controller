@@ -194,6 +194,7 @@ struct AgentConfigInput<'a> {
     native_subagents: Option<&'a str>,
     remote_mcp: Option<&'a RemoteAgentMcp>,
     goal_audit_read_only: bool,
+    task_scope: bool,
 }
 
 fn agent_config_json(input: AgentConfigInput<'_>) -> String {
@@ -206,6 +207,7 @@ fn agent_config_json(input: AgentConfigInput<'_>) -> String {
         native_subagents,
         remote_mcp,
         goal_audit_read_only,
+        task_scope,
     } = input;
     let mut servers = serde_json::Map::new();
     let managed = if let Some(remote) = remote_mcp {
@@ -224,9 +226,7 @@ fn agent_config_json(input: AgentConfigInput<'_>) -> String {
             })
             .collect::<serde_json::Map<_, _>>();
         let mut command = vec![swarm_executable.to_owned()];
-        command.extend(eliot_plugin::native_cli::worker_swarm_mcp_args(
-            swarm_data_dir,
-        ));
+        command.extend(managed_mcp_args(swarm_data_dir, task_scope));
         serde_json::json!({
             "type": "local",
             "command": command,
@@ -247,6 +247,14 @@ fn agent_config_json(input: AgentConfigInput<'_>) -> String {
         document["permission"] = permission;
     }
     document.to_string()
+}
+
+pub(crate) fn managed_mcp_args(data_dir: &str, task_scope: bool) -> [String; 4] {
+    let mut args = eliot_plugin::native_cli::worker_swarm_mcp_args(data_dir);
+    if task_scope {
+        args[3] = "--require-attempt".to_owned();
+    }
+    args
 }
 
 pub(crate) fn provider_config(
@@ -335,6 +343,7 @@ pub struct ServerLaunch {
     pub native_subagents: Option<String>,
     /// One-off frozen Goal audit mode: do not configure the internal Agent MCP.
     pub goal_audit_read_only: bool,
+    pub task_scope: bool,
 }
 
 /// Launch of a short-lived archive reader server: the same owned `serve`
@@ -476,6 +485,7 @@ impl OwnedServer {
                 native_subagents: launch.native_subagents.as_deref(),
                 remote_mcp: launch.remote_mcp.as_ref(),
                 goal_audit_read_only: launch.goal_audit_read_only,
+                task_scope: launch.task_scope,
             }),
         )
         .map_err(|error| {

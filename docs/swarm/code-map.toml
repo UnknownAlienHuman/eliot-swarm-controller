@@ -5505,6 +5505,15 @@ src = "checked"
 edits = [{ stage = 6, what = "Reuse prompt_with_delivery and interrupt; move session/readiness evidence into the shared resume flow and keep approval, MCP and retained-session checks until equivalent evidence is wired.", refs = ["plugins/opencode/src/host.rs:1744", "plugins/opencode/src/host.rs:1918", "plugins/opencode/src/host.rs:1967", "plugins/opencode/src/host.rs:2047", "plugins/opencode/src/host.rs:2137", "plugins/opencode/src/host.rs:2183", "plugins/opencode/src/host.rs:3248", "plugins/opencode/src/host.rs:3752", "plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647"] }, { stage = 10, what = "Replace selected integration transfer in both the isolated model reader and the owned server start/resume path only after the OpenCode replacement is qualified. Keep explicit credential selection and the separate local-provider path.", refs = ["plugins/opencode/src/host.rs:2-15", "plugins/opencode/src/host.rs:351", "plugins/opencode/src/host.rs:874-887", "plugins/opencode/src/host.rs:1232-1235", "plugins/opencode/src/host.rs:3905-3933"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration", "start_auth_selector", "launch_start_session"] }]
 
 [[entry]]
+path = "plugins/opencode/src/host/task.rs"
+fate = "keep"
+stage = 6
+target = "plugins/opencode.md"
+take = "Use the Task Attempt binding and retain exact native source and control receipts."
+why = "Binds the bounded OpenCode native transport and journal to one Task Attempt."
+src = "checked"
+
+[[entry]]
 path = "plugins/opencode/src/native/auth.rs"
 fate = "delete"
 stage = 10

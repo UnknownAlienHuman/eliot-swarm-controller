@@ -54,6 +54,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+pub(crate) mod task;
+
 const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// OpenCode can answer config readback before its provider inventory is
 /// available. Its native catalogue fetch allows 10 seconds; leave time for
@@ -217,6 +219,8 @@ struct OpenCodePlugin {
     binding: Option<Binding>,
     daemon: Option<watch::Receiver<Option<PeerClient>>>,
     original_start: Option<[u8; 32]>,
+    start_response: Option<Value>,
+    task: Option<task::TaskSession>,
 }
 
 struct Initialized {
@@ -426,19 +430,25 @@ pub(crate) async fn run_attached(
             tokio::select! {
                 biased;
                 () = async {
-                    match plugin.session.as_mut() {
-                        Some(session) => session.server.wait_for_process_exit().await,
-                        None => std::future::pending().await,
+                    match (plugin.session.as_mut(), plugin.task.as_mut()) {
+                        (Some(session), _) => session.server.wait_for_process_exit().await,
+                        (_, Some(session)) => session.server.wait_for_process_exit().await,
+                        _ => std::future::pending().await,
                     }
                 } => {
-                    if let Some(session) = plugin.session.as_mut() {
+                    let owned = match (plugin.session.as_mut(), plugin.task.as_mut()) {
+                        (Some(session), _) => Some((&session.events, &mut session.server)),
+                        (_, Some(session)) => Some((&session.events, &mut session.server)),
+                        _ => None,
+                    };
+                    if let Some((events, server)) = owned {
                         let deadline = Instant::now() + RPC_TIMEOUT;
                         native_retirement = timeout_at(deadline, async {
-                            session.events.drain_native().await?;
-                            session.events.close().await;
+                            events.drain_native().await?;
+                            events.close().await;
                             Ok(())
                         }).await.unwrap_or_else(|_| Err(Error::new(ErrorCode::Unknown, "OpenCode native event tail settlement timed out")));
-                        session.server.finish_diagnostics(deadline).await;
+                        server.finish_diagnostics(deadline).await;
                     }
                     native_endpoint_retired = true;
                     break;
@@ -538,6 +548,9 @@ impl OpenCodePlugin {
                 "OpenCode Runtime readback differs from its start binding",
             ));
         }
+        if let Some(session) = &self.task {
+            return Ok(session.runtime_start_readback(self.initialized.as_ref()));
+        }
         let Some(session) = self.session.as_ref().filter(|session| {
             session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
         }) else {
@@ -563,12 +576,28 @@ impl OpenCodePlugin {
             "quota.read" => crate::quota::read(&request.params).await,
             "native.archive" => self.native_archive(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
-            "agent.start" => Box::pin(self.start(&request.params, client)).await,
+            "agent.start" => {
+                let result = Box::pin(self.start(&request.params, client)).await;
+                if self.binding.is_some()
+                    && let Ok(value) = &result
+                {
+                    self.start_response = Some(value.clone());
+                }
+                result
+            }
             "runtime.start_readback" => self.runtime_start_readback(&request.params),
             "agent.command" => self.command(&request.params).await,
             "agent.models" => self.session_models(&request.params).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
             "agent.stop" => self.stop(&request.params).await,
+            "task.start" => Box::pin(self.task_start(&request.params, client)).await,
+            "task.start_readback"
+            | "task.initial_readback"
+            | "task.revision_readback"
+            | "task.revision_ready"
+            | "task.revision_changed"
+            | "task.initial_send"
+            | "task.turn_control" => self.task_dispatch(&request.method, &request.params).await,
             "shutdown" => self.shutdown().await,
             _ => Err(Error::new(
                 ErrorCode::Unsupported,
@@ -995,7 +1024,7 @@ impl OpenCodePlugin {
             "OpenCode",
         )?;
         self.agent_start_binding(&params)?;
-        if let Some(binding) = &self.binding {
+        if self.binding.is_some() {
             let digest = journal::digest(raw)?;
             if let Some(original) = self.original_start {
                 if original != digest {
@@ -1004,14 +1033,12 @@ impl OpenCodePlugin {
                         "OpenCode Runtime start ID was reused with different input",
                     ));
                 }
-                let outcome = self.runtime_start_readback(&json!(binding))?;
-                if outcome.is_null() {
-                    return Err(Error::new(
+                return self.start_response.clone().ok_or_else(|| {
+                    Error::new(
                         ErrorCode::Unknown,
                         "Original OpenCode Runtime start outcome is unresolved",
-                    ));
-                }
-                return Ok(outcome);
+                    )
+                });
             }
             self.original_start = Some(digest);
         }
@@ -1346,6 +1373,7 @@ impl OpenCodePlugin {
                 remote_mcp: parsed.remote_mcp.clone(),
                 native_subagents: parsed.native_subagents.clone(),
                 goal_audit_read_only: parsed.goal_audit_read_only,
+                task_scope: false,
             },
             &parsed.secrets,
             envelope,
@@ -1392,6 +1420,7 @@ impl OpenCodePlugin {
                 generation: parsed.params.generation,
                 secrets: parsed.secrets.clone(),
                 runtime_source,
+                task_source: None,
             },
         );
         let session = AgentSession {
@@ -1719,6 +1748,7 @@ impl OpenCodePlugin {
                     &documents,
                     parsed.swarm_executable.to_str(),
                     parsed.mcp_cloud_hostname.as_deref(),
+                    None,
                 )
                 .and_then(|()| {
                     if parsed.goal_audit_read_only
@@ -2284,6 +2314,7 @@ impl OpenCodePlugin {
             &documents,
             parsed.swarm_executable.to_str(),
             parsed.mcp_cloud_hostname.as_deref(),
+            None,
         )?;
         if mcp_inventory.as_deref().is_some_and(|servers| {
             servers
@@ -3995,6 +4026,9 @@ impl OpenCodePlugin {
     }
 
     async fn shutdown_paths(&mut self, best_effort: bool) -> Result<Value> {
+        if let Some(session) = self.task.as_mut() {
+            return session.shutdown(best_effort).await;
+        }
         eliot_plugin::session::shutdown_session(
             self.session.as_mut(),
             best_effort,
@@ -4232,6 +4266,7 @@ fn refuse_effective_owner_mcp(
     documents: &[ConfigEntry],
     controller_executable: Option<&str>,
     cloud_mcp_hostname: Option<&str>,
+    task_argv: Option<&[String]>,
 ) -> Result<()> {
     for document in documents {
         let Some(servers) = document
@@ -4243,6 +4278,15 @@ fn refuse_effective_owner_mcp(
             continue;
         };
         for (name, server) in servers {
+            if name == SWARM_MCP_SERVER_NAME
+                && task_argv.is_some_and(|argv| {
+                    server.command.as_deref() == Some(argv)
+                        && server.url.is_none()
+                        && server.environment.as_ref().is_none_or(|env| env.is_empty())
+                })
+            {
+                continue;
+            }
             let owned = match server.command.as_deref() {
                 Some([head, tail @ ..]) => eliot_core::is_owner_swarm_server(
                     Some(head.as_str()),
@@ -4825,7 +4869,11 @@ fn start_paths(
     // the native `opencode` executable (the Muse treatment — stop and
     // process registration address the exact spawned PID, and a `.cmd`
     // chain would interpose `cmd.exe` between Eliot and the server).
-    let program = profile
+    Ok((workspace, open_code_program(profile)?))
+}
+
+fn open_code_program(profile: &serde_json::Map<String, Value>) -> Result<OsString> {
+    profile
         .get("cmd")
         .and_then(Value::as_str)
         .filter(|program| !program.trim().is_empty())
@@ -4835,8 +4883,7 @@ fn start_paths(
                 ErrorCode::ProfileError,
                 "OpenCode profile requires an explicit cmd naming one executable path",
             )
-        })?;
-    Ok((workspace, program))
+        })
 }
 
 /// Preserve the exact native session for resume and drain its event source.
