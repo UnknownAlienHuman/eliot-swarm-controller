@@ -205,7 +205,7 @@ Open alongside earlier stages.
   Needs: items 2 and 3.
 - [ ] **Adopt the detached Codex Runtime on Windows.** Launch it outside the daemon's teardown boundary. The Runtime owns the noninherited Job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and binds the harness before native execution. Read back the original start op_id and authenticated Runtime, boot and process birth identity before dispatch. A repeated start returns the retained outcome or stays unknown without starting a second Runtime. A daemon restart reattaches both kinds of scope. Late claims and Runtime death use item 3. Qualify Task Scheduler restart, nested Job and breakaway behavior on the selected launch path.
   Needs: items 1–4.
-- [ ] **Adopt the same Runtime across Linux user-service restart.** Keep group-wide teardown on the daemon unit and put each Runtime in an independent systemd user service. Bind the unit and invocation to the committed start and verify identity before adoption or stop. The service manager controls the Runtime cgroup. An empty process group alone cannot release custody. Prove restart with live Task and chat scopes, and prove family exit before reusing a Workspace.
+- [ ] **Adopt the same Runtime across daemon-only restart in the Linux image.** Run a small unprivileged supervisor as the image's main command. It starts the daemon and each Runtime separately and replaces only the daemon after a crash or a compatible, committed update. Reuse item 5's authenticated start readback, immutable `ExecutionScope` and journal cursor/digest replay. Prove adoption for a live Task Attempt and an ordinary chat in the same container. Verify recovery after a container restart and keep Workspace custody until family exit and source drain are proven. [Current image](../../docker/Dockerfile#L84), [Linux custody and restart boundary](implementation/runtime.md#граница-отказа).
   Needs: items 1–5.
 - [ ] **Retain replay evidence through backup and Runtime exit.** Save the committed source cursor and original identity in the Store backup manifest. Keep journal frames until all eligible restore points cover their events and retained terminal effects. Quarantine corrupt or mismatched tails and leave unknown effects fenced. Verify restore with a lost ACK, the Runtime already exited and a tail whose start binding is absent from the backup.
   Needs: item 2 and the retained Store backup and control-log boundary.
@@ -218,11 +218,11 @@ Open alongside earlier stages.
 
 **Что удаляется.** Replace daemon-owned harness teardown on qualified routes and retire the superseded start, retry and pending-batch paths after their retained work drains. Keep the existing publication, CheckRun, cleanup and source owners. See `python -I docs/swarm/tools/codemap.py --stage 6`.
 
-**Критерии приёмки.** Restart the daemon and its OS service with three live sessions spanning both scopes. Verify lost start and Delivery replies, Runtime death, unproven family exit, a long daemon outage, backup replay and the requested/effective settings distinction. The owner sees the state and next action throughout. Walk [scenarios 1–2, 6, 12, 20, 23–24 and 40](implementation/scenarios.md).
+**Критерии приёмки.** Prove live adoption with three sessions spanning both scopes across a Windows daemon service restart and a Linux daemon-only restart inside the same container. Verify recovery after Linux container restart, lost start and Delivery replies, Runtime death, unproven family exit, a long daemon outage, backup replay and the requested/effective settings distinction. The owner sees the state and next action throughout. Walk [scenarios 1–2, 6, 12, 20, 23–24 and 40](implementation/scenarios.md).
 
 **Зависимости.** Build on Stage 2 start custody and Stage 3 scoped execution and receipts. Integrator and CheckRun senders retain their separate custody and recovery.
 
-**На реальной машине.** Qualify Windows and Linux, including Windows nested Jobs and breakaway, exact native resume, service restart, and offline failure notification. macOS remains unsupported pending platform qualification.
+**На реальной машине.** Qualify Windows nested Jobs, breakaway and scheduled-task restart, and qualify daemon-only restart and container restart in the supported Linux image. Verify exact native resume and offline failure notification. macOS remains unsupported pending platform qualification.
 
 ## Этап 7. Владелец, Fluent, завершение миграции
 

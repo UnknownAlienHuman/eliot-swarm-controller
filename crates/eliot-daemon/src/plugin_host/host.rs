@@ -839,7 +839,8 @@ impl PluginHost {
                 "Agent profile snapshot must be a JSON object",
             ));
         }
-        let deadlines = if agent.harness == "codex"
+        let deadlines = if HarnessCapabilities::for_harness(&agent.harness)
+            .is_some_and(|caps| caps.agent_runtime_deadlines)
             && matches!(command.verb.as_str(), "launch" | "resume")
             && !agent.is_automatic_provider_probe()
             && !agent.is_harness_check()

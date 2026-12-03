@@ -239,7 +239,8 @@ impl Store {
             .query_row(
                 "SELECT s.subject FROM task_analysis_subjects s JOIN tasks t ON t.id=s.task_id
              WHERE t.id=?1 AND t.rev=s.rev AND t.gen=s.gen AND t.held_reason='analysis'
-               AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL",
+               AND s.closed_at IS NULL AND s.analyst_attempt_id IS NULL
+               AND COALESCE(json_extract(t.counters,'$.aux_restarts'),0)<3",
                 [task],
                 |row| row.get(0),
             )
@@ -511,6 +512,61 @@ impl Store {
     }
 }
 
+pub(super) fn record_analyst_exit_tx(
+    tx: &Transaction<'_>,
+    state: &TaskExecutionState,
+    now: i64,
+) -> Result<Option<Event>> {
+    let Some(analyst) = state.current_attempt.as_ref().filter(|a| {
+        a.role == AttemptRole::Analyst
+            && a.authorized_rev == state.rev
+            && (a.status == AttemptStatus::Stopped
+                || (a.status == AttemptStatus::Lost
+                    && a.native_work == NativeWorkEvidence::ConfirmedAbsent))
+    }) else {
+        return Ok(None);
+    };
+    if state.status != TaskStatus::Held
+        || state.held_reason.as_deref() != Some("analysis")
+        || super::super::tasks::task_infra_custody_open_on(tx, &state.task_id)?
+    {
+        return Ok(None);
+    }
+    let author: Option<String> = db!(tx.query_row(
+        "UPDATE task_analysis_subjects SET analyst_attempt_id=NULL WHERE task_id=?1 AND rev=?2 AND gen=?3
+           AND analyst_attempt_id=?4 AND verdict IS NULL AND closed_at IS NULL RETURNING executor_attempt_id",
+        params![state.task_id,state.rev,state.r#gen,analyst.id], |row| row.get(0),
+    ).optional());
+    let Some(author) = author else {
+        return Ok(None);
+    };
+    let restarts = super::super::tasks::record_task_analyst_failure_tx(
+        tx,
+        &state.task_id,
+        &analyst.id,
+        &author,
+    )?;
+    if restarts == 3 && state.attempts_left > 0 {
+        super::infra::schedule_local_retry_tx(
+            tx,
+            &state.task_id,
+            state.rev,
+            super::super::tasks::InfraRetryKind::Analysis,
+            now,
+        )?;
+        super::super::tasks::sync_task_wait_tx(tx, &state.task_id, Some("analysis"), now)?;
+    }
+    Ok(Some(insert_daemon_event(
+        tx,
+        now,
+        "task.analyst_failed",
+        "task",
+        None,
+        None,
+        json!({"task_id":state.task_id,"attempt_id":analyst.id,"aux_restarts":restarts}),
+    )?))
+}
+
 fn analysis_admission_on(
     conn: &Connection,
     state: &core::TaskExecutionState,
@@ -520,6 +576,7 @@ fn analysis_admission_on(
         || state.held_reason.as_deref() != Some("analysis")
         || state.rev != subject.rev
         || state.r#gen != subject.r#gen
+        || super::super::tasks::task_aux_restarts_on(conn, &state.task_id)? >= 3
     {
         return Ok(None);
     }
@@ -1429,6 +1486,8 @@ pub(crate) fn enter_task_analysis_tx(
     if active {
         return Ok(Vec::new());
     }
+    super::super::tasks::reset_task_aux_restarts_tx(tx, &scope.task)?;
+    super::super::tasks::write_task_infra_retry_tx(tx, &scope.task, None)?;
     let mut evidence = json!({"stop":stop.data, "stop_seq":stop.seq});
     if state
         .current_attempt

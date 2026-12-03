@@ -19,6 +19,136 @@ pub struct TaskExport {
 
 pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum InfraRetryKind {
+    Launch,
+    Checking,
+    Analysis,
+    Children,
+    Integration,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct InfraRetry {
+    pub rev: i64,
+    pub kind: InfraRetryKind,
+    pub failures: u32,
+    pub next_at: Option<i64>,
+}
+
+// A queued retry may race with later custody evidence. The transaction that
+// consumes the retry repeats this predicate immediately before admission.
+pub(super) const INFRA_TASK_CUSTODY_OPEN: &str = "EXISTS (
+    SELECT 1 FROM task_attempts a LEFT JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+    WHERE a.attempt_id=t.current_attempt_id AND a.task_id=t.id AND (
+        a.status IN ('starting','running','stopping')
+        OR (a.status='lost' AND a.native_work<>'confirmed_absent')
+        OR c.attempt_id IS NULL OR c.workspace_state NOT IN ('not_reserved','ready','removed')
+        OR (a.status IN ('parked','stopped') AND c.stop_proof_json IS NULL)
+        OR EXISTS (SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
+            AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned')))))";
+
+pub(super) const TASK_LOCAL_INFRA_RETRIES: &str = "SELECT t.id AS task_id,
+       json_extract(t.counters,'$.infra_retry.next_at') AS deadline
+    FROM tasks t WHERE t.status='held' AND json_extract(t.counters,'$.infra_retry.rev')=t.rev
+      AND json_extract(t.counters,'$.infra_retry.next_at') IS NOT NULL
+      AND CASE json_extract(t.counters,'$.infra_retry.kind')
+        WHEN 'launch' THEN t.held_reason='infra'
+        WHEN 'checking' THEN t.held_reason='infra'
+        WHEN 'analysis' THEN t.held_reason='analysis' AND t.attempts_left>0
+        WHEN 'children' THEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
+        WHEN 'integration' THEN t.held_reason GLOB 'integration_*'
+        ELSE 0 END";
+
+pub(super) const TASK_INTEGRATION_RETRY_READY: &str = "EXISTS(
+    SELECT 1 FROM integration_steps s WHERE s.task_id=t.id AND s.rev=t.rev AND s.gen=t.gen
+     AND s.state IN ('sending','unknown','planned')
+    ) AND NOT EXISTS(SELECT 1 FROM integration_steps s WHERE s.task_id=t.id
+      AND s.sender_armed=1 AND s.state IN ('sending','unknown','planned'))";
+
+pub(super) const LEGACY_LOCAL_INFRA_KIND: &str = "CASE
+    WHEN t.held_reason='infra' AND t.prev_status='checking' AND t.result IS NOT NULL THEN 'checking'
+    WHEN t.held_reason='infra' AND json_extract(t.counters,'$.launch_failures')>=3
+      AND COALESCE(t.prev_status,'ready') IN ('claimed','ready','running') THEN 'launch'
+    WHEN t.held_reason='analysis' AND t.attempts_left>0 AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'analysis'
+    WHEN t.held_reason='children' AND t.plan_ready=0 AND t.plan_pending_id IS NULL
+      AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'children'
+    WHEN t.held_reason GLOB 'integration_*' AND json_extract(t.counters,'$.aux_restarts')>=3 THEN 'integration'
+    ELSE NULL END";
+
+pub(super) fn task_infra_retry_on(conn: &Connection, task: &str) -> Result<Option<InfraRetry>> {
+    let raw: Option<String> = db!(conn
+        .query_row(
+            "SELECT json_extract(counters,'$.infra_retry') FROM tasks WHERE id=?1 AND
+           json_extract(counters,'$.infra_retry.rev')=rev",
+            [task],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+    raw.as_deref().map(decode).transpose()
+}
+
+pub(super) fn write_task_infra_retry_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    retry: Option<&InfraRetry>,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET counters=CASE WHEN ?2 IS NULL THEN json_remove(counters,'$.infra_retry')
+                   ELSE json_set(counters,'$.infra_retry',json(?2)) END WHERE id=?1",
+        params![task, retry.map(encode_json).transpose()?]
+    ));
+    Ok(())
+}
+
+pub(super) fn task_infra_custody_open_on(conn: &Connection, task: &str) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        &format!("SELECT {INFRA_TASK_CUSTODY_OPEN} FROM tasks t WHERE id=?1"),
+        [task],
+        |row| row.get(0)
+    )))
+}
+
+pub(super) fn task_aux_restarts_on(conn: &Connection, task: &str) -> Result<u32> {
+    Ok(db!(conn.query_row(
+        "SELECT COALESCE(json_extract(counters,'$.aux_restarts'),0) FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0)
+    )))
+}
+
+pub(super) fn reset_task_aux_restarts_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET counters=json_set(counters,'$.aux_restarts',0) WHERE id=?1",
+        [task]
+    ));
+    Ok(())
+}
+
+pub(super) fn record_task_analyst_failure_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    analyst: &str,
+    author: &str,
+) -> Result<u32> {
+    Ok(db!(tx.query_row(
+        "UPDATE tasks SET current_attempt_id=?3,counters=json_set(counters,'$.aux_restarts',
+            COALESCE(json_extract(counters,'$.aux_restarts'),0)+1)
+         WHERE id=?1 AND status='held' AND held_reason='analysis' AND current_attempt_id=?2
+         RETURNING json_extract(counters,'$.aux_restarts')",
+        params![task, analyst, author],
+        |row| row.get(0),
+    )))
+}
+
+pub(super) fn infra_fixed_owner_action(task: &str, rev: i64) -> String {
+    format!(
+        "After repairing the reported failure, run `swarm task infra-fixed --task-id {task} --expected-rev {rev} --id <ULID>`."
+    )
+}
+
 // Select only the current failed start. A string match supports old holds
 // written before workspace_base was recorded as typed evidence.
 pub(super) const TASK_INFRA_PROBES: &str = "
@@ -1978,14 +2108,32 @@ pub(super) fn task_owner_wait_on(
             conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row
                 .get::<_, i64>(0))
         );
-        wait.owner_action = Some(format!(
-            "After repairing the reported failure, run `swarm task infra-fixed --task-id {task} --expected-rev {rev} --id <ULID>`."
-        ));
+        wait.owner_action = Some(infra_fixed_owner_action(task, rev));
         if let Some(deadline) = task_infra_probe_deadline_on(conn, task)? {
             wait.next_at_ms = Some(deadline);
             wait.next_step =
                 "Swarm will recheck the approved origin/main base before another claim.".to_owned();
+        } else if let Some(retry) = task_infra_retry_on(conn, task)?
+            && retry.next_at.is_some()
+        {
+            wait.next_at_ms = retry.next_at;
+            wait.next_step = match retry.kind {
+                InfraRetryKind::Checking => "Swarm will retry the outstanding checks on the same frozen result after prior custody closes.",
+                _ => "Swarm will recheck admission for one bounded launch after prior custody closes.",
+            }.to_owned();
         }
+    } else if (matches!(reason, "analysis" | "children") || reason.starts_with("integration_"))
+        && let Some(retry) = task_infra_retry_on(conn, task)?
+        && retry.next_at.is_some()
+    {
+        wait.next_at_ms = retry.next_at;
+        wait.next_step = match retry.kind {
+            InfraRetryKind::Analysis => "Swarm will recheck analyst admission on the same subject after prior custody closes.",
+            InfraRetryKind::Children => "Swarm will recheck manager admission after prior custody closes.",
+            InfraRetryKind::Integration => "Swarm will reset the exhausted auxiliary series after sender custody closes. Origin reconciliation continues on the recorded step.",
+            InfraRetryKind::Launch | InfraRetryKind::Checking => return Ok(wait),
+        }.to_owned();
+        wait.owner_action = Some(infra_fixed_owner_action(task, retry.rev));
     }
     let result_evidence = match reason {
         "infra" => task_result_wait_on(conn, task, "task.result_unavailable", "task.check_infra")?,

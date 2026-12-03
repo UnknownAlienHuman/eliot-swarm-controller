@@ -412,6 +412,8 @@ pub struct TaskExecutionState {
     pub attempts_left: i64,
     pub launch_failures: u32,
     #[serde(default)]
+    pub launch_infra_trial: bool,
+    #[serde(default)]
     pub false_done: u32,
     pub held_reason: Option<String>,
     pub current_attempt: Option<TaskAttempt>,
@@ -443,6 +445,9 @@ pub enum TaskExecutionEvent {
     InfraFixed {
         previous: TaskStatus,
         resume: Option<(CommandScope, TaskCheckContinuation)>,
+    },
+    InfraAuxFixed {
+        aux_restarts: u32,
     },
     IntegrationStarted,
     MergeGateRejected {
@@ -526,6 +531,10 @@ pub enum TaskExecutionEvent {
         exhausted: bool,
         #[serde(default)]
         runtime_exited: bool,
+    },
+    AnalystExpired {
+        scope: CommandScope,
+        stop_op_id: String,
     },
     /// Mark an aggregate's non-empty child results ready for independent review.
     ///
@@ -852,6 +861,9 @@ lifecycle_rules! {
         INFRA_CHECKING: [Held] "infra_fixed" ["infra_checking"] => Some(TaskStatus::Checking);
         INFRA_REVIEW: [Held] "infra_fixed" ["infra_review"] => Some(TaskStatus::Review);
         INFRA_RUNNING: [Held] "infra_fixed" ["infra_running"] => Some(TaskStatus::Running);
+        INFRA_ANALYSIS: [Held] "infra_fixed" ["infra_analysis"] => None;
+        INFRA_CHILDREN: [Held] "infra_fixed" ["infra_children"] => None;
+        INFRA_INTEGRATION: [Held] "infra_fixed" ["infra_integration"] => None;
         CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
@@ -1060,6 +1072,33 @@ pub fn reduce_task_execution(
             }
             state.held_reason = None;
             state.launch_failures = 0;
+        }
+        TaskExecutionEvent::InfraAuxFixed { aux_restarts } => {
+            if *aux_restarts < 3 || state.status != TaskStatus::Held {
+                return Err(invalid_transition(
+                    "Auxiliary infrastructure recovery requires an exhausted series",
+                ));
+            }
+            let rule = match state.held_reason.as_deref() {
+                Some("analysis") if state.attempts_left > 0 => INFRA_ANALYSIS,
+                Some("children")
+                    if state.current_attempt.as_ref().is_some_and(|attempt| {
+                        attempt.role == AttemptRole::Manager
+                            && (attempt.status == AttemptStatus::Stopped
+                                || (attempt.status == AttemptStatus::Lost
+                                    && attempt.native_work == NativeWorkEvidence::ConfirmedAbsent))
+                    }) =>
+                {
+                    INFRA_CHILDREN
+                }
+                Some(reason) if reason.starts_with("integration_") => INFRA_INTEGRATION,
+                _ => {
+                    return Err(invalid_transition(
+                        "Task has no recoverable auxiliary infrastructure hold",
+                    ));
+                }
+            };
+            rule.apply_task(&mut state)?;
         }
         TaskExecutionEvent::ResultSubmitted {
             scope,
@@ -1819,6 +1858,23 @@ pub fn reduce_task_execution(
                 state.held_reason = Some("infra".to_owned());
             }
         }
+        TaskExecutionEvent::AnalystExpired { scope, stop_op_id } => {
+            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("analysis")
+            {
+                return Err(invalid_transition("Task is not awaiting analysis"));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.role != AttemptRole::Analyst || attempt.status != AttemptStatus::Starting {
+                return Err(invalid_transition(
+                    "Analysis claim TTL requires the starting analyst",
+                ));
+            }
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, stop_op_id.clone())?,
+                reason: "analysis_ttl".to_owned(),
+            });
+        }
         TaskExecutionEvent::AggregateChildrenDone => {
             if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("children")
             {
@@ -1918,7 +1974,7 @@ pub fn reduce_task_execution(
                 if !route_failure {
                     state.launch_failures = state.launch_failures.saturating_add(1);
                 }
-                let at_limit = state.launch_failures >= 3;
+                let at_limit = state.launch_infra_trial || state.launch_failures >= 3;
                 match (resuming, *route_failure, at_limit) {
                     (false, true, _) => LAUNCH_ROUTE,
                     (false, false, false) => LAUNCH_RETRY,
@@ -2379,7 +2435,7 @@ fn edit_scope(state: &TaskExecutionState, rev: i64, op_id: String) -> Result<Com
 
 fn apply_claim_ttl(state: &mut TaskExecutionState) -> Result<()> {
     state.launch_failures = state.launch_failures.saturating_add(1);
-    let rule = if state.launch_failures >= 3 {
+    let rule = if state.launch_infra_trial || state.launch_failures >= 3 {
         CLAIM_TTL_LIMIT
     } else {
         CLAIM_TTL_RETRY
