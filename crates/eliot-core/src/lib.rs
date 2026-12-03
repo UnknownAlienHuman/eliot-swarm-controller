@@ -2464,7 +2464,7 @@ pub struct Error {
     pub routing: Option<Box<RoutingDecision>>,
     /// Typed failure location: stable dotted `component.phase[.detail]`
     /// path (for example `router.dispatch.profile_store`,
-    /// `plugin.opencode.start.auth_transfer`,
+    /// `plugin.opencode.start.auth_list`,
     /// `store.dispatch.workspace_gate`). Present on rejections, failures and
     /// unknown outcomes; absent on success paths. Schema-owned vocabulary
     /// only: never a secret, parameter, prompt or model output.

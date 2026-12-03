@@ -779,11 +779,7 @@ impl OpenCodePlugin {
             )
         })?;
         let local_provider = start_local_provider(profile)?;
-        let auth =
-            start_auth_selector(profile, local_provider.is_some())?.map(|selector| AuthSetup {
-                selector,
-                reuse_existing: params.native_session.is_some(),
-            });
+        let auth = start_auth_selector(profile, local_provider.is_some())?;
         let TargetEnvironment {
             variables,
             mut secrets,

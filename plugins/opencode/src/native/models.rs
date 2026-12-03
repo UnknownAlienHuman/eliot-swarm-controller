@@ -73,8 +73,7 @@ pub(crate) async fn run_canonical_models(
 }
 
 /// Exact argv for the read-only native model inventory. OpenCode runs this
-/// against the reader's isolated XDG config/data roots, after transferring
-/// the selected integration into that store.
+/// against the reader's isolated XDG config/data roots and selected environment.
 pub(crate) fn model_list_argv() -> [&'static str; 3] {
     ["api", "model.list", "--standalone"]
 }
@@ -113,18 +112,19 @@ impl ReaderContext<'_> {
         clippy::disallowed_types,
         reason = "This builder configures an OpenCode native model-query command."
     )]
-    fn command(&self, program: &OsStr) -> Command {
+    pub(super) fn command(&self, program: &OsStr) -> Command {
         #[expect(
             clippy::disallowed_methods,
             reason = "This statement constructs a process owned by this module."
         )]
         let mut command = Command::new(program);
         command.current_dir(self.workspace);
+        if self.xdg.is_some() {
+            command.env_clear();
+        }
         apply_environment(&mut command, self.environment, self.local_provider);
         if let Some((config_home, data_home)) = self.xdg {
-            command
-                .env("XDG_CONFIG_HOME", config_home)
-                .env("XDG_DATA_HOME", data_home);
+            super::apply_store_roots(&mut command, config_home, data_home);
         }
         command
     }

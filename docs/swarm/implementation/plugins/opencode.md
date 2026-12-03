@@ -23,6 +23,15 @@ SSE and message history readers. A Task Attempt uses its own native store and
 Attempt-scoped Swarm MCP transport. Task readiness proves the session identity,
 Workspace, frozen model and native subagent denial before business input.
 
+Named native integration profiles use one connection reported by OpenCode in
+the exact catalogue or launch store and environment. For a new isolated
+store, configure the provider's native credential environment name in the
+profile's `pass_env`. OpenCode resolves it in the child process. A retained
+session uses its original store and can keep its existing native login.
+An absent or ambiguous selected integration refuses readiness. The Console
+uses the native auth-list metadata, and typed local-provider launches use
+their own approved environment reference.
+
 Task turn steering, in-place Task revision and credential rotation, per-send
 effort overrides and interactive Task-native approval and form handling are
 unsupported. Ordinary chat keeps its existing native approvals and settings.

@@ -48,11 +48,11 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use super::apply_environment;
+use super::{apply_environment, apply_store_roots};
 use crate::native::{
-    AuthSetup, AuthTransfer,
     client::{OpenCodeHttp, server_native_directory},
-    transfer_selected_integration,
+    login::{IntegrationSelector, require_selected_login},
+    models::ReaderContext,
 };
 
 /// Embedded vendor-native context-hook producer shim. Written verbatim into
@@ -324,7 +324,7 @@ pub struct ServerLaunch {
     pub agent_id: String,
     pub environment: Vec<(OsString, OsString)>,
     pub model: Option<String>,
-    pub auth: Option<AuthSetup>,
+    pub(crate) auth: Option<IntegrationSelector>,
     pub local_provider: Option<LocalProvider>,
     pub owner_rules: Option<String>,
     pub frozen_pass_env: Option<serde_json::Value>,
@@ -400,18 +400,6 @@ impl OwnedServer {
         let config_root = launch.instance_dir.join("config");
         let config_dir = config_root.join("opencode");
         let data_dir = stable_store_dir(&launch.store_root, &launch.agent_id)?;
-        // Empty per-generation directory for canonical-store transfer
-        // children (list, export): pointing their `XDG_CONFIG_HOME` here
-        // keeps owner config, plugins, and MCP servers from loading during
-        // the transfer, while the canonical `XDG_DATA_HOME` still resolves
-        // the true credential store.
-        let canonical_config_dir = launch.instance_dir.join("auth-config");
-        std::fs::create_dir_all(&canonical_config_dir).map_err(|error| {
-            Error::new(
-                ErrorCode::NativeSpawn,
-                format!("OpenCode per-Agent auth config directory could not be created: {error}"),
-            )
-        })?;
         std::fs::create_dir_all(&config_dir).map_err(|error| {
             Error::new(
                 ErrorCode::NativeSpawn,
@@ -554,18 +542,10 @@ impl OwnedServer {
                 })?;
             }
         }
-        // Credential preparation before `serve` starts, under the exact XDG
-        // roots the server will use. Cloud path: the isolated store sees no
-        // canonical credential, so the selected integration moves in opaquely
-        // (a refused or ambiguous transfer fails the start with no server
-        // child; resume reuses a correctly present credential). Fragment path:
-        // no canonical credential is ever imported; the fragment was already
-        // refused by the shared allowlist before any isolated-config write
-        // above (shape plus non-empty runtime values for every `{env:}`
-        // reference, never silently becoming no-auth mode).
         drop(prepare_timing);
-        // Fragment path: validated before the config write above and imports
-        // no canonical credential, so only the cloud path transfers.
+        // Prove the selected connection in the same store and provider
+        // environment that the owned server will use. Retained native logins
+        // stay in their original store. Fresh stores use the approved env.
         if launch.local_provider.is_none() {
             let auth = launch.auth.as_ref().ok_or_else(|| {
                 Error::new(
@@ -573,47 +553,21 @@ impl OwnedServer {
                     "OpenCode profile requires an explicit auth_integration selector",
                 )
             })?;
-            transfer_selected_integration(
-                &AuthTransfer {
-                    program: &launch.program,
-                    selector: &auth.selector,
-                    workspace: &launch.workspace,
-                    export_environment: &[],
-                    canonical_config_home: &canonical_config_dir,
-                    import_environment: &launch.environment,
-                    isolated_config_home: &config_root,
-                    isolated_data_home: &data_dir,
-                    reuse_existing: auth.reuse_existing,
-                },
-                // The transfer is the known slow pole (two concurrent
-                // canonical readers followed by the isolated importer):
-                // it shares the whole start envelope
-                // instead of a shorter private budget so loaded cold starts
-                // fail definite, never unknown-by-deadline.
-                envelope,
-            )
-            .await
-            .map_err(|error| {
-                // A definite no-effect transfer failure can belong to the OS,
-                // credentials, native CLI or our validation. Preserve typed
-                // evidence; uncertainty about an import remains explicit.
-                let mut error = error.with_where("plugin.opencode.start.auth_transfer");
-                if error.origin.is_none() {
-                    if error.code == ErrorCode::Unknown {
-                        error = error.with_origin(
-                            FailureOrigin::Unknown,
-                            "credential transfer outcome uncertain; isolated store may be written",
-                        );
-                    } else {
-                        error = eliot_plugin::session::classify_start_failure(
-                            error,
-                            "opencode",
-                            "auth_transfer",
-                        );
-                    }
-                }
-                error
-            })?;
+            let context = ReaderContext {
+                workspace: &native_directory,
+                environment: &launch.environment,
+                xdg: Some((&config_root, &data_dir)),
+                local_provider: false,
+            };
+            require_selected_login(&launch.program, auth, &context, envelope)
+                .await
+                .map_err(|error| {
+                    eliot_plugin::session::classify_start_failure(
+                        error.with_where("plugin.opencode.start.auth_list"),
+                        "opencode",
+                        "auth_list",
+                    )
+                })?;
         }
 
         // Reserve a loopback port, then hand it to the server. A transient
@@ -668,22 +622,13 @@ impl OwnedServer {
             reason = "This launches the selected OpenCode MCP server session."
         )]
         let mut command = Command::new(&launch.program);
-        if launch.task_scope {
-            for (name, _) in std::env::vars_os() {
-                if name
-                    .to_string_lossy()
-                    .to_ascii_uppercase()
-                    .starts_with("ELIOT_")
-                {
-                    command.env_remove(name);
-                }
-            }
-        }
+        command.env_clear();
         apply_environment(
             &mut command,
             &launch.environment,
             launch.local_provider.is_some(),
         );
+        apply_store_roots(&mut command, &config_root, &data_dir);
         command
             .arg("serve")
             .arg("--hostname")
@@ -692,8 +637,6 @@ impl OwnedServer {
             .arg(port.to_string())
             .current_dir(&native_directory)
             .env("OPENCODE_PASSWORD", &password)
-            .env("XDG_CONFIG_HOME", &config_root)
-            .env("XDG_DATA_HOME", &data_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -943,6 +886,7 @@ impl OwnedServer {
         )]
         let mut command = Command::new(&launch.program);
         apply_environment(&mut command, &launch.environment, false);
+        apply_store_roots(&mut command, &config_root, &data_dir);
         command
             .arg("serve")
             .arg("--hostname")
@@ -951,8 +895,6 @@ impl OwnedServer {
             .arg(port.to_string())
             .current_dir(&native_directory)
             .env("OPENCODE_PASSWORD", &password)
-            .env("XDG_CONFIG_HOME", &config_root)
-            .env("XDG_DATA_HOME", &data_dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
