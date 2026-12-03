@@ -1638,7 +1638,7 @@ take = "вернуть текст паники в запись (crash.rs:178)"
 why = "срочно: без текста паники причину падения не найти (reuse-map)"
 src = "reuse-map"
 edits = [
-  { stage = 12, what = "Retain a daemon panic marker until its redacted owner Envelope commits under the original crash identity.", refs = ["crates/eliot-daemon/src/crash.rs:399", "crates/eliot-daemon/src/crash.rs:464", "crates/eliot-daemon/src/crash.rs:492", "crates/eliot-daemon/src/crash.rs:512"] },
+  { stage = 12, what = "Retain a daemon panic marker until its redacted Owner Envelope commits under the original crash identity.", refs = ["crates/eliot-daemon/src/crash.rs:517", "crates/eliot-daemon/src/crash.rs:554", "crates/eliot-daemon/src/crash.rs:563", "crates/eliot-daemon/src/crash.rs:582"], symbols = ["import_daemon_panics", "panic_marker_id"] },
   { stage = 6, what = "Keep the private redacted crash record as the source for service-failure readback and the deduplicated owner Envelope on recovery.", refs = ["crates/eliot-daemon/src/crash.rs:106", "crates/eliot-daemon/src/crash.rs:191", "crates/eliot-daemon/src/crash.rs:259", "crates/eliot-daemon/src/crash.rs:304"] },
 ]
 
@@ -1651,7 +1651,7 @@ take = "дедлайн на обработчик RPC по deadline_s реест�
 why = "daemon.md 41: дедлайн на каждый обработчик — этап 1; старый движок правил в том же файле не возвращается (migration.md 12)"
 src = "checked"
 edits = [
-  { stage = 12, what = "Import the daemon panic record before consuming it. Preserve the separate service-manager restart failure evidence.", refs = ["crates/eliot-daemon/src/daemon.rs:581", "crates/eliot-daemon/src/daemon.rs:606"] },
+  { stage = 12, what = "Import daemon panic evidence before status and dispatch. Keep the service-manager restart failure import independent.", refs = ["crates/eliot-daemon/src/daemon.rs:568", "crates/eliot-daemon/src/daemon.rs:579", "crates/eliot-daemon/src/daemon.rs:589"] },
   { stage = 1, what = "перенести семейство client_call*, wait_command/wait_terminal, target-scoped client_is_owner, bounded daemon_failure_since и startup-failure DTO/log reader в eliot-client; daemon startup/operator/CLI используют общий client API, серверный dispatch/listener остаётся демону", refs = ["crates/eliot-daemon/src/daemon.rs:2720-2725", "crates/eliot-daemon/src/daemon.rs:2871-2880", "crates/eliot-daemon/src/daemon.rs:2953-2960"], symbols = ["client_is_owner", "DaemonStartupFailure", "daemon_failure_since"] },
   { stage = 9, what = "Use the existing Store owner as the baseline. Change the writer handoff only if it drives measured wait. Restore the owner and Runtime journals before dispatch on either path.", refs = ["crates/eliot-daemon/src/daemon.rs:432", "crates/eliot-daemon/src/daemon.rs:445", "crates/eliot-daemon/src/daemon.rs:459", "crates/eliot-daemon/src/daemon.rs:541"], symbols = ["DaemonRuntime", "initialize_runtime", "serve_connection_with_write_timeout", "spawn_workers"] },
   { stage = 0, what = "после Store open/legacy attribution до workers вызвать Store cleanup прежних Antigravity quota holds без retry_after", refs = ["crates/eliot-daemon/src/daemon.rs:480-492"], symbols = ["initialize_runtime"] },
@@ -3908,6 +3908,7 @@ edits = [
   { stage = 3, what = "Write and retire owner wait Envelopes in the transaction that changes the underlying blocker.", refs = ["crates/eliot-store/src/coordination.rs:59"], symbols = ["sync_owner_wait_tx"] },
   { stage = 3, what = "Extract stable recipient/delivery reservation, cooldown and terminal settlement patterns for owner Envelopes. Existing mail notice rows continue serving retained Agent recipients.", refs = ["crates/eliot-store/src/coordination.rs:978", "crates/eliot-store/src/coordination.rs:994", "crates/eliot-store/src/coordination.rs:1027", "crates/eliot-store/src/coordination.rs:1090", "crates/eliot-store/src/coordination.rs:2301"], symbols = ["notice_claim", "notice_release", "due_mail_notice_recipients", "settle_notice_terminal_tx"] },
   { stage = 7, what = "Use committed Task child outcomes and parent Events for Task work. Keep ordinary AgentGeneration readback on its original identity.", refs = ["crates/eliot-store/src/coordination.rs:1132"], symbols = ["super::digests::CLOSED_COMPLETION_PARENT"] },
+  { stage = 12, what = "Commit daemon panic and restart-exhaustion Envelopes under separate incident subjects using the existing owner mailbox transaction.", refs = ["crates/eliot-store/src/coordination.rs:429", "crates/eliot-store/src/coordination.rs:438", "crates/eliot-store/src/coordination.rs:451"], symbols = ["record_daemon_incident"] },
 ]
 
 [[entry]]
@@ -4300,6 +4301,7 @@ edits = [
   { stage = 4, what = "Move the work_not_in_git module registration and its exports with the proof donor. Keep the remaining owner decision handlers and retained resolution path.", refs = ["crates/eliot-store/src/owner_decisions.rs:22-24"], symbols = ["work_not_in_git::recorded_missing_work"] },
   { stage = 7, what = "Read pending Tasks, Holds and Gates from committed state and use explicit Gate decisions and owner Envelope acknowledgments.", refs = ["crates/eliot-store/src/owner_decisions.rs:1", "crates/eliot-store/src/owner_decisions.rs:193", "crates/eliot-store/src/owner_decisions.rs:220", "crates/eliot-store/src/owner_decisions.rs:223", "crates/eliot-store/src/owner_decisions.rs:226", "crates/eliot-store/src/owner_decisions.rs:304", "crates/eliot-store/src/owner_decisions.rs:368", "crates/eliot-store/src/owner_decisions.rs:438", "crates/eliot-store/src/owner_decisions.rs:444", "crates/eliot-store/src/owner_decisions.rs:464", "crates/eliot-store/src/owner_decisions.rs:468", "crates/eliot-store/src/owner_decisions.rs:501", "crates/eliot-store/src/owner_decisions.rs:640"], symbols = ["super::owner_inbox::OwnerInboxItemSink", "super::owner_inbox::PROBE_RECOVERY_NEEDS_OWNER", "super::owner_inbox::REPEATED_FAILURE_REASON", "super::owner_inbox::SWITCH_FENCE_NEEDS_OWNER", "super::owner_inbox::project", "super::owner_inbox::project_into", "super::owner_inbox::project_item"] },
   { stage = 12, what = "Preserve owner decision counts during the ACP cutover. The scanner matches entry by name against the Antigravity profile.", refs = ["crates/eliot-store/src/owner_decisions.rs:152"], symbols = ["BTreeMap::entry"] },
+  { stage = 12, what = "Expose already committed daemon incidents without waiting for a liveness sample.", refs = ["crates/eliot-store/src/owner_decisions.rs:231"], symbols = ["is_reportable"] },
 ]
 
 [[entry]]
@@ -4338,6 +4340,7 @@ edits = [
   { stage = 5, what = "Keep unknown legacy obligation waits visible after moving the worker.", refs = ["crates/eliot-store/src/owner_inbox.rs:407"] },
   { stage = 7, what = "Read Task waits, Holds and Envelopes in their committed projection.", refs = ["crates/eliot-store/src/owner_inbox.rs:169", "crates/eliot-store/src/owner_inbox.rs:413", "crates/eliot-store/src/owner_inbox.rs:475", "crates/eliot-store/src/owner_inbox.rs:526", "crates/eliot-store/src/owner_inbox.rs:1793", "crates/eliot-store/src/owner_inbox.rs:2855"] },
   { stage = 7, what = "Project each terminal Workspace Gate from its scoped wait and exact archived subject.", refs = ["crates/eliot-store/src/owner_inbox.rs:423"], symbols = ["project_task_scoped_waits"] },
+  { stage = 12, what = "Project committed daemon panic Envelopes through the existing supervisor Inbox and exact acknowledgement readback.", refs = ["crates/eliot-store/src/owner_inbox.rs:228", "crates/eliot-store/src/owner_inbox.rs:625", "crates/eliot-store/src/owner_inbox.rs:660"], symbols = ["project_supervisor_waits"] },
 ]
 
 [[entry]]
@@ -5398,7 +5401,7 @@ take = "Extend the authenticated Task Runtime for qualified callbacks and curren
 why = "The managed Task adapter publishes scoped facts at host.rs:858 and :1418. Revision acknowledgement starts at :2905; ordinary explicit compact starts at :4856."
 src = "checked"
 edits = [
-  { stage = 12, what = "Move legacy polling and attach preflight onto scoped source receipts and bounded inventory. Keep managed Runtime identity checks before reading or attaching.", refs = ["plugins/codex/src/host.rs:1690", "plugins/codex/src/host.rs:2286", "plugins/codex/src/host.rs:2298"] },
+  { stage = 12, what = "Move legacy polling and attach preflight onto scoped source receipts and bounded inventory. Keep managed Runtime identity checks before reading or attaching.", refs = ["plugins/codex/src/host.rs:1749", "plugins/codex/src/host.rs:2345", "plugins/codex/src/host.rs:2357"] },
   { stage = 8, what = "Qualify Task callbacks on the existing Runtime and restore current context at a safe revision boundary. Keep the native turn-control and ordinary Agent compaction receipts.", refs = ["plugins/codex/src/host.rs:858","plugins/codex/src/host.rs:1418","plugins/codex/src/host.rs:2905","plugins/codex/src/host.rs:3098","plugins/codex/src/host.rs:4856"], symbols = ["serve_task_facts","task_revision_changed","task_turn_control","compact_command"] },
   { stage = 3, what = "Enforce the reserved Task turn deadline and commit the terminal receipt through the source journal.", symbols = ["serve_task_facts", "commit_task_notification"] },
   { stage = 12, what = "use crate::{observe...} (host.rs:2) и attach наблюдателя сессии (host.rs:929-985) отключаются на этапе 12" },
