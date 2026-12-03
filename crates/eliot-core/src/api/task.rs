@@ -240,6 +240,8 @@ pub struct TaskBudgetApproveRequest {
 #[serde(deny_unknown_fields)]
 pub struct TaskGateGetRequest {
     pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -266,6 +268,12 @@ pub enum TaskGateSubject {
         outgoing: String,
         registration_rev: i64,
     },
+    Cleanup {
+        step_id: String,
+        workspace_id: String,
+        archive_ref: String,
+        archive_oid: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -282,30 +290,55 @@ pub struct TaskGateView {
 
 impl TaskGateGetRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_ulid(&self.task_id)
+        validate_ulid(&self.task_id)?;
+        if let Some(workspace) = &self.workspace_id {
+            crate::validate_command_id(workspace)?;
+        }
+        Ok(())
     }
 
     pub fn validate_response(&self, reply: &TaskGateGetResponse) -> Result<()> {
         if let Some(gate) = &reply.gate {
-            let TaskGateSubject::Merge {
-                step_id,
-                base,
-                tree,
-                candidate,
-                outgoing,
-                registration_rev,
-            } = &gate.subject;
+            let subject_valid = match &gate.subject {
+                TaskGateSubject::Merge {
+                    step_id,
+                    base,
+                    tree,
+                    candidate,
+                    outgoing,
+                    registration_rev,
+                } => {
+                    self.workspace_id.is_none()
+                        && gate.r#gen > 0
+                        && validate_ulid(step_id).is_ok()
+                        && *registration_rev >= 0
+                        && [base, tree, candidate, outgoing]
+                            .into_iter()
+                            .all(|oid| super::is_git_oid(oid))
+                }
+                TaskGateSubject::Cleanup {
+                    step_id,
+                    workspace_id,
+                    archive_ref,
+                    archive_oid,
+                } => {
+                    self.workspace_id
+                        .as_ref()
+                        .is_none_or(|id| id == workspace_id)
+                        && validate_ulid(step_id).is_ok()
+                        && crate::validate_command_id(workspace_id).is_ok()
+                        && archive_ref
+                            .starts_with(&format!("refs/swarm/archive/{}-g", gate.task_id))
+                        && super::is_git_oid(archive_oid)
+                }
+            };
             if gate.task_id != self.task_id
                 || validate_ulid(&gate.id).is_err()
-                || validate_ulid(step_id).is_err()
                 || gate.rev < 1
-                || gate.r#gen < 1
+                || gate.r#gen < 0
                 || gate.workflow_rev < 0
                 || gate.policy_rev < 0
-                || *registration_rev < 0
-                || [base, tree, candidate, outgoing]
-                    .into_iter()
-                    .any(|oid| !super::is_git_oid(oid))
+                || !subject_valid
             {
                 return Err(invalid_reply());
             }

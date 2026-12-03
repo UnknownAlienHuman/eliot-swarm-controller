@@ -32,6 +32,7 @@ use eliot_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub(crate) use cleanup::task_cleanup_gate_on;
 pub use cleanup::{TaskCleanupEffect, TaskCleanupStep};
 
 const ORIGIN_RECOVERY_BACKOFF_MS: i64 = 30_000;
@@ -2140,7 +2141,10 @@ mod cleanup {
     use crate::task_attempts::{
         TASK_WORKSPACE_CLEANUPS, settle_task_cleanup_workspace_tx, task_cleanup_workspace_on,
     };
-    use eliot_core::api::{OwnerWait, is_git_oid};
+    use eliot_core::api::{
+        OwnerWait, TaskGateDecisionRequest, TaskGateState, TaskGateSubject, TaskGateView,
+        is_git_oid,
+    };
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -2150,10 +2154,19 @@ mod cleanup {
         RemoveBranch,
     }
 
-    #[derive(Clone, Copy, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     struct CleanupAdmission {
         effect: TaskCleanupEffect,
         workflow_rev: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<CleanupGate>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct CleanupGate {
+        view: TaskGateView,
+        writer_basis: String,
+        decision_id: Option<String>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -2165,6 +2178,7 @@ mod cleanup {
         pub id: String,
         pub workspace: TaskWorkspaceCustody,
         pub quiescent: bool,
+        pub archive_ref: String,
         pub archive_tip: Option<String>,
         pub tip: Option<String>,
         pub effect: TaskCleanupEffect,
@@ -2207,7 +2221,7 @@ mod cleanup {
                 let (workspace, archive, _) = task_cleanup_workspace_on(tx, &scope)?;
                 let preparation = workspace.preparation.ok_or_else(cleanup_integrity)?;
                 let id = ulid::Ulid::generate().to_string();
-                let admission = CleanupAdmission { effect: TaskCleanupEffect::Archive, workflow_rev: None };
+                let admission = CleanupAdmission { effect: TaskCleanupEffect::Archive, workflow_rev: None, gate: None };
                 let generation = scope.r#gen;
                 db!(tx.execute(
                     "INSERT INTO integration_steps(id,task_id,rev,gen,common_dir,kind,state,input,transport,admissions,new_oid,updated_at)
@@ -2230,7 +2244,7 @@ mod cleanup {
             tip: &str,
             boot: &str,
             now: i64,
-        ) -> Result<()> {
+        ) -> Result<Change<bool>> {
             self.ensure_task_control_durable()?;
             self.task_write(|tx| {
                 let mut step = read_cleanup(tx, id)?;
@@ -2239,13 +2253,34 @@ mod cleanup {
                 }
                 require_cleanup_workspace_tx(tx, &step)?;
                 require_cleanup_writers_closed(tx, &step)?;
+                let mut events = Vec::new();
                 if step.effect != TaskCleanupEffect::Archive {
                     if step.archive_tip.as_deref() != Some(tip) {
                         return Err(cleanup_integrity());
                     }
                     let (rev, workflow) = budget_workflow(tx)?;
-                    if workflow.gate.cleanup != "auto" {
-                        return Err(Error::new(ErrorCode::NotAllowed, "The cleanup Gate requires Owner approval"));
+                    if let Some(gate) = step.admission.gate.take() {
+                        if workflow.gate.cleanup == "owner" && cleanup_gate_matches(tx, &step, &gate, rev)? {
+                            step.admission.gate = Some(gate);
+                        } else {
+                            events.push(merge_gate::gate_event(tx, &gate.view, "task.gate_superseded", now)?);
+                        }
+                    }
+                    if workflow.gate.cleanup == "owner" && !cleanup_approved(&step) {
+                        if step.admission.gate.is_none() {
+                            let gate = open_cleanup_gate(tx, &step, rev)?;
+                            events.push(merge_gate::gate_event(tx, &gate.view, "task.gate_opened", now)?);
+                            step.admission.gate = Some(gate);
+                            db!(tx.execute(
+                                "UPDATE integration_steps SET admissions=?2 WHERE id=?1",
+                                params![id,encode_json(&step.admission)?],
+                            ));
+                        }
+                        events.extend(wait_cleanup_tx(tx, &step, "cleanup_gate", now, false)?);
+                        return Ok(Change { value: false, events });
+                    }
+                    if !matches!(workflow.gate.cleanup.as_str(), "auto" | "owner") {
+                        return Err(cleanup_integrity());
                     }
                     step.admission.workflow_rev = Some(rev);
                 }
@@ -2254,7 +2289,7 @@ mod cleanup {
                        outcome=NULL,updated_at=?5 WHERE id=?1",
                     params![id,tip,encode_json(&step.admission)?,boot,now],
                 ));
-                Ok(())
+                Ok(Change { value: true, events })
             })
         }
 
@@ -2271,7 +2306,7 @@ mod cleanup {
         ) -> Result<Vec<Event>> {
             self.ensure_task_control_durable()?;
             self.task_write(|tx| {
-                let step = read_cleanup(tx, id)?;
+                let mut step = read_cleanup(tx, id)?;
                 require_cleanup_workspace_tx(tx, &step)?;
                 if !step.reconciling {
                     return Err(cleanup_integrity());
@@ -2298,11 +2333,13 @@ mod cleanup {
                         ("done", TaskCleanupEffect::RemoveBranch, "task.workspace_removed")
                     }
                 };
+                step.admission.effect = effect;
+                step.admission.workflow_rev = None;
                 db!(tx.execute(
                     "UPDATE integration_steps SET state=?2,admissions=?3,sender_boot=NULL,sender_armed=0,
                      sender_started=0,sender_process=NULL,outcome=CASE WHEN ?2='done' THEN 'ok' END,
                      observed_oid=?4,updated_at=?5 WHERE id=?1",
-                    params![id,state,encode_json(&CleanupAdmission { effect, workflow_rev: None })?,tip,now],
+                    params![id,state,encode_json(&step.admission)?,tip,now],
                 ));
                 super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
                 Ok(vec![integration_event(tx, &scope.task, id, event, now)?])
@@ -2322,6 +2359,153 @@ mod cleanup {
         }
     }
 
+    pub(crate) fn task_cleanup_gate_on(
+        conn: &Connection,
+        task: &str,
+        workspace: Option<&str>,
+    ) -> Result<Option<TaskGateView>> {
+        let (rev, workflow) = budget_workflow(conn)?;
+        if workflow.gate.cleanup != "owner" {
+            return Ok(None);
+        }
+        let mut statement = db!(conn.prepare(
+            "SELECT id FROM integration_steps
+             WHERE task_id=?1 AND kind='cleanup' AND state='planned'
+               AND json_extract(admissions,'$.gate.view.workflow_rev')=?2
+               AND (?3 IS NULL OR json_extract(input,'$.scope.attempt_id')=?3)
+             ORDER BY CASE json_extract(admissions,'$.gate.view.state') WHEN 'open' THEN 0 ELSE 1 END,id",
+        ));
+        let mut rows = db!(statement.query(params![task, rev, workspace]));
+        while let Some(row) = db!(rows.next()) {
+            let id: String = db!(row.get(0));
+            let mut step = read_cleanup(conn, &id)?;
+            if let Some(gate) = step.admission.gate.take()
+                && cleanup_gate_matches(conn, &step, &gate, rev)?
+            {
+                return Ok(Some(gate.view));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn decide_cleanup_gate_tx(
+        tx: &Transaction<'_>,
+        request: &TaskGateDecisionRequest,
+        now: i64,
+    ) -> Result<bool> {
+        let id: Option<String> = db!(tx
+            .query_row(
+                "SELECT id FROM integration_steps
+             WHERE task_id=?1 AND kind='cleanup' AND state='planned'
+               AND json_extract(admissions,'$.gate.view.id')=?2",
+                params![request.task_id, request.gate_id],
+                |row| row.get(0),
+            )
+            .optional());
+        let Some(id) = id else { return Ok(false) };
+        let mut step = read_cleanup(tx, &id)?;
+        let mut gate = step.admission.gate.take().ok_or_else(cleanup_integrity)?;
+        let (rev, workflow) = budget_workflow(tx)?;
+        if gate.view.state != TaskGateState::Open
+            || gate.view.rev != request.expected_rev
+            || workflow.gate.cleanup != "owner"
+            || !cleanup_gate_matches(tx, &step, &gate, rev)?
+        {
+            return Err(stale(
+                "Cleanup Gate changed. Read the current Workspace Gate.",
+            ));
+        }
+        let (state, outcome) = if request.reject.is_some() {
+            ("cancelled", Some("gate_rejected"))
+        } else {
+            require_cleanup_workspace_tx(tx, &step)?;
+            require_cleanup_writers_closed(tx, &step)?;
+            gate.view.state = TaskGateState::Approved;
+            ("planned", None)
+        };
+        gate.decision_id = Some(request.id.clone());
+        step.admission.gate = Some(gate);
+        db!(tx.execute(
+            "UPDATE integration_steps SET state=?2,outcome=?3,admissions=?4,updated_at=?5 WHERE id=?1",
+            params![id,state,outcome,encode_json(&step.admission)?,now],
+        ));
+        super::super::coordination::sync_owner_wait_tx(tx, &wait_key(&step), None, now)?;
+        Ok(true)
+    }
+
+    fn open_cleanup_gate(
+        conn: &Connection,
+        step: &TaskCleanupStep,
+        rev: i64,
+    ) -> Result<CleanupGate> {
+        let task = &step.workspace.scope.task;
+        let summary = task_summary(conn, task)?;
+        Ok(CleanupGate {
+            view: TaskGateView {
+                id: ulid::Ulid::generate().to_string(),
+                task_id: task.clone(),
+                rev: summary.rev,
+                r#gen: summary.r#gen,
+                workflow_rev: rev,
+                policy_rev: merge_gate::policy_revision(conn, task)?,
+                subject: cleanup_subject(step)?,
+                state: TaskGateState::Open,
+            },
+            writer_basis: cleanup_writer_basis(step)?,
+            decision_id: None,
+        })
+    }
+
+    fn cleanup_subject(step: &TaskCleanupStep) -> Result<TaskGateSubject> {
+        Ok(TaskGateSubject::Cleanup {
+            step_id: step.id.clone(),
+            workspace_id: step.workspace.scope.attempt_id.clone(),
+            archive_ref: step.archive_ref.clone(),
+            archive_oid: step.archive_tip.clone().ok_or_else(cleanup_integrity)?,
+        })
+    }
+
+    fn cleanup_writer_basis(step: &TaskCleanupStep) -> Result<String> {
+        let workspace = &step.workspace;
+        Ok(core::task_revision_digest(
+            encode_json(&(
+                &workspace.scope,
+                &workspace.preparation,
+                &workspace.workspace_process,
+                &workspace.stop_proof,
+            ))?
+            .as_bytes(),
+        ))
+    }
+
+    fn cleanup_gate_matches(
+        conn: &Connection,
+        step: &TaskCleanupStep,
+        gate: &CleanupGate,
+        workflow_rev: i64,
+    ) -> Result<bool> {
+        let task = &step.workspace.scope.task;
+        let summary = task_summary(conn, task)?;
+        Ok(
+            matches!(summary.status, TaskStatus::Done | TaskStatus::Cancelled)
+                && &gate.view.task_id == task
+                && gate.view.rev == summary.rev
+                && gate.view.rev == step.task_rev
+                && gate.view.r#gen == summary.r#gen
+                && gate.view.workflow_rev == workflow_rev
+                && gate.view.policy_rev == merge_gate::policy_revision(conn, task)?
+                && step.effect != TaskCleanupEffect::Archive
+                && gate.view.subject == cleanup_subject(step)?
+                && gate.writer_basis == cleanup_writer_basis(step)?,
+        )
+    }
+
+    fn cleanup_approved(step: &TaskCleanupStep) -> bool {
+        step.admission.gate.as_ref().is_some_and(|gate| {
+            gate.view.state == TaskGateState::Approved && gate.decision_id.is_some()
+        })
+    }
+
     fn read_cleanup(conn: &Connection, id: &str) -> Result<TaskCleanupStep> {
         let (input, admission, state, tip, boot, armed, process, rev, common) = db!(conn.query_row(
             "SELECT input,admissions,state,new_oid,sender_boot,sender_armed,sender_process,rev,common_dir
@@ -2339,10 +2523,15 @@ mod cleanup {
         {
             return Err(cleanup_integrity());
         }
+        let branch = workspace.scope.workspace_branch(workspace.attempt.role);
+        let suffix = branch
+            .strip_prefix("swarm/")
+            .ok_or_else(cleanup_integrity)?;
         Ok(TaskCleanupStep {
             id: id.to_owned(),
             workspace,
             quiescent,
+            archive_ref: format!("refs/swarm/archive/{suffix}"),
             archive_tip,
             tip,
             effect: admission.effect,
@@ -2356,23 +2545,33 @@ mod cleanup {
     }
 
     pub(super) fn require_cleanup_sender_tx(conn: &Transaction<'_>, id: &str) -> Result<()> {
-        let cleanup: bool = db!(conn.query_row(
-            "SELECT kind='cleanup' FROM integration_steps WHERE id=?1",
+        let (cleanup, sending): (bool, bool) = db!(conn.query_row(
+            "SELECT kind='cleanup',state='sending' FROM integration_steps WHERE id=?1",
             [id],
-            |row| row.get(0)
+            |row| Ok((row.get(0)?, row.get(1)?)),
         ));
         if !cleanup {
             return Ok(());
         }
+        if !sending {
+            return Err(cleanup_integrity());
+        }
         let step = read_cleanup(conn, id)?;
         require_cleanup_workspace_tx(conn, &step)?;
         require_cleanup_writers_closed(conn, &step)?;
-        if !step.reconciling {
-            return Err(cleanup_integrity());
-        }
         if step.effect != TaskCleanupEffect::Archive {
             let (rev, workflow) = budget_workflow(conn)?;
-            if step.admission.workflow_rev != Some(rev) || workflow.gate.cleanup != "auto" {
+            let authorized = match workflow.gate.cleanup.as_str() {
+                "auto" => step.admission.gate.is_none(),
+                "owner" => match &step.admission.gate {
+                    Some(gate) if cleanup_approved(&step) => {
+                        cleanup_gate_matches(conn, &step, gate, rev)?
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if step.admission.workflow_rev != Some(rev) || !authorized {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "The cleanup Gate changed before the effect",
@@ -2406,7 +2605,14 @@ mod cleanup {
             .ok_or_else(cleanup_integrity)?
             .worktree_path;
         crate::work_truth::require_no_checkpoint_restore(tx, workspace)?;
-        crate::work_truth::require_restore_workspace_idle(tx, workspace)
+        crate::work_truth::require_restore_workspace_idle(tx, workspace)?;
+        if Store::has_open_git_sources_within_on(tx, workspace)? {
+            return Err(Error::new(
+                ErrorCode::AgentNotQuiescent,
+                "A Git source in the Task Workspace is still open",
+            ));
+        }
+        Ok(())
     }
 
     fn wait_key(step: &TaskCleanupStep) -> String {
@@ -2433,8 +2639,8 @@ mod cleanup {
         }
         let (next_step, owner_action) = match reason {
             "cleanup_gate" => (
-                "Swarm will recheck the current cleanup policy.",
-                Some("Keep the archive or set the workflow cleanup Gate to auto."),
+                "Swarm will preserve the archive and recheck the cleanup policy and Workspace custody.",
+                Some("Approve Workspace removal or reject it to keep the archived Workspace."),
             ),
             "dirty_workspace" => (
                 "Swarm will recheck the archived Workspace.",

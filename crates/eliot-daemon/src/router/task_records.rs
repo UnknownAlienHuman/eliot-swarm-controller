@@ -52,7 +52,7 @@ impl Router {
     ) -> Result<RpcReply<TaskGateGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        task_reply(self.inner.store.lock().await.task_gate(&request.task_id)?)
+        task_reply(self.inner.store.lock().await.task_gate(&request)?)
     }
 
     pub(super) async fn task_gate_decide(

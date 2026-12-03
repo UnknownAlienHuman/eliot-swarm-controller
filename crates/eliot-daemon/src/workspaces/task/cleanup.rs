@@ -15,33 +15,36 @@ impl WorkspaceManager {
         step: TaskCleanupStep,
         shutdown: watch::Receiver<bool>,
     ) -> Result<Vec<Event>> {
-        let result = self.drive_task_cleanup(&step, shutdown).await;
-        match result {
-            Ok(applied) => self.inner.store.lock().await.settle_task_cleanup_effect(
+        let mut events = Vec::new();
+        let result = self.drive_task_cleanup(&step, shutdown, &mut events).await;
+        events.extend(match result {
+            Ok(Some(applied)) => self.inner.store.lock().await.settle_task_cleanup_effect(
                 &step.id,
                 applied,
                 now_ms(),
-            ),
+            )?,
+            Ok(None) => Vec::new(),
             Err(error) => {
                 let reason = match error.code {
                     ErrorCode::Dirty => "dirty_workspace",
-                    ErrorCode::NotAllowed => "cleanup_gate",
                     _ => error.code.as_str(),
                 };
                 self.inner
                     .store
                     .lock()
                     .await
-                    .defer_task_cleanup(&step.id, reason, now_ms())
+                    .defer_task_cleanup(&step.id, reason, now_ms())?
             }
-        }
+        });
+        Ok(events)
     }
 
     async fn drive_task_cleanup(
         &self,
         step: &TaskCleanupStep,
         shutdown: watch::Receiver<bool>,
-    ) -> Result<bool> {
+        events: &mut Vec<Event>,
+    ) -> Result<Option<bool>> {
         if !step.quiescent {
             return Err(problem(
                 ErrorCode::AgentNotQuiescent,
@@ -63,9 +66,9 @@ impl WorkspaceManager {
             .await?;
         let mut preparation = task_git_preparation(&workspace.scope, input);
         preparation.phase = WorkspacePhase::Removing;
-        let git = TaskCleanupGit::new(preparation)?;
+        let git = TaskCleanupGit::new(preparation, &step.archive_ref)?;
         if step.reconciling {
-            return git.reconcile(step).await;
+            return git.reconcile(step).await.map(Some);
         }
 
         let deadline = Instant::now() + GIT_TIME;
@@ -123,15 +126,15 @@ impl WorkspaceManager {
                 "Task cleanup was deferred during daemon shutdown",
             ));
         }
-        {
-            let mut store = self.inner.store.lock().await;
-            if store.has_open_git_sources_within(&git.preparation.worktree_path)? {
-                return Err(problem(
-                    ErrorCode::AgentNotQuiescent,
-                    "A Git source in the Task Workspace is still open",
-                ));
-            }
-            store.begin_task_cleanup_effect(&step.id, &tip, &boot_id()?, now_ms())?;
+        let admission = self.inner.store.lock().await.begin_task_cleanup_effect(
+            &step.id,
+            &tip,
+            &boot_id()?,
+            now_ms(),
+        )?;
+        events.extend(admission.events);
+        if !admission.value {
+            return Ok(None);
         }
 
         if let Some(card) = task_card {
@@ -165,7 +168,7 @@ impl WorkspaceManager {
         }
 
         let sent = self.inner.store.lock().await.task_cleanup_step(&step.id)?;
-        git.reconcile(&sent).await
+        git.reconcile(&sent).await.map(Some)
     }
 
     #[expect(
@@ -206,16 +209,12 @@ struct TaskCleanupGit {
 }
 
 impl TaskCleanupGit {
-    fn new(preparation: WorkspacePreparation) -> Result<Self> {
-        let suffix = preparation
-            .requested_branch
-            .strip_prefix("swarm/")
-            .ok_or_else(identity_changed)?;
+    fn new(preparation: WorkspacePreparation, archive_ref: &str) -> Result<Self> {
         Ok(Self {
             workspace: WorkspaceGit::new()?,
             probe: GitProbe::new()?,
             branch: format!("refs/heads/{}", preparation.requested_branch),
-            archive: format!("refs/swarm/archive/{suffix}"),
+            archive: archive_ref.to_owned(),
             preparation,
         })
     }

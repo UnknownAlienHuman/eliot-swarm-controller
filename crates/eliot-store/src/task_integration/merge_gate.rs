@@ -4,8 +4,8 @@ use super::*;
 use crate::task_attempts::{persist_task_execution_transition_tx, task_held_resume_on};
 use crate::tasks::{TASK_GATE_DECIDE, set_task_merge_gate_tx};
 use eliot_core::api::{
-    TaskGateDecisionRequest, TaskGateGetResponse, TaskGateState, TaskGateSubject, TaskGateView,
-    TaskMutationResponse,
+    TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGateState,
+    TaskGateSubject, TaskGateView, TaskMutationResponse,
 };
 
 pub(super) const MERGE_HOLD: &str = "gate:merge";
@@ -22,12 +22,18 @@ pub(super) struct MergeGate {
 }
 
 impl Store {
-    pub fn task_gate(&self, task: &str) -> Result<TaskGateGetResponse> {
+    pub fn task_gate(&self, request: &TaskGateGetRequest) -> Result<TaskGateGetResponse> {
         self.ensure_committed_reads()?;
-        task_summary(&self.connection, task)?;
-        Ok(TaskGateGetResponse {
-            gate: task_gate_on(&self.connection, task)?,
-        })
+        let task = &request.task_id;
+        let summary = task_summary(&self.connection, task)?;
+        let gate = if matches!(summary.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            task_cleanup_gate_on(&self.connection, task, request.workspace_id.as_deref())?
+        } else if request.workspace_id.is_none() {
+            task_gate_on(&self.connection, task)?
+        } else {
+            None
+        };
+        Ok(TaskGateGetResponse { gate })
     }
 
     pub fn publication_owner_tree_required(&self) -> Result<bool> {
@@ -78,14 +84,19 @@ impl Store {
             secrets,
             now,
             |tx| {
+                if cleanup::decide_cleanup_gate_tx(tx, request, now)? {
+                    return gate_decision_response(tx, request);
+                }
                 let mut gate = current_merge_gate(tx, &request.task_id)?
                     .filter(|gate| {
                         gate.view.id == request.gate_id
                             && gate.view.rev == request.expected_rev
                             && gate.view.state == TaskGateState::Open
                     })
-                    .ok_or_else(|| stale("Merge Gate changed. Read the current Task Gate."))?;
-                let TaskGateSubject::Merge { step_id, .. } = &gate.view.subject;
+                    .ok_or_else(|| stale("Gate changed. Read the current Task Gate."))?;
+                let TaskGateSubject::Merge { step_id, .. } = &gate.view.subject else {
+                    return Err(stale("Retained merge Gate has a different subject"));
+                };
                 let step = read_step(tx, step_id)?;
                 if step.phase != IntegrationPhase::PushPlanned
                     || budget_workflow(tx)?.1.gate.merge != "owner"
@@ -144,17 +155,7 @@ impl Store {
                     apply_task_execution_state_tx(tx, &state, now)?;
                     sync_task_wait_tx(tx, task, Some("integration_preparing"), now)?;
                 }
-                let summary = task_summary(tx, task)?;
-                Ok(TaskMutationResponse {
-                    id: request.id.clone(),
-                    task_id: task.clone(),
-                    rev: summary.rev,
-                    status: summary.status,
-                    budget_root_id: summary.budget_root_id,
-                    held_reason: summary.held_reason,
-                    plan_ready: summary.plan_ready,
-                    edit_disposition: None,
-                })
+                gate_decision_response(tx, request)
             },
         )
         .map_err(|mut error| {
@@ -169,6 +170,23 @@ impl Store {
             error
         })
     }
+}
+
+fn gate_decision_response(
+    conn: &Connection,
+    request: &TaskGateDecisionRequest,
+) -> Result<TaskMutationResponse> {
+    let summary = task_summary(conn, &request.task_id)?;
+    Ok(TaskMutationResponse {
+        id: request.id.clone(),
+        task_id: request.task_id.clone(),
+        rev: summary.rev,
+        status: summary.status,
+        budget_root_id: summary.budget_root_id,
+        held_reason: summary.held_reason,
+        plan_ready: summary.plan_ready,
+        edit_disposition: None,
+    })
 }
 
 pub(in crate::task_integration) fn workflow_asks_owner(conn: &Connection) -> Result<(i64, bool)> {
@@ -188,7 +206,9 @@ fn gate_scope_current(conn: &Connection, gate: &MergeGate) -> Result<bool> {
     let task = &gate.view.task_id;
     let proposal = &gate.view;
     let state = task_summary(conn, task)?;
-    let TaskGateSubject::Merge { step_id, .. } = &proposal.subject;
+    let TaskGateSubject::Merge { step_id, .. } = &proposal.subject else {
+        return Err(stale("Retained merge Gate has a different subject"));
+    };
     if !owner
         || workflow != proposal.workflow_rev
         || proposal.policy_rev != policy_revision(conn, task)?
@@ -271,7 +291,12 @@ pub(super) fn supersede_gate_tx(
     gate_event(tx, &gate.view, "task.gate_superseded", now).map(Some)
 }
 
-fn gate_event(tx: &Transaction<'_>, gate: &TaskGateView, kind: &str, now: i64) -> Result<Event> {
+pub(super) fn gate_event(
+    tx: &Transaction<'_>,
+    gate: &TaskGateView,
+    kind: &str,
+    now: i64,
+) -> Result<Event> {
     insert_daemon_event(
         tx,
         now,
@@ -283,7 +308,7 @@ fn gate_event(tx: &Transaction<'_>, gate: &TaskGateView, kind: &str, now: i64) -
     )
 }
 
-fn policy_revision(conn: &Connection, task: &str) -> Result<i64> {
+pub(super) fn policy_revision(conn: &Connection, task: &str) -> Result<i64> {
     Ok(db!(conn.query_row(
         "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
         [task],

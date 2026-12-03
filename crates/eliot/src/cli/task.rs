@@ -292,8 +292,14 @@ async fn run_command(
                 TaskMutationResponse
             )
         }
-        TaskCommand::Gate { task_id } => {
-            let request = TaskGateGetRequest { task_id };
+        TaskCommand::Gate {
+            task_id,
+            workspace_id,
+        } => {
+            let request = TaskGateGetRequest {
+                task_id,
+                workspace_id,
+            };
             read_and_print!(
                 &data_dir,
                 json_output,

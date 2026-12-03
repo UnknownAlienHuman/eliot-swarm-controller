@@ -380,6 +380,15 @@ impl<'a> TaskAdmission<'a> {
         let kind = match method {
             "task.create" => "task.created",
             TASK_INFRA_FIXED_METHOD => TASK_INFRA_FIXED_METHOD,
+            TASK_GATE_DECIDE
+                if matches!(value.status, TaskStatus::Done | TaskStatus::Cancelled) =>
+            {
+                if payload.get("reject").is_some() {
+                    "task.workspace_cleanup_rejected"
+                } else {
+                    "task.workspace_cleanup_approved"
+                }
+            }
             TASK_GATE_DECIDE => {
                 if payload.get("reject").is_some() {
                     "task.gate_rejected"
