@@ -9,22 +9,27 @@ use super::operator::{
     agents, check_same_daemon, require_running, start_owned, start_update, status, wait_for_exit,
 };
 use super::support::{
-    Failure, mutation_id, print_value_or_human, submit_command, submit_request, wait_for_command,
+    Failure, command_state_result, mutation_id, print_value_or_human, submit_command,
+    submit_request, wait_for_command,
 };
+use super::waits::WaitClient;
 use eliot_client::startup::{STARTUP_WAIT, daemon_now_ms};
 use eliot_core::api::discovery::{IdentityRequest, IdentityResponse, MethodHelpRequest};
 use eliot_core::api::{
-    AgentGetRequest, AgentGetResponse, AgentSummary, DaemonRestartStatusRequest,
+    AgentGetRequest, AgentGetResponse, CommandGetRequest, DaemonRestartStatusRequest,
     DaemonRestartStatusResponse, DaemonShutdownRequest, HarnessCapabilities, ShutdownMode,
     TurnGetRequest,
 };
-use eliot_core::{Agent, AgentState, CommandState};
+use eliot_core::{
+    Agent, Command, CommandState, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
+};
 use eliot_daemon::operator::{
     RESTART_CONTINUATION_BRIEF_SCHEMA, binary_sha256, continue_after_restart,
     copy_store_for_update_check, discard_update_backup, lock_offline, lock_transition,
     record_update_health_decision, replacement_data_dir, restore_update_backup, running_binary,
     update_backup_path,
 };
+use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -32,8 +37,12 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-const INTERRUPT_SETTLE_WAIT: Duration = Duration::from_secs(25);
+// Leave ten seconds inside the daemon's post-drain lease for the final
+// restart or cancellation. An ordinary Stop can spend ten seconds on the
+// interrupt, five on its turn, and thirty on the native stop RPC alone.
+const INTERRUPT_SETTLE_WAIT: Duration = Duration::from_secs(50);
 const RESUME_WAIT: Duration = Duration::from_secs(120);
+const UPDATE_READBACK_CONCURRENCY: usize = 16;
 
 fn print_update_value(value: &Value, json_output: bool) {
     print_value_or_human(value, json_output, || {
@@ -109,7 +118,7 @@ fn print_update_value(value: &Value, json_output: bool) {
         if let Some(interruptions) = value.get("interrupted_agents").and_then(Value::as_array) {
             for interruption in interruptions {
                 outln!(
-                    "  {} · stopped turn {} · {}",
+                    "  {} · turn {} · {}",
                     interruption["agent"].as_str().unwrap_or("?"),
                     interruption["turn"].as_str().unwrap_or("?"),
                     interruption["continuation"].as_str().unwrap_or("unknown"),
@@ -635,6 +644,7 @@ struct StoppedAgent {
     agent: Agent,
     turn: String,
     stop_id: String,
+    resume_id: String,
 }
 
 struct StoreBackup<'a> {
@@ -981,7 +991,14 @@ async fn drain_prepared(
                 ));
             }
             deadline = Instant::now() + INTERRUPT_SETTLE_WAIT;
-            Box::pin(stop_active_turns(path, old, deadline, stopped, |_| true)).await?;
+            Box::pin(stop_active_turns(
+                path,
+                old,
+                &progress_request.restart_id,
+                deadline,
+                stopped,
+            ))
+            .await?;
         }
         if Instant::now() >= next_report {
             diag!("Update drain: {blocker}");
@@ -1089,19 +1106,19 @@ async fn call_shutdown(path: &Path, request: &DaemonShutdownRequest) -> Result<(
 async fn stop_active_turns(
     path: &Path,
     old: &DaemonInfo,
+    restart_id: &str,
     deadline: Instant,
     stopped: &mut Vec<StoppedAgent>,
-    include: fn(&AgentSummary) -> bool,
 ) -> Result<(), Failure> {
     let summaries = timeout_at(deadline, agents(path))
         .await
         .map_err(|_| Failure::timeout())??;
     let mut active: Vec<_> = summaries
         .into_values()
-        .filter(|agent| agent.active_turn.is_some() && include(agent))
+        .filter(|agent| agent.active_turn.is_some())
         .collect();
     active.sort_by_key(|agent| agent.parent.is_some());
-    let mut submitted = Vec::new();
+    let first = stopped.len();
     let mut failure = None;
     for summary in active {
         let target = async {
@@ -1122,11 +1139,16 @@ async fn stop_active_turns(
                 return Ok(None);
             };
             check_same_daemon(path, old)?;
+            let resume_id = ulid::Ulid::generate().to_string();
             let mut request = submit_request(
                 None,
                 Some(agent.id.clone()),
                 "stop",
-                json!({"force": false}),
+                json!({
+                    "force": false,
+                    (UPDATE_STOP_PREPARATION_ARG): restart_id,
+                    (UPDATE_STOP_RESUME_ARG): resume_id,
+                }),
             )?;
             request.expected_generation = Some(agent.generation);
             request.expected_turn_id = Some(turn.clone());
@@ -1135,6 +1157,7 @@ async fn stop_active_turns(
                     agent,
                     turn,
                     stop_id: request.id.clone(),
+                    resume_id,
                 },
                 request,
             )))
@@ -1151,85 +1174,118 @@ async fn stop_active_turns(
                 break;
             }
         };
+        // Remember the id before the mutating call. Cancellation can drop
+        // this future after the daemon commits but before the reply arrives.
+        stopped.push(candidate);
         match timeout_at(deadline, submit_command(path, &request)).await {
-            Ok(Err(error)) if error.code.as_deref() == Some("stale_generation") => continue,
+            Ok(Err(error)) if error.code.as_deref() == Some("stale_generation") => {
+                stopped.pop();
+            }
             Ok(Err(error)) if error.exit_code != 4 => {
                 failure = Some(error);
                 break;
             }
-            _ => submitted.push(candidate),
+            _ => {}
         }
     }
-    for candidate in submitted {
-        match wait_for_command(path, &candidate.stop_id, deadline).await {
-            Ok(command)
-                if command.state == CommandState::Applied
-                    && command.target.as_deref() == Some(candidate.agent.id.as_str())
-                    && command.generation == Some(candidate.agent.generation)
-                    && command.outcome.as_ref().is_some_and(|outcome| {
-                        outcome["process_custody_exit_proven"] == true
-                            && outcome["native_source_drain_proven"] == true
-                    }) =>
-            {
-                let terminal =
-                    if HarnessCapabilities::of(&candidate.agent.harness).restart_requires_idle {
-                        let request = TurnGetRequest::new(
-                            &candidate.agent.id,
-                            candidate.agent.generation,
-                            &candidate.turn,
-                        );
-                        match timeout_at(
-                            deadline,
-                            crate::cli::support::call_typed(path, "turn.get", &request),
-                        )
-                        .await
-                        {
-                            Ok(Ok(turn)) => {
-                                request.validate_response(&turn).is_ok()
-                                    && turn.state == eliot_core::TurnState::Completed
-                            }
-                            _ => false,
-                        }
-                    } else {
-                        true
-                    };
-                if !terminal {
-                    failure = Some(Failure::new(
-                        4,
-                        format!(
-                            "Stop did not prove a terminal for {}#{} turn {} before replacement",
-                            candidate.agent.id, candidate.agent.generation, candidate.turn,
-                        ),
-                    ));
-                }
-                stopped.push(candidate)
-            }
-            Ok(_) => {
-                failure = Some(Failure::new(
-                    4,
-                    format!(
-                        "stop {} did not prove exit and source drain for {}#{}",
-                        candidate.stop_id, candidate.agent.id, candidate.agent.generation
-                    ),
-                ))
-            }
-            Err(error) if error.code.as_deref() == Some("stale_generation") => {}
-            Err(error) => {
-                failure = Some(Failure::new(
-                    error.exit_code,
-                    format!(
-                        "stop {} for {}#{} did not settle: {}",
-                        candidate.stop_id,
-                        candidate.agent.id,
-                        candidate.agent.generation,
-                        error.message
-                    ),
-                ));
-            }
+    let mut readbacks = stream::iter(&stopped[first..])
+        .map(|candidate| async move { read_update_stop(path, candidate, deadline, false).await })
+        .buffer_unordered(UPDATE_READBACK_CONCURRENCY);
+    while let Some(result) = readbacks.next().await {
+        if let Err(error) = result {
+            failure.get_or_insert(error);
         }
     }
+    drop(readbacks);
     stopped.sort_by_key(|candidate| candidate.agent.depth);
     failure.map_or(Ok(()), Err)
+}
+
+async fn read_update_stop(
+    path: &Path,
+    candidate: &StoppedAgent,
+    deadline: Instant,
+    wait_unknown: bool,
+) -> Result<bool, Failure> {
+    let query = CommandGetRequest::new(&candidate.stop_id);
+    let command = WaitClient::Caller(path)
+        .command_readback(&query, deadline, |command| {
+            validate_update_stop(candidate, &command)?;
+            Ok((command.state.is_terminal()
+                || (!wait_unknown && command.state == CommandState::Unknown))
+                .then_some(command))
+        })
+        .await
+        .map_err(|error| {
+            Failure::new(
+                error.exit_code,
+                format!(
+                    "stop {} for {}#{} did not settle: {}",
+                    candidate.stop_id,
+                    candidate.agent.id,
+                    candidate.agent.generation,
+                    error.message
+                ),
+            )
+        })?;
+    if command.state == CommandState::Rejected {
+        return Ok(false);
+    }
+    command_state_result(&command)?;
+    if command.generation != Some(candidate.agent.generation)
+        || !command.outcome.as_ref().is_some_and(|outcome| {
+            outcome["process_custody_exit_proven"] == true
+                && outcome["native_source_drain_proven"] == true
+        })
+    {
+        return Err(Failure::new(
+            4,
+            format!(
+                "stop {} did not prove exit and source drain",
+                candidate.stop_id
+            ),
+        ));
+    }
+    if HarnessCapabilities::of(&candidate.agent.harness).restart_requires_idle {
+        let request = TurnGetRequest::new(
+            &candidate.agent.id,
+            candidate.agent.generation,
+            &candidate.turn,
+        );
+        let turn = timeout_at(
+            deadline,
+            crate::cli::support::call_typed(path, "turn.get", &request),
+        )
+        .await
+        .map_err(|_| Failure::timeout())?
+        .map_err(Failure::readback)?;
+        request
+            .validate_response(&turn)
+            .map_err(Failure::readback)?;
+        if turn.state != eliot_core::TurnState::Completed {
+            return Err(Failure::new(
+                4,
+                format!(
+                    "stop {} did not prove terminal turn {}",
+                    candidate.stop_id, candidate.turn
+                ),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn validate_update_stop(candidate: &StoppedAgent, command: &Command) -> Result<(), Failure> {
+    if command.verb != "stop"
+        || command.target.as_deref() != Some(candidate.agent.id.as_str())
+        || command.expected_generation != Some(candidate.agent.generation)
+        || command
+            .generation
+            .is_some_and(|generation| generation != candidate.agent.generation)
+    {
+        return Err(Failure::new(4, "update Stop readback binding changed"));
+    }
+    Ok(())
 }
 
 fn stopped_result(stopped: &StoppedAgent, continuation: &str, error: Option<String>) -> Value {
@@ -1270,26 +1326,49 @@ async fn resume_interrupted(
         }
     };
     let continuation_brief = store_schema >= RESTART_CONTINUATION_BRIEF_SCHEMA;
+    // Read every original Stop concurrently. Give resumptions a separate
+    // deadline so a missing Stop acknowledgement cannot consume their budget.
     let deadline = Instant::now() + RESUME_WAIT;
+    let mut stops = stream::iter(stopped.iter())
+        .map(|candidate| async move {
+            (
+                candidate,
+                read_update_stop(path, candidate, deadline, true).await,
+            )
+        })
+        .buffer_unordered(UPDATE_READBACK_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    stops.sort_by_key(|(candidate, _)| candidate.agent.depth);
     let mut failed = BTreeSet::new();
     let mut results = Vec::new();
-    for candidate in stopped {
-        let resumed = if candidate
-            .agent
-            .parent
-            .as_ref()
-            .is_some_and(|parent| failed.contains(parent))
-        {
-            Err(Failure::new(1, "the interrupted parent did not resume"))
-        } else {
-            match timeout_at(
-                deadline,
-                resume_stopped(path, candidate, continuation_brief, deadline),
-            )
-            .await
+    for (candidate, stop) in stops {
+        let resumed = match stop {
+            Ok(false) => {
+                results.push(stopped_result(candidate, "stop_refused", None));
+                continue;
+            }
+            Err(error) => Err(error),
+            Ok(true)
+                if candidate
+                    .agent
+                    .parent
+                    .as_ref()
+                    .is_some_and(|parent| failed.contains(parent)) =>
             {
-                Ok(result) => result,
-                Err(_) => Err(Failure::timeout()),
+                Err(Failure::new(1, "the interrupted parent did not resume"))
+            }
+            Ok(true) => {
+                let until = Instant::now() + RESUME_WAIT;
+                match timeout_at(
+                    until,
+                    resume_stopped(path, candidate, continuation_brief, until),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(Failure::timeout()),
+                }
             }
         };
         match resumed {
@@ -1314,21 +1393,8 @@ async fn resume_stopped(
     deadline: Instant,
 ) -> Result<(), Failure> {
     let agent = &candidate.agent;
-    // The daemon validates the applied Stop and renders the continuation
-    // from the retained task and exact stopped turn.
-    let request = AgentGetRequest::new(&agent.id);
-    let details: AgentGetResponse = crate::cli::support::call_typed(path, "agent.get", &request)
-        .await
-        .map_err(Failure::for_read)?;
-    request
-        .validate_response(&details)
-        .map_err(Failure::invalid_response)?;
-    if details.agent.generation != agent.generation || details.agent.state != AgentState::Stopped {
-        return Err(Failure::new(
-            4,
-            "the stopped generation changed before resume",
-        ));
-    }
+    // Admission revalidates the exact stopped generation and the Stop proof.
+    // The same id also reads a Resume already admitted by the running daemon.
     let args = if continuation_brief {
         json!({(eliot_core::CONTINUE_FROM_STOP_ARG): candidate.stop_id})
     } else {
@@ -1340,7 +1406,12 @@ async fn resume_stopped(
         );
         json!({"text": eliot_core::swarm_note(&body, eliot_core::RESTART_PRINCIPAL)})
     };
-    let mut resume = submit_request(None, Some(agent.id.clone()), "resume", args)?;
+    let mut resume = submit_request(
+        Some(candidate.resume_id.clone()),
+        Some(agent.id.clone()),
+        "resume",
+        args,
+    )?;
     resume.expected_generation = Some(agent.generation);
     match submit_command(path, &resume).await {
         Err(error) if error.exit_code != 4 => return Err(error),
