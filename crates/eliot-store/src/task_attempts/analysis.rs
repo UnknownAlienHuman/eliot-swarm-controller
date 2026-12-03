@@ -43,7 +43,7 @@ struct ReviewInput {
     subject: TaskVerdictSubject,
     author: CommandScope,
     artifact: Option<String>,
-    clean_scan_key: Option<SecretScanKey>,
+    clean_scan_key: Option<Box<SecretScanKey>>,
 }
 
 const REVIEW_ASSIGNMENT: &str = "task.review.assign";
