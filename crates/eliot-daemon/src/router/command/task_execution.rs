@@ -116,6 +116,13 @@ impl Router {
                         if let Some(task) = task_event_key(&event) {
                             deferred.remove(task);
                             queue.push(task.to_owned());
+                            if matches!(event.kind.as_str(), "task.done" | "task.cancelled")
+                                && let Some(parent) = self.inner.store.lock().await
+                                    .task_aggregate_parent_for_child(task)?
+                            {
+                                deferred.remove(&parent);
+                                queue.push(parent);
+                            }
                         }
                         if shared_task_wake(&event) {
                             self.queue_ready_tasks(&mut queue).await?;
@@ -188,6 +195,9 @@ impl Router {
         for key in store.task_controller_keys(now_ms(), false)? {
             queue.push(key);
         }
+        for key in store.task_aggregate_work_keys()? {
+            queue.push(key);
+        }
         Ok(cursor)
     }
 
@@ -209,11 +219,14 @@ impl Router {
         task_id: &str,
         can_dispatch: bool,
     ) -> Result<Option<CommandScope>> {
-        self.inner
-            .store
-            .lock()
-            .await
-            .ensure_task_control_durable()?;
+        {
+            let mut store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
+            let events = store.apply_drained_task_plan(task_id, now_ms())?;
+            self.publish_locked(&events);
+            let events = store.replan_after_child_cancellation(task_id, now_ms())?;
+            self.publish_locked(&events);
+        }
         self.expire_task_claim(task_id).await?;
         self.claim_ready_task(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
