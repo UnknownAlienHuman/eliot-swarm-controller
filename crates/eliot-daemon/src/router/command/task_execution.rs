@@ -5,15 +5,16 @@ use crate::router::Router;
 use crate::router::plugin_host::{TaskAttemptRuntime, TaskRuntimeState};
 use eliot_core::api::{
     HarnessCapabilities, RouteDefinition, RouteQualificationBinding, RouteQualificationStatus,
-    RouteQualifyRequest, TaskStatus,
+    RouteQualifyRequest, TaskManagerStartRequest, TaskManagerStartResponse, TaskStatus,
 };
 use eliot_core::{
-    AcceptedRouteBinding, ClaimBlocker, ClaimBlockerReason, CommandScope, Error, ErrorCode, Event,
-    NativeWorkEvidence, Result, TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams,
+    AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
+    ErrorCode, Event, NativeWorkEvidence, Result, TaskNativeSession, TaskRevisionAck,
+    TaskRevisionChangedParams,
 };
 use eliot_store::{
-    TaskAnalysisRoute, TaskClaimInput, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
-    TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
+    TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer, TaskDispatchState,
+    TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -258,6 +259,7 @@ impl Router {
         }
         self.expire_task_claim(task_id).await?;
         self.claim_ready_task(task_id).await?;
+        self.reconcile_task_manager(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
         self.claim_task_analyst(task_id).await?;
         if can_dispatch {
@@ -719,6 +721,9 @@ impl Router {
             Ok(false) => return Ok(()),
             Err(error) if is_task_route_failure(&error) => {
                 return self.refuse_task_start(&scope, true, &error).await;
+            }
+            Err(error) if error.code == ErrorCode::NotAllowed => {
+                return self.refuse_task_start(&scope, false, &error).await;
             }
             Err(error) => return Err(error),
         }
@@ -1196,7 +1201,17 @@ impl Router {
             &profile,
             target_environment.as_object(),
         )?;
-        let initial_input = if intent.attempt.role == eliot_core::AttemptRole::Analyst {
+        let initial_input = if intent.attempt.role == AttemptRole::Manager {
+            let scope = &intent.scope;
+            format!(
+                "Read .swarm/task.md and plan the goal without editing project files. \
+                 Use the managed Swarm MCP server to submit the full next set of children through task.plan. \
+                 Use task_id {}, rev {}, gen {}, and attempt_id {}. \
+                 Include each child's allocation and the original criterion IDs it covers. \
+                 After an accepted_pending receipt, your plan is queued for application after this Attempt stops.",
+                scope.task, scope.rev, scope.r#gen, scope.attempt_id,
+            )
+        } else if intent.attempt.role == AttemptRole::Analyst {
             let (subject, evidence) = self
                 .inner
                 .store
@@ -1267,8 +1282,86 @@ impl Router {
         let Some(task) = self.inner.store.lock().await.ready_direct_task(task_id)? else {
             return Ok(());
         };
+        let input = self.task_claim_input(&task).await;
+        let mut store = self.inner.store.lock().await;
+        store.ensure_task_control_durable()?;
+        match store.claim_task(&input, now_ms()) {
+            Ok(change) => self.publish_locked(&change.events),
+            Err(error) if transient_admission_change(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn reconcile_task_manager(&self, task_id: &str) -> Result<()> {
+        let task = {
+            let mut store = self.inner.store.lock().await;
+            let events = store.settle_finished_task_manager(task_id, &operation_id(), now_ms())?;
+            self.publish_locked(&events);
+            store.ready_task_manager(task_id, None)?
+        };
+        let Some(task) = task else {
+            return Ok(());
+        };
+        let request = TaskManagerStartRequest {
+            id: operation_id(),
+            task_id: task.task_id.clone(),
+            expected_rev: task.rev,
+        };
+        match self.submit_task_manager(None, &request, &task).await {
+            Ok(_) => Ok(()),
+            Err(error) if transient_admission_change(&error) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(in crate::router) async fn admit_task_manager(
+        &self,
+        principal: &str,
+        request: &TaskManagerStartRequest,
+    ) -> Result<TaskManagerStartResponse> {
+        request.validate()?;
+        let task = {
+            let store = self.inner.store.lock().await;
+            store.ensure_task_control_durable()?;
+            if let Some(receipt) = store.task_manager_start_receipt(principal, request)? {
+                return Ok(receipt);
+            }
+            store.ready_task_manager(&request.task_id, Some(principal))?
+        }
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Conflict,
+                "Task already has a manager or pending plan, or cannot start planning",
+            )
+        })?;
+        if task.rev != request.expected_rev {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Task revision changed before manager admission",
+            ));
+        }
+        self.submit_task_manager(Some(principal), request, &task)
+            .await
+    }
+
+    async fn submit_task_manager(
+        &self,
+        principal: Option<&str>,
+        request: &TaskManagerStartRequest,
+        task: &TaskClaimCandidate,
+    ) -> Result<TaskManagerStartResponse> {
+        let input = self.task_claim_input(task).await;
+        let mut store = self.inner.store.lock().await;
+        store.ensure_task_control_durable()?;
+        let change = store.admit_task_manager(principal, request, &input, now_ms())?;
+        self.publish_locked(&change.events);
+        Ok(change.value)
+    }
+
+    async fn task_claim_input(&self, task: &TaskClaimCandidate) -> TaskClaimInput {
         let mut input = TaskClaimInput {
-            task_id: task.task_id,
+            task_id: task.task_id.clone(),
             expected_rev: task.rev,
             op_id: operation_id(),
             attempt_id: operation_id(),
@@ -1290,22 +1383,15 @@ impl Router {
             }
             Ok(None) => input.external_blockers.push(ClaimBlocker {
                 reason: ClaimBlockerReason::Definition,
-                blocking_ids: vec![task.project_id],
+                blocking_ids: vec![task.project_id.clone()],
                 retry_at_ms: None,
-                detail: Some("The Project needs one highest-priority local executor route".into()),
+                detail: Some("The Project needs one highest-priority local Task route".into()),
             }),
             Err(error) => input
                 .external_blockers
-                .push(self.task_claim_route_error(task.project_id, &error)),
+                .push(self.task_claim_route_error(task.project_id.clone(), &error)),
         }
-        let mut store = self.inner.store.lock().await;
-        store.ensure_task_control_durable()?;
-        match store.claim_task(&input, now_ms()) {
-            Ok(change) => self.publish_locked(&change.events),
-            Err(error) if transient_admission_change(&error) => return Ok(()),
-            Err(error) => return Err(error),
-        }
-        Ok(())
+        input
     }
 
     fn task_claim_route_error(&self, id: String, error: &Error) -> ClaimBlocker {
