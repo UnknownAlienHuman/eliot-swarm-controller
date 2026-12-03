@@ -32,13 +32,26 @@ pub struct OwnedChild {
     // Drop the owning Job first: terminate the family and invalidate its shared
     // query handle before Tokio releases the process handle.
     #[cfg(windows)]
-    job: super::windows::Job,
+    windows: WindowsChild,
+    #[cfg(not(windows))]
     child: Child,
     #[cfg(unix)]
     identity: Option<super::unix::ProcessGroupIdentity>,
     observation: std::sync::Mutex<Option<super::CustodyObserver>>,
     // Keep membership discoverable until the owning Job or group is released.
     local_custody: Option<Arc<LiveAgentCustody>>,
+}
+
+#[cfg(windows)]
+enum WindowsChild {
+    Owned {
+        job: super::windows::Job,
+        child: Box<Child>,
+    },
+    Runtime {
+        job_name: String,
+        process: super::windows::runtime::DetachedProcess,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -106,9 +119,20 @@ impl AgentCustodies {
         // Keep only that publication fence while creating the process.
         self.state.lock_recover().starting += 1;
         let _start = CustodyStart(self);
-        let mut child = spawn()?;
+        let child = spawn()?;
+        self.register(agent, child)
+    }
+
+    pub(crate) fn register(
+        &self,
+        agent: &str,
+        mut child: OwnedChild,
+    ) -> std::result::Result<OwnedChild, AgentSpawnError> {
         #[cfg(windows)]
-        let membership = child.job.membership();
+        let membership = match &child.windows {
+            WindowsChild::Owned { job, .. } => job.membership(),
+            WindowsChild::Runtime { job_name, .. } => Ok(Membership::runtime(job_name.clone())),
+        };
         #[cfg(target_os = "linux")]
         let membership = child.identity.ok_or_else(|| {
             Error::new(
@@ -123,7 +147,7 @@ impl AgentCustodies {
             Err(error) => {
                 // The plugin has not been initialized. Stop the direct child
                 // and drop its custody, while retaining startup uncertainty.
-                let _ = child.child.start_kill();
+                let _ = child.terminate();
                 return Err(AgentSpawnError::Uncertain(
                     error.with_where("swarm.start.agent_custody"),
                 ));
@@ -234,8 +258,40 @@ impl AgentSpawnError {
 }
 
 impl OwnedChild {
+    #[cfg(windows)]
+    pub(crate) fn detached_runtime(
+        identity: eliot_core::ProcessIdentity,
+        job_name: String,
+    ) -> Result<Self> {
+        Ok(Self {
+            windows: WindowsChild::Runtime {
+                job_name,
+                process: super::windows::runtime::DetachedProcess::open(identity)?,
+            },
+            observation: std::sync::Mutex::new(None),
+            local_custody: None,
+        })
+    }
+
+    pub(crate) fn is_detached_runtime(&self) -> bool {
+        #[cfg(windows)]
+        {
+            matches!(self.windows, WindowsChild::Runtime { .. })
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     /// The owned root process ID while it is unreaped.
     pub(crate) fn pid(&self) -> Option<u32> {
+        #[cfg(windows)]
+        return match &self.windows {
+            WindowsChild::Owned { child, .. } => child.id(),
+            WindowsChild::Runtime { process, .. } => Some(process.identity().pid),
+        };
+        #[cfg(not(windows))]
         self.child.id()
     }
 
@@ -262,6 +318,9 @@ impl OwnedChild {
         }
         #[cfg(windows)]
         {
+            if let WindowsChild::Runtime { process, .. } = &self.windows {
+                return Ok(process.identity().clone());
+            }
             Ok(eliot_core::ProcessIdentity {
                 pid,
                 host_boot_id: super::windows::host_boot_id()?,
@@ -295,13 +354,24 @@ impl OwnedChild {
         }
         #[cfg(windows)]
         {
-            let pid = self.child.id().ok_or_else(|| {
-                Error::new(
-                    ErrorCode::ProcessIdentity,
-                    "owned child has no live process id",
-                )
-            })?;
-            let observer = super::CustodyObserver::new(self.job.observer(pid)?);
+            let os = match &self.windows {
+                WindowsChild::Owned { job, child } => {
+                    let pid = child.id().ok_or_else(|| {
+                        Error::new(
+                            ErrorCode::ProcessIdentity,
+                            "owned child has no live process id",
+                        )
+                    })?;
+                    job.observer(pid)?
+                }
+                WindowsChild::Runtime { job_name, process } => {
+                    super::windows::ProcessObserver::runtime(
+                        process.identity().clone(),
+                        job_name.clone(),
+                    )
+                }
+            };
+            let observer = super::CustodyObserver::new(os);
             *retained = Some(observer.clone());
             Ok(observer)
         }
@@ -348,20 +418,31 @@ impl OwnedChild {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            self.child
-                .try_wait()
-                .map(|status| status.is_some())
-                .unwrap_or(false)
+            self.try_wait().ok().flatten().is_some()
         }
     }
 
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn try_root_exit_if_finished(&mut self) -> Option<eliot_core::ProcessExit> {
-        let status = self.child.try_wait().ok()??;
+        let status = self.try_wait().ok()??;
         if let Some(observer) = self.observation.lock_recover().as_ref() {
             observer.record_root_exit(status.code());
         }
         Some(eliot_core::ProcessExit::from_code(status.code()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        #[cfg(windows)]
+        let child = match &mut self.windows {
+            WindowsChild::Owned { child, .. } => child,
+            WindowsChild::Runtime { process, .. } => return process.try_wait(),
+        };
+        #[cfg(not(windows))]
+        let child = &mut self.child;
+        child
+            .try_wait()
+            .map_err(|error| io_error("inspect owned child", error))
     }
 
     /// Separate from leader wait(): only Windows can prove exact family exit.
@@ -370,7 +451,13 @@ impl OwnedChild {
     pub async fn wait_family_empty(&mut self, timeout: Duration) -> Result<bool> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            if self.job.is_empty()? {
+            let empty = match &self.windows {
+                WindowsChild::Owned { job, .. } => job.is_empty()?,
+                WindowsChild::Runtime { job_name, process } => {
+                    process.try_wait()?.is_some() && super::windows::named_job_closed(job_name)?
+                }
+            };
+            if empty {
                 return Ok(true);
             }
             let now = tokio::time::Instant::now();
@@ -607,43 +694,18 @@ impl OwnedChild {
         reason = "This Windows helper assigns the suspended child before resuming it."
     )]
     fn spawn_in_job_checked(
-        mut command: Command,
+        command: Command,
         job: super::windows::Job,
         detached_stdio: bool,
         before_resume: impl FnOnce(&Child) -> Result<()>,
     ) -> std::result::Result<Self, AgentSpawnError> {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
-        };
-
-        let console = if detached_stdio {
-            DETACHED_PROCESS
-        } else {
-            CREATE_NO_WINDOW
-        };
-
-        command
-            .as_std_mut()
-            .creation_flags(CREATE_SUSPENDED | console);
-        let mut child = command
-            .spawn()
-            .map_err(|error| spawn_io_error("spawn suspended child", error))?;
-        let process = match child.raw_handle() {
-            Some(process) => process,
-            None => {
-                let _ = child.start_kill();
-                return Err(AgentSpawnError::Uncertain(Error::new(
-                    ErrorCode::ProcessHandleUnavailable,
-                    "Tokio did not expose the suspended child process handle",
-                )));
-            }
-        };
-        job.assign_then_resume(process, || before_resume(&child))
-            .map_err(AgentSpawnError::Uncertain)?;
+        let mut command = command;
+        let child = spawn_windows_job_child(&mut command, &job, detached_stdio, before_resume)?;
         Ok(Self {
-            job,
-            child,
+            windows: WindowsChild::Owned {
+                job,
+                child: Box::new(child),
+            },
             observation: std::sync::Mutex::new(None),
             local_custody: None,
         })
@@ -720,7 +782,10 @@ impl OwnedChild {
     pub fn terminate(&self) -> Result<()> {
         #[cfg(windows)]
         {
-            self.job.terminate()
+            match &self.windows {
+                WindowsChild::Owned { job, .. } => job.terminate(),
+                WindowsChild::Runtime { process, .. } => process.terminate(),
+            }
         }
         #[cfg(unix)]
         {
@@ -742,6 +807,15 @@ impl OwnedChild {
     }
 
     pub async fn wait(&mut self) -> Result<ExitStatus> {
+        #[cfg(windows)]
+        let status = match &mut self.windows {
+            WindowsChild::Owned { child, .. } => child
+                .wait()
+                .await
+                .map_err(|error| io_error("wait for owned child", error))?,
+            WindowsChild::Runtime { process, .. } => process.wait().await?,
+        };
+        #[cfg(not(windows))]
         let status = self
             .child
             .wait()
@@ -776,16 +850,68 @@ impl OwnedChild {
     }
 
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.stdin.take()
+        self.child_pipes()?.stdin.take()
     }
 
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.stdout.take()
+        self.child_pipes()?.stdout.take()
     }
 
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.stderr.take()
+        self.child_pipes()?.stderr.take()
     }
+
+    fn child_pipes(&mut self) -> Option<&mut Child> {
+        #[cfg(windows)]
+        return match &mut self.windows {
+            WindowsChild::Owned { child, .. } => Some(child.as_mut()),
+            WindowsChild::Runtime { .. } => None,
+        };
+        #[cfg(not(windows))]
+        Some(&mut self.child)
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "This Windows helper assigns the suspended child before resuming it."
+)]
+pub(super) fn spawn_windows_job_child(
+    command: &mut Command,
+    job: &super::windows::Job,
+    detached_stdio: bool,
+    before_resume: impl FnOnce(&Child) -> Result<()>,
+) -> std::result::Result<Child, AgentSpawnError> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, DETACHED_PROCESS,
+    };
+
+    let console = if detached_stdio {
+        DETACHED_PROCESS
+    } else {
+        CREATE_NO_WINDOW
+    };
+    command
+        .as_std_mut()
+        .creation_flags(CREATE_SUSPENDED | console);
+    let mut child = command
+        .spawn()
+        .map_err(|error| spawn_io_error("spawn suspended child", error))?;
+    let process = match child.raw_handle() {
+        Some(process) => process,
+        None => {
+            let _ = child.start_kill();
+            return Err(AgentSpawnError::Uncertain(Error::new(
+                ErrorCode::ProcessHandleUnavailable,
+                "Tokio did not expose the suspended child process handle",
+            )));
+        }
+    };
+    job.assign_then_resume(process, || before_resume(&child))
+        .map_err(AgentSpawnError::Uncertain)?;
+    Ok(child)
 }
 
 #[cfg(unix)]

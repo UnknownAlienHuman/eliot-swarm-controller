@@ -3306,36 +3306,93 @@ impl Store {
         event_high_water(&self.connection)
     }
 
-    /// On daemon restart, stop proven exited idle generations, fence remaining
-    /// live generations as lost, and retain uncertain effects without replay.
-    pub fn recover_on_restart(&mut self, now: i64) -> Result<Vec<Event>> {
+    /// Keep only the live generations whose authenticated Runtime readback
+    /// still matches the committed start and process identities. Settle the
+    /// other generations through the existing restart recovery path.
+    pub fn recover_on_restart(
+        &mut self,
+        runtime_readbacks: &[AgentRuntimeReadback],
+        now: i64,
+    ) -> Result<Vec<Event>> {
         self.ensure_writer_healthy()?;
-        let result = self.recover_on_restart_inner(now);
+        let result = self.recover_on_restart_inner(runtime_readbacks, now);
         self.fault_on_persistence_error(&result);
         result
     }
 
-    fn recover_on_restart_inner(&mut self, now: i64) -> Result<Vec<Event>> {
+    fn recover_on_restart_inner(
+        &mut self,
+        runtime_readbacks: &[AgentRuntimeReadback],
+        now: i64,
+    ) -> Result<Vec<Event>> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        db!(tx.execute("UPDATE agents SET token = NULL WHERE token IS NOT NULL", []));
+        let mut adopted = BTreeMap::new();
+        let mut refusals = BTreeMap::new();
+        for readback in runtime_readbacks {
+            let Ok(agent) = parse_agent_id(&readback.agent) else {
+                continue;
+            };
+            let key = (agent, readback.generation);
+            let refusal = match &readback.outcome {
+                RuntimeReadback::Refused(reason) => Some(*reason),
+                RuntimeReadback::Verified {
+                    start_op_id,
+                    process,
+                    native_scope,
+                    native_ref,
+                } => {
+                    if matches_agent_runtime_start(
+                        &tx,
+                        key,
+                        start_op_id,
+                        process,
+                        (native_scope, native_ref),
+                    )? {
+                        adopted.insert(key, start_op_id);
+                        None
+                    } else {
+                        Some(
+                            "The authenticated Runtime does not match the committed start, native session, or process identity",
+                        )
+                    }
+                }
+            };
+            if let Some(reason) = refusal {
+                refusals.insert(key, reason);
+            }
+        }
+        adopted.retain(|key, _| !refusals.contains_key(key));
+        let agent_ids = encode_json(&adopted.keys().map(|(agent, _)| agent).collect::<Vec<_>>())?;
+        db!(tx.execute(
+            "UPDATE agents SET token = NULL WHERE token IS NOT NULL
+               AND id NOT IN (SELECT value FROM json_each(?1))",
+            [&agent_ids],
+        ));
         // A native child that ended with its parent stays ended.
         db!(tx.execute("UPDATE agents SET state = 'unknown', active_turn = NULL, pending = '[]', updated_at = ?1 WHERE observe_only = 1 AND state NOT IN ('stopped', 'failed', 'lost')", [now]));
         db!(tx.execute(
             "UPDATE source_state SET health = 'stale', updated_at = ?1 WHERE state = 'open'
              AND EXISTS(SELECT 1 FROM agents a WHERE a.id = source_state.agent AND a.observe_only = 1)", [now],
         ));
+        let adopted_process_owners = encode_json(
+            &adopted
+                .keys()
+                .map(|(agent, generation)| format!("agent:a{agent}#{generation}"))
+                .collect::<Vec<_>>(),
+        )?;
         db!(tx.execute(
             "UPDATE processes SET state = 'unknown', exit_code = NULL, updated_at = ?1
-             WHERE state = 'running'",
-            [now],
+             WHERE state = 'running' AND owner NOT IN (SELECT value FROM json_each(?2))",
+            params![now, adopted_process_owners],
         ));
         db!(tx.execute(
             "UPDATE source_state SET health = 'stale', updated_at = ?1
-             WHERE source IN ('os', 'git', 'workspace_process') AND state = 'open'",
-            [now],
+             WHERE source IN ('os', 'git', 'workspace_process') AND state = 'open'
+               AND (source <> 'os' OR agent NOT IN (SELECT value FROM json_each(?2)))",
+            params![now, agent_ids],
         ));
         // Clear only commandless notice reservations (crash between claim
         // commit and submit); notices with a durable command are untouched.
@@ -3428,6 +3485,36 @@ impl Store {
         drop(statement);
 
         for (agent_num, generation, idle) in agents {
+            let key = (agent_num, generation);
+            let wait_key = format!("runtime-adoption:agent:a{agent_num}:{generation}");
+            if let Some(start) = adopted.get(&key) {
+                coordination::sync_owner_wait_tx(&tx, &wait_key, None, now)?;
+                events.push(insert_daemon_event(
+                    &tx,
+                    now,
+                    "agent.runtime_adopted",
+                    "agent",
+                    Some(agent_num),
+                    Some(generation),
+                    json!({"start_op_id":start}),
+                )?);
+                continue;
+            }
+            if let Some(reason) = refusals.get(&key) {
+                let wait = core::api::OwnerWait {
+                    reason: format!("Runtime adoption refused. {reason}."),
+                    next_step: "Swarm will verify the old process family exited before resuming or releasing its custody.".to_owned(),
+                    next_at_ms: None,
+                    owner_action: None,
+                };
+                coordination::sync_owner_wait_tx(&tx, &wait_key, Some(&wait), now)?;
+            }
+            let evidence = AgentLossEvidence {
+                origin_evidence: refusals
+                    .get(&key)
+                    .map(|reason| format!("Runtime adoption refused. {reason}.")),
+                ..AgentLossEvidence::default()
+            };
             if idle
                 && lifecycle::stop_exited_idle_on_restart_tx(
                     &tx,
@@ -3445,7 +3532,7 @@ impl Store {
                 generation,
                 now,
                 core::DAEMON_RESTART_REASON,
-                &AgentLossEvidence::default(),
+                &evidence,
                 &mut events,
             )?;
         }
@@ -3572,6 +3659,61 @@ impl Store {
         commit_transaction(tx, &self.write_faulted)?;
         Ok(events)
     }
+}
+
+/// Host readback from the exact committed Runtime endpoint for a chat.
+pub struct AgentRuntimeReadback {
+    pub agent: String,
+    pub generation: i64,
+    pub outcome: RuntimeReadback,
+}
+
+pub enum RuntimeReadback {
+    /// Construct only after authenticating the peer and checking OS boot and
+    /// process birth against its bound start. Store checks the durable owner.
+    Verified {
+        start_op_id: String,
+        process: ProcessIdentity,
+        native_scope: String,
+        native_ref: String,
+    },
+    Refused(&'static str),
+}
+
+fn matches_agent_runtime_start(
+    tx: &Transaction<'_>,
+    (agent, generation): (i64, i64),
+    start_op_id: &str,
+    process: &ProcessIdentity,
+    (native_scope, native_ref): (&str, &str),
+) -> Result<bool> {
+    let Ok(start_time) = validate_process_identity(process) else {
+        return Ok(false);
+    };
+    tx.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM agents a JOIN commands c ON c.target = a.id AND c.generation = a.generation
+           JOIN processes p ON p.owner = ('agent:a' || a.id || '#' || a.generation)
+           WHERE a.id = ?1 AND a.generation = ?2 AND a.capacity_generation = a.generation
+             AND a.observe_only = 0 AND a.token IS NOT NULL
+             AND a.state IN ('idle','busy','waiting') AND a.native_ref = ?3 AND a.native_scope = ?8
+             AND c.id = ?4 AND c.verb IN ('launch','resume') AND c.state = 'applied'
+             AND p.role = 'plugin' AND p.state <> 'exited'
+             AND p.host_boot_id = ?5 AND p.pid = ?6 AND p.start_time = ?7
+         )",
+        params![
+            agent,
+            generation,
+            native_ref,
+            start_op_id,
+            process.host_boot_id,
+            process.pid,
+            start_time,
+            native_scope
+        ],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
 }
 
 /// Evidence bound to one confirmed generation loss. The stderr tail and

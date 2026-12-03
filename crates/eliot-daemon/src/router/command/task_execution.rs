@@ -574,6 +574,20 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
+            #[cfg(windows)]
+            match self
+                .inner
+                .plugin_host
+                .adopt_task_runtime(intent, &readback.scope)
+                .await
+            {
+                Ok(Some(events)) => {
+                    self.publish_locked(&events);
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(error) => readback_error = Some(error),
+            }
             match self
                 .inner
                 .plugin_host
@@ -594,7 +608,9 @@ impl Router {
                 }
                 Ok(_) => None,
                 Err(error) => {
-                    readback_error = Some(error);
+                    if readback_error.is_none() {
+                        readback_error = Some(error);
+                    }
                     None
                 }
             }

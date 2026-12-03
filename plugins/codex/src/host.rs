@@ -89,6 +89,7 @@ struct CodexPlugin {
     observer: Option<ObserverSession>,
     task_session: Option<TaskSession>,
     daemon_peer: Option<watch::Receiver<Option<PeerClient>>>,
+    detached: bool,
 }
 
 /// A TaskAttempt native session retains its original start fence across a
@@ -1512,22 +1513,29 @@ fn toml_string(value: &str) -> Result<String> {
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let mut peer = Peer::stdio();
+    let peer = Peer::stdio();
     let client = peer.client();
-    let (request_tx, mut requests) = mpsc::channel(16);
+    let (request_tx, requests) = mpsc::channel(16);
     let (daemon_attachment, daemon_peer) = watch::channel(Some(client.clone()));
-    let reader_closed = daemon_attachment.clone();
     let reader = tokio::spawn(async move {
-        while let Some(request) = peer.next_request().await {
-            if request_tx.send(request).await.is_err() {
-                break;
-            }
-        }
-        reader_closed.send_replace(None);
+        peer.forward_requests(request_tx).await;
+        daemon_attachment.send_replace(None);
     });
+    let result = run_attached(None, requests, daemon_peer).await;
+    reader.abort();
+    let _ = reader.await;
+    result
+}
 
+pub(crate) async fn run_attached(
+    binding: Option<eliot_plugin::peer::journal::Binding>,
+    mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
+    daemon_peer: watch::Receiver<Option<PeerClient>>,
+) -> Result<()> {
+    let detached = binding.is_some();
     let mut plugin = CodexPlugin {
-        daemon_peer: Some(daemon_peer),
+        daemon_peer: Some(daemon_peer.clone()),
+        detached,
         ..Default::default()
     };
     let mut completed_shutdown = false;
@@ -1536,6 +1544,8 @@ pub(crate) async fn run() -> Result<()> {
     let mut live_ticks = interval(LIVE_POLL_INTERVAL);
     live_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut pending_request = None;
+    let mut original_start = None;
+    let initial_start_deadline = detached.then(|| Instant::now() + Duration::from_secs(60));
     loop {
         let request = if let Some(request) = pending_request.take() {
             Some(request)
@@ -1590,6 +1600,9 @@ pub(crate) async fn run() -> Result<()> {
                     break;
                 }
                 request = requests.recv() => request,
+                () = eliot_plugin::retry::wait_until(initial_start_deadline), if detached && original_start.is_none() => {
+                    break;
+                }
                 _ = live_ticks.tick(), if plugin.observer.as_ref().is_some_and(ObserverSession::live_poll_enabled) => {
                     let initialized = plugin
                         .initialized
@@ -1602,17 +1615,27 @@ pub(crate) async fn run() -> Result<()> {
                     let until = Instant::now() + LIVE_POLL_DEADLINE;
                     // Each operation uses this deadline. Finish any publication
                     // before dispatching another command on the same observer.
-                    let _ = observer.poll_live(&client, &initialized.credential, until).await;
+                    let attached = daemon_peer.borrow().clone();
+                    if let Some(client) = attached {
+                        let _ = observer.poll_live(&client, &initialized.credential, until).await;
+                    }
                     continue;
                 }
             }
         };
-        let Some(request) = request else { break };
-        if daemon_attachment.borrow().is_none() {
+        let Some((request, client)) = request else {
+            break;
+        };
+        if client.is_retired() {
+            if detached {
+                continue;
+            }
             break;
         }
         let is_shutdown = request.method == "shutdown";
-        let result = if request.method == "agent.snapshot" {
+        let result = if request.method == "runtime.start_readback" {
+            plugin.runtime_start_readback(binding.as_ref(), &request.params)
+        } else if request.method == "agent.snapshot" {
             match eliot_plugin::preemptible_snapshot(
                 &mut requests,
                 plugin.dispatch(&request, &client),
@@ -1631,7 +1654,7 @@ pub(crate) async fn run() -> Result<()> {
                             Instant::now() + RPC_TIMEOUT,
                         )
                         .await;
-                    if preempted.is_err() {
+                    if preempted.is_err() && !detached {
                         break;
                     }
                     let Some(next) = next else { break };
@@ -1640,7 +1663,11 @@ pub(crate) async fn run() -> Result<()> {
                 }
             }
         } else {
-            plugin.dispatch(&request, &client).await
+            match plugin.retained_start(binding.as_ref(), &request, &mut original_start) {
+                Ok(Some(result)) => Ok(result),
+                Ok(None) => plugin.dispatch(&request, &client).await,
+                Err(error) => Err(error),
+            }
         };
         let response = client
             .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
@@ -1649,14 +1676,13 @@ pub(crate) async fn run() -> Result<()> {
             completed_shutdown = response.is_ok();
             break;
         }
-        if response.is_err() {
+        if response.is_err() && !detached {
             break;
         }
     }
 
     if !completed_shutdown && !native_endpoint_retired {
         if let Some(mut session) = plugin.task_session.take() {
-            daemon_attachment.send_replace(None);
             native_retirement = tokio::select! {
                 result = wait_task_events(Some(&mut session.event_actor)) => {
                     let stopped = session.native.terminate(true, Instant::now() + RPC_TIMEOUT).await;
@@ -1673,7 +1699,6 @@ pub(crate) async fn run() -> Result<()> {
         } else if let Some(session) = plugin.session.as_mut()
             && session.deadlines.is_some()
         {
-            daemon_attachment.send_replace(None);
             native_retirement = tokio::select! {
                 () = eliot_plugin::native_lifecycle::wait_for_native_exit(Some(&mut session.native.transport)) => {
                     drain_agent_runtime(session).await
@@ -1688,8 +1713,6 @@ pub(crate) async fn run() -> Result<()> {
             plugin.shutdown_owned().await;
         }
     }
-    reader.abort();
-    let _ = reader.await;
     if native_endpoint_retired {
         native_retirement
     } else if completed_shutdown {
@@ -1702,7 +1725,114 @@ pub(crate) async fn run() -> Result<()> {
     }
 }
 
+fn validate_runtime_start(
+    binding: Option<&eliot_plugin::peer::journal::Binding>,
+    request: &RpcRequest,
+) -> Result<()> {
+    use eliot_plugin::peer::journal::Binding;
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    let offered = match request.method.as_str() {
+        "agent.start" => {
+            let params: AgentStartParams = decode(&request.params, "invalid Runtime Agent start")?;
+            Binding {
+                scope: eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id: params.agent_id,
+                    generation: params.generation,
+                },
+                start_op_id: params.command_id,
+                start_rev: None,
+            }
+        }
+        "task.start" => {
+            let params: TaskAttemptStartParams =
+                decode(&request.params, "invalid Runtime Task start")?;
+            Binding::from(&params.scope)
+        }
+        _ => return Ok(()),
+    };
+    if &offered != binding {
+        return Err(Error::new(
+            ErrorCode::ScopeMismatch,
+            "start is not bound to this Runtime",
+        ));
+    }
+    Ok(())
+}
+
 impl CodexPlugin {
+    fn retained_start(
+        &self,
+        binding: Option<&eliot_plugin::peer::journal::Binding>,
+        request: &RpcRequest,
+        original_start: &mut Option<[u8; 32]>,
+    ) -> Result<Option<Value>> {
+        let Some(binding) = binding else {
+            return Ok(None);
+        };
+        if !matches!(request.method.as_str(), "agent.start" | "task.start") {
+            return Ok(None);
+        }
+        validate_runtime_start(Some(binding), request)?;
+        let digest = eliot_plugin::peer::journal::digest(&request.params)?;
+        if let Some(original) = original_start {
+            if *original != digest {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Runtime start ID was reused with different input",
+                ));
+            }
+            let params = serde_json::to_value(binding)
+                .map_err(|_| Error::new(ErrorCode::Internal, "encode Runtime start binding"))?;
+            let result = self.runtime_start_readback(Some(binding), &params)?;
+            if result.is_null() {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Original Runtime start outcome is unresolved",
+                ));
+            }
+            return Ok(Some(result));
+        }
+        *original_start = Some(digest);
+        Ok(None)
+    }
+
+    fn runtime_start_readback(
+        &self,
+        binding: Option<&eliot_plugin::peer::journal::Binding>,
+        params: &Value,
+    ) -> Result<Value> {
+        let offered: eliot_plugin::peer::journal::Binding =
+            decode(params, "invalid Runtime start readback")?;
+        if binding != Some(&offered) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "readback is not bound to this Runtime start",
+            ));
+        }
+        let instance_dir = self
+            .initialized
+            .as_ref()
+            .map(|instance| &instance.instance_dir);
+        if let Some(session) = self.session.as_ref().filter(|session| {
+            session.start_command_id == offered.start_op_id && session.phase == SessionPhase::Ready
+        }) && let Some(thread) = &session.thread_id
+        {
+            return Ok(
+                json!({"native_scope":session.native_scope, "native_ref":thread, "instance_dir":instance_dir, "manifest":codex_manifest()}),
+            );
+        }
+        if let Some(session) = &self.task_session
+            && eliot_plugin::peer::journal::Binding::from(&session.start_scope) == offered
+        {
+            return Ok(
+                json!({"native_scope":session.native_scope, "native_ref":session.native_ref, "instance_dir":instance_dir}),
+            );
+        }
+        Ok(Value::Null)
+    }
+
     async fn dispatch(&mut self, request: &RpcRequest, client: &PeerClient) -> Result<Value> {
         let result = match request.method.as_str() {
             "initialize" => self.initialize(&request.params),
@@ -3307,37 +3437,15 @@ impl CodexPlugin {
         &self,
         params: &AgentStartParams,
         native: NativeClient,
+        retained: Option<eliot_plugin::peer::journal::Journal>,
     ) -> Result<Option<AgentDeadlineGuard>> {
         let Some(limits) = params.deadlines else {
             return Ok(None);
         };
-        let root = self
-            .initialized
-            .as_ref()
-            .and_then(|value| value.journal_root.as_deref())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Codex Agent deadline journal root is missing",
-                )
-            })?;
-        let binding = eliot_plugin::peer::journal::Binding {
-            scope: eliot_core::ExecutionScope::AgentGeneration {
-                agent_id: params.agent_id.clone(),
-                generation: params.generation,
-            },
-            start_op_id: params.command_id.clone(),
-            start_rev: None,
+        let journal = match retained {
+            Some(journal) => journal,
+            None => self.open_agent_runtime_journal(params).await?,
         };
-        let journal =
-            eliot_plugin::peer::journal::Journal::open(binding.path(root)?, binding, false)
-                .await?
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorCode::SourceIntegrity,
-                        "Codex Agent deadline journal is missing",
-                    )
-                })?;
         let daemon = self.daemon_peer.clone().ok_or_else(|| {
             Error::new(
                 ErrorCode::TransportClosed,
@@ -3366,6 +3474,38 @@ impl CodexPlugin {
             dispatch_closed,
             worker,
         }))
+    }
+
+    async fn open_agent_runtime_journal(
+        &self,
+        params: &AgentStartParams,
+    ) -> Result<eliot_plugin::peer::journal::Journal> {
+        let root = self
+            .initialized
+            .as_ref()
+            .and_then(|value| value.journal_root.as_deref())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Codex Agent deadline journal root is missing",
+                )
+            })?;
+        let binding = eliot_plugin::peer::journal::Binding {
+            scope: eliot_core::ExecutionScope::AgentGeneration {
+                agent_id: params.agent_id.clone(),
+                generation: params.generation,
+            },
+            start_op_id: params.command_id.clone(),
+            start_rev: None,
+        };
+        eliot_plugin::peer::journal::Journal::open(binding.path(root)?, binding, false)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Codex Agent deadline journal is missing",
+                )
+            })
     }
 
     /// Spawn the owned Codex worker from the validated plan: enumerate the
@@ -3507,8 +3647,13 @@ impl CodexPlugin {
         let frames = native.take_frames()?;
         let stream = native.stream_state();
         let native_client = native.client();
+        let journal = if self.detached {
+            Some(self.open_agent_runtime_journal(params).await?)
+        } else {
+            None
+        };
         let deadlines = self
-            .start_agent_deadlines(params, native_client.clone())
+            .start_agent_deadlines(params, native_client.clone(), journal.clone())
             .await?;
         let events = events::spawn(
             frames,
@@ -3523,6 +3668,7 @@ impl CodexPlugin {
                 native_scope: String::new(),
                 publish_account_quota: matches!(&plan.route, CodexRoute::Direct),
                 deadline_activity: deadlines.as_ref().map(|deadline| deadline.activity.clone()),
+                runtime_source: journal.zip(self.daemon_peer.clone()),
             },
         );
         let mut session = AgentSession {

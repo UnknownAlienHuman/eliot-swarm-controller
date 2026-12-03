@@ -2416,6 +2416,90 @@ mod runtime {
         })
         }
 
+        /// Settle the existing readback intent against the live Runtime.
+        /// The host verifies the attachment before passing its original
+        /// start, exact process birth and retained native session.
+        pub fn settle_task_start_adoption(
+            &mut self,
+            start: &CommandScope,
+            readback: &CommandScope,
+            identity: &ProcessIdentity,
+            session: &eliot_core::TaskNativeSession,
+            now: i64,
+        ) -> Result<Change<bool>> {
+            start.validate()?;
+            readback.validate()?;
+            validate_process_identity(identity)?;
+            self.task_write(|tx| {
+                let refused = || Change {
+                    value: false,
+                    events: Vec::new(),
+                };
+                let Some(intent) = load_task_runtime_intent_on(tx, start)? else {
+                    return Ok(refused());
+                };
+                let Some(probe) = load_task_runtime_intent_on(tx, readback)? else {
+                    return Ok(refused());
+                };
+                if probe.intent_kind != TaskIntentKind::Readback
+                    || !matches!(
+                        probe.dispatch_state,
+                        TaskDispatchState::Sending | TaskDispatchState::Unknown
+                    )
+                    || readback.execution_scope() != start.execution_scope()
+                    || readback.rev != start.rev
+                    || intent.intent_kind != TaskIntentKind::Start
+                    || !matches!(
+                        intent.dispatch_state,
+                        TaskDispatchState::Applied
+                            | TaskDispatchState::Sending
+                            | TaskDispatchState::Unknown
+                    )
+                    || intent.process_identity.as_ref() != Some(identity)
+                    || intent
+                        .native_scope
+                        .as_deref()
+                        .is_some_and(|retained| retained != session.native_scope)
+                    || intent
+                        .native_ref
+                        .as_deref()
+                        .is_some_and(|retained| retained != session.native_ref)
+                {
+                    return Ok(refused());
+                }
+                let state = load_task_execution_state_on(tx, &start.task)?;
+                if !state.current_attempt.as_ref().is_some_and(|attempt| {
+                    scope_matches_attempt(start, attempt)
+                        && (attempt.status == AttemptStatus::Stopping
+                            || (attempt.status == AttemptStatus::Running
+                                && intent.dispatch_state == TaskDispatchState::Applied
+                                && intent.native_ref.is_some()
+                                && intent.native_scope.is_some())
+                            || (attempt.status == AttemptStatus::Starting
+                                && now >= attempt.deadline_ms))
+                }) {
+                    return Ok(refused());
+                }
+                tx.execute(
+                    "UPDATE task_runtime_intents SET state='applied',updated_at=?2 WHERE op_id=?1",
+                    params![readback.op_id, now],
+                )
+                .map_err(sql_error)?;
+                Ok(Change {
+                    value: true,
+                    events: vec![insert_daemon_event(
+                        tx,
+                        now,
+                        "task.runtime_adopted",
+                        "task",
+                        None,
+                        None,
+                        json!({"start":start,"readback_op_id":readback.op_id,"process":identity}),
+                    )?],
+                })
+            })
+        }
+
         pub fn settle_task_start_recovery(
             &mut self,
             start: &CommandScope,

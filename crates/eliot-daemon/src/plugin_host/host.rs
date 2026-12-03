@@ -1,4 +1,6 @@
 use super::{PluginClient, PluginConnection};
+#[cfg(windows)]
+use eliot_core::AgentState;
 use eliot_core::ErrorCode;
 use eliot_core::is_start_verb;
 mod actor;
@@ -321,6 +323,123 @@ struct PluginEndpoint {
     source_credentials: Arc<[String]>,
 }
 
+#[cfg(windows)]
+struct AdoptableAgent {
+    agent: Agent,
+    start: Command,
+    child: OwnedChild,
+    connection: PluginConnection,
+    journal: eliot_plugin::peer::journal::Journal,
+    agent_token: String,
+    credential: String,
+    native_scope: String,
+    native_ref: String,
+    verbs: HashSet<String>,
+    source_credentials: Arc<[String]>,
+    command_guard_policy: CommandGuardPolicy,
+}
+
+enum StartingPlugin {
+    Owned(OwnedChild),
+    #[cfg(windows)]
+    Detached {
+        child: Box<tokio::process::Child>,
+        identity: ProcessIdentity,
+        bootstrap: crate::platform::windows::runtime::Bootstrap,
+    },
+}
+
+impl StartingPlugin {
+    fn source_credential(&self, fallback: String) -> String {
+        match self {
+            Self::Owned(_) => fallback,
+            #[cfg(windows)]
+            Self::Detached { bootstrap, .. } => bootstrap.source_credential(),
+        }
+    }
+
+    fn is_detached(&self) -> bool {
+        match self {
+            Self::Owned(_) => false,
+            #[cfg(windows)]
+            Self::Detached { .. } => true,
+        }
+    }
+
+    fn identity(&self) -> Result<ProcessIdentity> {
+        match self {
+            Self::Owned(child) => child.root_process_identity(),
+            #[cfg(windows)]
+            Self::Detached { identity, .. } => Ok(identity.clone()),
+        }
+    }
+
+    async fn attach(
+        self,
+        custodies: &AgentCustodies,
+        custody_key: &str,
+        crash_nonce: &str,
+    ) -> Result<(OwnedChild, PluginConnection, tokio::process::ChildStderr)> {
+        let missing_pipe = || {
+            Error::new(
+                ErrorCode::ProcessPipes,
+                "Plugin did not expose its launch pipes",
+            )
+        };
+        #[cfg(not(windows))]
+        let _ = (custodies, custody_key);
+        match self {
+            Self::Owned(mut child) => {
+                let mut stdin = child.take_stdin().ok_or_else(missing_pipe)?;
+                let stdout = child.take_stdout().ok_or_else(missing_pipe)?;
+                let stderr = child.take_stderr().ok_or_else(missing_pipe)?;
+                write_plugin_crash_nonce(&mut stdin, crash_nonce).await;
+                Ok((child, PluginConnection::new(stdout, stdin), stderr))
+            }
+            #[cfg(windows)]
+            Self::Detached {
+                mut child,
+                identity,
+                bootstrap,
+            } => {
+                let mut stdin = child.stdin.take().ok_or_else(missing_pipe)?;
+                let stderr = child.stderr.take().ok_or_else(missing_pipe)?;
+                write_plugin_crash_nonce(&mut stdin, crash_nonce).await;
+                bootstrap.send(&mut stdin).await?;
+                drop(stdin);
+                let stream = bootstrap.attach(&identity, true).await?;
+                let owned = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
+                let owned = custodies
+                    .register(custody_key, owned)
+                    .map_err(AgentSpawnError::into_error)?;
+                let (reader, writer) = tokio::io::split(stream);
+                Ok((owned, PluginConnection::new(reader, writer), stderr))
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn read_runtime_start(
+    client: &PluginClient,
+    binding: &eliot_plugin::peer::journal::Binding,
+) -> Result<Value> {
+    let params = serde_json::to_value(binding)
+        .map_err(|_| Error::new(ErrorCode::Internal, "encode retained Runtime start binding"))?;
+    let result = client
+        .call("runtime.start_readback", params, deadline())
+        .await?;
+    if result["native_ref"].as_str().is_none_or(str::is_empty)
+        || result["native_scope"].as_str().is_none_or(str::is_empty)
+    {
+        return Err(Error::new(
+            ErrorCode::NativeReadback,
+            "Runtime has no retained native session for the original start",
+        ));
+    }
+    Ok(result)
+}
+
 struct TaskPluginEntry {
     endpoint: PluginEndpoint,
     process: Arc<AsyncMutex<TaskPluginProcess>>,
@@ -627,7 +746,12 @@ async fn open_runtime_journal(
     eliot_plugin::peer::journal::Journal::open(path, binding, create).await
 }
 
-async fn replay_agent_source(host: &HostState, agent_id: &str, generation: i64) -> Result<()> {
+async fn replay_agent_source(
+    host: &HostState,
+    agent_id: &str,
+    generation: i64,
+    producer_exited: bool,
+) -> Result<()> {
     use eliot_plugin::peer::journal::{Batch, Binding};
     let start = host
         .store
@@ -648,14 +772,42 @@ async fn replay_agent_source(host: &HostState, agent_id: &str, generation: i64) 
     let Some(journal) = open_runtime_journal(&host.data_root, binding.clone(), false).await? else {
         return Ok(());
     };
+    let mut retained = false;
     for (frame, digest, batch) in journal.pending().await? {
-        let Batch::Agent { batch, refused } = batch else {
+        let Batch::Agent { mut batch, refused } = batch else {
             return Err(Error::new(
                 ErrorCode::SourceIntegrity,
                 "Agent journal contains an unrelated source",
             ));
         };
-        let batch = eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?;
+        let batch = if journal.is_producer_source(frame).await? {
+            if !producer_exited {
+                retained = true;
+                continue;
+            }
+            let agent = host
+                .store
+                .lock()
+                .await
+                .get_agent(agent_id)?
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Runtime journal's Agent is no longer retained",
+                    )
+                })?;
+            let policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
+            let secrets = host
+                .secrets
+                .lock_recover()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            source_intake::apply_command_guard(&mut batch, &policy, &secrets)?;
+            eliot_store::PreparedSourceBatch::new(batch, &secrets)?
+        } else {
+            eliot_store::PreparedSourceBatch::from_source_journal(batch, refused)?
+        };
         {
             let mut store = host.store.lock().await;
             let commit = store.put_batch(batch, now_ms())?;
@@ -664,6 +816,9 @@ async fn replay_agent_source(host: &HostState, agent_id: &str, generation: i64) 
             journal.ack(frame, digest, &commit.ack).await?;
         }
     }
+    if retained {
+        return Ok(());
+    }
     host.store
         .lock()
         .await
@@ -671,11 +826,79 @@ async fn replay_agent_source(host: &HostState, agent_id: &str, generation: i64) 
 }
 
 impl PluginHost {
+    #[cfg(windows)]
+    async fn runtime_bootstrap(
+        &self,
+        binding: eliot_plugin::peer::journal::Binding,
+        namespace: &str,
+        key: &str,
+        generation: i64,
+    ) -> Result<crate::platform::windows::runtime::Bootstrap> {
+        crate::platform::windows::runtime::Bootstrap::new(
+            binding,
+            crate::platform::custody::agent_custody_name(namespace, key, generation),
+            eliot_client::identity_data_scope(&self.state.data_root),
+            &self.state.owner_token,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "The plugin host passes the fully prepared command to platform custody."
+    )]
+    async fn start_plugin_process(
+        &self,
+        command: ProcessCommand,
+        namespace: &str,
+        custody_key: &str,
+        generation: i64,
+        harness: &str,
+        binding: eliot_plugin::peer::journal::Binding,
+    ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
+        #[cfg(windows)]
+        if HarnessCapabilities::of(harness).local_runtime {
+            let bootstrap = self
+                .runtime_bootstrap(binding, namespace, custody_key, generation)
+                .await
+                .map_err(AgentSpawnError::NotSpawned)?;
+            let mut command = command;
+            command.arg("--detached-runtime");
+            let (child, identity) =
+                crate::platform::windows::runtime::spawn_detached(command, &bootstrap.boot_id)?;
+            return Ok(StartingPlugin::Detached {
+                child: Box::new(child),
+                identity,
+                bootstrap,
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = binding;
+        self.state
+            .agent_custodies
+            .spawn(custody_key, || {
+                OwnedChild::spawn_agent(
+                    command,
+                    namespace,
+                    custody_key,
+                    generation,
+                    HarnessCapabilities::of(harness).windows_detached_stdio,
+                )
+            })
+            .map(StartingPlugin::Owned)
+    }
+
     /// Ordinary Agent batches are journaled by the authenticated daemon-side
     /// transport. The new daemon has the writer lock, and must finish that
     /// work before the Store closes the old generation's native sources.
-    pub(crate) async fn recover_agent_journals(&self) -> Result<()> {
+    pub(crate) async fn recover_agent_journals(&self) -> Result<Vec<eliot_core::Event>> {
         let mut after = None;
+        #[cfg(windows)]
+        let mut attachments = Vec::new();
+        #[cfg(windows)]
+        let mut readbacks = Vec::new();
+        #[cfg(not(windows))]
+        let readbacks = [];
         loop {
             let (agents, more) = self
                 .state
@@ -688,15 +911,310 @@ impl PluginHost {
                 if agent.observe_only || agent.generation == 0 {
                     continue;
                 }
-                replay_agent_source(&self.state, &agent.id, agent.generation).await.map_err(|error| Error::new(error.code, format!(
+                replay_agent_source(&self.state, &agent.id, agent.generation, false).await.map_err(|error| Error::new(error.code, format!(
                     "Runtime source recovery requires evidence for {} generation {}. {} Preserve the journal and matching Store, then retry startup.",
                     agent.id, agent.generation, error.message,
                 )))?;
+                #[cfg(windows)]
+                if HarnessCapabilities::of(&agent.harness).local_runtime
+                    && matches!(
+                        agent.state,
+                        AgentState::Idle
+                            | AgentState::Busy
+                            | AgentState::Waiting
+                            | AgentState::Starting
+                    )
+                {
+                    let outcome = match self.agent_adoption(&agent).await {
+                        Ok(attachment) => {
+                            let proof = eliot_store::RuntimeReadback::Verified {
+                                start_op_id: attachment.start.id.clone(),
+                                process: attachment.child.root_process_identity()?,
+                                native_scope: attachment.native_scope.clone(),
+                                native_ref: attachment.native_ref.clone(),
+                            };
+                            attachments.push(attachment);
+                            proof
+                        }
+                        Err(error) => {
+                            if error.code == ErrorCode::ProcessGone {
+                                replay_agent_source(&self.state, &agent.id, agent.generation, true)
+                                    .await?;
+                            }
+                            let reason = match error.code {
+                                ErrorCode::ProcessGone => "The recorded Runtime already exited",
+                                ErrorCode::ProcessCustodyUnrecorded => {
+                                    "The original start has no exact retained Runtime process identity"
+                                }
+                                ErrorCode::SourceIntegrity => {
+                                    "The retained start has no matching Runtime journal"
+                                }
+                                ErrorCode::ProcessIdentity | ErrorCode::ScopeMismatch => {
+                                    "The Runtime connection did not prove its original start, boot and process birth"
+                                }
+                                ErrorCode::NativeReadback => {
+                                    "The original native session could not be read back"
+                                }
+                                _ => {
+                                    "The authenticated Runtime attachment could not be reestablished"
+                                }
+                            };
+                            eliot_store::RuntimeReadback::Refused(reason)
+                        }
+                    };
+                    readbacks.push(eliot_store::AgentRuntimeReadback {
+                        agent: agent.id,
+                        generation: agent.generation,
+                        outcome,
+                    });
+                }
             }
             if !more {
-                return Ok(());
+                break;
             }
         }
+        let events = self
+            .state
+            .store
+            .lock()
+            .await
+            .recover_on_restart(&readbacks, now_ms())?;
+        #[cfg(windows)]
+        for attachment in attachments {
+            if events.iter().any(|event| {
+                event.kind == "agent.runtime_adopted"
+                    && event.agent.as_deref() == Some(attachment.agent.id.as_str())
+                    && event.generation == Some(attachment.agent.generation)
+            }) {
+                self.install_adopted_agent(attachment).await?;
+            }
+        }
+        Ok(events)
+    }
+
+    #[cfg(windows)]
+    async fn agent_adoption(&self, agent: &Agent) -> Result<AdoptableAgent> {
+        use eliot_plugin::peer::journal::Binding;
+        let missing = || {
+            Error::new(
+                ErrorCode::ProcessCustodyUnrecorded,
+                "No retained Agent start or Runtime process identity",
+            )
+        };
+        let generation = agent.generation;
+        let owner = format!("agent:{}#{generation}", agent.id);
+        let (start, namespace, agent_token) = {
+            let store = self.state.store.lock().await;
+            let start = store
+                .generation_start_command(&agent.id, generation)?
+                .ok_or_else(missing)?;
+            let namespace = store
+                .generation_custody_namespace(&agent.id, generation)?
+                .ok_or_else(missing)?;
+            let token = store
+                .get_agent_token(&agent.id, generation)?
+                .ok_or_else(missing)?;
+            (start, namespace, token)
+        };
+        let mut cursor = None;
+        let mut process = None;
+        loop {
+            let page =
+                self.state
+                    .store
+                    .lock()
+                    .await
+                    .list_processes(&owner, cursor.as_ref(), 128)?;
+            for record in &page {
+                if record.role == "plugin"
+                    && record.state != eliot_core::ProcessState::Exited
+                    && process.replace(record.identity.clone()).is_some()
+                {
+                    return Err(missing());
+                }
+            }
+            if page.len() < 128 {
+                break;
+            }
+            cursor = page.last().map(|record| record.identity.clone());
+        }
+        let identity = process.ok_or_else(missing)?;
+        let binding = Binding {
+            scope: AgentKey {
+                id: agent.id.clone(),
+                generation,
+            }
+            .execution_scope(),
+            start_op_id: start.id.clone(),
+            start_rev: None,
+        };
+        let journal = open_runtime_journal(&self.state.data_root, binding.clone(), false)
+            .await?
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "No journal for the retained Agent start",
+                )
+            })?;
+        let bootstrap = self
+            .runtime_bootstrap(binding.clone(), &namespace, &agent.id, generation)
+            .await?;
+        if !crate::platform::exact_process_alive(&identity)? {
+            return Err(Error::new(
+                ErrorCode::ProcessGone,
+                "Retained Agent Runtime exited",
+            ));
+        }
+        let stream = bootstrap.attach(&identity, false).await?;
+        let (reader, writer) = tokio::io::split(stream);
+        let connection = PluginConnection::new(reader, writer);
+        let readback = read_runtime_start(&connection.client(), &binding).await?;
+        let native_ref = readback["native_ref"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let native_scope = readback["native_scope"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if agent.native_scope.as_deref() != Some(native_scope.as_str()) {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Runtime native scope differs from its retained Agent",
+            ));
+        }
+        let manifest: PluginManifest = serde_json::from_value(readback["manifest"].clone())
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::Unsupported,
+                    "Retained Codex Runtime has no compatible manifest",
+                )
+            })?;
+        manifest_source_plan(&manifest, &agent.harness)?;
+        let verbs = manifest.verbs.into_iter().collect();
+        let credential = bootstrap.source_credential();
+        let (target_environment, _) = build_target_environment(
+            &self.state.data_root,
+            self.state.stand_store_root.as_deref(),
+            agent,
+            &agent_token,
+        )?;
+        let source_credentials = source_secret_snapshot(
+            &agent.profile_snapshot,
+            &target_environment,
+            vec![
+                self.state.owner_token.clone(),
+                credential.clone(),
+                agent_token.clone(),
+            ],
+        );
+        let command_guard_policy = CommandGuardPolicy::from_profile(&agent.profile_snapshot)?;
+        let child = OwnedChild::detached_runtime(identity, bootstrap.job_name)?;
+        Ok(AdoptableAgent {
+            agent: agent.clone(),
+            start,
+            child,
+            connection,
+            journal,
+            agent_token,
+            credential,
+            native_scope,
+            native_ref,
+            verbs,
+            source_credentials,
+            command_guard_policy,
+        })
+    }
+
+    #[cfg(windows)]
+    async fn install_adopted_agent(&self, attachment: AdoptableAgent) -> Result<()> {
+        let AdoptableAgent {
+            agent,
+            start,
+            child,
+            connection,
+            journal,
+            agent_token,
+            credential,
+            verbs,
+            source_credentials,
+            command_guard_policy,
+            ..
+        } = attachment;
+        let key = AgentKey {
+            id: agent.id.clone(),
+            generation: agent.generation,
+        };
+        let child = self
+            .state
+            .agent_custodies
+            .register(&agent.id, child)
+            .map_err(AgentSpawnError::into_error)?;
+        self.state
+            .monitoring
+            .attach(&agent, child.observer()?)
+            .await?;
+        self.state
+            .agent_credentials
+            .lock_recover()
+            .insert((key.id.clone(), key.generation), agent_token);
+        self.state
+            .secrets
+            .lock_recover()
+            .extend(source_credentials.iter().cloned());
+        let capture = eliot_plugin::spawn_stderr(
+            tokio::io::empty(),
+            Arc::new(SecretPolicy::new(source_credentials.iter())),
+        );
+        let stderr = capture.view();
+        let client = connection.client();
+        let (sender, messages) = mpsc::channel(16);
+        self.state.running.lock_recover().0.insert(
+            key.execution_scope(),
+            RunningPlugin::Agent(RuntimeEntry {
+                sender,
+                start_command_id: start.id.clone(),
+                verbs,
+                endpoint: PluginEndpoint {
+                    client: client.clone(),
+                    journal: journal.clone(),
+                    stderr: stderr.clone(),
+                    source_credentials: Arc::clone(&source_credentials),
+                },
+            }),
+        );
+        let event_task = tokio::spawn(serve_plugin_requests(
+            connection,
+            EventSource {
+                store: Arc::clone(&self.state.store),
+                bus: self.state.bus.clone(),
+                monitoring: self.state.monitoring.clone(),
+                source_credentials: Arc::clone(&source_credentials),
+                state: Arc::downgrade(&self.state),
+                key: key.clone(),
+                agent_id: key.id.clone(),
+                generation: key.generation,
+                expected_credential: credential.clone(),
+                observation: None,
+                command_guard_policy,
+                journal: Some(journal.clone()),
+            },
+        ));
+        let actor = actor::ReadyAgentActor {
+            state: Arc::downgrade(&self.state),
+            monitoring: self.state.monitoring.clone(),
+            key,
+            agent,
+            journal,
+            plugin_credential: credential,
+            source_credentials,
+            stderr,
+        };
+        tokio::spawn(async move {
+            let _ = actor::run_ready_agent(actor, Some(child), client, event_task, messages).await;
+            drop(capture);
+        });
+        Ok(())
     }
 
     #[allow(
@@ -839,7 +1357,7 @@ impl PluginHost {
                 "Agent profile snapshot must be a JSON object",
             ));
         }
-        let deadlines = if agent.harness == "codex"
+        let deadlines = if HarnessCapabilities::of(&agent.harness).local_runtime
             && matches!(command.verb.as_str(), "launch" | "resume")
             && !agent.is_automatic_provider_probe()
             && !agent.is_harness_check()
@@ -1036,17 +1554,14 @@ impl PluginHost {
             remove_empty_instance_dir(&instance_dir);
             return Err(error);
         }
-        let journal = open_runtime_journal(
-            &self.state.data_root,
-            eliot_plugin::peer::journal::Binding {
-                scope: key.execution_scope(),
-                start_op_id: command.id.clone(),
-                start_rev: None,
-            },
-            true,
-        )
-        .await?
-        .expect("creating a journal returns a writer");
+        let binding = eliot_plugin::peer::journal::Binding {
+            scope: key.execution_scope(),
+            start_op_id: command.id.clone(),
+            start_rev: None,
+        };
+        let journal = open_runtime_journal(&self.state.data_root, binding.clone(), true)
+            .await?
+            .expect("creating a journal returns a writer");
         let prepared_mcp =
             if let Some(layout) = HarnessCapabilities::of(&agent.harness).prepared_mcp_config {
                 match mcp_sources::prepare(layout, &agent, &target_environment, &instance_dir) {
@@ -1059,18 +1574,6 @@ impl PluginHost {
             } else {
                 None
             };
-        let source_credentials = source_secret_snapshot(
-            &agent.profile_snapshot,
-            &target_environment,
-            vec![
-                self.state.owner_token.clone(),
-                agent_token.clone(),
-                credential.clone(),
-            ],
-        );
-        if let Some(source_state) = source_state.as_mut() {
-            crate::redaction::redact_value(source_state, &source_credentials);
-        }
         {
             let mut credentials = self.state.agent_credentials.lock_recover();
             credentials.insert((key.id.clone(), key.generation), agent_token.clone());
@@ -1096,8 +1599,8 @@ impl PluginHost {
         // (never argv or environment): only reports carrying it and the owned
         // PID count as plugin crashes.
         let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
-        let spawned = self.spawn_plugin(&agent, &instance_dir).await;
-        let mut child = match spawned {
+        let spawned = self.spawn_plugin(&agent, binding).await;
+        let starting = match spawned {
             Ok(child) => {
                 *may_have_spawned = true;
                 child
@@ -1116,6 +1619,39 @@ impl PluginHost {
             }
         };
         let spawned_at = Instant::now();
+        if starting.is_detached() {
+            let now = now_ms();
+            let events = self.state.store.lock().await.observe_processes(
+                &agent.id,
+                agent.generation,
+                &[eliot_core::ProcessRecord {
+                    identity: starting.identity()?,
+                    owner: format!("agent:{}#{}", agent.id, agent.generation),
+                    role: "plugin".to_owned(),
+                    state: eliot_core::ProcessState::Running,
+                    exit_code: None,
+                    updated_at: now,
+                }],
+                now,
+            )?;
+            self.state.bus.publish(&events);
+        }
+        let credential = starting.source_credential(credential);
+        let source_credentials = source_secret_snapshot(
+            &agent.profile_snapshot,
+            &target_environment,
+            vec![
+                self.state.owner_token.clone(),
+                agent_token,
+                credential.clone(),
+            ],
+        );
+        if let Some(source_state) = source_state.as_mut() {
+            crate::redaction::redact_value(source_state, &source_credentials);
+        }
+        let (child, connection, stderr) = starting
+            .attach(&self.state.agent_custodies, &agent.id, &crash_nonce)
+            .await?;
         let observer = match child.observer() {
             Ok(observer) => observer,
             Err(error) => {
@@ -1142,30 +1678,6 @@ impl PluginHost {
                 .await);
         }
         self.state.secrets.lock_recover().insert(credential.clone());
-        let stdin = child.take_stdin();
-        let stdout = child.take_stdout();
-        let stderr = child.take_stderr();
-        let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
-            let error = self
-                .cleanup_startup_setup_failure(
-                    child,
-                    &agent,
-                    &key,
-                    Error::new(
-                        ErrorCode::ProcessPipes,
-                        "Agent plugin did not expose all three owned pipes",
-                    ),
-                    "swarm.start.process_pipes",
-                )
-                .await;
-            self.remove_plugin_secret(&credential);
-            return Err(error);
-        };
-
-        // The plugin reads this line before anything else. A write failure
-        // means the plugin already exited; the owned exit path settles it.
-        let mut stdin = stdin;
-        write_plugin_crash_nonce(&mut stdin, &crash_nonce).await;
         let telemetry_policy = Arc::new(SecretPolicy::new(source_credentials.iter()));
         let debug_policy = Arc::clone(&telemetry_policy);
         let debug_agent = agent.id.clone();
@@ -1203,7 +1715,6 @@ impl PluginHost {
         );
         let stderr_view = stderr_capture.view();
 
-        let connection = PluginConnection::new(stdout, stdin);
         let client = connection.client();
         let event_task = tokio::spawn(serve_plugin_requests(
             connection,
@@ -2335,8 +2846,8 @@ impl PluginHost {
     async fn spawn_plugin(
         &self,
         agent: &Agent,
-        _instance_dir: &Path,
-    ) -> std::result::Result<OwnedChild, AgentSpawnError> {
+        binding: eliot_plugin::peer::journal::Binding,
+    ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         let workspace = agent.workspace.as_deref().ok_or_else(|| {
             AgentSpawnError::NotSpawned(Error::new(
                 ErrorCode::Invalid,
@@ -2359,15 +2870,15 @@ impl PluginHost {
         let command = self
             .plugin_command(&agent.harness, Path::new(workspace), true)
             .map_err(AgentSpawnError::NotSpawned)?;
-        self.state.agent_custodies.spawn(&agent.id, || {
-            OwnedChild::spawn_agent(
-                command,
-                &namespace,
-                &agent.id,
-                agent.generation,
-                HarnessCapabilities::of(&agent.harness).windows_detached_stdio,
-            )
-        })
+        self.start_plugin_process(
+            command,
+            &namespace,
+            &agent.id,
+            agent.generation,
+            &agent.harness,
+            binding,
+        )
+        .await
     }
 
     pub(crate) async fn authorize_local_owner(
@@ -4815,7 +5326,7 @@ async fn settle_drained_source_exit(
             let host = state
                 .upgrade()
                 .ok_or_else(|| Error::new(ErrorCode::Unavailable, "plugin host is unavailable"))?;
-            replay_agent_source(&host, &key.id, key.generation).await?;
+            replay_agent_source(&host, &key.id, key.generation, exited).await?;
             record_root_exit_gap(state, key, reason).await?;
             let mut store = timeout_at(deadline(), host.store.lock())
                 .await

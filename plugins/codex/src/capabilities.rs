@@ -235,6 +235,7 @@ pub fn declaration() -> HarnessCapabilities {
         native_child_families: NATIVE_CHILD_FAMILIES,
         executable_stems: &["codex"],
         windows_detached_stdio: true,
+        local_runtime: true,
         version_prefixes: &["codex-cli", "codex"],
         input_token_accounting: InputTokenAccounting::IncludesCacheReads,
         ..HarnessCapabilities::default()

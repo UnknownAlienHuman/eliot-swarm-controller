@@ -1920,6 +1920,15 @@ why = "политика DACL приватного каталога"
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-daemon/src/platform/windows/runtime.rs"
+fate = "keep"
+stage = 6
+target = "runtime.md"
+take = "Authenticated named-pipe attachment, verified Windows breakaway, and exact Runtime process observation."
+why = "Binds a detached Windows Runtime and its authenticated attachment to the existing start and custody identities."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/platform/worktree_guard.rs"
 fate = "keep"
 stage = 4
