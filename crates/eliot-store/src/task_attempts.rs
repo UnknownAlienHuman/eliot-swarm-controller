@@ -4179,7 +4179,7 @@ pub(super) fn continue_task_provider_tx(
             (scope IN (?1,?2) OR mapped_scope IN (?1,?2)) AND scope IS NOT ?3)
           OR NOT EXISTS(SELECT 1 FROM task_attempt_custody
             WHERE task_id=?4 AND attempt_id=?5 AND native_ref IS NOT NULL AND stop_proof_json IS NOT NULL)
-          OR EXISTS(SELECT 1 FROM tasks t WHERE id=?4 AND (wall_left_min=0 OR usd_left=0
+          OR EXISTS(SELECT 1 FROM tasks t WHERE id=?4 AND (wall_left_ms=0 OR usd_left<=0
             OR EXISTS(SELECT 1 FROM json_each(t.depends) dep
               WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done'))))",
         params![route, account, probe_hold, task, attempt.id],
