@@ -348,15 +348,25 @@ fn report_exit(result: Result<u8, Failure>) -> ExitCode {
 async fn run_plugin_command(command: PluginCommand, detached_runtime: bool) -> Result<u8, Failure> {
     if detached_runtime {
         #[cfg(any(windows, target_os = "linux"))]
-        if matches!(command, PluginCommand::Codex) {
-            eliot_daemon::run_detached_codex_runtime(eliot_plugin_codex::run_attached_codex)
-                .await
-                .map_err(|error| Failure::new(1, error.to_string()))?;
-            return Ok(0);
+        {
+            let result = match command {
+                PluginCommand::Codex => {
+                    eliot_daemon::run_detached_runtime(eliot_plugin_codex::run_attached_codex).await
+                }
+                PluginCommand::Opencode => {
+                    eliot_daemon::run_detached_runtime(eliot_plugin_opencode::run_attached_opencode)
+                        .await
+                }
+                _ => return Err(Failure::new(1, "This harness has no detached Runtime")),
+            };
+            return result
+                .map(|()| 0)
+                .map_err(|error| Failure::new(1, error.to_string()));
         }
+        #[cfg(not(any(windows, target_os = "linux")))]
         return Err(Failure::new(
             1,
-            "Detached Runtime requires Codex on Windows or the supervised Linux image",
+            "Detached Runtime requires Windows or the supervised Linux image",
         ));
     }
     match command {

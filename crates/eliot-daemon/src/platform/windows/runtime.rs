@@ -44,11 +44,19 @@ pub(crate) struct DetachedProcess {
 
 impl DetachedProcess {
     pub(crate) fn open(identity: ProcessIdentity) -> Result<Self> {
-        let handle = eliot_client::platform::windows::verified_process(
+        let handle = match eliot_client::platform::windows::verified_process(
             identity.pid,
             identity.start_time,
             PROCESS_TERMINATE,
-        )?;
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if !retained_root_alive(&identity)? {
+                    return Err(runtime_exited());
+                }
+                return Err(error);
+            }
+        };
         Ok(Self { identity, handle })
     }
 
@@ -239,10 +247,7 @@ impl Bootstrap {
                                 && error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))) =>
                 {
                     if process.try_wait()?.is_some() {
-                        return Err(Error::new(
-                            ErrorCode::ProcessGone,
-                            "Runtime exited before attachment",
-                        ));
+                        return Err(runtime_exited());
                     }
                     #[expect(
                         clippy::disallowed_methods,
@@ -253,7 +258,10 @@ impl Bootstrap {
                 Err(error) => return Err(io_error("open retained Runtime pipe", error)),
             }
         };
-        if pipe_server_pid(&stream)? != identity.pid || process.try_wait()?.is_some() {
+        if process.try_wait()?.is_some() {
+            return Err(runtime_exited());
+        }
+        if pipe_server_pid(&stream)? != identity.pid {
             return Err(Error::new(
                 ErrorCode::ProcessIdentity,
                 "Runtime pipe server does not match its exact retained process",
@@ -263,10 +271,7 @@ impl Bootstrap {
         timeout_at(started + ATTACH_TIMEOUT, async move {
             self.authenticate(pipe, identity).await?;
             if process.try_wait()?.is_some() {
-                return Err(Error::new(
-                    ErrorCode::ProcessGone,
-                    "Runtime exited during attachment",
-                ));
+                return Err(runtime_exited());
             }
             Ok(())
         })
@@ -276,8 +281,15 @@ impl Bootstrap {
     }
 }
 
-/// Internal executable entrypoint for the detached Codex adapter.
-pub async fn run_detached_codex_runtime<F, R>(run: R) -> Result<()>
+fn runtime_exited() -> Error {
+    custody_error(
+        ErrorCode::ProcessGone,
+        "The recorded Windows Runtime exited",
+    )
+}
+
+/// Internal executable entrypoint for a detached native adapter.
+pub async fn run_detached_runtime<F, R>(run: R) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
     R: FnOnce(
@@ -361,16 +373,14 @@ pub(crate) async fn terminate_retained(
     if retained_root_alive(identity)? {
         match DetachedProcess::open(identity.clone()) {
             Ok(mut root) => {
-                if let Err(error) = root.terminate()
-                    && root.try_wait()?.is_none()
-                {
-                    return Err(error);
-                }
+                // TerminateProcess can fail while another caller is ending the
+                // process. Observe the pinned handle before deciding custody.
+                let termination = root.terminate();
                 timeout_at(until, root.wait())
                     .await
-                    .map_err(|_| retained_exit_unproven())??;
+                    .map_err(|_| termination.err().unwrap_or_else(retained_exit_unproven))??;
             }
-            Err(error) if retained_root_alive(identity)? => return Err(error),
+            Err(error) if error.code != ErrorCode::ProcessGone => return Err(error),
             Err(_) => {}
         }
     }
@@ -522,12 +532,14 @@ async fn serve_attachments(
             Ok(Ok(()))
         ) {
             awaiting_first = false;
-            let (reader, writer) = tokio::io::split(server);
+            // Reserve the next server before the peer drops the old instance.
+            // Only the initial bind claims the first instance of the pipe.
+            let next = super::create_pipe_server(endpoint, false)?;
+            let (reader, writer) = tokio::io::split(std::mem::replace(&mut server, next));
             let peer = Peer::from_io(reader, writer);
             connection.send_replace(Some(peer.client()));
             peer.forward_requests(requests.clone()).await;
             connection.send_replace(None);
-            server = super::create_pipe_server(endpoint, true)?;
         } else {
             server
                 .disconnect()

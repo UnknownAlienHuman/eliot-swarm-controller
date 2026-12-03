@@ -7,7 +7,9 @@ use eliot_core::api::harness::{
     NativeAuthState, NativeQuotaReadback, NativeRoute, ProfileCapabilities,
 };
 use eliot_core::api::native_profile::NativeSubagentsPolicy;
-use eliot_core::api::{ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting};
+use eliot_core::api::{
+    ConfigureSessionMode, HarnessCapabilities, InputTokenAccounting, TaskRouteCapability,
+};
 use eliot_plugin::capabilities::{adhoc_launch, quota_readback};
 
 pub fn declaration() -> HarnessCapabilities {
@@ -16,6 +18,14 @@ pub fn declaration() -> HarnessCapabilities {
             launch: true,
             resume: true,
         }),
+        task_route_minimum: Some([2, 4, 3]),
+        task_route_capabilities: &[
+            TaskRouteCapability::StartWithExplicitEnvironment,
+            TaskRouteCapability::StructuredTurnCompletion,
+            TaskRouteCapability::Stop,
+            TaskRouteCapability::ReadSessionById,
+            TaskRouteCapability::ResumeSessionById,
+        ],
         catalogue_provider: eliot_core::api::harness::CatalogueProvider::ModelPrefix,
         instruction_inventory: crate::instructions::INSTRUCTION_INVENTORY,
         model_login_source: Some(eliot_core::api::harness::ModelLoginSource::Files {
@@ -127,6 +137,7 @@ pub fn declaration() -> HarnessCapabilities {
         backfill_failed_turn_readback: true,
         executable_stems: &["opencode"],
         windows_detached_stdio: true,
+        detached_runtime: true,
         version_prefixes: &["opencode"],
         input_token_accounting: InputTokenAccounting::ExcludesCacheWrites,
         output_excludes_reasoning: true,

@@ -211,7 +211,7 @@ Open alongside earlier stages.
   Needs: item 2 and the retained Store backup and control-log boundary.
 - [ ] **Preserve settings and approval on both scopes.** Freeze the config revision with each send. Keep Store-only effort separate from launch effort and a native setter. Wait for an earlier setter to settle at a safe boundary and read back unknown against its original scope, op_id and native session. Retain ordinary chat settings and approval. A new Task model requires a new bounded Attempt.
   Needs: items 1 and 2 and the existing configure and dispatch owners.
-- [ ] **Qualify OpenCode on the common Runtime.** Port the existing [OpenCode](implementation/plugins/opencode.md) start, delivery, interrupt and retained-session evidence onto the shared path. Prove both ExecutionScopes on an installed version and expose unsupported capabilities explicitly. Keep the bounded native history and transport readers. General ACP extraction belongs with its first qualified ACP route.
+- [x] **Qualify OpenCode on the common Runtime.** Port the existing [OpenCode](implementation/plugins/opencode.md) start, delivery, interrupt and retained-session evidence onto the shared path. Prove both ExecutionScopes on an installed version and expose unsupported capabilities explicitly. Keep the bounded native history and transport readers. General ACP extraction belongs with its first qualified ACP route.
   Needs: items 3–8.
 - [x] **Report exhausted daemon restarts outside the daemon.** Use one limit of four starts in four minutes. Keep the systemd user unit limits and report `start-limit-hit`. Supervise daemon exits inside the per-user Windows scheduled action. On exhaustion the image supervisor records the failure in the data volume and exits nonzero so Docker applies its restart policy. Show the reason and recovery action in `swarm status` while the daemon is down. On recovery, import the stable crash identity into one redacted owner Envelope. Prove the Windows path and the Linux image path without a running daemon.
   Needs: items 5 and 6 and the existing crash records and owner inbox.
@@ -286,7 +286,7 @@ Open alongside earlier stages.
   Needs: Stage 2 item 6, Stage 3 items 2 and 6, and Stage 6 items 2 and 3. Stage 7 item 11 supplies current-turn steer on Windows. Starts independently of the callback slice.
 
 - [ ] **Admit one bounded Task Stop continuation.** Apply the existing F/K definitions and Task counter in the Store transaction that retains the outcome by original callback key and digest. Bind the exact executor, turn and current revision. Give a continuation only for an actionable committed correction, such as the current red CheckRun. A Note can supply evidence. Duplicate callbacks return the retained outcome within the original live deadline, and a changed digest conflicts. After three committed blocks without a proven change in both F and K, allow the fourth Stop and let the existing turn detector decide. Timeout, stale scope and Store outage release the callback. Retained observations can be reconciled after reconnect without a delayed block or a second counter. Keep submitted-result checks and false-done recovery independent.
-  Needs: Stage 3 items 6 and 7, Stage 6 item 2, and Stage 8 item 1. A continuation that carries a durable correction uses Stage 8 item 2.
+  Needs: Stage 3 items 6 and 7, Stage 6 item 2, and Stage 8 item 1. A durable correction uses Stage 8 item 2. The selected harness must provide an authenticated Stop invocation ID preserved across retries and apply the reply only to that invocation within its original deadline. **None qualified yet.** Codex 0.173.0 Stop input identifies the session and turn, and app-server reports a handler ID in lifecycle notifications. Claude Code 2.1.335 command Stop input provides session fields and continuation state. [Codex Stop input](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/hooks/src/schema.rs#L589-L604), [handler ID](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/hooks/src/engine/mod.rs#L227-L234), [app-server protocol](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/app-server-protocol/src/protocol/common.rs#L2117-L2119), [Claude Code Stop input](https://code.claude.com/docs/en/hooks#stop-input).
 
 - [ ] **Restore the current Task context after native compaction.** Use the committed Task snapshot and Stage 6 safe revision boundary. Use one qualified post-compaction context path per route, or attach the scoped packet to the next eligible input when the event is absent or fails. Recheck the current authorized revision before returning the bounded brief and relevant evidence. Discard a stale packet and reread after revision acknowledgement. Preserve original start, turn and Delivery receipts and the existing compaction lifecycle.
   Needs: Stage 2 items 2 and 6, Stage 6 item 2, and Stage 8 items 1 and 2.
@@ -303,41 +303,55 @@ Open alongside earlier stages.
 
 Контекст: [store.md](implementation/store.md).
 
-**Цель.** Улучшать writer по измеренному ожиданию и задержке, сохраняя атомарность и ACK.
+**Цель.** Keep Task admission and progress responsive under load while preserving atomic outcomes, durable acknowledgements and recovery by the original ID.
 
-**Что появляется.** Единая операция транзакции; при доказанном выигрыше — групповая фиксация накопленных записей с результатом каждого элемента.
+Base — `63c08251b289277a878940b2080a4ed88cc8434c`, 2026-12-03.
+Open alongside earlier stages.
 
-- [ ] На одном SHA и одной машине измерить 600 секунд при 1/4/16 отправителях и с 10 настоящими агентами: ожидание writer и RPC→COMMIT p50/p99.
-- [ ] Сравнить существующую реализацию с общей транзакцией; группировать без искусственного окна, не более объявленного предела, SAVEPOINT на элемент.
-- [ ] Отдельный файл очереди/cache.db вводить лишь при измеренной причине. При p99 подтверждения ≤50 мс и ожидания writer ≤10 мс усложнение не делать, закрыть пункт объяснённым no_change.
+**Что появляется.** A measured baseline for the current writer, followed by a targeted change if a latency limit is missed.
 
-**Что удаляется.** Только измеренные дубли транзакций/глобальных блокировок после подключения безопасной замены; число мест lock не является доказательством узкого места. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 9`.
+- [ ] **Measure the shipped writer.** Run 600 seconds after warm-up for each of 1, 4 and 16 senders over real daemon IPC, with command admission, source batches and owner controls. Run a separate 600-second workload with 10 real managed Agents carrying Tasks through the Stage 8 flow. Measure p50/p99 from writer request to acquisition and from daemon RPC ingress to successful COMMIT by operation class. Record owner durable ACK separately and report offered load, committed throughput, refusals and unknown outcomes. Collect checkpoint and backup timing when these operations coincide with the tail. Extend the existing IPC probe only as needed to cover these boundaries.
+  Needs: the Stage 8 end-to-end Task path and its retained workload measurements.
+- [ ] **Fix the measured writer bottleneck.** Close as `no_change` if the baseline meets the latency limits and preserves the required outcomes. Otherwise change the single boundary that accounts for the miss. Move a blocking read to an existing committed snapshot if that wait drives the tail. If commit cost drives it, group only already-ready operations using the existing transaction path, the Store's batch cap and a savepoint per operation. Retain each known refusal before the outer COMMIT. After an unknown COMMIT, fence dispatch and resolve each original ID and digest before retry.
+  Needs: item 1 and a measured cause. `no_change` needs the baseline evidence only.
+- [ ] **Separate storage only for measured file contention.** Use `no_change` if the existing database meets the thresholds or the remaining miss has another cause. If contention from a named queue or cache workload still drives the miss, isolate only that workload and show that it improves the same comparison. Prefer rebuildable data. A durable queue needs same-ID readback and backup/restore coverage before it can acknowledge admission, and must preserve the atomic Store transition. Verify process interruption and restoration separately from any power-loss claim.
+  Needs: item 2's result. A storage change also needs evidence of residual contention from the proposed workload.
 
-**Критерии приёмки.** На целевой машине p99 подтверждения ≤50 мс; неизвестный COMMIT и отказ элемента сохраняют исход каждого id. Сценарии 12, 16, 22; сравнение до/после на одном baseline без подмены прототипом. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+**Что удаляется.** Retire only the transaction path or lock acquisition that the measured change replaces. The [Stage 9 code map](code-map.toml) identifies the relevant boundaries and callers.
 
-**Зависимости.** Этап 8, рабочий end-to-end поток и сохранённые замеры.
+**Критерии приёмки.** At the required load, RPC-to-COMMIT p99 is at most 50 ms and writer-wait p99 is at most 10 ms. Preserve revision and dependency fences, owner-control capacity and order, and post-COMMIT effect dispatch. Verify scenarios 12, 16 and 22, including lost ACK and an unresolved COMMIT. [scenarios.md](implementation/scenarios.md)
 
-**На реальной машине.** Windows владельца и Linux, фактический диск/SQLite; сбой питания отдельно от kill процесса.
+**Зависимости.** Item 1 needs the runnable Stage 8 flow. Later items use the retained baseline to decide whether a change is warranted.
+
+**На реальной машине.** Start with a private stand on the target Windows host. Test the shipped Linux image on its target storage to claim a Linux result. Record the actual Stage 8-capable build SHA, OS, disk, SQLite version and settings, seed Store and offered load. Compare the unchanged baseline and candidate SHAs on the same machine, configuration and workload for each platform.
 
 ## Этап 10. Секреты второго уровня
 
-Контекст: [security.md](implementation/security.md), [plugins/claude-code.md](implementation/plugins/claude-code.md).
+Context — [security.md](implementation/security.md), [config.md](implementation/config.md), [runtime.md](implementation/runtime.md), [OpenCode](implementation/plugins/opencode.md), [Claude Code](implementation/plugins/claude-code.md).
 
-**Цель.** Усилить изоляцию credential там, где механизм харнесса реально доступен и проверен.
+**Цель.** Only the harness reads its native credential files. Keep resolved secrets out of Swarm configuration, Store records, journals, fixtures and logs. The default local profile uses the owner's OS account with native login, tools, MCP and network access. Hardened protection is an explicit choice backed by evidence on the selected route.
 
-**Что появляется.** При измеренной необходимости — credential gateway с подстановкой вне процесса агента. Узнаваемые формы и payload redaction уже входят в этап 0; ProcessProfile, allowlist и SecretRef задаются на этапе 6.
+**Что появляется.** An OpenCode credential path that retires the remaining transfer, plus qualified opt-in protection where the harness and OS can enforce it. Reuse Stage 0 payload rejection and redaction, Stage 5 check and forge boundaries, and Stage 6 launch profiles and selected environment SecretRefs.
 
-- [ ] Проверить имена настроек и поведение sandbox на точной версии Claude; Linux/WSL2, macOS и native Windows оценивать отдельно.
-- [ ] Шлюз вводить после замера: агент получает заменитель, реальный ключ подставляется вне его процесса; отражённый заголовок не попадает в ответ.
-- [ ] Убирать старый путь изоляционного переноса входа только после работающей замены для конкретного харнесса.
+Base — `63c08251b289277a878940b2080a4ed88cc8434c`, 2026-12-03.
+Open alongside earlier stages.
 
-**Что удаляется.** Файлы с сырым credential внутри доступной агенту области там, где квалифицирована замена; прежние auth-пути по карте. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 10`.
+- [ ] **Replace the OpenCode login isolation transfer.** Use a qualified OpenCode-owned login path or the selected provider's approved environment SecretRef. Carry the same credential selection through model discovery, ordinary Agent start and resume, and the Task Runtime's owned server. Preserve the separate local-provider route, Console auth-list metadata, exact session readback and bounded custody. Report a missing or ambiguous selection at the existing admission boundary with its recovery action. Reconcile uncertain effects through the original native binding. Retire the selected export/import path once the replacement serves all callers, and use existing custody and cleanup to reclaim only retired stores created for the transfer.
+  Needs: Stage 6 items 1 and 9 and the existing native session and Workspace custody paths.
 
-**Критерии приёмки.** Канарейка не читается агентом и не возвращается отражённым заголовком. Неподдержанная платформа сохраняет явно названное исключение security, а не фиктивный успех критерия. Сценарий 8. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+- [ ] **Qualify an explicitly selected Claude Code shell credential policy.** Use the existing route doctor and the effective settings of the exact executable. For Claude Code 2.1.335, verify `sandbox.enabled`, `sandbox.failIfUnavailable`, `sandbox.allowUnsandboxedCommands`, and `sandbox.credentials.envVars` or `sandbox.credentials.files` on the selected supported shell surface. Masking requires trusted settings, a qualified `sandbox.network.tlsTerminate` configuration and the intended injection hosts. Linux and WSL2 document sentinel file masking. macOS documents file denial for that mode and needs separate Swarm qualification. Native Windows lacks the vendor shell sandbox. Qualify any required protection for file tools, hooks and MCP separately. Refuse an unverified required restriction with its reason and recovery action. [Sandbox scope and startup](https://code.claude.com/docs/en/sandboxing#what-runs-outside-the-sandbox), [credential masking](https://code.claude.com/docs/en/sandboxing#mask-credentials), [file behavior](https://code.claude.com/docs/en/sandboxing#mask-credential-files), [2.1.335 release](https://github.com/anthropics/claude-code/releases/tag/v2.1.335).
+  Needs: Stage 6 item 1 and a selected Claude route, executable and OS to qualify.
 
-**Зависимости.** Этап 6; проверенные capability и реальное основание стоимости шлюза.
+- [ ] **Use a credential gateway only for a measured gap.** If an explicitly selected hardened route cannot meet its required protection with a qualified native mechanism, record the gap and the cost before introducing a gateway for that route. Resolve the selected SecretRef in the gateway and give the agent a scoped substitute bound to the approved destination. Verify that the real value stays out of agent processes, reflected responses and Swarm persistence and diagnostics. Use the existing wait and readback paths for gateway unavailability and uncertain effects. Close as `no_change` when the native mechanism covers the measured need.
+  Needs: Stage 6 item 1 and measured evidence of the selected route's gap. For Claude, use item 2's qualification.
 
-**На реальной машине.** Каждая заявленная ОС/версия харнесса. Native Windows без маски остаётся ограничением, пока не проверен другой механизм.
+**Что удаляется.** The OpenCode transfer and its superseded callers, once the replacement is live. Native credential handling stays with the harness. See `python -I docs/swarm/tools/codemap.py --stage 10`.
+
+**Критерии приёмки.** Walk [scenario 8](implementation/scenarios.md). Exercise OpenCode model discovery, ordinary start and resume, and Task launch on the replacement. Verify selected and unavailable credentials and inspect Swarm events, journals, logs and exports for leakage using ephemeral canaries. For a claimed hardened route, prove the requested boundary and refusal when it is unavailable. Test that a masked value cannot be recovered from a response or diagnostics. Verify the default local route under the current owner account.
+
+**Зависимости.** The OpenCode replacement and Claude qualification can proceed independently. Gateway work is conditional on the measured gap.
+
+**На реальной машине.** Record the executable version, OS, policy surface and outcome for each claimed capability. Treat the Claude 2.1.335 vendor settings as documentation evidence until the selected Swarm route is exercised.
 
 ## Этап 11. Облако и удалённый MCP
 

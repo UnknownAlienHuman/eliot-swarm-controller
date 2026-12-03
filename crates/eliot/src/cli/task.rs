@@ -31,7 +31,7 @@ async fn submit_turn_control<R: Checked<Reply = TaskTurnControlReceipt>>(
         .check_reply(&receipt)
         .map_err(Failure::invalid_response)?;
     let exit_code = match receipt.state {
-        TaskTurnControlState::Applied => 0,
+        TaskTurnControlState::Applied | TaskTurnControlState::Queued => 0,
         TaskTurnControlState::Refused | TaskTurnControlState::Unsupported => 3,
         TaskTurnControlState::Unknown => 4,
     };

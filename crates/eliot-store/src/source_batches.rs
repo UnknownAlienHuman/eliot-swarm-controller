@@ -567,7 +567,12 @@ fn is_late_task_fact(event: &NativeEvent) -> bool {
     ) || (event.kind == "turn.notice"
         && matches!(
             event.data["code"].as_str(),
-            Some("runtime_deadline" | "task_shutdown_interrupt" | "task_turn_control_receipt")
+            Some(
+                "runtime_deadline"
+                    | "task_shutdown_interrupt"
+                    | "task_turn_control_receipt"
+                    | "task_correction_receipt"
+            )
         ))
 }
 
@@ -621,8 +626,12 @@ impl Store {
     pub fn restore_agent_source_ack(
         &self,
         prepared: &PreparedSourceBatch,
+        native_producer: Option<(&str, i64)>,
     ) -> Result<Option<BatchAck>> {
         let batch = prepared.as_batch();
+        if let Some(producer) = native_producer {
+            native_children::require_retained_grant(&self.connection, producer, batch)?;
+        }
         let agent = parse_agent_id(&batch.agent_id)?;
         let Some(source) =
             load_source_state(&self.connection, agent, batch.generation, &batch.source)?
@@ -946,7 +955,19 @@ impl Store {
                 continue;
             }
             if event.kind == "turn.notice" && event.data["code"] == "task_turn_control_receipt" {
-                task_attempts::validate_turn_control_fact(&tx, runtime, &scope, event)?;
+                task_attempts::validate_turn_control_fact(
+                    &tx,
+                    runtime,
+                    &scope,
+                    event,
+                    current && refused.binary_search(&index).is_err(),
+                )?;
+            }
+            if event.kind == "turn.notice"
+                && event.data["code"] == "task_correction_receipt"
+                && refused.binary_search(&index).is_err()
+            {
+                task_attempts::settle_task_input_corrections(&tx, runtime, &scope, event)?;
             }
             let family = if refused.binary_search(&index).is_ok() {
                 "source"

@@ -400,10 +400,10 @@ mod task_integration;
 mod tasks;
 pub use task_attempts::{
     TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
-    TaskClaimInput, TaskClaimOutcome, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
-    TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTerminalReadback,
-    TaskTurnAdmission, TaskTurnCapture, TaskWorkspaceCustody, TaskWorkspaceCustodyRow,
-    TaskWorkspaceHandoff,
+    TaskClaimInput, TaskClaimOutcome, TaskCorrectionReadback, TaskDetectorSteer, TaskDispatchState,
+    TaskInfraProbe, TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof,
+    TaskTerminalReadback, TaskTurnAdmission, TaskTurnCapture, TaskWorkspaceCustody,
+    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,
@@ -3351,6 +3351,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        coordination::close_released_runtime_waits_tx(&tx, now)?;
         let mut adopted = BTreeMap::new();
         let mut refusals = BTreeMap::new();
         for readback in runtime_readbacks {

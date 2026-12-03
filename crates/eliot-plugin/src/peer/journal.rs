@@ -67,26 +67,38 @@ pub enum Batch {
         batch: SourceBatch,
         refused: Vec<usize>,
     },
+    Child {
+        producer: ExecutionScope,
+        batch: SourceBatch,
+    },
     Task(TaskSourceBatch),
 }
 
 impl Batch {
-    fn scope(&self) -> ExecutionScope {
+    fn belongs_to(&self, binding: &Binding, producer_owned: bool) -> bool {
         match self {
-            Self::Agent { batch, .. } => ExecutionScope::AgentGeneration {
-                agent_id: batch.agent_id.clone(),
-                generation: batch.generation,
-            },
-            Self::Task(batch) => batch.scope.execution_scope(),
+            Self::Agent { batch, .. } => identifies_agent(&binding.scope, batch),
+            Self::Child { producer, batch } => {
+                producer_owned
+                    && producer == &binding.scope
+                    && matches!(producer, ExecutionScope::AgentGeneration { agent_id, .. } if agent_id != &batch.agent_id)
+                    && batch.generation > 0
+            }
+            Self::Task(batch) => batch.scope.execution_scope() == binding.scope,
         }
     }
 
     fn cursor(&self) -> Option<&str> {
         match self {
-            Self::Agent { batch, .. } => batch.cursor.as_deref(),
+            Self::Agent { batch, .. } | Self::Child { batch, .. } => batch.cursor.as_deref(),
             Self::Task(batch) => batch.cursor.as_deref(),
         }
     }
+}
+
+fn identifies_agent(scope: &ExecutionScope, batch: &SourceBatch) -> bool {
+    matches!(scope, ExecutionScope::AgentGeneration { agent_id, generation }
+        if agent_id == &batch.agent_id && *generation == batch.generation)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -302,11 +314,19 @@ impl Journal {
 
     pub async fn retain_agent_source(&self, batch: SourceBatch, digest: [u8; 32]) -> Result<u64> {
         self.access(move |state| {
-            state.append(Record::Source {
-                batch: Batch::Agent {
+            let batch = if identifies_agent(&state.binding.scope, &batch) {
+                Batch::Agent {
                     batch,
                     refused: Vec::new(),
-                },
+                }
+            } else {
+                Batch::Child {
+                    producer: state.binding.scope.clone(),
+                    batch,
+                }
+            };
+            state.append(Record::Source {
+                batch,
                 digest,
                 producer_owned: true,
             })
@@ -314,12 +334,28 @@ impl Journal {
         .await
     }
 
-    pub async fn proves_agent_source(&self, frame: u64, digest: [u8; 32]) -> Result<bool> {
+    pub async fn proves_agent_source(
+        &self,
+        frame: u64,
+        digest: [u8; 32],
+        producer: ExecutionScope,
+        subject: ExecutionScope,
+    ) -> Result<bool> {
         self.access(move |state| {
             Ok(state.pending.get(&frame).is_some_and(|pending| {
                 pending.producer_owned
                     && pending.digest == digest
-                    && matches!(pending.batch, Batch::Agent { .. })
+                    && state.binding.scope == producer
+                    && match &pending.batch {
+                        Batch::Agent { batch, .. } => {
+                            producer == subject && identifies_agent(&subject, batch)
+                        }
+                        Batch::Child {
+                            producer: owner,
+                            batch,
+                        } => owner == &producer && identifies_agent(&subject, batch),
+                        Batch::Task(_) => false,
+                    }
             }))
         })
         .await
@@ -657,7 +693,17 @@ impl State {
                 batch,
                 digest,
                 producer_owned,
-            } if batch.scope() == self.binding.scope => {
+            } if batch.belongs_to(&self.binding, producer_owned) => {
+                if let Batch::Child { batch, .. } = &batch {
+                    let params = serde_json::to_value(batch).map_err(|_| {
+                        integrity("Runtime child source batch could not be encoded")
+                    })?;
+                    if self::digest(&params)? != digest {
+                        return Err(integrity(
+                            "Runtime child source digest differs from its batch",
+                        ));
+                    }
+                }
                 if self.pending_bytes + bytes > PENDING_LIMIT {
                     return Err(integrity(
                         "Runtime journal has more unsettled source data than its budget",

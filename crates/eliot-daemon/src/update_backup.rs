@@ -751,7 +751,7 @@ fn has_runtime_watermark(
 
 fn runtime_batch_identity(batch: &Batch) -> (&str, &str) {
     match batch {
-        Batch::Agent { batch, .. } => (&batch.source, &batch.batch_id),
+        Batch::Agent { batch, .. } | Batch::Child { batch, .. } => (&batch.source, &batch.batch_id),
         Batch::Task(batch) => ("runtime", &batch.batch_id),
     }
 }
@@ -764,7 +764,20 @@ fn runtime_source_ack(
     match batch {
         Batch::Agent { batch, refused } => store.restore_agent_source_ack(
             &eliot_store::PreparedSourceBatch::from_source_journal(batch.clone(), refused.clone())?,
+            None,
         ),
+        Batch::Child {
+            producer:
+                eliot_core::ExecutionScope::AgentGeneration {
+                    agent_id,
+                    generation,
+                },
+            batch,
+        } => store.restore_agent_source_ack(
+            &eliot_store::PreparedSourceBatch::from_source_journal(batch.clone(), Vec::new())?,
+            Some((agent_id, *generation)),
+        ),
+        Batch::Child { .. } => Err(restore_gap("Child source lacks an Agent producer binding")),
         Batch::Task(batch) => store.restore_task_source_ack(
             start.ok_or_else(|| restore_gap("Task journal lacks a Task start"))?,
             batch.clone(),
@@ -897,6 +910,17 @@ fn prove_runtime_command(
         }
     };
     if command.method == "task.initial_send" {
+        if let Some(rev) = command.rev
+            && let Some(proven) = store.prove_task_correction_dispatch(
+                start,
+                &command.op_id,
+                rev,
+                command.digest(),
+                terminal,
+            )?
+        {
+            return Ok(proven);
+        }
         return Ok(store.task_runtime_intent(start)?.is_some_and(|intent| {
             intent.initial_turn_op_id.as_ref() == Some(&command.op_id)
                 && intent.initial_turn_state.is_some_and(witnessed)
