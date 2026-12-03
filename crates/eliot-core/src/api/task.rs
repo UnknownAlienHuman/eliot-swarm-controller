@@ -44,8 +44,9 @@ pub enum TaskStatus {
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskDefinition {
-    /// Immutable registered Project ID that owns this Task.
-    #[serde(default)]
+    /// Registered Project ID that owns this Task. Immutable once bound.
+    // Preserve the original request digest for exact replay of pre-165 admissions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(required, length(min = 1, max = 256), pattern(r"\S"))]
     pub project_id: String,
     pub source_request: String,
@@ -168,6 +169,7 @@ pub struct TaskEditRequest {
     pub id: String,
     pub task_id: String,
     pub expected_rev: i64,
+    /// Supply a registered Project ID explicitly to bind a ready legacy Task.
     pub definition: TaskDefinition,
 }
 
