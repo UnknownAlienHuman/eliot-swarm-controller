@@ -110,6 +110,8 @@ An ordinary Agent stop remains unknown when family exit and source drain are pro
 
 The Codex Task Runtime bounds the active turn by its allocated wall budget and tracks each observed tool from its local start. An overdue tool without verified process ownership requests interruption of its exact native turn. The Runtime retains the deadline fact and interrupt intent before sending the interrupt, then waits for terminal evidence under a bounded deadline. Source frames are durable independently of the daemon attachment; reconnection changes the recipient of pending frames and preserves elapsed work.
 
+For ordinary managed Codex Agents, start carries the workflow turn, tool, and daemon-loss limits. The Runtime starts the turn clock before native dispatch and binds it to the returned native turn before Store acknowledgment. It journals interrupt and retirement intents under the Agent generation and uses the existing terminal, exit, and drain proof for settlement. Wall-budget allocation belongs to Task Attempts.
+
 Parked означает отсутствие пишущего процесса при сохранённой нативной сессии и Workspace. Такой local Attempt не занимает слот живого процесса, но Workspace остаётся закреплённым. Remote waiting_input может занимать слот провайдера; это учитывает [routing.md](routing.md). Stopping не разрешает передать место новому Attempt, пока не получено stopped либо место не изолировано в quarantine.
 
 ## Общий SDK и граница харнесса

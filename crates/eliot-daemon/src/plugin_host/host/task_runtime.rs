@@ -9,9 +9,9 @@ use super::{
 use crate::common::now_ms;
 use crate::platform;
 use eliot_core::{
-    CommandScope, Error, ErrorCode, ProcessIdentity, Result, SecretPolicy,
+    CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines, SecretPolicy,
     TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams, TaskRuntimeDeadlines, TaskSendConfig,
+    TaskRevisionChangedParams, TaskSendConfig,
     api::{RouteExecutableIdentity, RouteQualificationBinding},
 };
 use eliot_plugin::sync::LockExt;
@@ -25,7 +25,7 @@ use ulid::Ulid;
 pub(crate) struct TaskAttemptRuntime {
     /// Start/Resume operation id plus the frozen TaskAttempt fence.
     pub scope: CommandScope,
-    pub deadlines: TaskRuntimeDeadlines,
+    pub deadlines: RuntimeDeadlines,
     pub qualification: RouteQualificationBinding,
     pub executable: RouteExecutableIdentity,
     /// The process profile accepted by route qualification.

@@ -537,6 +537,7 @@ struct AgentActorConfig {
     target_environment: Value,
     mcp_environment: Option<Value>,
     pass_agent_identity_to_shell: bool,
+    deadlines: Option<eliot_core::RuntimeDeadlines>,
     source_credentials: Arc<[String]>,
     resume_from: Option<Value>,
     source_state: Option<Value>,
@@ -838,6 +839,24 @@ impl PluginHost {
                 "Agent profile snapshot must be a JSON object",
             ));
         }
+        let deadlines = if agent.harness == "codex"
+            && matches!(command.verb.as_str(), "launch" | "resume")
+            && !agent.is_automatic_provider_probe()
+            && !agent.is_harness_check()
+        {
+            let limits = self
+                .state
+                .store
+                .lock()
+                .await
+                .workflow_definition()?
+                .definition
+                .map(|workflow| workflow.limits)
+                .unwrap_or_default();
+            Some(eliot_core::RuntimeDeadlines::from(&limits))
+        } else {
+            None
+        };
         // Only Store dispatch can mark the new generation as a fresh native
         // start after proving the initial launch input never dispatched.
         let restart_fresh_native = command
@@ -1245,6 +1264,7 @@ impl PluginHost {
                 .get("pass_agent_identity_to_shell")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            deadlines,
             source_credentials: Arc::clone(&source_credentials),
             resume_from,
             source_state,

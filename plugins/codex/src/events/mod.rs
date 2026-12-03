@@ -45,6 +45,22 @@ pub(crate) type TaskClock = u64;
 #[cfg(not(windows))]
 pub(crate) type TaskClock = StdInstant;
 
+#[derive(Clone)]
+pub(crate) enum AgentDeadlineActivity {
+    Idle,
+    Pending {
+        command_id: String,
+        started_at: TaskClock,
+    },
+    Turn {
+        command_id: String,
+        thread_id: String,
+        turn_id: String,
+        started_at: TaskClock,
+        earliest_tool: Option<(String, TaskClock)>,
+    },
+}
+
 pub(crate) fn task_clock_now() -> Result<TaskClock> {
     #[cfg(windows)]
     {
@@ -174,6 +190,7 @@ pub(crate) struct EventConfig {
     pub secrets: Vec<String>,
     pub native_scope: String,
     pub publish_account_quota: bool,
+    pub deadline_activity: Option<watch::Sender<AgentDeadlineActivity>>,
 }
 
 pub(crate) struct EventHandle {
@@ -315,6 +332,8 @@ struct EventProcessor {
     transport_loss: bool,
     /// The one accompanying `stale` update was attempted (never replayed).
     source_health_attempted: bool,
+    deadline_activity: Option<watch::Sender<AgentDeadlineActivity>>,
+    deadline_tool_marks: BTreeMap<String, TaskClock>,
 }
 
 pub(crate) fn spawn(
@@ -532,6 +551,8 @@ impl EventProcessor {
             children: ChildThreads::default(),
             transport_loss: false,
             source_health_attempted: false,
+            deadline_activity: config.deadline_activity,
+            deadline_tool_marks: BTreeMap::new(),
         }
     }
 
@@ -944,6 +965,7 @@ impl EventProcessor {
         }
         self.status.active_command_id = Some(command_id.clone());
         self.status.active_turn_id = Some(turn_id.clone());
+        self.deadline_tool_marks.clear();
         self.final_text = None;
         self.turn_has_work_or_uncertain_effects = false;
         self.turn_usage = None;
@@ -995,6 +1017,65 @@ impl EventProcessor {
             ..CompactionProgress::default()
         });
         Ok(())
+    }
+
+    fn observe_deadline_tool_started(&mut self, item_id: &str) {
+        if self.deadline_activity.is_some()
+            && self.deadline_tool_marks.len() < MAX_ACTIVE_TASK_TOOLS
+            && !self.deadline_tool_marks.contains_key(item_id)
+            && let Ok(started_at) = task_clock_now()
+        {
+            self.deadline_tool_marks
+                .insert(item_id.to_owned(), started_at);
+            self.update_deadline_tool();
+        }
+    }
+
+    fn observe_deadline_tool_completed(&mut self, item_id: &str) {
+        if self.deadline_tool_marks.remove(item_id).is_some() {
+            self.update_deadline_tool();
+        }
+    }
+
+    fn update_deadline_tool(&self) {
+        let Some(activity) = &self.deadline_activity else {
+            return;
+        };
+        activity.send_if_modified(|activity| {
+            if let AgentDeadlineActivity::Turn {
+                command_id,
+                turn_id,
+                earliest_tool,
+                ..
+            } = activity
+                && self.status.active_command_id.as_deref() == Some(command_id.as_str())
+                && self.status.active_turn_id.as_deref() == Some(turn_id.as_str())
+            {
+                let next = self
+                    .deadline_tool_marks
+                    .iter()
+                    .min_by_key(|(_, at)| *at)
+                    .map(|(id, at)| (id.clone(), *at));
+                if *earliest_tool != next {
+                    *earliest_tool = next;
+                    return true;
+                }
+            }
+            false
+        });
+    }
+
+    fn complete_deadline_turn(&mut self, completed_turn: &str) {
+        self.deadline_tool_marks.clear();
+        if let Some(activity) = &self.deadline_activity {
+            activity.send_if_modified(|activity| {
+                if matches!(activity, AgentDeadlineActivity::Turn { turn_id, .. } if turn_id == completed_turn) {
+                    *activity = AgentDeadlineActivity::Idle;
+                    return true;
+                }
+                false
+            });
+        }
     }
 
     async fn accept_compaction(&mut self, command_id: &str) -> Result<()> {
@@ -1864,6 +1945,7 @@ impl EventProcessor {
                     {
                         data["cwd"] = Value::String(command.cwd);
                     }
+                    self.observe_deadline_tool_started(&item_id);
                     self.commit_event("tool.started", native_id, data).await?;
                     self.open_tools.insert(item_id, item_type);
                 }
@@ -2156,6 +2238,7 @@ impl EventProcessor {
             data["changed_paths"] = json!(changed_paths);
             data["changed_paths_truncated"] = Value::Bool(truncated);
         }
+        self.observe_deadline_tool_completed(&item_id);
         self.commit_event("tool.completed", native_id, data).await?;
         self.open_tools.remove(&item_id);
         Ok(())
@@ -2285,6 +2368,9 @@ impl EventProcessor {
             return self
                 .record_gap("Codex turn/completed carried a nonterminal inProgress status")
                 .await;
+        }
+        if notification.turn.status != NativeTurnStatus::Other {
+            self.complete_deadline_turn(&completed_turn_id);
         }
         let status_text = turn_status(&notification.turn.status);
         let command_id = self.status.active_command_id.clone().ok_or_else(|| {
