@@ -1204,7 +1204,7 @@ pub async fn submit_launch(
 ) -> Result<CommandSubmitResponse> {
     let mut args = launch_args(target, place, text, goal)?;
     if !matches!(place, LaunchPlace::Chat) {
-        args["task_intake"] = json!(true);
+        args["task_intake"] = Value::Bool(true);
     }
     submit(
         data_dir,
