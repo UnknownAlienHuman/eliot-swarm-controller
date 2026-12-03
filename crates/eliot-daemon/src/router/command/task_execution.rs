@@ -581,10 +581,7 @@ impl Router {
             {
                 Ok(receipt)
                     if receipt.scope == readback.scope
-                        && matches!(
-                            receipt.state,
-                            TaskRuntimeState::Ready | TaskRuntimeState::Stopped
-                        ) =>
+                        && receipt.state == TaskRuntimeState::Stopped =>
                 {
                     receipt
                         .process

@@ -677,11 +677,13 @@ impl PluginHost {
             stderr: capture.view(),
             source_credentials: Arc::clone(&source_credentials),
         };
+        let (drained, source_drained) = tokio::sync::watch::channel(false);
         let process = Arc::new(Mutex::new(TaskPluginProcess {
             child: command,
             stderr: Some(capture),
             exit: None,
             family_closed: false,
+            source_drained,
         }));
         let owner = request.scope.execution_scope();
         {
@@ -714,6 +716,7 @@ impl PluginHost {
                 state: Arc::downgrade(&self.state),
                 runtime: request.scope.clone(),
                 expected_credential: credential.clone(),
+                drained,
             },
         ));
         tokio::spawn(async move {
@@ -1012,9 +1015,8 @@ impl PluginHost {
                     .prove_task_plugin_exit(&scope, &intent.custody_namespace, identity)
                     .await?;
                 let runtime = self.state.store.lock().await.task_source_runtime(&scope)?;
-                if let Some(runtime) = runtime {
-                    self.recover_task_pending_source(&runtime).await?;
-                }
+                self.recover_task_pending_source(&scope, runtime.as_ref())
+                    .await?;
                 eliot_store::TaskStopProof::ProcessExited {
                     identity: identity.clone(),
                     exit_code,
@@ -1085,26 +1087,62 @@ impl PluginHost {
         receipt.exit_code = self
             .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
             .await?;
-        self.recover_task_pending_source(original_start).await?;
+        self.recover_task_pending_source(&intent.scope, Some(original_start))
+            .await?;
         receipt.state = TaskRuntimeState::Stopped;
         Ok(receipt)
     }
 
-    async fn recover_task_pending_source(&self, runtime: &CommandScope) -> Result<()> {
-        let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
-        self.drain_legacy_task_source(runtime, &secrets).await?;
-        let Some(journal) =
-            open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
-        else {
-            return Ok(());
+    async fn recover_task_pending_source(
+        &self,
+        scope: &CommandScope,
+        runtime: Option<&CommandScope>,
+    ) -> Result<()> {
+        let Some(runtime) = runtime else {
+            return self
+                .state
+                .store
+                .lock()
+                .await
+                .prove_task_stop_turn(scope, None, []);
         };
-        for (frame, digest, batch) in journal.pending().await? {
-            let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
-                return Err(Error::new(
-                    ErrorCode::SourceIntegrity,
-                    "Task journal contains an unrelated source",
-                ));
-            };
+        let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
+        // A legacy Runtime can still have one fact batch staged by the old writer.
+        let legacy_path = self
+            .state
+            .data_root
+            .join("plugins")
+            .join(eliot_core::task_source_pending_name(&runtime.op_id));
+        let path = legacy_path.clone();
+        let legacy = tokio::task::spawn_blocking(move || read_pending_task_fact(&path))
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    "Task pending source read did not complete",
+                )
+            })??;
+        let journal = open_runtime_journal(&self.state.data_root, runtime.into(), false).await?;
+        let mut pending = Vec::new();
+        if let Some(journal) = &journal {
+            for (frame, digest, batch) in journal.pending().await? {
+                let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Task journal contains an unrelated source",
+                    ));
+                };
+                pending.push((frame, digest, batch));
+            }
+        }
+        self.state.store.lock().await.prove_task_stop_turn(
+            scope,
+            Some(runtime),
+            legacy
+                .iter()
+                .chain(pending.iter().map(|(_, _, batch)| batch)),
+        )?;
+        if let Some(batch) = legacy {
             let change =
                 self.state
                     .store
@@ -1112,49 +1150,27 @@ impl PluginHost {
                     .await
                     .put_task_batch(runtime, batch, &secrets, now_ms())?;
             self.state.bus.publish(&change.events);
-            journal.ack(frame, digest, &change.value).await?;
-        }
-        Ok(())
-    }
-
-    // Existing installations can still have one file staged by the old writer.
-    async fn drain_legacy_task_source(
-        &self,
-        runtime: &CommandScope,
-        secrets: &[String],
-    ) -> Result<()> {
-        let journal = self
-            .state
-            .data_root
-            .join("plugins")
-            .join(eliot_core::task_source_pending_name(&runtime.op_id));
-        let path = journal.clone();
-        let Some(batch) = tokio::task::spawn_blocking(move || read_pending_task_fact(&path))
-            .await
-            .map_err(|_| {
-                Error::new(
+            if !matches!(
+                tokio::task::spawn_blocking(move || std::fs::remove_file(legacy_path)).await,
+                Ok(Ok(()))
+            ) {
+                return Err(Error::new(
                     ErrorCode::PlatformIo,
-                    "Task pending source read did not complete",
-                )
-            })??
-        else {
-            return Ok(());
-        };
-        let change =
-            self.state
-                .store
-                .lock()
-                .await
-                .put_task_batch(runtime, batch, secrets, now_ms())?;
-        self.state.bus.publish(&change.events);
-        if !matches!(
-            tokio::task::spawn_blocking(move || std::fs::remove_file(journal)).await,
-            Ok(Ok(()))
-        ) {
-            return Err(Error::new(
-                ErrorCode::PlatformIo,
-                "Task recovered source receipt could not be cleared",
-            ));
+                    "Task recovered source receipt could not be cleared",
+                ));
+            }
+        }
+        if let Some(journal) = journal {
+            for (frame, digest, batch) in pending {
+                let change = self.state.store.lock().await.put_task_batch(
+                    runtime,
+                    batch,
+                    &secrets,
+                    now_ms(),
+                )?;
+                self.state.bus.publish(&change.events);
+                journal.ack(frame, digest, &change.value).await?;
+            }
         }
         Ok(())
     }
@@ -1207,6 +1223,17 @@ impl PluginHost {
                 .as_ref()
                 .and_then(|exit| exit.exit_code)
                 .and_then(|code| i32::try_from(code).ok());
+            let drained = tokio::time::timeout(
+                super::STOP_GRACE,
+                process.source_drained.wait_for(|drained| *drained),
+            )
+            .await;
+            if !matches!(drained, Ok(Ok(_))) {
+                return Err(Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task source reader did not drain",
+                ));
+            }
             return Ok(exit_code);
         }
 
@@ -1247,12 +1274,25 @@ impl PluginHost {
 fn read_pending_task_fact(path: &std::path::Path) -> Result<Option<eliot_core::TaskSourceBatch>> {
     use std::io::{ErrorKind, Read};
 
+    match std::fs::symlink_metadata(path.with_extension("staging")) {
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Task has an unfinished legacy source frame",
+            ));
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::PlatformIo,
+                "Task staged source receipt could not be inspected",
+            ));
+        }
+    }
+
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let _ = std::fs::remove_file(path.with_extension("staging"));
-            return Ok(None);
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(_) => {
             return Err(Error::new(
                 ErrorCode::PlatformIo,
