@@ -311,12 +311,6 @@ impl Store {
                     TaskMode::Direct => (TaskStatus::Ready, None),
                     TaskMode::Aggregate => (TaskStatus::Held, Some("children")),
                 };
-                let counters = json!({
-                    "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
-                    "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
-                    "silence":0, "restarts_10min":0, "cant":0, "turn_deadlines":0,
-                    "tool_deadlines":0, "auto_extends":0,
-                });
                 db!(tx.execute(
                 "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,project_id,
                    budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,usd_left,
@@ -326,7 +320,7 @@ impl Store {
                     encode_json(&definition.scope)?, enum_text(definition.kind)?,
                     enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
                     held_reason, definition.project_id, policy.workflow_rev, attempts_left,
-                    wall_left_ms, usd_left, encode_json(&counters)?, now],
+                    wall_left_ms, usd_left, initial_task_counters()?, now],
             ));
                 insert_revision(tx, &request.id, 1, None, &definition)?;
                 sync_task_wait_tx(tx, &request.id, held_reason, now)?;
@@ -920,6 +914,15 @@ pub(super) fn commit_task_plan_tx(
     ))
 }
 
+fn initial_task_counters() -> Result<String> {
+    encode_json(&json!({
+        "false_done":0, "review_rejects":0, "launch_failures":0, "aux_restarts":0,
+        "stop_blocks":0, "replacements":0, "no_progress_turns":0, "no_progress":0,
+        "silence":0, "restarts_10min":0, "cant":0, "turn_deadlines":0,
+        "tool_deadlines":0, "auto_extends":0,
+    }))
+}
+
 fn insert_task_plan_child_tx(
     tx: &Transaction<'_>,
     parent: &TaskSummary,
@@ -942,7 +945,7 @@ fn insert_task_plan_child_tx(
         "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,
            project_id,parent,budget_root_id,creation_workflow_rev,attempts_left,
            wall_left_ms,usd_left,counters,created_at,updated_at)
-         VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,?14,'{}',?15,?15)",
+         VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,0,?14,?15,?16,?16)",
         params![
             child_id,
             enum_text(status)?,
@@ -958,6 +961,7 @@ fn insert_task_plan_child_tx(
             parent.budget_root_id,
             workflow_rev,
             parent_usd.map(|_| 0.0),
+            initial_task_counters()?,
             now
         ],
     ));
