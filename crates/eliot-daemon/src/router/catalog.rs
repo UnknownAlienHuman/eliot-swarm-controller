@@ -187,12 +187,18 @@ impl Router {
         let launch_capabilities = version
             .as_ref()
             .and(HarnessCapabilities::of(&target.harness).launch_capabilities);
+        let binding = RouteQualificationBinding { target, version };
+        let task_hook_surface = refusal
+            .is_none()
+            .then(|| binding.task_hook_surface())
+            .flatten();
         let record = RouteQualification {
-            binding: RouteQualificationBinding { target, version },
+            binding,
             checked_at_ms: now_ms(),
             refusal,
             process_profile,
             launch_capabilities,
+            task_hook_surface,
         };
         let mut store = self.inner.store.lock().await;
         let (record, event) = store.finish_route_qualification(request, task_id, record)?;

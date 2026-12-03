@@ -14,6 +14,7 @@ mod native_child;
 mod observe;
 mod profile_config;
 mod route;
+mod task_hooks;
 
 pub async fn run_codex() -> eliot_core::Result<()> {
     host::run().await

@@ -89,6 +89,10 @@ pub(super) fn is_route_selector_env_name(name: &str) -> bool {
 pub fn declaration() -> HarnessCapabilities {
     HarnessCapabilities {
         task_route_minimum: Some([0, 172, 0]),
+        task_hook_surface: cfg!(windows).then_some((
+            "0.172.0",
+            eliot_core::api::TaskHookSurface::CodexAppServer0172,
+        )),
         launch_capabilities: Some(eliot_core::api::HarnessLaunchCapabilities {
             launch: true,
             resume: true,
