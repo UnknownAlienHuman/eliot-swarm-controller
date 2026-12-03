@@ -180,7 +180,15 @@ async fn read_bounded_output(
         .stdout(Stdio::piped())
         .stderr(stderr)
         .kill_on_drop(true);
-    let mut child = match command.spawn() {
+    #[cfg(windows)]
+    let runtime_child = crate::native_transport::spawn_runtime_child(&mut command);
+    #[cfg(not(windows))]
+    let runtime_child: Option<Result<tokio::process::Child>> = None;
+    let launched = match runtime_child {
+        Some(result) => result.map_err(|error| std::io::Error::other(error.to_string())),
+        None => command.spawn(),
+    };
+    let mut child = match launched {
         Ok(child) => child,
         Err(error) => return (Err(BoundedReadError::Spawn(error)), None),
     };

@@ -191,6 +191,10 @@ pub(crate) struct EventConfig {
     pub native_scope: String,
     pub publish_account_quota: bool,
     pub deadline_activity: Option<watch::Sender<AgentDeadlineActivity>>,
+    pub runtime_source: Option<(
+        eliot_plugin::peer::journal::Journal,
+        watch::Receiver<Option<PeerClient>>,
+    )>,
 }
 
 pub(crate) struct EventHandle {
@@ -498,8 +502,16 @@ impl EventHandle {
 }
 
 impl EventProcessor {
-    fn new(native: NativeClient, host: PeerClient, config: EventConfig) -> Self {
-        let sink = CommitSink::new(host.clone(), config.credential.clone());
+    fn new(native: NativeClient, mut host: PeerClient, config: EventConfig) -> Self {
+        let mut sink = CommitSink::new(host.clone(), config.credential.clone());
+        if let Some((journal, attachment)) = config.runtime_source {
+            sink.bind_agent_journal(
+                journal,
+                attachment.clone(),
+                SecretPolicy::new(config.secrets.iter()),
+            );
+            host = host.following(attachment);
+        }
         let preview = eliot_plugin::turn_preview::PreviewSender::new(
             host.clone(),
             config.credential.clone(),

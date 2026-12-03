@@ -1469,7 +1469,7 @@ impl Router {
         Ok(())
     }
 
-    pub(crate) async fn recover_agent_runtime_sources(&self) -> Result<()> {
+    pub(crate) async fn recover_agent_runtime_sources(&self) -> Result<Vec<eliot_core::Event>> {
         self.inner.plugin_host.recover_agent_journals().await
     }
 

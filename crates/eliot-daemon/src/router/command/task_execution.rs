@@ -611,6 +611,59 @@ impl Router {
     }
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
+        self.reconcile_task_start_with_adoption(intent, cfg!(windows))
+            .await
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn force_detached_tasks(&self) -> Result<()> {
+        let mut after = None;
+        loop {
+            let page = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_runtime_shutdown_intents(after.as_deref(), 64)?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            after = page.last().map(|scope| scope.op_id.clone());
+            for scope in page {
+                let outcome = async {
+                    let intent = self.inner.store.lock().await.task_runtime_intent(&scope)?;
+                    if let Some(intent) = intent
+                        && self
+                            .inner
+                            .plugin_host
+                            .force_task_runtime_root(&intent)
+                            .await?
+                    {
+                        self.reconcile_task_start_with_adoption(&intent, false)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = outcome {
+                    crate::logging::record(
+                        &self.secret_policy_snapshot(),
+                        "daemon.detached_task_stop_unconfirmed",
+                        &[("task", &scope.task), ("attempt", &scope.attempt_id)],
+                        Some(&error),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn reconcile_task_start_with_adoption(
+        &self,
+        intent: &TaskRuntimeIntent,
+        adopt: bool,
+    ) -> Result<()> {
+        #[cfg(not(windows))]
+        let _ = adopt;
         let mut readback_scope = None;
         let mut readback_error = None;
         let proof = if intent.process_identity.is_some() {
@@ -620,6 +673,22 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
+            #[cfg(windows)]
+            if adopt {
+                match self
+                    .inner
+                    .plugin_host
+                    .adopt_task_runtime(intent, &readback.scope)
+                    .await
+                {
+                    Ok(Some(events)) => {
+                        self.publish_locked(&events);
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(error) => readback_error = Some(error),
+                }
+            }
             match self
                 .inner
                 .plugin_host
@@ -640,7 +709,9 @@ impl Router {
                 }
                 Ok(_) => None,
                 Err(error) => {
-                    readback_error = Some(error);
+                    if readback_error.is_none() {
+                        readback_error = Some(error);
+                    }
                     None
                 }
             }

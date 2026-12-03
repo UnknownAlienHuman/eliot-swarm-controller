@@ -1110,13 +1110,23 @@ async fn put_usage_sample(
 async fn put_events(
     store: &StoreHandle,
     bus: &Bus,
-    params: Value,
+    mut params: Value,
     binding: source_handoff::SourceBinding<'_>,
     intake: BatchIntake<'_>,
     until: Instant,
     rejected: &mut Option<SourceGap>,
 ) -> Result<Value> {
     let invalid_batch = || Error::new(ErrorCode::Invalid, "events.put params are malformed");
+    let runtime_source_frame = params
+        .as_object_mut()
+        .and_then(|params| params.remove("runtime_source_frame"))
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|frame| *frame > 0)
+                .ok_or_else(invalid_batch)
+        })
+        .transpose()?;
     let digest = journal::digest(&params)?;
     let credentials = intake.credentials;
     let monitoring = intake.monitoring;
@@ -1124,6 +1134,20 @@ async fn put_events(
     let gap = batch_gap(&params).ok_or_else(invalid_batch)?;
     let is_child = gap.agent_id != binding.agent_id || gap.generation != binding.generation;
     let subject = binding.expected_subject()?;
+    if let Some(frame) = runtime_source_frame {
+        let proved = match intake.journal {
+            Some(journal) if !is_child && subject.is_none() => {
+                journal.proves_agent_source(frame, digest).await?
+            }
+            _ => false,
+        };
+        if !proved {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Runtime source frame does not match its retained Agent event batch",
+            ));
+        }
+    }
     if is_child && subject.is_some() {
         return Err(Error::new(
             ErrorCode::StaleGeneration,
@@ -1174,7 +1198,8 @@ async fn put_events(
         record_planned_restart_cutoff(credentials, &gap, &batch_id, &event_kinds, &cutoff);
         return Err(planned_restart_cutoff_error(&cutoff));
     }
-    let journaled = if !is_child
+    let journaled = if runtime_source_frame.is_none()
+        && !is_child
         && subject.is_none()
         && let Some(journal) = intake.journal
     {
@@ -1446,7 +1471,7 @@ fn record_planned_restart_cutoff(
     );
 }
 
-fn apply_command_guard(
+pub(super) fn apply_command_guard(
     batch: &mut SourceBatch,
     policy: &CommandGuardPolicy,
     credentials: &[String],

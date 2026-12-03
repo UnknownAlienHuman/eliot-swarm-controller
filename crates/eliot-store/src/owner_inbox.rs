@@ -223,7 +223,9 @@ pub(crate) fn project_item(
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::Stuck
-        && (subject.starts_with("runtime-journal:") || subject.starts_with("update-stop:"))
+        && (subject.starts_with("runtime-journal:")
+            || subject.starts_with("runtime-adoption:")
+            || subject.starts_with("update-stop:"))
     {
         let mut items = Vec::new();
         project_runtime_journal_waits(db, now, &mut items, Some(subject))?;
@@ -469,7 +471,8 @@ fn project_runtime_journal_waits(
         .prepare_cached(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
-           AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'update-stop:*')
+           AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
+                OR thread GLOB 'update-stop:*')
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error)?;
