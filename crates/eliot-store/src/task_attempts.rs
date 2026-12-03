@@ -631,34 +631,7 @@ fn require_task_terminal_turn<'a>(
     pending_source: Option<&CommandScope>,
     pending: impl IntoIterator<Item = &'a core::TaskSourceBatch>,
 ) -> Result<()> {
-    let (turn, state, runtime_id, possible_new_turn): (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        bool,
-    ) = db!(conn.query_row(
-        "SELECT c.turn_id,c.turn_start_state,
-                 (SELECT i.op_id FROM task_runtime_intents i WHERE i.task_id=c.task_id
-                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
-                  ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1),
-                 (EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.task_id=c.task_id
-                    AND s.attempt_id=c.attempt_id AND s.state IN ('sending','unknown'))
-                  OR EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
-                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='revision_changed'
-                    AND i.state IN ('sending','unknown')))
-         FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
-        params![scope.task, scope.r#gen, scope.attempt_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ));
-    let missing = || {
-        Error::new(
-            ErrorCode::ProcessCustodyUnproven,
-            "The exact Task turn terminal outcome is unproven. Retain the original native session and source journal for readback",
-        )
-    };
-    if possible_new_turn || matches!(state.as_deref(), Some("sending" | "unknown")) {
-        return Err(missing());
-    }
+    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
     let Some(turn) = turn else {
         return if matches!(
             state.as_deref(),
@@ -666,13 +639,13 @@ fn require_task_terminal_turn<'a>(
         ) {
             Ok(())
         } else {
-            Err(missing())
+            Err(unproven_task_terminal_turn())
         };
     };
-    let runtime_id = runtime_id.ok_or_else(missing)?;
+    let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
     let committed: bool = db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
-          AND runtime_id=?4 AND source='runtime' AND kind='turn.completed'
+          AND runtime_id=?4 AND source IN ('runtime','native_readback') AND kind='turn.completed'
           AND json_extract(data,'$.turn_id')=?5
           AND json_extract(data,'$.outcome') IN ('success','failure','interrupted'))",
         params![scope.task, scope.r#gen, scope.attempt_id, runtime_id, turn],
@@ -681,7 +654,7 @@ fn require_task_terminal_turn<'a>(
     let mut pending_terminal = false;
     if let Some(source) = pending_source {
         if source.op_id != runtime_id || source.execution_scope() != scope.execution_scope() {
-            return Err(missing());
+            return Err(unproven_task_terminal_turn());
         }
         for batch in pending {
             require_task_source_scope_on(conn, source, &batch.scope)?;
@@ -698,12 +671,98 @@ fn require_task_terminal_turn<'a>(
     if committed || pending_terminal {
         Ok(())
     } else {
-        Err(missing())
+        Err(unproven_task_terminal_turn())
     }
+}
+
+fn unproven_task_terminal_turn() -> Error {
+    Error::new(
+        ErrorCode::ProcessCustodyUnproven,
+        "The exact Task turn terminal outcome is unproven. Retain the original native session and source journal for readback",
+    )
+}
+
+type TaskTurnBinding = (Option<String>, Option<String>, Option<String>);
+
+fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result<TaskTurnBinding> {
+    let (turn, state, runtime_id, possible_new_turn): (_, Option<String>, _, bool) = db!(conn
+        .query_row(
+            "SELECT c.turn_id,c.turn_start_state,
+                 (SELECT i.op_id FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
+                  ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1),
+                 (EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.task_id=c.task_id
+                    AND s.attempt_id=c.attempt_id AND s.state IN ('sending','unknown'))
+                  OR EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='revision_changed'
+                    AND i.state IN ('sending','unknown')))
+         FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ));
+    if possible_new_turn || matches!(state.as_deref(), Some("sending" | "unknown")) {
+        return Err(unproven_task_terminal_turn());
+    }
+    Ok((turn, state, runtime_id))
 }
 
 fn task_custody_wait_thread(scope: &CommandScope) -> String {
     format!("task-custody:{}", scope.attempt_id)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TaskTerminalReadback {
+    pub runtime: CommandScope,
+    pub harness: String,
+    pub native_scope: String,
+    pub native_ref: String,
+    pub turn_id: String,
+    pub executable: Option<RouteExecutableIdentity>,
+}
+
+fn task_terminal_readback_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    original: Option<&CommandScope>,
+    process: &ProcessIdentity,
+) -> Result<Option<TaskTerminalReadback>> {
+    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
+    let (Some(turn_id), Some("applied"), Some(runtime_id)) = (turn, state.as_deref(), runtime_id)
+    else {
+        return Ok(None);
+    };
+    let encoded: String = db!(conn.query_row(
+        "SELECT scope_json FROM task_runtime_intents WHERE op_id=?1",
+        [&runtime_id],
+        |row| row.get(0),
+    ));
+    let runtime: CommandScope = runtime::decode_runtime_json(&encoded)?;
+    if runtime.execution_scope() != scope.execution_scope()
+        || original.is_some_and(|original| *original != runtime)
+    {
+        return Err(unproven_task_terminal_turn());
+    }
+    let start = runtime::load_task_runtime_intent_on(conn, &runtime)?
+        .ok_or_else(unproven_task_terminal_turn)?;
+    let harness = start.attempt.route_binding.harness;
+    if start.process_identity.as_ref() != Some(process)
+        || core::api::HarnessCapabilities::of(&harness)
+            .frozen_store_environment
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(start
+        .native_scope
+        .zip(start.native_ref)
+        .map(|(native_scope, native_ref)| TaskTerminalReadback {
+            runtime,
+            harness,
+            native_scope,
+            native_ref,
+            turn_id,
+            executable: start.qualified_executable,
+        }))
 }
 
 mod runtime {
@@ -1427,7 +1486,7 @@ mod runtime {
                         &task_custody_wait_thread(scope),
                         Some(&core::api::OwnerWait {
                             reason: "task_custody_unproven".into(),
-                            next_step: "Swarm will recheck the exact Attempt and retain its Workspace and capacity reservation until custody is proven closed.".into(),
+                            next_step: "Swarm will recheck the exact Attempt, including retained native history when available. Its Workspace and capacity stay reserved until custody closes.".into(),
                             next_at_ms: Some(retry_at_ms),
                             owner_action: Some(format!("{detail}. Preserve the Workspace, native session, and original Runtime journal for readback.")),
                         }),
@@ -4147,7 +4206,7 @@ pub(super) fn owner_inbox_task_waits(
                         .as_ref()
                         .map_or(changed_at_ms, |value| value.changed_at_ms),
                     next_step: if unresolved_custody {
-                        "The Workspace and account slot stay reserved until custody is proven closed."
+                        "Swarm will recheck the original Runtime and exact turn, including retained native history when available. The Workspace and account slot stay reserved until custody closes."
                             .to_owned()
                     } else if waiting_on_runtime {
                         "Swarm will recheck the blocked operation after its retry delay.".to_owned()
@@ -5310,6 +5369,61 @@ impl Store {
         self.ensure_committed_reads()?;
         scope.validate()?;
         require_task_terminal_turn(&self.connection, scope, pending_source, pending)
+    }
+
+    pub fn task_terminal_readback(
+        &self,
+        scope: &CommandScope,
+        original: Option<&CommandScope>,
+        process: &ProcessIdentity,
+    ) -> Result<Option<TaskTerminalReadback>> {
+        self.ensure_committed_reads()?;
+        task_terminal_readback_on(&self.connection, scope, original, process)
+    }
+
+    pub fn record_task_terminal_readback(
+        &mut self,
+        scope: &CommandScope,
+        process: &ProcessIdentity,
+        readback: &TaskTerminalReadback,
+        outcome: core::api::TurnResolveStatus,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        self.task_write(|tx| {
+            if task_terminal_readback_on(tx, scope, Some(&readback.runtime), process)?.as_ref()
+                != Some(readback)
+            {
+                return Err(unproven_task_terminal_turn());
+            }
+            match require_task_terminal_turn(tx, scope, None, []) {
+                Ok(()) => return Ok(None),
+                Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {}
+                Err(error) => return Err(error),
+            }
+            use eliot_core::{TurnOutcome, api::TurnResolveStatus};
+            let outcome = match outcome {
+                TurnResolveStatus::Completed => TurnOutcome::Success,
+                TurnResolveStatus::Failed => TurnOutcome::Failure,
+                TurnResolveStatus::Interrupted => TurnOutcome::Interrupted,
+            };
+            let event = EventInsert {
+                ts: now,
+                kind: "turn.completed",
+                family: Some(family_for_kind("turn.completed")?),
+                agent: None,
+                generation: Some(readback.runtime.r#gen),
+                source: "native_readback",
+                native_id: None,
+                cursor: None,
+                payload_digest: None,
+                subject: None,
+                cause: None,
+                data: json!({"turn_id": readback.turn_id, "outcome": outcome}),
+            };
+            // Cold evidence settles custody after exit. It cannot drive live turn detectors.
+            insert_task_native_event(tx, event, &readback.runtime, &readback.runtime.op_id, false)
+                .map(Some)
+        })
     }
 
     /// Bind the digest of the runtime-only Task Attempt credential to the

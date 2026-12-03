@@ -39,8 +39,8 @@ use eliot_plugin::{
     DiscoverParams, InitializeParams, MAX_EVENT_BYTES, MAX_TEXT_BYTES, ObserverAttachParams,
     ObserverDetachParams, ObserverSnapshotParams, Peer, PeerClient, PluginManifest, RpcRequest,
     protocol::{
-        AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, ProfileStoreParams,
-        stream_sources,
+        AgentStartBlocker, ArchivedResumeBinding, NativeArchiveParams, NativeTurnEvidenceRequest,
+        ProfileStoreParams, stream_sources,
     },
     resume::ResumePreflight,
     session::{
@@ -1903,6 +1903,7 @@ impl CodexPlugin {
             "native.archive" => self.native_archive(&request.params).await,
             "native.unarchive" => self.native_unarchive(&request.params).await,
             "native.turn_evidence" => crate::history::read(&request.params).await,
+            "task.turn_evidence" => self.task_turn_evidence(&request.params).await,
             "agent.attach" => self.attach(&request.params).await,
             "agent.detach" => self.detach(&request.params).await,
             "agent.validate_start" => self.validate_start(&request.params),
@@ -1936,6 +1937,23 @@ impl CodexPlugin {
             |error| session.native_client.diagnostic_error(error),
             |_| Error::new(ErrorCode::Unknown, ""),
         )
+    }
+
+    async fn task_turn_evidence(&self, raw: &Value) -> Result<Value> {
+        ensure_dedicated_reader(
+            self.session.is_some()
+                || self.task_session.is_some()
+                || self.failed_start.is_some()
+                || self.failed_attach.is_some()
+                || self.observer.is_some(),
+            "Codex",
+            "task.turn_evidence",
+        )?;
+        let request: NativeTurnEvidenceRequest =
+            decode(raw, "Codex task.turn_evidence params are invalid")?;
+        let (launch, secrets, metadata_secrets) =
+            self.reader_launch(&request.profile, &request.target_environment)?;
+        crate::history::task_read(request, launch, metadata_secrets, secrets).await
     }
 
     fn initialize(&mut self, raw: &Value) -> Result<Value> {
@@ -6008,7 +6026,7 @@ async fn discover_models(client: &NativeClient) -> Result<Vec<NativeModelEntry>>
     Ok(entries)
 }
 
-async fn read_owned_thread(client: &NativeClient, thread_id: &str) -> Result<Value> {
+pub(super) async fn read_owned_thread(client: &NativeClient, thread_id: &str) -> Result<Value> {
     let response: ThreadReadback = serde_json::from_value(
         client
             .call(

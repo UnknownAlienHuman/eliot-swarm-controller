@@ -1,4 +1,4 @@
-//! Read exact terminal records without starting or updating a Codex server.
+//! Read exact terminal evidence from retained Codex history.
 
 use eliot_core::ErrorCode;
 use eliot_core::{Error, NativeStoreBinding, Result, api::TurnResolveStatus};
@@ -8,9 +8,14 @@ use eliot_plugin::{
 };
 use serde_json::{Value, json};
 use std::{
+    ffi::{OsStr, OsString},
     path::PathBuf,
     time::{Duration, Instant},
 };
+use tokio::time::Instant as TokioInstant;
+
+use crate::native::{NativeClient, NativeLaunch};
+use crate::{discovery, host};
 
 pub(crate) async fn read(raw: &Value) -> Result<Value> {
     let request: NativeTurnEvidenceRequest = serde_json::from_value(raw.clone())
@@ -26,7 +31,124 @@ pub(crate) async fn read(raw: &Value) -> Result<Value> {
     .map_err(|_| Error::new(ErrorCode::Unavailable, "Codex history reader stopped"))?
 }
 
-fn selected_home(r: &NativeTurnEvidenceRequest) -> Result<Option<PathBuf>> {
+/// A cold reader can report an exact interrupted turn even when the original
+/// process exited before writing a terminal rollout record.
+pub(crate) async fn task_read(
+    request: NativeTurnEvidenceRequest,
+    launch: NativeLaunch,
+    metadata_secrets: Vec<String>,
+    diagnostic_secrets: Vec<String>,
+) -> Result<Value> {
+    let profile = request.profile.as_object().ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProfileError,
+            "Codex Task history profile is invalid",
+        )
+    })?;
+    if profile.get("harness").and_then(Value::as_str) != Some("codex") {
+        return Err(Error::new(
+            ErrorCode::ProfileError,
+            "Codex Task history requires a Codex profile",
+        ));
+    }
+    let binding = selected_store(&request)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::NativeScopeUnverified,
+            "Codex Task history scope does not match an available native store",
+        )
+    })?;
+    if !is_native_uuid(&request.native_ref) || !is_native_uuid(&request.turn_id) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Codex Task history binding is not a native UUID",
+        ));
+    }
+
+    let mut launch = discovery::pinned_launch_for_binding(&launch, &binding)?;
+    // A cold evidence reader needs only the pinned store selectors. Do not
+    // carry Task credentials, provider keys, or route credentials into it.
+    launch.environment.retain(|(name, _)| {
+        name.to_string_lossy().eq_ignore_ascii_case("CODEX_HOME")
+            || name
+                .to_string_lossy()
+                .eq_ignore_ascii_case("CODEX_SQLITE_HOME")
+    });
+    prepend_history_overrides(&mut launch.args);
+
+    let deadline = TokioInstant::now() + Duration::from_secs(30);
+    let (mut native, drainer, _) = discovery::start_initialized_reader(
+        launch,
+        &metadata_secrets,
+        &diagnostic_secrets,
+        deadline,
+    )
+    .await?;
+    let result = read_task_turn(&native.client(), &request).await;
+    let cleanup = discovery::finish_reader(&mut native, Some(drainer)).await;
+    let result = result.and(cleanup);
+    result.map(|outcome| {
+        json!({
+            "native_scope": request.native_scope,
+            "native_ref": request.native_ref,
+            "turn_id": request.turn_id,
+            "outcome": outcome,
+        })
+    })
+}
+
+fn prepend_history_overrides(args: &mut Vec<OsString>) {
+    let Some(position) = args.iter().position(|arg| arg == OsStr::new("app-server")) else {
+        return;
+    };
+    let overrides = [
+        "features.plugins=false",
+        "features.remote_plugin=false",
+        "features.apps=false",
+    ];
+    let mut result = Vec::with_capacity(args.len() + overrides.len() * 2);
+    result.extend(args[..position].iter().cloned());
+    for value in overrides {
+        result.push(OsString::from("-c"));
+        result.push(OsString::from(value));
+    }
+    result.extend(args[position..].iter().cloned());
+    *args = result;
+}
+
+async fn read_task_turn(
+    client: &NativeClient,
+    request: &NativeTurnEvidenceRequest,
+) -> Result<Option<TurnResolveStatus>> {
+    let thread = host::read_owned_thread(client, &request.native_ref).await?;
+    if thread.pointer("/status/type").and_then(Value::as_str) != Some("notLoaded") {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Codex Task history thread/read did not return notLoaded",
+        ));
+    }
+    let Some(turn) = host::find_owned_turn(
+        client,
+        &request.native_ref,
+        &request.turn_id,
+        TokioInstant::now() + Duration::from_secs(30),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    match turn.get("status").and_then(Value::as_str) {
+        Some("completed") => Ok(Some(TurnResolveStatus::Completed)),
+        Some("failed") => Ok(Some(TurnResolveStatus::Failed)),
+        Some("interrupted") => Ok(Some(TurnResolveStatus::Interrupted)),
+        Some("inProgress") | None => Ok(None),
+        Some(_) => Err(Error::new(
+            ErrorCode::NativeReadback,
+            "Codex Task history turn has an unknown status",
+        )),
+    }
+}
+
+fn selected_store(r: &NativeTurnEvidenceRequest) -> Result<Option<NativeStoreBinding>> {
     let get_env = |key: &str| r.target_environment[key].as_str().filter(|s| !s.is_empty());
     let binding = r
         .profile
@@ -75,13 +197,19 @@ fn selected_home(r: &NativeTurnEvidenceRequest) -> Result<Option<PathBuf>> {
             Some(_) => continue,
             None => home.clone(),
         };
-        let Some(home_text) = home.to_str() else {
+        let (Some(home_text), Some(root_text)) = (home.to_str(), root.to_str()) else {
             continue;
         };
-        if crate::discovery::store_scope(home_text, &home, &root)? == r.native_scope
-            && !selected.contains(&home)
-        {
-            selected.push(home);
+        let native_scope = discovery::store_scope(home_text, &home, &root)?;
+        if native_scope == r.native_scope {
+            let binding = NativeStoreBinding {
+                home: home_text.to_owned(),
+                root: root_text.to_owned(),
+                native_scope,
+            };
+            if !selected.contains(&binding) {
+                selected.push(binding);
+            }
         }
     }
     Ok(if selected.len() == 1 {
@@ -99,9 +227,10 @@ fn terminal(r: &NativeTurnEvidenceRequest) -> Result<Option<TurnResolveStatus>> 
     {
         return Ok(None);
     }
-    let Some(home) = selected_home(r)? else {
+    let Some(store) = selected_store(r)? else {
         return Ok(None);
     };
+    let home = PathBuf::from(store.home);
     let deadline = Instant::now() + Duration::from_secs(5);
     let suffix = format!("-{}.jsonl", r.native_ref);
     let Some(path) = find_exact_history(

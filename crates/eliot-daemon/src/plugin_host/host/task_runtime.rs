@@ -1080,7 +1080,7 @@ impl PluginHost {
                     .prove_task_plugin_exit(&scope, &intent.custody_namespace, identity)
                     .await?;
                 let runtime = self.state.store.lock().await.task_source_runtime(&scope)?;
-                self.recover_task_pending_source(&scope, runtime.as_ref())
+                self.recover_task_pending_source(&scope, runtime.as_ref(), identity)
                     .await?;
                 eliot_store::TaskStopProof::ProcessExited {
                     identity: identity.clone(),
@@ -1405,7 +1405,7 @@ impl PluginHost {
                 .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
                 .await?;
             receipt.native_session = task_native_session(&intent.native_scope, &intent.native_ref)?;
-            self.recover_task_pending_source(&intent.scope, Some(original_start))
+            self.recover_task_pending_source(&intent.scope, Some(original_start), identity)
                 .await
         }
         .await;
@@ -1425,14 +1425,12 @@ impl PluginHost {
         &self,
         scope: &CommandScope,
         runtime: Option<&CommandScope>,
+        exited: &ProcessIdentity,
     ) -> Result<()> {
         let Some(runtime) = runtime else {
             return self
-                .state
-                .store
-                .lock()
-                .await
-                .prove_task_stop_turn(scope, None, []);
+                .prove_task_terminal_or_readback(scope, None, exited)
+                .await;
         };
         let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
         // A legacy Runtime can still have one fact batch staged by the old writer.
@@ -1463,13 +1461,23 @@ impl PluginHost {
                 pending.push((frame, digest, batch));
             }
         }
-        self.state.store.lock().await.prove_task_stop_turn(
+        let store = self.state.store.lock().await;
+        let source_proof = store.prove_task_stop_turn(
             scope,
             Some(runtime),
             legacy
                 .iter()
                 .chain(pending.iter().map(|(_, _, batch)| batch)),
-        )?;
+        );
+        if let Err(error) = source_proof
+            && (error.code != ErrorCode::ProcessCustodyUnproven
+                || store
+                    .task_terminal_readback(scope, Some(runtime), exited)?
+                    .is_none())
+        {
+            return Err(error);
+        }
+        drop(store);
         if let Some(batch) = legacy {
             let change =
                 self.state
@@ -1504,7 +1512,40 @@ impl PluginHost {
             &runtime.execution_scope(),
             false,
             now_ms(),
-        )
+        )?;
+        self.prove_task_terminal_or_readback(scope, Some(runtime), exited)
+            .await
+    }
+
+    /// The caller has confirmed family exit and recovered any retained source.
+    async fn prove_task_terminal_or_readback(
+        &self,
+        scope: &CommandScope,
+        runtime: Option<&CommandScope>,
+        exited: &ProcessIdentity,
+    ) -> Result<()> {
+        let (target, missing) = {
+            let store = self.state.store.lock().await;
+            match store.prove_task_stop_turn(scope, runtime, []) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {
+                    (store.task_terminal_readback(scope, runtime, exited)?, error)
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let target = target.ok_or_else(|| missing.clone())?;
+        let outcome = self.task_turn_evidence(&target).await?.ok_or(missing)?;
+        if let Some(event) = self
+            .state
+            .store
+            .lock()
+            .await
+            .record_task_terminal_readback(scope, exited, &target, outcome, now_ms())?
+        {
+            self.state.bus.publish(&[event]);
+        }
+        Ok(())
     }
 
     async fn prove_task_plugin_exit(
