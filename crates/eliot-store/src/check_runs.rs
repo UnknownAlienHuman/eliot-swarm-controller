@@ -9,7 +9,7 @@ use super::tasks::{
     settle_task_submission_tx, task_result_on, task_summary,
 };
 use super::*;
-use eliot_core::api::{ProjectPolicyCheck, TaskKind, TaskResult, TaskStatus};
+use eliot_core::api::{ProjectPolicyCheck, SecretScanKey, TaskKind, TaskResult, TaskStatus};
 use eliot_core::{
     AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
     TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
@@ -25,7 +25,8 @@ const STALE_CHECK: &str = "
     FROM check_runs r JOIN tasks t ON t.id=r.task_id
     WHERE r.status IN ('queued','running') AND
        (t.rev<>r.rev OR t.gen<>r.gen OR t.current_attempt_id IS NOT r.attempt_id
-        OR t.status='cancelled' OR json_extract(t.result,'$.check_run_id') IS NOT r.id)";
+        OR t.status='cancelled'
+        OR (r.check_id='project_policy' AND json_extract(t.result,'$.check_run_id') IS NOT r.id))";
 
 pub struct TaskDoneSubmission {
     pub scope: CommandScope,
@@ -68,6 +69,19 @@ pub enum TaskCheckOutcome {
         output_digest: Option<String>,
     },
     Error(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SecretScanOutcome {
+    Passed,
+    Finding,
+    Unavailable,
+}
+
+pub enum SecretScanWork {
+    Settled(SecretScanOutcome),
+    Run(String),
+    Interrupted(String),
 }
 
 impl Store {
@@ -180,7 +194,7 @@ impl Store {
                         (TaskResultTransition::NoChange, "task.result_no_change", None)
                     } else {
                         result = Some(TaskResult::Change {
-                            scope: scope.clone(), base, tree, commit, workflow_rev, check_run_id,
+                            scope: scope.clone(), base, tree, commit, workflow_rev, check_run_id, secret_scan: None,
                         });
                         (TaskResultTransition::Change, "task.result_change", None)
                     }
@@ -254,19 +268,76 @@ impl Store {
         read_check_work(&self.connection, task)
     }
 
-    pub fn begin_task_check(&mut self, task: &str, run: &TaskCheckRun, now: i64) -> Result<bool> {
+    pub fn begin_task_check(
+        &mut self,
+        task: &str,
+        run: &mut TaskCheckRun,
+        environment_digest: &str,
+        now: i64,
+    ) -> Result<Option<bool>> {
         self.ensure_task_control_durable()?;
-        self.task_write(|tx| {
+        let binding = self.task_write(|tx| {
             if !check_matches(tx, task, Some(run))? {
-                return Ok(false);
+                return Ok(None);
             }
-            let changed = db!(tx.execute(
-                "UPDATE check_runs SET status='running',started_at=?3
-                 WHERE id=?1 AND subject_key=?2 AND status='queued'",
-                params![run.id, run.subject_key, now],
+            let frozen = task_result_on(tx, task)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Project check has no frozen result",
+                )
+            })?;
+            let mut subject = match &frozen {
+                TaskResult::Change {
+                    base,
+                    tree,
+                    commit,
+                    workflow_rev,
+                    ..
+                } => json!({
+                    "base":base,"tree":tree,"commit":commit,"workflow_rev":workflow_rev,
+                }),
+                TaskResult::NoChange {
+                    scope,
+                    base_oid,
+                    tree,
+                    workflow_rev,
+                    payload_digest,
+                    ..
+                } => json!({
+                    "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"kind":"no_change",
+                    "base":base_oid,"tree":tree,"commit":base_oid,"workflow_rev":workflow_rev,
+                    "payload_digest":payload_digest,
+                }),
+                TaskResult::Report { .. } => {
+                    return Err(Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Report has no project check",
+                    ));
+                }
+            };
+            subject["command"] = json!(run.command);
+            subject["environment_digest"] = json!(environment_digest);
+            let key = core::task_revision_digest(encode_json(&subject)?.as_bytes());
+            let reused = db!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM check_runs WHERE check_id='project_policy'
+                 AND subject_key=?1 AND status='passed')",
+                [&key],
+                |row| row.get::<_, bool>(0),
             ));
-            Ok(changed == 1)
-        })
+            let changed = db!(tx.execute(
+                "UPDATE check_runs AS run SET status='running',started_at=?3,subject_key=?4,
+                      attempt_n=(SELECT COALESCE(MAX(prior.attempt_n),0)+1 FROM check_runs prior
+                         WHERE prior.task_id=run.task_id AND prior.rev=run.rev AND prior.gen=run.gen
+                           AND prior.subject_key=?4 AND prior.check_id=run.check_id)
+                 WHERE id=?1 AND subject_key=?2 AND status='queued'",
+                params![run.id, run.subject_key, now, key],
+            ));
+            Ok((changed == 1).then_some((key, reused)))
+        })?;
+        Ok(binding.map(|(key, reused)| {
+            run.subject_key = key;
+            reused
+        }))
     }
 
     pub fn settle_task_check(
@@ -274,6 +345,7 @@ impl Store {
         task: &str,
         run: Option<&TaskCheckRun>,
         outcome: TaskCheckOutcome,
+        scan: Option<&SecretScanKey>,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
@@ -291,11 +363,24 @@ impl Store {
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
             let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
-                TaskCheckOutcome::Passed { output_digest } => (
-                    "passed", Some(0), None, None, output_digest,
-                    if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
-                    "task.checks_green",
-                ),
+                TaskCheckOutcome::Passed { output_digest } => {
+                    if let TaskResult::Change { base, tree, commit, .. } = &result {
+                        let scan = scan.filter(|scan| &scan.base == base && &scan.tree == tree && &scan.tip == commit)
+                            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task result has no exact secret scan key"))?;
+                        if clean_secret_scan_receipt_on(tx, scan)?.is_none() {
+                            return Err(Error::new(ErrorCode::SourceIntegrity, "Task result has no clean secret scan receipt"));
+                        }
+                        db!(tx.execute(
+                            "UPDATE tasks SET result=json_set(result,'$.secret_scan',json(?2)) WHERE id=?1",
+                            params![task, encode_json(scan)?],
+                        ));
+                    }
+                    (
+                        "passed", Some(0), None, None, output_digest,
+                        if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
+                        "task.checks_green",
+                    )
+                }
                 TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
                     "failed", Some(exit_code), Some(findings), None, output_digest,
                     TaskCheckTransition::Red, "task.checks_red",
@@ -340,6 +425,178 @@ impl Store {
             Ok(events)
         })
     }
+
+    /// Read a passing receipt for the exact range and scanner inputs.
+    pub fn clean_secret_scan_receipt(&self, key: &SecretScanKey) -> Result<Option<String>> {
+        self.ensure_committed_reads()?;
+        clean_secret_scan_receipt_on(&self.connection, key)
+    }
+
+    pub fn begin_secret_scan(
+        &mut self,
+        scope: &CommandScope,
+        key: &SecretScanKey,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<SecretScanWork>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            if !scope_is_current(&state, scope) || !scan_scope_is_ready(&state) {
+                return Ok(None);
+            }
+            if clean_secret_scan_receipt_on(tx, key)?.is_some() {
+                return Ok(Some(SecretScanWork::Settled(SecretScanOutcome::Passed)));
+            }
+            let subject_key = secret_scan_subject_key(key)?;
+            let previous: Option<(String, String)> = db!(tx.query_row(
+                "SELECT id,status FROM check_runs
+                 WHERE check_id='secret_scan' AND task_id=?1 AND rev=?2 AND gen=?3 AND attempt_id=?4
+                   AND subject_key=?5 AND status IN ('running','failed','error')
+                 ORDER BY attempt_n DESC LIMIT 1",
+                params![scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key],
+                |row| Ok((row.get(0)?,row.get(1)?)),
+            ).optional());
+            if let Some((id, status)) = previous {
+                return Ok(Some(match status.as_str() {
+                    "running" => SecretScanWork::Interrupted(id),
+                    "failed" => SecretScanWork::Settled(SecretScanOutcome::Finding),
+                    _ => SecretScanWork::Settled(SecretScanOutcome::Unavailable),
+                }));
+            }
+            db!(tx.execute(
+                "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,started_at)
+                 SELECT ?1,?2,?3,?4,?5,?6,'secret_scan',COALESCE(MAX(attempt_n),0)+1,'running',?7,?8
+                 FROM check_runs WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id='secret_scan'",
+                params![id,scope.task,scope.rev,scope.r#gen,scope.attempt_id,subject_key,encode_json(key)?,now],
+            ));
+            Ok(Some(SecretScanWork::Run(id.to_owned())))
+        })
+    }
+
+    pub fn settle_secret_scan(
+        &mut self,
+        scope: &CommandScope,
+        key: &SecretScanKey,
+        id: &str,
+        outcome: SecretScanOutcome,
+        now: i64,
+    ) -> Result<bool> {
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            if !scope_is_current(&state, scope) || !scan_scope_is_ready(&state) {
+                return Ok(false);
+            }
+            let (status, exit, reason) = match outcome {
+                SecretScanOutcome::Passed => ("passed", Some(0), None),
+                SecretScanOutcome::Finding => ("failed", Some(42), Some("secret_found")),
+                SecretScanOutcome::Unavailable => {
+                    ("error", None, Some("scanner_unavailable_or_unknown"))
+                }
+            };
+            let changed = db!(tx.execute(
+                "UPDATE check_runs SET status=?7,exit_code=?8,reason=?9,finished_at=?10
+                 WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5
+                   AND subject_key=?6 AND check_id='secret_scan' AND status='running'",
+                params![
+                    id,
+                    scope.task,
+                    scope.rev,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    secret_scan_subject_key(key)?,
+                    status,
+                    exit,
+                    reason,
+                    now
+                ],
+            ));
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn hold_task_secret_scan(
+        &mut self,
+        scope: &CommandScope,
+        outcome: SecretScanOutcome,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        let (disposition, event_kind) = match outcome {
+            SecretScanOutcome::Passed => return Ok(Vec::new()),
+            SecretScanOutcome::Finding => {
+                (TaskCheckTransition::SecretFound, "task.secret_scan_finding")
+            }
+            SecretScanOutcome::Unavailable => (
+                TaskCheckTransition::SecretScannerUnavailable,
+                "task.secret_scan_unavailable",
+            ),
+        };
+        self.task_write(|tx| {
+            let state = load_task_execution_state_on(tx, &scope.task)?;
+            if !scope_is_current(&state, scope)
+                || !scan_scope_is_ready(&state)
+                || !matches!(state.status, TaskStatus::Checking | TaskStatus::Held)
+            {
+                return Ok(Vec::new());
+            }
+            let transition = reduce_task_execution(
+                &state,
+                &TaskExecutionEvent::ChecksSettled {
+                    scope: scope.clone(),
+                    outcome: disposition,
+                    continuation: None,
+                },
+            )?;
+            let mut events = persist_task_result_transition_tx(tx, &transition, now)?;
+            db!(tx.execute(
+                "UPDATE check_runs SET status='superseded',finished_at=?2
+                 WHERE id=(SELECT json_extract(result,'$.check_run_id') FROM tasks WHERE id=?1)
+                   AND check_id='project_policy' AND status IN ('queued','running')",
+                params![scope.task, now],
+            ));
+            events.push(insert_daemon_event(
+                tx,
+                now,
+                event_kind,
+                "task",
+                None,
+                None,
+                json!({"scope":scope}),
+            )?);
+            Ok(events)
+        })
+    }
+}
+
+fn scan_scope_is_ready(state: &core::TaskExecutionState) -> bool {
+    (matches!(
+        state.status,
+        TaskStatus::Checking | TaskStatus::Queued | TaskStatus::Integrating
+    ) || state.status == TaskStatus::Held && state.held_reason.as_deref() == Some("analysis"))
+        && state.current_attempt.as_ref().is_some_and(|attempt| {
+            matches!(
+                attempt.status,
+                AttemptStatus::Parked | AttemptStatus::Stopped
+            )
+        })
+}
+
+fn secret_scan_subject_key(key: &SecretScanKey) -> Result<String> {
+    Ok(core::task_revision_digest(encode_json(key)?.as_bytes()))
+}
+
+pub(crate) fn clean_secret_scan_receipt_on(
+    conn: &Connection,
+    key: &SecretScanKey,
+) -> Result<Option<String>> {
+    Ok(db!(conn
+        .query_row(
+            "SELECT id FROM check_runs WHERE check_id='secret_scan' AND subject_key=?1
+           AND command=?2 AND status='passed' ORDER BY finished_at DESC,id DESC LIMIT 1",
+            params![secret_scan_subject_key(key)?, encode_json(key)?],
+            |row| row.get(0),
+        )
+        .optional()))
 }
 
 fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {

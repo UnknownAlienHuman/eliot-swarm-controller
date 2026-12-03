@@ -380,7 +380,8 @@ pub use switch::{
 mod check_runs;
 mod swarm_usage;
 pub use check_runs::{
-    TaskCheckOutcome, TaskCheckRun, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckRun, TaskCheckWork,
+    TaskDoneObservation, TaskDoneSubmission,
 };
 pub(crate) mod task_attempts;
 mod tasks;

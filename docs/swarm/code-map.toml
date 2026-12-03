@@ -6195,3 +6195,4 @@ target = "plugins/checks.md"
 take = "Persist frozen Task check intents and settle CheckRuns under their original fences."
 why = "One owner records and recovers check execution for Task verification and integration."
 src = "checked"
+edits = [{ stage = 4, what = "Record exact secret scan receipts and bind project CheckRun execution to the captured environment before the process starts.", symbols = ["begin_secret_scan", "settle_secret_scan", "clean_secret_scan_receipt_on", "begin_task_check"] }]

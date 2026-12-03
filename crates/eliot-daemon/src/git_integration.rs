@@ -7,6 +7,9 @@
 mod custody;
 use crate::{
     git_monitor::{GitProbe, git_path_argument},
+    scripts::process::{
+        LocalProcessEnvironment, ProcessFailure, ProcessOutcome, run_owned_process,
+    },
     workspace_git::WorkspaceGit,
 };
 pub(crate) use custody::{IntegrationLease, reconcile};
@@ -19,15 +22,305 @@ use eliot_core::{
         GitIntegrateCheckClassification, GitIntegrateCheckFailure, GitIntegrateDefinitionArgs,
         GitIntegrateOutcome, GitIntegrateRefUpdate, GitIntegrateStatus,
         MAX_GIT_INTEGRATE_CHECK_TAIL_BYTES, MAX_GIT_INTEGRATE_CONFLICT_PATHS,
-        ProjectRegistrationView, is_git_oid,
+        ProjectRegistrationView, SecretScanKey, inference::sha256_hex, is_git_oid,
     },
 };
 use serde_json::json;
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::watch, time::Instant};
 
 const REF_READ_BUDGET: Duration = Duration::from_secs(10);
 const MAX_CONFLICT_PATH_BYTES: usize = 4 * 1024;
+const SECRET_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_GITLEAKS_CONFIG_BYTES: usize = 16 * 1024;
+const BUILTIN_GITLEAKS_RULES: &str = "[extend]\nuseDefault = true\n";
+
+pub(crate) struct PreparedSecretScan {
+    pub(crate) key: SecretScanKey,
+    scanner: PathBuf,
+    scanner_digest: String,
+    git: PathBuf,
+    git_digest: String,
+    source: String,
+    log_options: String,
+    environment: LocalProcessEnvironment,
+}
+
+impl PreparedSecretScan {
+    pub(crate) async fn run(
+        &self,
+        policy: Arc<SecretPolicy>,
+        shutdown: watch::Receiver<bool>,
+    ) -> eliot_store::SecretScanOutcome {
+        use eliot_store::SecretScanOutcome;
+        let mut command = self.environment.command(&self.scanner);
+        command
+            .current_dir(&self.source)
+            .args(secret_scan_args(&self.log_options))
+            .arg(&self.source);
+        let output =
+            run_owned_process(command, Vec::new(), SECRET_SCAN_TIMEOUT, policy, shutdown).await;
+        // Only the fixed exit classification crosses the scanner boundary.
+        // Even redacted scanner output can contain sensitive paths and rule text.
+        let outcome = match output {
+            ProcessOutcome::Completed(capture)
+                if capture.status.success() && capture.custody_proven() =>
+            {
+                SecretScanOutcome::Passed
+            }
+            ProcessOutcome::Failed {
+                reason: ProcessFailure::Exit,
+                capture: Some(capture),
+            } if capture.status.code() == Some(42) && capture.custody_proven() => {
+                SecretScanOutcome::Finding
+            }
+            _ => return SecretScanOutcome::Unavailable,
+        };
+        match (
+            executable_digest(&self.scanner).await,
+            executable_digest(&self.git).await,
+        ) {
+            (Ok(scanner), Ok(git)) if scanner == self.scanner_digest && git == self.git_digest => {
+                outcome
+            }
+            _ => SecretScanOutcome::Unavailable,
+        }
+    }
+}
+
+pub(crate) async fn prepare_secret_scan(
+    workspace: &str,
+    base: &str,
+    tree: &str,
+    tip: &str,
+) -> Result<PreparedSecretScan> {
+    if ![base, tree, tip].into_iter().all(is_git_oid) {
+        return Err(unavailable("Secret scan requires full Git object IDs"));
+    }
+    let mut environment = LocalProcessEnvironment::capture()?;
+    let scanner = scan_executable(&environment, "gitleaks")?;
+    let git_exe = scan_executable(&environment, "git")?;
+    let (scanner_digest, git_digest) =
+        tokio::try_join!(executable_digest(&scanner), executable_digest(&git_exe),)?;
+    let (_, common_dir) = WorkspaceGit::new()?.repository_identity(workspace).await?;
+    let root = Path::new(&common_dir);
+    // Gitleaks automatically loads an ignore file from its source. Use the
+    // Git directory rather than the candidate checkout and refuse that extra
+    // mutable input if it is present there.
+    match fs::symlink_metadata(root.join(".gitleaksignore")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            return Err(unavailable(
+                "Secret scan found an unfrozen Gitleaks ignore file",
+            ));
+        }
+    }
+    let source = git_path_argument(root)?;
+    let deadline = Instant::now() + REF_READ_BUDGET;
+    let git = GitProbe::new()?;
+    let live_tree = read_git_line(
+        &git,
+        root,
+        &["rev-parse", "--verify", &format!("{tip}^{{tree}}")],
+        deadline,
+    )
+    .await?;
+    let live_base = read_git_line(
+        &git,
+        root,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+        deadline,
+    )
+    .await?;
+    if live_tree != tree
+        || live_base != base
+        || read_git_line(
+            &git,
+            root,
+            &["rev-parse", "--is-shallow-repository"],
+            deadline,
+        )
+        .await?
+            != "false"
+    {
+        return Err(unavailable(
+            "Secret scan could not prove the complete frozen Git range",
+        ));
+    }
+    let rules = frozen_gitleaks_rules(&git, root, base, deadline).await?;
+    // The executable owns the built-in rules, including those extended by
+    // a trusted base configuration.
+    let rules_digest = sha256_hex(format!("{scanner_digest}\n{rules}").as_bytes());
+    let scanner_git_path = std::env::join_paths([git_exe
+        .parent()
+        .ok_or_else(|| unavailable("Git executable has no directory"))?])
+    .map_err(|_| unavailable("Git executable directory cannot be used for secret scanning"))?;
+    for (name, value) in [
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        (
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        ),
+        ("GIT_ATTR_NOSYSTEM", "1"),
+        ("GIT_NO_REPLACE_OBJECTS", "1"),
+        ("GIT_NO_LAZY_FETCH", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("NoDefaultCurrentDirectoryInExePath", "1"),
+    ] {
+        environment.set(name, value);
+    }
+    environment.set("PATH", scanner_git_path);
+    environment.set("GITLEAKS_CONFIG_TOML", rules);
+    let log_options = format!(
+        "--full-history --diff-merges=separate --format=medium --no-notes --no-show-signature --no-ext-diff --no-textconv --no-renames --text {base}..{tip} --"
+    );
+    let command_digest = sha256_hex(
+        &serde_json::to_vec(&json!({
+            "scanner": scanner_digest, "git": git_digest, "argv": secret_scan_args(&log_options),
+            "timeout_seconds": SECRET_SCAN_TIMEOUT.as_secs(),
+        }))
+        .map_err(|_| unavailable("Secret scan command identity is malformed"))?,
+    );
+    Ok(PreparedSecretScan {
+        key: SecretScanKey {
+            base: base.to_owned(),
+            tree: tree.to_owned(),
+            tip: tip.to_owned(),
+            command_digest,
+            environment_digest: environment.digest(),
+            rules_digest,
+        },
+        scanner,
+        scanner_digest,
+        git: git_exe,
+        git_digest,
+        source,
+        log_options,
+        environment,
+    })
+}
+
+fn secret_scan_args(log_options: &str) -> [&str; 10] {
+    [
+        "git",
+        "--no-banner",
+        "--no-color",
+        "--redact=100",
+        "--log-level=error",
+        "--exit-code=42",
+        "--ignore-gitleaks-allow",
+        "--gitleaks-ignore-path=",
+        "--log-opts",
+        log_options,
+    ]
+}
+
+fn scan_executable(environment: &LocalProcessEnvironment, name: &str) -> Result<PathBuf> {
+    let basename = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    let path = environment.get("PATH").unwrap_or_else(|| OsStr::new(""));
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(&basename))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| unavailable(format!("{name} is unavailable on the daemon's PATH")))
+}
+
+async fn executable_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut file = fs::File::open(path)
+            .map_err(|_| unavailable("Secret scan executable is unreadable"))?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .map_err(|_| unavailable("Secret scan executable is unreadable"))?;
+            if count == 0 {
+                return Ok(hash
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect());
+            }
+            hash.update(&buffer[..count]);
+        }
+    })
+    .await
+    .map_err(|_| unavailable("Secret scan executable read was interrupted"))?
+}
+
+async fn frozen_gitleaks_rules(
+    git: &GitProbe,
+    root: &Path,
+    base: &str,
+    deadline: Instant,
+) -> Result<String> {
+    let entry = git
+        .workspace_command(
+            root,
+            &["ls-tree", "-z", base, "--", ".gitleaks.toml"],
+            deadline,
+        )
+        .await?;
+    if entry.code != 0 {
+        return Err(unavailable(
+            "Frozen Gitleaks configuration could not be read",
+        ));
+    }
+    if entry.stdout.is_empty() {
+        return Ok(BUILTIN_GITLEAKS_RULES.to_owned());
+    }
+    let entry = std::str::from_utf8(&entry.stdout)
+        .map_err(|_| unavailable("Frozen Gitleaks configuration entry is invalid"))?;
+    let oid = entry
+        .strip_suffix("\t.gitleaks.toml\0")
+        .and_then(|entry| {
+            entry
+                .strip_prefix("100644 blob ")
+                .or_else(|| entry.strip_prefix("100755 blob "))
+        })
+        .filter(|oid| is_git_oid(oid))
+        .ok_or_else(|| unavailable("Frozen Gitleaks configuration must be a regular file"))?;
+    let length = read_git_line(git, root, &["cat-file", "-s", oid], deadline)
+        .await?
+        .parse::<usize>()
+        .ok()
+        .filter(|size| *size <= MAX_GITLEAKS_CONFIG_BYTES)
+        .ok_or_else(|| unavailable("Frozen Gitleaks configuration exceeds the supported size"))?;
+    let raw = git.workspace_blob(root, oid, length, deadline).await?;
+    let rules = String::from_utf8(raw)
+        .map_err(|_| unavailable("Frozen Gitleaks configuration must be UTF-8"))?;
+    let parsed: toml::Table = toml::from_str(&rules)
+        .map_err(|_| unavailable("Frozen Gitleaks configuration is invalid"))?;
+    if rules.trim().is_empty()
+        || rules.contains('\0')
+        || parsed.iter().any(|(name, entry)| {
+            name.eq_ignore_ascii_case("extend")
+                && entry
+                    .as_table()
+                    .is_some_and(|table| table.keys().any(|key| key.eq_ignore_ascii_case("path")))
+        })
+    {
+        return Err(unavailable(
+            "Frozen Gitleaks configuration must provide self-contained rules",
+        ));
+    }
+    Ok(rules)
+}
 
 pub(crate) struct GitIntegrateExecution {
     pub state: CommandState,
@@ -558,6 +851,7 @@ async fn run_policy_check(
             // unset selects build/check.py's worktree-local target/project-check.
             // The integration lease owns and removes the containing scratch root.
             artifact_root: None,
+            process: None,
         },
         Some((index, run.lease.clone())),
     )

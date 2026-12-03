@@ -2,7 +2,8 @@
 
 use super::*;
 use eliot_core::api::{
-    TaskResult, TaskVerdictDecision, TaskVerdictKind, TaskVerdictRequest, TaskVerdictSubject,
+    SecretScanKey, TaskResult, TaskVerdictDecision, TaskVerdictKind, TaskVerdictRequest,
+    TaskVerdictSubject,
 };
 use eliot_core::{
     AnalysisSubject, AttemptRole, AttemptStatus, BudgetCharge, CommandScope, NativeWorkEvidence,
@@ -42,6 +43,7 @@ struct ReviewInput {
     subject: TaskVerdictSubject,
     author: CommandScope,
     artifact: Option<String>,
+    clean_scan_key: Option<SecretScanKey>,
 }
 
 const REVIEW_ASSIGNMENT: &str = "task.review.assign";
@@ -261,9 +263,14 @@ impl Store {
                 return Ok(Vec::new());
             }
             if matches!(subject, TaskVerdictSubject::CodeCandidate { .. }) {
-                // Stage 4 item 1 provides the exact clean secret-scan receipt at this boundary.
-                super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some("review_scan_pending"), now)?;
-                return Ok(Vec::new());
+                let clean = match &review.clean_scan_key {
+                    Some(key) => super::super::check_runs::clean_secret_scan_receipt_on(tx, key)?.is_some(),
+                    None => false,
+                };
+                if !clean {
+                    super::super::tasks::sync_task_wait_tx(tx, &scope.task, Some("review_scan_pending"), now)?;
+                    return Ok(Vec::new());
+                }
             }
             let author = review_author_route(tx, &review.author)?;
             let Some((independence, mut events)) = admit_independent_attempt_tx(
@@ -695,9 +702,12 @@ fn require_review_input(
             tree,
             commit,
             check_run_id,
+            secret_scan,
             ..
         } => {
             check_review_run(conn, &scope, check_run_id.as_deref())?;
+            let clean_scan_key =
+                secret_scan.filter(|key| key.base == base && key.tree == tree && key.tip == commit);
             Ok(ReviewInput {
                 subject: TaskVerdictSubject::CodeCandidate {
                     task_id,
@@ -709,6 +719,7 @@ fn require_review_input(
                 },
                 author: scope,
                 artifact: None,
+                clean_scan_key,
             })
         }
         TaskResult::NoChange {
@@ -734,6 +745,7 @@ fn require_review_input(
                 },
                 author: scope,
                 artifact: Some(explanation),
+                clean_scan_key: None,
             })
         }
         TaskResult::Report {
@@ -749,6 +761,7 @@ fn require_review_input(
             },
             author: scope,
             artifact: Some(artifact),
+            clean_scan_key: None,
         }),
     }
 }
