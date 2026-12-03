@@ -37,6 +37,9 @@ const STALE_CHECK: &str = "
               AND s.kind='push_main' AND s.state='planned'
         ))
         OR (r.ci_receipt IS NULL AND (
+        (t.status='held' AND t.held_reason='blocked:owner_stop' AND t.prev_status='checking'
+         AND EXISTS(SELECT 1 FROM json_each(t.result,'$.check_run_ids') ids WHERE ids.value=r.id))
+        OR
         (t.current_attempt_id IS NOT r.attempt_id AND NOT EXISTS (
             SELECT 1 FROM integration_steps s
             WHERE s.task_id=r.task_id AND s.rev=r.rev AND s.gen=r.gen
@@ -899,7 +902,11 @@ pub(crate) fn clean_secret_scan_receipt_on(
         .optional()))
 }
 
-fn supersede_stale_task_checks_tx(tx: &Transaction<'_>, task: &str, now: i64) -> Result<()> {
+pub(super) fn supersede_stale_task_checks_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<()> {
     let sql = format!(
         "UPDATE check_runs SET status='superseded',finished_at=?2
          WHERE id IN (SELECT r.id {STALE_CHECK} AND t.id=?1)"

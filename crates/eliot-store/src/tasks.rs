@@ -281,7 +281,7 @@ pub(super) const PENDING_TASK_DONE: &str = "
       AND json_extract(e.data,'$.scope.gen')=t.gen
       AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id";
 
-struct TaskAdmission<'a> {
+pub(super) struct TaskAdmission<'a> {
     principal: &'a str,
     id: &'a str,
     method: &'a str,
@@ -291,8 +291,17 @@ struct TaskAdmission<'a> {
     digest: Vec<u8>,
 }
 
+pub(super) struct TaskAdmissionOutcome<T> {
+    pub(super) response: T,
+    pub(super) task_id: String,
+    pub(super) receipt: Value,
+    pub(super) event_kind: &'static str,
+    pub(super) events: Vec<Event>,
+    pub(super) requeue: bool,
+}
+
 impl<'a> TaskAdmission<'a> {
-    fn prepare(
+    pub(super) fn prepare(
         principal: &'a str,
         id: &'a str,
         method: &'a str,
@@ -321,6 +330,47 @@ impl<'a> TaskAdmission<'a> {
         tx: &Transaction<'_>,
         apply: impl FnOnce(&Transaction<'_>) -> Result<TaskMutationResponse>,
     ) -> Result<Change<TaskMutationResponse>> {
+        let method = self.method;
+        self.commit_with(tx, |tx, payload| {
+            let response = apply(tx)?;
+            let deferred_edit = method == "task.edit"
+                && matches!(
+                    response.edit_disposition,
+                    Some(core::api::TaskEditDisposition::AcceptedPending)
+                );
+            let receipt = if deferred_edit {
+                json!({"response": response, "request": payload})
+            } else {
+                admission_response(&response)?
+            };
+            Ok(TaskAdmissionOutcome {
+                task_id: response.task_id.clone(),
+                response,
+                receipt,
+                event_kind: match method {
+                    "task.create" => "task.created",
+                    TASK_INFRA_FIXED_METHOD => TASK_INFRA_FIXED_METHOD,
+                    _ if deferred_edit => "task.edit_pending",
+                    _ => "task.edited",
+                },
+                events: Vec::new(),
+                requeue: false,
+            })
+        })
+    }
+
+    pub(super) fn replay_on<T: serde::de::DeserializeOwned>(
+        &self,
+        db: &Connection,
+    ) -> Result<Option<T>> {
+        replay(db, self.id, self.principal, self.method, &self.digest)
+    }
+
+    pub(super) fn commit_with<T: serde::Serialize + serde::de::DeserializeOwned>(
+        self,
+        tx: &Transaction<'_>,
+        apply: impl FnOnce(&Transaction<'_>, &Value) -> Result<TaskAdmissionOutcome<T>>,
+    ) -> Result<Change<T>> {
         let Self {
             principal,
             id,
@@ -350,56 +400,39 @@ impl<'a> TaskAdmission<'a> {
                 "Task definition contains a credential",
             ));
         }
-        let control = task_control_context(tx, principal, method, &payload)?;
-        let value = apply(tx)?;
+        let mut control = task_control_context(tx, principal, method, &payload)?;
+        let TaskAdmissionOutcome {
+            response: value,
+            task_id,
+            receipt,
+            event_kind,
+            mut events,
+            requeue,
+        } = apply(tx, &payload)?;
+        if let Some((_, context)) = &mut control
+            && matches!(method, "task.stop" | "task.resume")
+        {
+            *context = core::task_revision_digest(encode_json(&(&*context, &receipt))?.as_bytes());
+        }
         db!(insert_write_tx(
             tx, id, principal, method, &digest, "null", now
         ));
-        let deferred_edit = method == "task.edit"
-            && matches!(
-                value.edit_disposition,
-                Some(eliot_core::api::TaskEditDisposition::AcceptedPending)
-            );
-        let receipt = if deferred_edit {
-            json!({"response": value, "request": &payload})
-        } else {
-            serde_json::to_value(&value)
-                .map_err(|_| Error::new(ErrorCode::Internal, "Task receipt encoding failed"))?
-        };
-        insert_task_admission_tx(
-            tx,
-            id,
-            principal,
-            method,
-            &digest,
-            &value.task_id,
-            &receipt,
-            now,
-        )?;
-        let kind = match method {
-            "task.create" => "task.created",
-            TASK_INFRA_FIXED_METHOD => TASK_INFRA_FIXED_METHOD,
-            _ if deferred_edit => "task.edit_pending",
-            _ => "task.edited",
-        };
-        let event = insert_daemon_event(tx, now, kind, "task", None, None, json!(value))?;
+        insert_task_admission_tx(tx, id, principal, method, &digest, &task_id, &receipt, now)?;
+        let event = insert_daemon_event(tx, now, event_kind, "task", None, None, json!(value))?;
+        if requeue {
+            record_task_queue_ticket_tx(tx, &task_id, event.seq)?;
+        }
+        events.push(event);
         record_task_control_tx(
-            tx,
-            control,
-            principal,
-            method,
-            &digest,
-            payload,
-            secrets,
-            &value,
-            std::slice::from_ref(&event),
-            now,
+            tx, control, principal, method, &digest, payload, secrets, &value, &events, now,
         )?;
-        Ok(Change {
-            value,
-            events: vec![event],
-        })
+        Ok(Change { value, events })
     }
+}
+
+pub(super) fn admission_response(response: &impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(response)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task receipt encoding failed"))
 }
 
 fn create_task_definition_tx(
@@ -986,39 +1019,65 @@ impl Store {
         let applied = (|| {
             let policy = self.current_workflow_policy();
             match record.method.as_str() {
-                "task.create" => self.create_task(
-                    "owner",
-                    &decode_control_payload(&record)?,
-                    policy,
-                    Ok(()),
-                    secrets,
-                    record.at,
-                ),
-                "task.edit" => self.edit_task(
-                    "owner",
-                    &decode_control_payload(&record)?,
-                    Ok(()),
-                    secrets,
-                    record.at,
-                ),
-                "task.cancel" => self.cancel_task(
-                    "owner",
-                    &decode_control_payload(&record)?,
-                    secrets,
-                    record.at,
-                ),
-                "task.budget.approve" => self.approve_task_budget(
-                    "owner",
-                    &decode_control_payload(&record)?,
-                    secrets,
-                    record.at,
-                ),
-                TASK_INFRA_FIXED_METHOD => self.mark_task_infra_fixed(
-                    "owner",
-                    &decode_control_payload(&record)?,
-                    secrets,
-                    record.at,
-                ),
+                "task.create" => self
+                    .create_task(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        policy,
+                        Ok(()),
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.edit" => self
+                    .edit_task(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        Ok(()),
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.cancel" => self
+                    .cancel_task(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.stop" => self
+                    .stop_task(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.resume" => self
+                    .resume_task(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                "task.budget.approve" => self
+                    .approve_task_budget(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
+                TASK_INFRA_FIXED_METHOD => self
+                    .mark_task_infra_fixed(
+                        "owner",
+                        &decode_control_payload(&record)?,
+                        secrets,
+                        record.at,
+                    )
+                    .map(|_| ()),
                 _ => return Err(control_error("unsupported owner control")),
             }?;
             if self
@@ -1535,6 +1594,15 @@ pub(super) fn task_control_context(
                 |row| row.get(0),
             )
             .optional())
+    } else if matches!(method, "task.stop" | "task.resume") {
+        db!(tx.query_row(
+            "SELECT json_array(rev,gen,status,current_attempt_id,scope,budget_root_id,attempts_left,
+                               wall_left_ms/60000,usd_left,held_reason,held_reason_before,
+                               prev_status,pending,gate_wait)
+             FROM tasks WHERE id=?1",
+            [payload.get("task_id").and_then(Value::as_str)],
+            |row| row.get(0),
+        ).optional())
     } else {
         db!(tx
             .query_row(
@@ -1564,19 +1632,23 @@ pub(super) fn record_task_control_tx(
     digest: &[u8],
     payload: Value,
     secrets: &core::SecretPolicy,
-    response: &TaskMutationResponse,
+    response: &impl serde::Serialize,
     events: &[Event],
     at: i64,
 ) -> Result<()> {
     let Some((before, context)) = context else {
         return Ok(());
     };
+    let id = payload["id"]
+        .as_str()
+        .ok_or_else(|| control_error("owner control is missing its admission id"))?
+        .to_owned();
     let (previous_seq, previous) = control_position(tx, false)?;
     let submission: Option<(i64, String)> =
         db!(tx.query_row(
         "SELECT ts,data FROM events WHERE seq=?1 AND kind='owner.submitted' AND family='owner'
          AND json_extract(data,'$.method')=?2 AND json_extract(data,'$.mutation_id')=?3",
-        params![before, method, response.id], |row| Ok((row.get(0)?, row.get(1)?)),
+        params![before, method, id], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional());
     let submission = submission
         .map(|(at, data)| -> Result<_> {
@@ -1593,7 +1665,7 @@ pub(super) fn record_task_control_tx(
             .checked_add(1)
             .ok_or_else(|| control_error("owner control sequence exhausted"))?,
         previous,
-        id: response.id.clone(),
+        id,
         principal: principal.to_owned(),
         method: method.to_owned(),
         digest: digest.to_vec(),
@@ -2214,7 +2286,7 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
         ));
     }
     let value: Value = decode(&receipt)?;
-    let value = if method == "task.edit" {
+    let value = if matches!(method, "task.edit" | "task.stop") {
         value.get("response").cloned().unwrap_or(value)
     } else {
         value
@@ -2441,6 +2513,25 @@ pub(super) fn task_pending_kind_tx(tx: &Transaction<'_>, task: &str, kind: &str)
     )))
 }
 
+pub(super) fn is_owner_stop(item: &Value) -> bool {
+    item.as_str()
+        .or_else(|| item.get("kind").and_then(Value::as_str))
+        == Some("owner_stop")
+}
+
+pub(super) fn update_task_pending_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    pending: &[Value],
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET pending=?2,updated_at=?3 WHERE id=?1",
+        params![task, encode_json(&pending)?, now]
+    ));
+    Ok(())
+}
+
 pub(super) fn task_pending_edit_id_tx(tx: &Transaction<'_>, task: &str) -> Result<Option<String>> {
     Ok(db!(tx.query_row(
         "SELECT pending_edit_id FROM tasks WHERE id=?1",
@@ -2579,7 +2670,7 @@ pub(super) fn read_task_budget(conn: &Connection, task_id: &str) -> Result<TaskB
     })
 }
 
-fn propose_budget_gate(
+pub(super) fn propose_budget_gate(
     conn: &Connection,
     task_id: &str,
     id: String,
@@ -2658,7 +2749,7 @@ pub(super) fn current_budget_gate(
     .transpose()
 }
 
-fn write_budget_gate_tx(
+pub(super) fn write_budget_gate_tx(
     tx: &Transaction<'_>,
     task_id: &str,
     gate: &BudgetGate,
@@ -2704,11 +2795,26 @@ pub(super) fn open_budget_gate_tx(
 ) -> Result<Event> {
     let task_id = &state.task_id;
     let (gate, _) = propose_budget_gate(tx, task_id, ulid::Ulid::generate().to_string())?;
+    write_previous_hold_tx(
+        tx,
+        task_id,
+        Some(state.status),
+        state.held_reason.as_deref(),
+    )?;
+    write_budget_gate_tx(tx, task_id, &gate, now)
+}
+
+pub(super) fn write_previous_hold_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    stage: Option<TaskStatus>,
+    reason: Option<&str>,
+) -> Result<()> {
     db!(tx.execute(
         "UPDATE tasks SET prev_status=?2,held_reason_before=?3 WHERE id=?1",
-        params![task_id, enum_text(state.status)?, state.held_reason]
+        params![task, stage.map(enum_text).transpose()?, reason]
     ));
-    write_budget_gate_tx(tx, task_id, &gate, now)
+    Ok(())
 }
 
 pub(super) fn task_budget_previous(
@@ -3427,11 +3533,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
     let cancel = pending
         .iter()
         .find(|item| item.get("kind").and_then(Value::as_str) == Some("cancel"));
-    let stop = pending.iter().any(|item| {
-        item.as_str()
-            .or_else(|| item.get("kind").and_then(Value::as_str))
-            == Some("owner_stop")
-    });
+    let stop = pending.iter().any(is_owner_stop);
     if cancel.is_none() && pending_edit.is_none() && !stop {
         return Ok(None);
     }
@@ -3957,7 +4059,7 @@ pub(super) fn enum_text(value: impl serde::Serialize) -> Result<String> {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T> {
     serde_json::from_str(value)
         .map_err(|_| Error::new(ErrorCode::SourceIntegrity, "Stored Task data is invalid"))
 }

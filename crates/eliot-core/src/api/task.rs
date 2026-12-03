@@ -186,6 +186,100 @@ pub struct TaskCancelRequest {
     pub reason: String,
 }
 
+/// Owner request to pause one Task at the revision they reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    /// Human-readable pause reason, bounded to keep mutation records small.
+    #[schemars(length(min = 1, max = MAX_TASK_REASON_BYTES), extend("x-maxBytes" = MAX_TASK_REASON_BYTES))]
+    pub reason: String,
+}
+
+/// Owner request to remove the owner pause from one Task at the revision reviewed.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskResumeRequest {
+    /// Caller-retained ULID for exact replay.
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+}
+
+/// Readback for a Task owner control, including admission queued behind integration.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskControlResponse {
+    pub id: String,
+    pub task_id: String,
+    pub rev: i64,
+    pub status: TaskStatus,
+    pub held_reason: Option<String>,
+    /// True while an admitted control waits for the current integration to settle.
+    pub pending: bool,
+}
+
+fn validate_task_control_request(id: &str, task_id: &str, expected_rev: i64) -> Result<()> {
+    validate_ulid(id)?;
+    validate_ulid(task_id)?;
+    if expected_rev < 1 {
+        return Err(Error::invalid_field(
+            "expected_rev",
+            "positive Task revision",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_task_control_response(
+    id: &str,
+    task_id: &str,
+    expected_rev: i64,
+    reply: &TaskControlResponse,
+) -> Result<()> {
+    if reply.id != id
+        || reply.task_id != task_id
+        || reply.rev < expected_rev
+        || reply
+            .held_reason
+            .as_deref()
+            .is_some_and(|reason| !valid_text(reason))
+    {
+        return Err(invalid_reply());
+    }
+    Ok(())
+}
+
+impl TaskStopRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)?;
+        if !valid_text(&self.reason) || self.reason.len() > MAX_TASK_REASON_BYTES {
+            return Err(Error::invalid_field(
+                "reason",
+                "nonblank pause reason up to 4096 UTF-8 bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskControlResponse) -> Result<()> {
+        validate_task_control_response(&self.id, &self.task_id, self.expected_rev, reply)
+    }
+}
+
+impl TaskResumeRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_control_request(&self.id, &self.task_id, self.expected_rev)
+    }
+
+    pub fn validate_response(&self, reply: &TaskControlResponse) -> Result<()> {
+        validate_task_control_response(&self.id, &self.task_id, self.expected_rev, reply)
+    }
+}
+
 /// Owner confirmation that the recorded Task infrastructure failure was repaired.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
