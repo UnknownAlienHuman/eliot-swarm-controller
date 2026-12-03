@@ -23,7 +23,7 @@
 
 **Статус.** Журнал с чтением origin проверялся в прежнем прототипе; целевое доказательство через достижимость OID и настоящий GitHub ещё требуют прогона. Подробности — [STATUS.md](../STATUS.md).
 
-**Донор:** Queue entry and check evidence: `crates/eliot-store/src/check_runs.rs:342,756` and `crates/eliot-store/src/task_integration.rs:729`. Current auto admission and effect boundary: `crates/eliot-store/src/task_integration.rs:474,755`. Target freeze and expected-old sender: `crates/eliot-daemon/src/git_actions/task_publication.rs:22,482`. Local versus network recovery and settlement: `crates/eliot-daemon/src/router/task_publication.rs:675` and `crates/eliot-store/src/task_integration.rs:549`. Terminal Workspace cleanup custody: `crates/eliot-daemon/src/router/cleanup.rs:3482,3692,3727`. Stage 7 anchors: current owner-mode wait at `crates/eliot-store/src/task_integration.rs:1691` and push admission at `crates/eliot-store/src/task_integration.rs:696`. Legacy rule submission, admission and dispatch remain at `crates/eliot-daemon/src/automation/definition.rs:1926`, `crates/eliot-daemon/src/router.rs:3072` and `crates/eliot-store/src/dispatch/targetless.rs:111`. The Task forge and hardened callers share helpers at `crates/eliot-daemon/src/router/task_publication.rs:897` and `crates/eliot-daemon/src/git_actions/task_publication/hardened.rs:293`. See [code-map.toml](../code-map.toml) for the cutover.
+**Донор:** Queue entry and check evidence: `crates/eliot-store/src/check_runs.rs:342,756` and `crates/eliot-store/src/task_integration.rs:729`. Current auto admission and effect boundary: `crates/eliot-store/src/task_integration.rs:474,755`. Target freeze and expected-old sender: `crates/eliot-daemon/src/git_actions/task_publication.rs:22,482`. Local versus network recovery and settlement: `crates/eliot-daemon/src/router/task_publication.rs:675` and `crates/eliot-store/src/task_integration.rs:549`. Terminal Workspace cleanup custody: `crates/eliot-daemon/src/router/cleanup.rs:3482,3692,3727`. Stage 7 anchors: current owner-mode wait at `crates/eliot-store/src/task_integration.rs:1691` and push admission at `crates/eliot-store/src/task_integration.rs:696`. Task forge qualification, retained PR and CI readback, and hardened transport are owned by `crates/eliot-daemon/src/git_actions/task_publication.rs` and its hardened transport module. See [code-map.toml](../code-map.toml) for the cutover.
 
 ---
 
@@ -118,6 +118,17 @@ fenced and probes continue in that repository's worker.
 Отсутствие результата в поиске при eventual consistency и истечение времени не доказывают неуспех. Повтор разрешён по проверенной идемпотентности API либо после авторитетной сверки и завершения исходного отправителя; неизвестный ещё исполняющийся запрос не повторяется. Для Git повтор того же OID с тем же условием ref имеет отдельно описанную идемпотентность; она не переносится на PR/deploy. Deploy, когда появится: после выпуска функциональные проверки, ошибки и целостность данных сравниваются с базовой линией; при дефекте — откат и передача трассы и диффа в разбор (ADA AUT-R27).
 
 ### Публикация: переписать вход, сохранить эффекты
+
+Before cutover, finish admitted legacy publication commands and legacy
+publication Goal rounds on the previous daemon. Read every unsettled command
+or round by its original ID. Resolve unknown publication only from the
+recorded commit, remote ref or PR receipt. The new daemon refuses startup
+while these records remain open. It also reports any retained enabled legacy
+rule or configured `git.publish` action, which carries an Agent check rather
+than the Task Candidate required for publication. Remove the retired rule
+after the old daemon catches up and use the Task workflow merge Gate. Retained
+legacy command and check receipts remain readable.
+
 
 Publication uses the admitted Candidate and IntegrationStep with frozen registration, endpoint, ref, old/new OIDs and nonsecret credential identity. The selected target is the Project's approved publication origin at refs/heads/main. Preflight uses a bounded read through the same isolated Git transport and approved helper as the sender. A passing read establishes the selected ref and observed old OID. Write permission is determined by the send and its readback. When the frozen target changes before send, settle pending controls and retire the unsent journal step. The Candidate is eligible for fresh qualification. Commit the successful read binding and current merge decision with the exact outgoing evidence in the sending transaction. An owner decision uses the same guards as auto. Compatible check and review evidence can carry across a workflow edit that changes only unrelated settings or the merge Gate. In owner mode the prepared main Step opens a Gate after target and evidence qualification. The decision binds the exact Step and current Candidate, workflow, policy, target and receipts. A changed basis supersedes the Gate. A temporary outage continues the existing bounded probe. A proven matching origin tree settles an approved empty squash without a sender. Branch and PR Steps use their own journal and receipts before the main Gate.
 

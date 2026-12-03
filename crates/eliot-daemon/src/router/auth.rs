@@ -391,17 +391,14 @@ fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> b
 }
 
 pub(super) fn authorize_command(principal: &Principal, request: &mut SubmitCommand) -> Result<()> {
-    if request.verb == "git.publish" && !matches!(principal, Principal::ProjectRule { .. }) {
+    if request.verb == "git.publish" {
         return Err(Error::new(
             ErrorCode::NotAllowed,
-            "git.publish is available only to an approved project rule",
+            "git.publish has retired. Publish the checked Task Candidate through its workflow merge Gate.",
         ));
     }
     if let Principal::ProjectRule { registration } = principal {
-        if matches!(
-            request.verb.as_str(),
-            "git.fetch" | "git.integrate" | "git.publish"
-        ) {
+        if matches!(request.verb.as_str(), "git.fetch" | "git.integrate") {
             if !registration
                 .actions
                 .iter()

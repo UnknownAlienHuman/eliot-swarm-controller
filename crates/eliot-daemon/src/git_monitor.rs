@@ -1594,37 +1594,6 @@ impl GitProbe {
         Ok(Captured { code, stdout })
     }
 
-    /// Run one explicitly dispatched local Git mutation with a private index
-    /// and the same sanitized config and process fence as Git observation.
-    pub(crate) async fn workspace_effect_command_with_index(
-        &self,
-        root: &Path,
-        args: &[&str],
-        index_file: &Path,
-        timeout: Duration,
-        policy: std::sync::Arc<eliot_core::SecretPolicy>,
-        cancellation: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<crate::scripts::process::ProcessOutcome> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| Error::new(ErrorCode::Invalid, "Git effect timeout is out of range"))?;
-        let command = self
-            .prepare_workspace_effect_with_index(root, args, index_file, deadline)
-            .await?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(unavailable("Git effect preparation deadline elapsed"));
-        }
-        Ok(crate::scripts::process::run_owned_process(
-            command,
-            Vec::new(),
-            remaining,
-            policy,
-            cancellation,
-        )
-        .await)
-    }
-
     #[expect(
         clippy::disallowed_types,
         reason = "This prepares a Git effect command with its private index binding."
