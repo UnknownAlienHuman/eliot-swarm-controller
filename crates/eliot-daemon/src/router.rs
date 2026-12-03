@@ -7953,13 +7953,38 @@ impl Router {
         let mut blockers = commands
             .iter()
             .take(16)
-            .map(|(id, verb, state)| format!("{verb} {id} ({state})"))
+            .map(|command| {
+                format!(
+                    "{} {} ({}, stage {})",
+                    command.verb, command.id, command.state, command.stage
+                )
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if commands.len() > 16 {
             blockers.push_str(", and more");
         }
-        Ok(Some(format!("commands still blocking restart: {blockers}")))
+        let mut report = format!("commands still blocking restart: {blockers}");
+        for command in commands.iter().take(16) {
+            if !matches!(command.verb.as_str(), "launch" | "resume")
+                || !matches!(command.state.as_str(), "accepted" | "queued")
+                || !matches!(
+                    command.stage.as_str(),
+                    "workspace.creating"
+                        | "workspace.setup_ready"
+                        | "workspace.setup_running"
+                        | "workspace.ready"
+                )
+            {
+                continue;
+            }
+            if let Some(stop) = &command.workspace_stop {
+                report.push_str(&format!("\nWorkspace cancellation is in progress. Read its receipt with swarm cmd show {stop}."));
+            } else if let Some(agent) = &command.agent {
+                report.push_str(&format!("\nWorkspace settlement required. Let {} finish or run swarm stop {agent} to cancel it, then retry the update.", command.id));
+            }
+        }
+        Ok(Some(report))
     }
 
     async fn restart_shutdown(

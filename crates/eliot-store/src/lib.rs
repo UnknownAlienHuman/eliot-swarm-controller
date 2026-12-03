@@ -188,6 +188,16 @@ const RESTART_COMMANDS_WHERE: &str = "state = 'dispatched'
                   OR EXISTS(SELECT 1 FROM agent_successors h WHERE h.agent = a.id
                       AND h.generation = commands.generation))))
         )))";
+
+pub struct RestartCommandBlocker {
+    pub id: String,
+    pub verb: String,
+    pub state: String,
+    pub stage: String,
+    pub agent: Option<String>,
+    pub workspace_stop: Option<String>,
+}
+
 fn has_restart_work_on(connection: &Connection, lossless: bool) -> Result<bool> {
     let needs_idle = core::api::SUPPORTED_HARNESSES
         .iter()
@@ -2271,14 +2281,54 @@ impl Store {
         has_restart_work_on(&self.connection, lossless)
     }
 
-    pub fn restart_command_blockers(&self, limit: i64) -> Result<Vec<(String, String, String)>> {
+    pub fn restart_command_blockers(&self, limit: i64) -> Result<Vec<RestartCommandBlocker>> {
         let sql = format!(
-            "SELECT id, verb, state FROM commands WHERE {RESTART_COMMANDS_WHERE}
-             ORDER BY created_at, id LIMIT ?1"
+            "WITH blockers AS (
+                SELECT id, verb, state, target, generation, outcome, parent_command, link_kind, created_at
+                FROM commands WHERE {RESTART_COMMANDS_WHERE} ORDER BY created_at, id LIMIT ?1
+             )
+             SELECT b.id, b.verb, b.state, b.target,
+                    json_extract(b.outcome, '$.stage'), w.phase,
+                    json_extract(w.outcome, '$.stop_command_id')
+             FROM blockers b LEFT JOIN workspaces w ON w.agent = b.target AND (
+                (w.start_command_id = b.id AND w.target_generation = b.generation + 1)
+                OR (b.link_kind = 'send' AND w.start_command_id = b.parent_command
+                    AND w.target_generation = b.generation))
+             ORDER BY b.created_at, b.id"
         );
         let mut statement = self.connection.prepare_cached(&sql).map_err(sql_error)?;
         let rows = statement
-            .query_map([limit], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([limit], |row| {
+                let verb: String = row.get(1)?;
+                let state: String = row.get(2)?;
+                let stage: Option<String> = row.get(4)?;
+                let phase: Option<String> = row.get(5)?;
+                let stage = match (verb.as_str(), phase) {
+                    ("launch" | "resume", Some(phase)) => format!("workspace.{phase}"),
+                    ("send", Some(phase)) => format!("waiting for workspace.{phase}"),
+                    _ => stage
+                        .filter(|stage| {
+                            !stage.is_empty()
+                                && stage.len() <= 64
+                                && stage.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || b"._-".contains(&byte)
+                                })
+                        })
+                        .unwrap_or_else(|| match state.as_str() {
+                            "accepted" => "pre_dispatch".to_owned(),
+                            "queued" => "dispatch_queue".to_owned(),
+                            _ => "dispatched".to_owned(),
+                        }),
+                };
+                Ok(RestartCommandBlocker {
+                    id: row.get(0)?,
+                    verb,
+                    state,
+                    stage,
+                    agent: row.get::<_, Option<i64>>(3)?.map(format_agent_id),
+                    workspace_stop: row.get(6)?,
+                })
+            })
             .map_err(sql_error)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(sql_error)

@@ -7,7 +7,7 @@ use eliot_core::api::{
     OwnerInboxKind, OwnerWait, OwnerWaitEnvelope, SwarmLiveness,
 };
 use eliot_core::liveness::{self, AgentWaitEvidence, LivenessObject, Mover};
-use rusqlite::{CachedStatement, Connection, ToSql};
+use rusqlite::{CachedStatement, Connection, OptionalExtension, ToSql};
 use serde_json::{Value, json};
 
 pub(super) trait OwnerInboxItemSink {
@@ -1995,8 +1995,18 @@ fn project_resume_failures(
         })?;
         let failure = eliot_core::api::AgentResumeFailure::from_command(&command)?;
         let subject = format!("a{agent}");
+        let workspace_wait = db
+            .query_row(
+                "SELECT delivery_id, text FROM messages WHERE recipient=0 AND thread=?1
+                 AND owner_wait_closed_at IS NULL",
+                [format!("workspace-resume:{subject}")],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?;
         let instructions = resume_failure_instructions(db, agent, &subject, generation, &command)?;
-        let recommended = (instructions.is_none()
+        let recommended = (workspace_wait.is_none()
+            && instructions.is_none()
             && resume_safe
             && crate::unknown_start_command(db, agent)?.is_none())
         .then(|| {
@@ -2036,6 +2046,15 @@ fn project_resume_failures(
             ),
             None => format!("Resume generation {generation} failed: {}", failure.reason),
         });
+        if let Some((delivery, body)) = workspace_wait {
+            let wait = serde_json::from_str(&body).map_err(|_| {
+                eliot_core::Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "invalid workspace owner Envelope",
+                )
+            })?;
+            apply_owner_wait(&mut projected, Some(delivery), wait);
+        }
         tally(
             stats,
             &Mover::Asked {
