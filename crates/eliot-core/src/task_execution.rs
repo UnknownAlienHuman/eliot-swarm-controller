@@ -440,6 +440,10 @@ impl TaskExecutionState {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionEvent {
     Claim(ClaimFacts),
+    InfraFixed {
+        previous: TaskStatus,
+        resume: Option<(CommandScope, TaskCheckContinuation)>,
+    },
     IntegrationStarted,
     IntegrationSettled {
         outcome: IntegrationTaskOutcome,
@@ -841,6 +845,10 @@ lifecycle_rules! {
         CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_RED_CONTINUATION_BUDGET: [Checking] "checks_red" ["continuation_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
+        INFRA_READY: [Held] "infra_fixed" ["infra_ready"] => Some(TaskStatus::Ready);
+        INFRA_CHECKING: [Held] "infra_fixed" ["infra_checking"] => Some(TaskStatus::Checking);
+        INFRA_REVIEW: [Held] "infra_fixed" ["infra_review"] => Some(TaskStatus::Review);
+        INFRA_RUNNING: [Held] "infra_fixed" ["infra_running"] => Some(TaskStatus::Running);
         CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
         INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
@@ -877,6 +885,7 @@ lifecycle_rules! {
         ATTEMPT_PROVIDER_RESUME: [Parked] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PROBE_ABSENT: [Starting] "provider_probe_refused" ["probe_effect_absent"] => Some(AttemptStatus::Parked);
         ATTEMPT_CANCEL_PARKED: [Parked] "cancel" ["parked_custody_is_closed"] => Some(AttemptStatus::Stopped);
+        ATTEMPT_INFRA_RELEASE_PARK: [Parked] "infra_fixed" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
         ATTEMPT_GONE: [Lost] "confirmed_gone" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_TIMEOUT: [Stopping] "stop_timeout" ["unconditional"] => Some(AttemptStatus::Lost);
         ATTEMPT_RESUME_GONE: [Starting,Running] "start_readback_absent" ["running_task"] => Some(AttemptStatus::Lost);
@@ -1005,6 +1014,35 @@ pub fn reduce_task_execution(
                     ));
                 }
             }
+        }
+        TaskExecutionEvent::InfraFixed { previous, resume } => {
+            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("infra") {
+                return Err(Error::new(
+                    ErrorCode::TransitionNotAllowed,
+                    "Task has no infrastructure hold",
+                ));
+            }
+            let rule = match (previous, resume) {
+                (TaskStatus::Ready | TaskStatus::Running, None) => INFRA_READY,
+                (TaskStatus::Checking, None) => INFRA_CHECKING,
+                (TaskStatus::Review, None) => INFRA_REVIEW,
+                (TaskStatus::Running, Some((scope, continuation))) => {
+                    intents.push(check_continuation(&mut state, scope, continuation)?);
+                    INFRA_RUNNING
+                }
+                _ => return Err(invalid_transition("Invalid infrastructure recovery stage")),
+            };
+            rule.apply_task(&mut state)?;
+            if state.status == TaskStatus::Ready
+                && let Some(attempt) = state
+                    .current_attempt
+                    .as_mut()
+                    .filter(|a| a.status == AttemptStatus::Parked)
+            {
+                ATTEMPT_INFRA_RELEASE_PARK.apply(&mut attempt.status)?;
+            }
+            state.held_reason = None;
+            state.launch_failures = 0;
         }
         TaskExecutionEvent::ResultSubmitted {
             scope,

@@ -17,6 +17,36 @@ pub struct TaskExport {
     pub definition: TaskDefinition,
 }
 
+pub(super) const TASK_INFRA_FIXED_METHOD: &str = "task.infra_fixed";
+
+// Select only the current failed start. A string match supports old holds
+// written before workspace_base was recorded as typed evidence.
+pub(super) const TASK_INFRA_PROBES: &str = "
+    SELECT t.id AS task_id,t.project_id,i.scope_json,i.reason,
+           CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.wait.retry_at_ms') END AS deadline,
+           a.status IN ('stopped','lost') AND i.state IN ('refused','superseded','confirmed_absent')
+             AND NOT EXISTS(SELECT 1 FROM task_runtime_intents p
+               WHERE p.task_id=t.id AND p.attempt_id=a.attempt_id AND
+                 (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned'))) AS closed
+    FROM tasks t JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
+      AND a.attempt_id=t.current_attempt_id AND a.authorized_rev=t.rev AND a.role='executor'
+    JOIN task_attempt_custody c ON c.task_id=t.id AND c.gen=t.gen AND c.attempt_id=a.attempt_id
+    JOIN task_runtime_intents i ON i.op_id=(
+        SELECT newest.op_id FROM task_runtime_intents newest
+        WHERE newest.task_id=t.id AND newest.gen=t.gen AND newest.attempt_id=a.attempt_id
+          AND newest.rev=t.rev AND newest.kind='start'
+        ORDER BY newest.created_at DESC,newest.op_id DESC LIMIT 1)
+    WHERE t.status='held' AND t.held_reason='infra' AND c.workspace_state='not_reserved'
+      AND (t.prev_status IS NULL OR t.prev_status IN ('ready','claimed'))
+      AND (a.status<>'lost' OR a.native_work='confirmed_absent')
+      AND CASE WHEN json_valid(i.reason) THEN (
+        json_extract(i.reason,'$.wait.workspace_base')=1 OR
+        trim(substr(json_extract(i.reason,'$.wait.detail'),
+          instr(json_extract(i.reason,'$.wait.detail'),':')+1)) IN (
+          'Configure an approved origin publication endpoint for the change Task',
+          'Swarm could not fetch the Project''s approved origin/main'
+        )) ELSE 0 END";
+
 pub struct TaskExportNotice {
     pub task_id: String,
     pub rev: i64,
@@ -216,12 +246,11 @@ impl<'a> TaskAdmission<'a> {
             &receipt,
             now,
         )?;
-        let kind = if method == "task.create" {
-            "task.created"
-        } else if deferred_edit {
-            "task.edit_pending"
-        } else {
-            "task.edited"
+        let kind = match method {
+            "task.create" => "task.created",
+            TASK_INFRA_FIXED_METHOD => TASK_INFRA_FIXED_METHOD,
+            _ if deferred_edit => "task.edit_pending",
+            _ => "task.edited",
         };
         let event = insert_daemon_event(tx, now, kind, "task", None, None, json!(value))?;
         record_task_control_tx(
@@ -849,6 +878,12 @@ impl Store {
                     record.at,
                 ),
                 "task.budget.approve" => self.approve_task_budget(
+                    "owner",
+                    &decode_control_payload(&record)?,
+                    secrets,
+                    record.at,
+                ),
+                TASK_INFRA_FIXED_METHOD => self.mark_task_infra_fixed(
                     "owner",
                     &decode_control_payload(&record)?,
                     secrets,
@@ -1486,7 +1521,7 @@ pub(super) fn sync_timed_task_wait_tx(
     let wait = reason
         .map(|reason| {
             task_owner_wait_on(tx, task, reason).map(|mut wait| {
-                wait.next_at_ms = deadline;
+                wait.next_at_ms = deadline.or(wait.next_at_ms);
                 wait
             })
         })
@@ -1706,8 +1741,8 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "infra" => (
             "infra",
-            "Inspect the Task and its latest runtime receipt before retrying.",
-            Some("Restore the unavailable resource or resolve the reported failure."),
+            "Swarm will keep the Task held until the recorded infrastructure failure is resolved.",
+            None,
         ),
         "infra:secret_scan" => (
             "infra:secret_scan",
@@ -1910,12 +1945,33 @@ pub(super) fn legacy_task_scope_repaired_on(
     }))
 }
 
+pub(crate) fn task_infra_probe_deadline_on(conn: &Connection, task: &str) -> Result<Option<i64>> {
+    Ok(db!(conn.query_row(
+        &format!("SELECT deadline FROM ({TASK_INFRA_PROBES}) WHERE task_id=?1 AND deadline IS NOT NULL"),
+        [task], |row| row.get(0),
+    ).optional()))
+}
+
 pub(super) fn task_owner_wait_on(
     conn: &Connection,
     task: &str,
     reason: &str,
 ) -> Result<eliot_core::api::OwnerWait> {
     let mut wait = task_owner_wait(reason);
+    if reason == "infra" {
+        let rev = db!(
+            conn.query_row("SELECT rev FROM tasks WHERE id=?1", [task], |row| row
+                .get::<_, i64>(0))
+        );
+        wait.owner_action = Some(format!(
+            "After repairing the reported failure, run `swarm task infra-fixed --task-id {task} --expected-rev {rev} --id <ULID>`."
+        ));
+        if let Some(deadline) = task_infra_probe_deadline_on(conn, task)? {
+            wait.next_at_ms = Some(deadline);
+            wait.next_step =
+                "Swarm will recheck the approved origin/main base before another claim.".to_owned();
+        }
+    }
     let result_evidence = match reason {
         "infra" => task_result_wait_on(conn, task, "task.result_unavailable", "task.check_infra")?,
         "analysis" | "budget" => {
@@ -1932,7 +1988,7 @@ pub(super) fn task_owner_wait_on(
             }
             let action = "Edit the Task if its write scope is incorrect.";
             wait.owner_action = Some(match wait.owner_action {
-                Some(next) if reason == "budget" => format!("{action} {next}"),
+                Some(next) => format!("{action} {next}"),
                 _ => action.to_owned(),
             });
         }
@@ -2620,6 +2676,8 @@ pub(super) fn apply_task_execution_state_tx(
              counters=json_set(CASE WHEN gen<>?3 THEN json_set(counters,
                  '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
                  ELSE counters END,'$.launch_failures',?5,'$.false_done',?10),held_reason=?6,
+             prev_status=CASE WHEN ?6='infra' AND status<>'held'
+                        THEN CASE status WHEN 'claimed' THEN 'ready' ELSE status END ELSE prev_status END,
              current_attempt_id=?7,updated_at=?8 WHERE id=?1 AND rev=?9",
         params![
             state.task_id,
@@ -2712,6 +2770,27 @@ pub(super) fn task_result_on(conn: &Connection, task: &str) -> Result<Option<Tas
         )
         .optional());
     raw.as_deref().map(decode).transpose()
+}
+
+pub(super) fn replace_task_check_result_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    result: &TaskResult,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET result=?2 WHERE id=?1",
+        params![task, encode_json(result)?]
+    ));
+    Ok(())
+}
+
+pub(super) fn reset_task_infra_recovery_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET prev_status=NULL,held_reason_before=NULL,
+                   counters=json_set(counters,'$.aux_restarts',0) WHERE id=?1",
+        [task]
+    ));
+    Ok(())
 }
 
 struct AggregatePlanSnapshot {

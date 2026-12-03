@@ -210,7 +210,7 @@ The follow-up inherits only spendable budget. Reserved wall time stays on the or
 | `reconcile_reachable` | сверка: IntegrationStep.new_oid достижим из origin/main | held |
 | `reconcile_absent` | сверка: эффект шага отсутствует на origin/main | held |
 | `reconcile_step` | интегратор: источник доказал done/failed текущего не-main шага, чей unknown удерживал Task | held |
-| `infra_fixed` | владелец либо проба причины: повтор запуска, раннера или назначения роли с интервалом, растущим от probe_min до probe_max_min | held |
+| `infra_fixed` | Owner confirmation or a successful probe of the recorded cause. Base-fetch probes use `probe_min` through `probe_max_min`; other local failures use the Owner command when Swarm lacks a safe probe. | held |
 
 ### Переходы Task
 
@@ -413,14 +413,10 @@ The follow-up inherits only spendable budget. Reserved wall time stays on the or
 | held | `budget_extended` | held\_reason = budget; held\_reason\_before пуст; событие прошло Gate <!-- reducer: previous --> | prev | — | Атомарный credit по правилам бюджета дерева, без второго увеличения auto\_extends у ребёнка; prev = running — Attempt parked → starting (resume\_requested); остальные ограничения возврата сохраняются |
 | held | `dep_resolved` | held\_reason = dependency | ready | — | depends исправлены; если была правка — rev+1 |
 | held | `hold_lifted` | Provider wait with a resumable, spent Attempt <!-- reducer: provider_parked_attempt --> | running | — | Recheck all applicable Holds and resume the same Attempt on the frozen route. |
-| held | `infra_fixed` | held\_reason = infra; prev\_status = ready | ready | — | launch\_failures = 0; aux\_restarts = 0; повторный claim проходит свежую проверку |
-| held | `infra_fixed` | held\_reason = infra; prev\_status = checking | checking | — | launch\_failures = 0; aux\_restarts = 0; новый CheckRun с error\_retries = 0 на том же subject\_key (change или no\_change) |
-| held | `infra_fixed` | held\_reason = infra; prev\_status = review | review | — | launch\_failures = 0; aux\_restarts = 0; назначить нового reviewer на том же ReviewSubject после admission |
-| held | `infra_fixed` | held\_reason = infra; provider terminal import ref сохранён | = | — | только read-only fetch/readback повтор того же terminal result; Attempt уже stopped; не resume и не запускать executor/LLM |
-| held | `infra_fixed` | held\_reason = infra; prev\_status = running; provider terminal import ref отсутствует | running | — | launch\_failures = 0; aux\_restarts = 0; resume того же executor Attempt только если parked session подтверждена; иначе ready и bounded fresh claim |
-| held | `infra_fixed` | held\_reason = analysis; aux\_restarts >= 3; attempts\_left > 0 | = | — | aux\_restarts = 0; назначить нового analyst на тот же AnalysisSubject; не будить executor |
-| held | `infra_fixed` | held\_reason = children; aux\_restarts >= 3; прежний manager/start/stop подтверждённо завершён | = | — | aux\_restarts = 0; назначение manager по правилу плана |
-| held | `infra_fixed` | held\_reason = integration\_*; aux\_restarts >= 3 | = | — | aux\_restarts = 0; сверка origin продолжается; analyst не нужен для подтверждения внешнего эффекта |
+| held | `infra_fixed` | Infrastructure hold; fresh claim is required <!-- reducer: infra_ready --> | ready | — | Reset launch and auxiliary failures. Admit a fresh claim after custody settles and all current admission checks pass. |
+| held | `infra_fixed` | Infrastructure hold on a current check subject <!-- reducer: infra_checking --> | checking | — | Reset launch and auxiliary failures. Retain exact passing receipts and create fresh CheckRuns for the remaining checks on the same frozen result. |
+| held | `infra_fixed` | Infrastructure hold on review <!-- reducer: infra_review --> | review | — | Reset launch and auxiliary failures. Admit a new reviewer for the retained ReviewSubject. |
+| held | `infra_fixed` | Infrastructure hold with an admitted parked continuation <!-- reducer: infra_running --> | running | — | Reset launch and auxiliary failures. Resume the exact parked executor via a committed continuation. |
 | held | `verdict` | Task.children непуст; held\_reason = analysis; Verdict != cancel; author\_attempt\_id = текущий analyst Attempt; Verdict.analysis\_subject = текущий held subject | held(children) | analysis\_verdict | plan_ready=false; сохранить анализ как рекомендацию; analyst Attempt → stopping; рекомендация — контекст назначения manager по правилу плана; только план менеджера в пределах бюджета меняет/создаёт children; parent executor не запускается |
 | held | `verdict` | Task.children пуст; held\_reason = analysis; Verdict = continue, edit, mark\_hard; author\_attempt\_id = текущий analyst Attempt; Verdict.analysis\_subject = текущий held subject; executor session подтверждена parked/resumable | running | analysis\_verdict | тот же gen: записать scoped resume intent и дождаться ACK; continue: steer; edit: rev+1 и новая subject; mark\_hard: hard = true; analyst Attempt → stopping |
 | held | `verdict` | Task.children пуст; held\_reason = analysis; Verdict = continue, edit, mark\_hard; author\_attempt\_id = текущий analyst Attempt; Verdict.analysis\_subject = текущий held subject; нет подтверждённой resumable session | ready | analysis\_verdict | сохранить recommendation/context; edit повышает rev и supersede старые subject; analyst Attempt → stopping; следующий запуск — bounded claim нового Attempt |
@@ -442,6 +438,8 @@ The follow-up inherits only spendable budget. Reserved wall time stays on the or
 | held | `reconcile_absent` | IntegrationStep.step = push_main; held\_reason = integration\_* или owner\_stop с underlying integration\_*; sender terminal/read authoritative; нет cancel/edit/owner\_stop | queued | — | шаг не дошёл до remote; повторная постановка получает новый хвостовой queue\_ticket и проверяет Candidate на новом main; budget снимается |
 
 Финальные состояния: done и cancelled. События Task, пришедшие в финальное состояние с корректной привязкой, — игнор с записью Event; подтверждённый lifecycle receipt и accounting бюджетного корня не открывают Task заново. Во всех остальных нефинальных состояниях событие вне «Где может прийти» отклоняется как `transition_not_allowed`, без изменения Task и связанных сущностей. Некорректные или устаревшие rev/gen/attempt_id отклоняются до таблицы и не становятся переходами или счетчиками. `hard` — флаг после 3 замен: любой следующий Stop с action = analysis идёт к разборщику другой семьи моделей, бюджет продлевается только через budget\_extend в режиме owner.
+
+Future recovery for a retained cloud terminal result repeats the exact read-only import, with the Attempt stopped. Recovery from exhausted analyst or manager assignment retries keeps the existing hold and resets the role's failure series only after the previous custody closes. The analyst also needs available attempts on the existing subject. Integration recovery continues to read origin for the retained step independently of the analyst.
 
 ### Fencing и scoped outbox команд Runtime
 
@@ -570,6 +568,7 @@ Attempt создаётся в состоянии starting; единственн�
 | parked | `provider_continue` | The same spent Attempt is authorized to continue <!-- reducer: same_spent_attempt --> | starting | — | Write the scoped start before dispatch. A trial also reserves its specific Hold before dispatch. |
 | starting | `provider_probe_refused` | The original probe is proven never dispatched <!-- reducer: probe_effect_absent --> | parked | — | Keep the session and schedule the next trial with backoff. |
 | parked | `cancel` | The parked Attempt has closed local custody <!-- reducer: parked_custody_is_closed --> | stopped | — | Archive after the committed cancellation using the retained stop proof. |
+| parked | `infra_fixed` | Infrastructure recovery needs a fresh claim after proven park <!-- reducer: parked_fresh_claim --> | stopped | — | Keep the closed Attempt and its Workspace evidence for handoff. |
 | stopping, lost | `stop_confirmed` | Process exit is proven and the same Attempt has an authorized retry <!-- reducer: same_attempt_retry --> | starting | — | Record a new scoped start intent for the same Attempt. A claimed Task may retry only before its original deadline. |
 | stopping | `stop_timeout` | — <!-- reducer: unconditional --> | lost | — | Workspace → quarantine; remote без отмены — сессия помечена orphan |
 | parked | `resume_requested` | Task вернулась в running; gen и attempt_id не отозваны; session identity/readback подтверждены; бюджет/route/capacity повторно разрешают запуск <!-- reducer: budget_extended --> | starting | — | новый Runtime, тот же n и attempt_id, запуск с resume-сессией и scoped intent; неудача даёт resume\_failed, не молчаливый stuck |

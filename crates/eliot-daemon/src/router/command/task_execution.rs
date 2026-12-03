@@ -35,6 +35,7 @@ enum TaskDispatch {
     Result(String),
     Analysis(String),
     Cleanup(String),
+    InfraProbe(String),
     Steer(TaskDetectorSteer),
 }
 
@@ -42,7 +43,10 @@ impl TaskDispatch {
     fn task(&self) -> &str {
         match self {
             Self::Runtime(scope) => &scope.task,
-            Self::Result(task) | Self::Analysis(task) | Self::Cleanup(task) => task,
+            Self::Result(task)
+            | Self::Analysis(task)
+            | Self::Cleanup(task)
+            | Self::InfraProbe(task) => task,
             Self::Steer(steer) => &steer.scope.task,
         }
     }
@@ -177,6 +181,7 @@ impl Router {
                                     TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await,
                                     TaskDispatch::Analysis(task) => router.claim_task_analyst(&task, check_shutdown).await,
                                     TaskDispatch::Cleanup(task) => router.cleanup_terminal_task_workspace(&task, check_shutdown).await,
+                                    TaskDispatch::InfraProbe(task) => router.probe_task_infra(&task, check_shutdown).await,
                                     TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await,
                                 }
                             });
@@ -202,6 +207,7 @@ impl Router {
                             }
                         }
                         (TaskDispatch::Steer(steer),Ok(())) => queue.push(steer.scope.task),
+                        (TaskDispatch::InfraProbe(_),Ok(())) => {}
                         (TaskDispatch::Runtime(scope),Ok(())) => {
                             if self.inner.store.lock().await.has_task_result_work(&scope.task)? {
                                 queue.push(scope.task);
@@ -214,7 +220,7 @@ impl Router {
                                 self.defer_task_reconcile(&scope.task, &defer_error, &mut deferred).await?;
                             }
                         }
-                        (TaskDispatch::Result(task) | TaskDispatch::Analysis(task) | TaskDispatch::Cleanup(task),Err(error)) => {
+                        (TaskDispatch::Result(task) | TaskDispatch::Analysis(task) | TaskDispatch::Cleanup(task) | TaskDispatch::InfraProbe(task),Err(error)) => {
                             self.defer_task_reconcile(&task, &error, &mut deferred).await?;
                         }
                         (TaskDispatch::Steer(steer),Err(error)) => {
@@ -300,8 +306,44 @@ impl Router {
             if store.has_due_task_cleanup(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::Cleanup(task_id.to_owned())));
             }
+            if store.due_task_infra_probe(task_id, now_ms())?.is_some() {
+                return Ok(Some(TaskDispatch::InfraProbe(task_id.to_owned())));
+            }
         }
         Ok(None)
+    }
+
+    async fn probe_task_infra(&self, task: &str, shutdown: watch::Receiver<bool>) -> Result<()> {
+        let (probe, kind) = {
+            let store = self.inner.store.lock().await;
+            let Some(probe) = store.due_task_infra_probe(task, now_ms())? else {
+                return Ok(());
+            };
+            (probe, store.task_definition(task)?.0.kind)
+        };
+        let outcome = match &probe.registration {
+            Some(registration) => {
+                self.inner
+                    .workspaces
+                    .probe_task_workspace_base(&probe.scope, registration, kind, shutdown.clone())
+                    .await
+            }
+            None => Err(Error::new(
+                ErrorCode::Unavailable,
+                "Restore the Task's registered Project before retrying the base fetch",
+            )),
+        };
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let failure = outcome.err().map(|error| {
+            self.secret_policy_snapshot()
+                .redact_bounded(&error.message, 4096)
+        });
+        let mut store = self.inner.store.lock().await;
+        let events = store.settle_task_infra_probe(&probe, failure.as_deref(), now_ms())?;
+        self.publish_locked(&events);
+        Ok(())
     }
 
     async fn claim_task_aggregate_reviewer(&self, task: &str) -> Result<()> {

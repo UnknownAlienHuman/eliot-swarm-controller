@@ -5,7 +5,7 @@ use super::{
 use eliot_core::api::{
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
     TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGetRequest, TaskGetResponse,
-    TaskListRequest, TaskListResponse, TaskMutationResponse,
+    TaskInfraFixedRequest, TaskListRequest, TaskListResponse, TaskMutationResponse,
 };
 use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
 use std::path::PathBuf;
@@ -241,6 +241,23 @@ async fn run_command(
                 &data_dir,
                 json_output,
                 "task.cancel",
+                request,
+                TaskMutationResponse
+            )
+        }
+        TaskCommand::InfraFixed {
+            task_id,
+            expected_rev,
+        } => {
+            let request = TaskInfraFixedRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+            };
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.infra_fixed",
                 request,
                 TaskMutationResponse
             )

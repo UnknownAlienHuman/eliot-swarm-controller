@@ -399,9 +399,9 @@ mod task_integration;
 mod tasks;
 pub use task_attempts::{
     TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
-    TaskClaimInput, TaskClaimOutcome, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
-    TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTurnCapture, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
+    TaskClaimInput, TaskClaimOutcome, TaskDetectorSteer, TaskDispatchState, TaskInfraProbe,
+    TaskIntentKind, TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTurnCapture,
+    TaskWorkspaceCustody, TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskCleanupEffect,

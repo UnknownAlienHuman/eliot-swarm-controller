@@ -1,15 +1,17 @@
 //! Durable Task Attempt execution, runtime outbox and recovery custody.
 
 use super::tasks::{
-    BudgetGate, apply_budget_credit_tx, budget_balance, current_budget_gate, enum_text,
-    insert_task_admission_tx, open_budget_gate_tx, read_task_budget, record_task_control_tx,
-    refresh_budget_gate_tx, replay, task_budget_previous, task_control_context, task_summary,
+    BudgetGate, TASK_INFRA_PROBES, apply_budget_credit_tx, budget_balance, current_budget_gate,
+    enum_text, insert_task_admission_tx, open_budget_gate_tx, read_task_budget,
+    record_task_control_tx, refresh_budget_gate_tx, replay, task_budget_previous,
+    task_control_context, task_summary,
 };
 use super::*;
 
 mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
 mod detector;
+mod infra;
 pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
 pub(super) use detector::record_task_turn_observation_tx;
@@ -28,6 +30,7 @@ use eliot_core::{
     },
     reduce_task_execution,
 };
+pub use infra::TaskInfraProbe;
 use serde::{Deserialize, Serialize};
 
 impl Store {
@@ -1382,6 +1385,8 @@ mod runtime {
                     failures: failures.saturating_add(1),
                     retry_at_ms,
                     recover_start,
+                    workspace_base: work == TaskIntentWork::WorkspaceBase,
+                    infra_probe_failures: None,
                     expire_at_ms: if work == TaskIntentWork::ExpireClaim {
                         Some(retry_at_ms)
                     } else {
@@ -2667,6 +2672,9 @@ mod runtime {
                     super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
                 }
                 let transition = reduce_task_execution(&state, &event)?;
+                if transition.state.held_reason.as_deref() == Some("infra") {
+                    infra::arm_probe_tx(tx, scope, now)?;
+                }
                 let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
                 tx.execute(
                     "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
@@ -2780,6 +2788,7 @@ mod runtime {
             self.ensure_committed_reads()?;
             self.connection.prepare_cached(
                 &format!("{TASK_RUNTIME_DISPATCH},
+                    infra_probes AS ({}),
                     claim_waits AS (
                         SELECT t.id AS task_id,r.created_at,b.value AS blocker FROM tasks t
                         JOIN task_admissions r ON r.id=(SELECT id FROM task_admissions
@@ -2799,6 +2808,8 @@ mod runtime {
                           WHERE json_extract(w.blocker,'$.reason')='hold' AND h.state='held'
                             AND COALESCE(h.retry_after,h.next_probe_at)>w.created_at
                         UNION ALL SELECT task_id,deadline FROM dispatch WHERE ?4
+                        UNION ALL SELECT task_id,deadline FROM infra_probes WHERE ?4 AND closed AND deadline IS NOT NULL
+                          AND task_id NOT IN (SELECT value FROM json_each(?2))
                         UNION ALL SELECT task_id,CASE WHEN state='planned' THEN updated_at ELSE updated_at+30000 END
                           FROM task_detector_steers WHERE ?4 AND state IN ('planned','sending','unknown')
                         UNION ALL SELECT task_id,deadline FROM ({TASK_WORKSPACE_CLEANUPS}) WHERE ?4
@@ -2806,7 +2817,7 @@ mod runtime {
                     )
                     SELECT task_id,deadline FROM deadlines
                     WHERE task_id NOT IN (SELECT value FROM json_each(?5))
-                    ORDER BY deadline,task_id LIMIT 1")
+                    ORDER BY deadline,task_id LIMIT 1", TASK_INFRA_PROBES)
             ).map_err(sql_error)?.query_row(
                 params![now, encode_runtime_json(in_flight)?, Option::<&str>::None,
                     dispatch_capacity, encode_runtime_json(queued_or_deferred)?],
@@ -3790,6 +3801,10 @@ struct TaskIntentWait {
     retry_at_ms: i64,
     #[serde(default)]
     recover_start: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    workspace_base: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    infra_probe_failures: Option<u32>,
     #[serde(default)]
     expire_at_ms: Option<i64>,
 }
@@ -3806,6 +3821,18 @@ impl TaskIntentReason {
             reason => Ok(Self { reason, wait: None }),
         }
     }
+}
+
+fn write_task_intent_reason_tx(
+    tx: &Transaction<'_>,
+    op: &str,
+    reason: &TaskIntentReason,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE task_runtime_intents SET reason=?2 WHERE op_id=?1",
+        params![op, encode_json(reason)?]
+    ));
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4346,7 +4373,14 @@ fn edit_task_execution_tx(
             && state.held_reason.as_deref() == Some("infra")
             && super::tasks::legacy_task_scope_repaired_on(tx, task_id, &definition.scope)?;
         let resume = if !aggregate && state.held_edit_can_resume(legacy_scope_repaired) {
-            task_held_edit_resume_on(tx, &state, definition, &request.id)?.map(Box::new)
+            task_held_resume_on(
+                tx,
+                &state,
+                definition,
+                format!("edit-resume-{}", request.id),
+                "The Owner updated the Task. Read the new Task definition before continuing.",
+            )?
+            .map(Box::new)
         } else {
             None
         };
@@ -4432,11 +4466,12 @@ fn authorize_edited_attempt_tx(
     supersede_unsent_task_commands(tx, attempt, now)
 }
 
-fn task_held_edit_resume_on(
+fn task_held_resume_on(
     tx: &Transaction<'_>,
     state: &core::TaskExecutionState,
     definition: &TaskDefinition,
-    edit_id: &str,
+    operation: String,
+    text: &str,
 ) -> Result<Option<(TaskAttempt, core::TaskCheckContinuation)>> {
     if state.current_attempt.as_ref().is_some_and(|attempt| {
         !matches!(
@@ -4483,12 +4518,7 @@ fn task_held_edit_resume_on(
         Err(error) if error.code == ErrorCode::SourceIntegrity => return Ok(None),
         Err(error) => return Err(error),
     }
-    let continuation = task_check_continuation_on(
-        tx,
-        &state.task_id,
-        format!("edit-resume-{edit_id}"),
-        "The Owner updated the Task. Read the new Task definition before continuing.".to_owned(),
-    )?;
+    let continuation = task_check_continuation_on(tx, &state.task_id, operation, text.to_owned())?;
     Ok((!continuation.wait_for_budget).then_some((runtime.attempt, continuation)))
 }
 
