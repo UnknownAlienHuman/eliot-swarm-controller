@@ -616,8 +616,8 @@ pub(crate) struct LaunchArgs {
     /// and, for an Agent principal, its parent's frozen profile.
     #[arg(long, value_name = "AGENT")]
     pub(crate) parent: Option<String>,
-    /// Optional initial prompt. A successful `--wait` requires a positively
-    /// observed successful turn outcome; process exit alone is not success.
+    /// Optional initial prompt. For an Agent launch, `--wait` requires a
+    /// successful turn outcome. Managed Git Goal launches return a Task receipt.
     #[arg(value_name = "PROMPT", conflicts_with = "text_file")]
     pub(crate) prompt: Option<String>,
     /// Read the prompt from a UTF-8 file, or `-` for stdin.
