@@ -939,6 +939,9 @@ pub(crate) struct TaskArgs {
 
 #[derive(Args)]
 pub(crate) struct TaskDoneArgs {
+    /// Declare that the task requires no code changes.
+    #[arg(long)]
+    pub(crate) no_change: bool,
     /// Optional completion text.
     #[arg(value_name = "TEXT", conflicts_with = "text_file")]
     pub(crate) text: Option<String>,
