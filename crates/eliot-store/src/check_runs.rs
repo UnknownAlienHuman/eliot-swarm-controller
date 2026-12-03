@@ -1057,10 +1057,10 @@ pub(crate) fn publication_check_receipts_on(
     for (check, command) in required {
         // The writer derives the run ID from this exact result admission and
         // check name, then binds the command and environment into subject_key.
-        let id = format!("{}-{check}", scope.op_id);
-        if !ids.contains(&id) {
-            return Err(refuse());
-        }
+        let id = ids
+            .iter()
+            .find(|id| result_check_id_matches(id, scope, &check))
+            .ok_or_else(refuse)?;
         let key: Option<String> = db!(conn
             .query_row(
                 "SELECT subject_key FROM check_runs WHERE id=?1 AND task_id=?2
@@ -1082,9 +1082,127 @@ pub(crate) fn publication_check_receipts_on(
         let key = key
             .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .ok_or_else(refuse)?;
-        receipts.push((id, key));
+        receipts.push((id.clone(), key));
     }
     Ok(receipts)
+}
+
+fn result_check_id_matches(id: &str, scope: &CommandScope, check: &str) -> bool {
+    let Some(suffix) = id
+        .strip_prefix(&scope.op_id)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    suffix == check
+        || suffix
+            .strip_prefix("infra-")
+            .and_then(|rest| rest.split_once('-'))
+            .is_some_and(|(operation, name)| name == check && validate_ulid(operation).is_ok())
+}
+
+pub(super) fn retry_task_checks_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    operation: &str,
+    now: i64,
+) -> Result<()> {
+    let mut result = super::tasks::task_result_on(tx, task)?.ok_or_else(|| {
+        Error::new(
+            ErrorCode::StaleSubject,
+            "The infrastructure hold has no frozen check subject",
+        )
+    })?;
+    let (scope, ids, workflow_rev, subject) = match &mut result {
+        TaskResult::Change {
+            scope,
+            check_run_ids,
+            workflow_rev,
+            base,
+            tree,
+            commit,
+            ..
+        } => (
+            &*scope,
+            check_run_ids,
+            *workflow_rev,
+            json!({
+                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+                "kind":"change","base":base,"tree":tree,"commit":commit,"payload_digest":null,"workflow_rev":workflow_rev,
+            }),
+        ),
+        TaskResult::NoChange {
+            scope,
+            check_run_ids,
+            workflow_rev,
+            base_oid,
+            tree,
+            payload_digest,
+            ..
+        } => (
+            &*scope,
+            check_run_ids,
+            *workflow_rev,
+            json!({
+                "task":scope.task,"rev":scope.rev,"gen":scope.r#gen,"attempt_id":scope.attempt_id,
+                "kind":"no_change","base":base_oid,"tree":tree,"commit":base_oid,"payload_digest":payload_digest,"workflow_rev":workflow_rev,
+            }),
+        ),
+        TaskResult::Report { .. } => {
+            return Err(Error::new(
+                ErrorCode::StaleSubject,
+                "A report has no CheckRun subject",
+            ));
+        }
+    };
+    let mut fresh = Vec::new();
+    let retry = CommandScope {
+        op_id: format!("{}-infra-{operation}", scope.op_id),
+        ..scope.clone()
+    };
+    for (check, command) in required_result_checks(tx, task, workflow_rev)? {
+        let old = ids
+            .iter()
+            .flatten()
+            .find(|id| result_check_id_matches(id, scope, &check));
+        let retained = match old {
+            Some(id) => db!(tx.query_row(
+                "SELECT status,output_digest,local_receipt,detector_fingerprint FROM check_runs
+                 WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5 AND check_id=?6 AND command=?7",
+                params![id,task,scope.rev,scope.r#gen,scope.attempt_id,check,encode_json(&command)?],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, String>(3)?)),
+            ).optional()),
+            None => None,
+        };
+        let mut detector = String::new();
+        if let Some((status, digest, receipt, fingerprint)) = retained {
+            if let Some(receipt) = receipt
+                .as_deref()
+                .map(decode::<TaskCheckReceipt>)
+                .transpose()?
+                && (receipt.cleanup_pending || (receipt.armed && receipt.completed.is_none()))
+            {
+                return Err(Error::new(
+                    ErrorCode::Busy,
+                    "The previous CheckRun still has unsettled custody",
+                ));
+            }
+            if let Some(id) = old
+                && status == "passed"
+                && digest.as_deref().is_some_and(valid_output_digest)
+            {
+                fresh.push(id.clone());
+                continue;
+            }
+            detector = fingerprint;
+        }
+        fresh.push(insert_check_run(
+            tx, &retry, &subject, &check, &command, &detector,
+        )?);
+    }
+    supersede_integration_checks_tx(tx, ids.as_deref().unwrap_or_default(), now)?;
+    *ids = Some(fresh);
+    super::tasks::replace_task_check_result_tx(tx, task, &result)
 }
 
 pub(super) fn enqueue_integration_checks(

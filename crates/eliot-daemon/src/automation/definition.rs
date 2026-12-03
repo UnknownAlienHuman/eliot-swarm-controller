@@ -297,6 +297,7 @@ pub(crate) struct FolderTaskChecks {
 pub(crate) struct FolderTaskTarget {
     pub(crate) key: String,
     pub(crate) folder: String,
+    pub(crate) max_busy: u64,
     pub(crate) goal: AssignmentGoal,
     pub(crate) project_id: String,
     pub(crate) project_scope: Vec<String>,
@@ -324,6 +325,16 @@ pub(crate) fn folder_task_target(
         .get("folder")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::new(ErrorCode::Invalid, "assignment folder is missing"))?;
+    let max_busy = assignment
+        .get("max_busy")
+        .and_then(Value::as_u64)
+        .filter(|limit| (1..=1_000).contains(limit))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Invalid,
+                "assignment max_busy must be 1 through 1000",
+            )
+        })?;
     let workspace = action
         .args
         .get("workspace")
@@ -368,6 +379,7 @@ pub(crate) fn folder_task_target(
     Ok(Some(FolderTaskTarget {
         key: key.to_owned(),
         folder: folder.to_owned(),
+        max_busy,
         goal,
         project_id: project.id.clone(),
         project_scope: project
@@ -415,11 +427,6 @@ pub(crate) fn folder_compatibility(
             }
             if launch.no_policy.is_some() || timer.limit.is_some() || timer.once_per.is_some() {
                 result.blockers.push("A launch policy override or timer-specific limit requires the legacy folder timer.".into());
-            }
-            if assignment.max_busy > 0 {
-                result.blockers.push(
-                    "max_busy is not enforced by Task admission yet; this folder stays on the legacy path".into(),
-                );
             }
             if !Path::new(&assignment.folder).is_absolute() {
                 result.blockers.push("The brief folder must be an absolute path.".into());

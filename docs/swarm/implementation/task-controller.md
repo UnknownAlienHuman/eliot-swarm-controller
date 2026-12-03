@@ -25,7 +25,7 @@
 
 **Статус.** Проверка таблиц описана в [tools/README.md](../tools/README.md); она не доказывает работу runtime. Пороги детектора, сроки и размер порций — гипотеза; польза ролей измеряется по принятому результату.
 
-Донор: `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml).
+Донор: `crates/eliot-daemon/src/router/goals.rs`, `goal_scope.rs`, `git_monitor.rs`, `crates/eliot-store/src/goals.rs`, `project_assignment.rs`, `crates/eliot-core/src/api/instructions.rs`; детали разбора — [code-map.toml](../code-map.toml). Stage 7 anchors at the opening base: workflow edit and export via `crates/eliot-daemon/src/router/config_ops.rs:74` and `crates/eliot-store/src/definitions.rs:251`, budget decision at `crates/eliot-store/src/task_attempts.rs:332`, exact report and review subjects at `crates/eliot-store/src/tasks.rs:3650` and `crates/eliot-store/src/tasks.rs:3696`, and terminal Workspace removal at `crates/eliot-store/src/task_integration.rs:2092`.
 
 ---
 
@@ -141,7 +141,7 @@ Manager передаёт task.plan: полный следующий набор �
 
 ### Сроки ожиданий
 
-Таймер даёт событие проверки причины, а не разрешение повторять эффект. claimed учитывает launch_failures; после трёх не-route сбоев — held(infra), а не бесконечный возврат в ready. Review и analysis имеют ограниченные повторы по одному subject; третья ошибка/смерть/TTL требует восстановления инфраструктуры, не четвёртого бесконечного назначения. Checking повторяется по ограниченному протоколу CheckRun; integrating читает источник конкретного шага. Held_ttl напоминает и сверяет причину, но не снимает budget/auth/owner stop. Сбой инфраструктуры владельца не ждёт: held(infra) и исчерпанную серию reviewer, analyst или manager снимает проба причины — повтор запуска, раннера или назначения с интервалом, растущим как у Hold ([routing.md](routing.md#hold-и-квота)); успех даёт infra_fixed. Платной остаётся только реально начатая работа, поэтому повторы ограничены бюджетом. Точные условия, сбросы и возврат после infra_fixed — [automata.md](automata.md).
+Таймер даёт событие проверки причины, а не разрешение повторять эффект. claimed учитывает launch_failures; после трёх не-route сбоев — held(infra), а не бесконечный возврат в ready. Review и analysis имеют ограниченные повторы по одному subject; третья ошибка/смерть/TTL требует восстановления инфраструктуры, не четвёртого бесконечного назначения. Checking повторяется по ограниченному протоколу CheckRun; integrating читает источник конкретного шага. Held_ttl напоминает и сверяет причину, но не снимает budget/auth/owner stop. Сбой инфраструктуры владельца не ждёт: held(infra) и исчерпанную серию reviewer, analyst или manager снимает проба причины — повтор запуска, раннера или назначения с интервалом, растущим как у Hold ([routing.md](routing.md#hold-и-квота)); успех даёт infra_fixed. For a retained Workspace base failure, the Task controller probes the approved origin after the previous Attempt closes. It grows the delay from `probe_min` to `probe_max_min` and commits `infra_fixed` only if the exact hold and Project registration still match. The Owner can also confirm repair manually with `swarm task infra-fixed` at the expected revision. The wait Envelope includes the command. Платной остаётся только реально начатая работа, поэтому повторы ограничены бюджетом. Точные условия, сбросы и возврат после infra_fixed — [automata.md](automata.md).
 
 Локальные интервалы хода и бюджет используют монотонное активное время; JWT/Grant, расписания, сроки хранения и внешние абсолютные retry-until — UTC. Сон, перезагрузка и скачок часов обрабатываются по [runtime.md](runtime.md) и [operations.md](operations.md): нельзя переносить значение monotonic между boot или начислять время сна как работу агента. При wake сначала сверяются процессы и внешние сроки, затем разрешаются эффекты.
 
@@ -189,16 +189,17 @@ ADA AUT-P64: продолжение с остаточного состояния
 
 ## 11. Ручной и автоматический режим
 
-Каждый переход с последствиями имеет в workflow.toml gate = auto или owner. auto — переход делает система. owner — переход ждёт владельца: задача уходит в held(gate) с открытым Gate, запись появляется в swarm inbox и в desktop, владелец отвечает swarm approve \<id> или swarm approve \<id> --reject "причина". Решение пишется в Store как обычный переход, с тем же id и идемпотентностью.
+Workflow policy selects auto or owner for each supported Gate. An owner Gate that blocks Task progress creates a held Task and an Inbox entry. A cleanup Gate controls removal of an archived Workspace while the Task stays terminal. The owner approves or rejects a specific Gate using a stable decision id. Store records the decision and any resulting transition together.
 
-- Гейты — закрытый список видов из [automata.md](automata.md): claim, accept\_review, merge (постановка в merge и push main — один вид), replace\_executor, budget\_extend, dependency, analysis\_verdict, cleanup, deploy. Необратимые из них — merge, cleanup и deploy.
-- Одобрение относится к кандидату той же ревизии. Новая ревизия задачи снимает его; запрет владельца проверяется прямо перед эффектом, а не только в момент постановки в очередь.
+- Use the closed list and per-kind guards in [automata.md](automata.md#условия-gate). Deploy is reserved.
+- Approval binds the exact Gate subject, Task revision and generation, workflow and policy revisions, and the applicable route binding. Revalidate the applicable conditions at the effect boundary. Supersede changed decision bases and keep temporarily blocked decisions visible with the next action.
+
 - swarm cancel \<id> — отмена задачи владельцем: остановка поколения, ветка в archive-ref, задача cancelled.
 - swarm stop \<id> — обратимая owner-пауза; swarm resume снимает только её. При integrating сначала устанавливается фактический исход: выполненный push остаётся выполненным, unknown не превращается в отмену. Правка задачи снимает допуски старой ревизии, но сама не снимает auth, бюджет, infra или pause владельца. Типизированный unblock исправляет конкретную причину и повторно проверяет условия. Полный протокол — [automata.md](automata.md), wire-методы — [cli-mcp.md](cli-mcp.md).
-- Полностью ручной режим — owner на всех гейтах. Полностью автоматический — auto на всех. По умолчанию auto везде, кроме deploy.
+- Supported Gates can be configured individually. The default workflow selects auto for supported Gates.
 - Ожидание владельца не останавливает остальное: агенты на других задачах работают, ждёт только эта задача. Ожидание само не истекает; раз в held\_ttl владелец получает напоминание.
 - Детектор и разбор работают и в ручном режиме, но их вердикты приходят в inbox как предложения.
-- Режим меняется командой swarm workflow edit (метод появляется на этапе 7) без рестарта: демон пишет новую ревизию workflow, новое значение действует со следующего перехода любой задачи; открытая Task берёт новый workflow\_rev на своём следующем переходе. Правка, не прошедшая проверку схемы, отклоняется целиком, действует прежняя ревизия. Ручная правка файла мимо демона видна сверке и отклоняется.
+- The existing owner workflow editor validates and commits a full revision before export. Apply current policy at the next transition and at effect admission. Invalid edits leave the prior revision active. The exported file is a readback of the accepted revision.
 - Ручные действия владельца в Git (свой коммит в main, закрытая вручную ветка) видит сверка (раздел 3 [↗](daemon.md), инварианты 2–4) и отражает в Store, а не воюет с ними.
 
 ### Дочерние задачи и пробуждение

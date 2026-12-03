@@ -104,6 +104,41 @@ pub(super) fn validate_folder_source_on(
     Ok(())
 }
 
+pub(super) fn folder_task_blockers_on(
+    tx: &Transaction<'_>,
+    key: &str,
+    max_busy: u64,
+) -> Result<Option<(Vec<String>, u64)>> {
+    if !(1..=1_000).contains(&max_busy) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid assignment capacity bound",
+        ));
+    }
+    // Count every open Task. Bound the IDs returned for the Owner's Busy message.
+    let mut statement = tx
+        .prepare_cached(
+            "SELECT t.id, COUNT(*) OVER ()
+             FROM assignment_admissions a JOIN tasks t ON t.id=a.task_id
+             WHERE a.assignment_key=?1 AND t.status NOT IN ('done','cancelled')
+             ORDER BY t.id LIMIT 30",
+        )
+        .map_err(sql_error)?;
+    let mut rows = statement.query([key]).map_err(sql_error)?;
+    let Some(first) = rows.next().map_err(sql_error)? else {
+        return Ok(None);
+    };
+    let count = first.get::<_, i64>(1).map_err(sql_error)? as u64;
+    if count < max_busy {
+        return Ok(None);
+    }
+    let mut task_ids = vec![first.get(0).map_err(sql_error)?];
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        task_ids.push(row.get(0).map_err(sql_error)?);
+    }
+    Ok(Some((task_ids, count)))
+}
+
 pub(super) fn record_folder_source_tx(
     tx: &Transaction<'_>,
     key: &str,

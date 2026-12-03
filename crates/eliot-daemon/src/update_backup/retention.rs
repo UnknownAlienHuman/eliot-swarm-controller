@@ -1,0 +1,543 @@
+//! Retirement of closed, covered Runtime journal chains.
+use super::*;
+use crate::rpc_latency::StoreHandle;
+use eliot_core::api::OwnerWait;
+use eliot_core::{AttemptStatus, CommandScope, ExecutionScope};
+use std::time::SystemTime;
+
+pub(super) const RETIREMENT_SUFFIX: &str = ".retiring";
+const MAX_PARTS: u64 = 16;
+const MAX_RESTORE_POINTS: usize = 16;
+const MAX_PROOF_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_RECEIPT_BYTES: u64 = 8 * 1024;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct RetirementReceipt {
+    version: u8,
+    binding: Binding,
+    covered_backups: BTreeMap<String, String>,
+    part_hashes: Vec<String>,
+}
+
+pub(crate) fn sweep_runtime_retention(
+    root: &Path,
+    store: &StoreHandle,
+    after: &mut Option<String>,
+    retention_ms: i64,
+    policy: &eliot_core::SecretPolicy,
+) -> Result<()> {
+    let plugins = root.join("plugins");
+    if !plugins
+        .try_exists()
+        .map_err(|error| io_error("inspect Runtime journal directory", error))?
+    {
+        return Ok(());
+    }
+    let plugins = crate::platform::data_dir::ensure_private_data_dir(plugins)?;
+    let data = DataDir::open_existing(root)?;
+    let _operator = match data.acquire_operator_lock(true) {
+        Ok(lock) => lock,
+        Err(error) if error.code == ErrorCode::OperatorBusy => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let acquired = tokio::runtime::Handle::current()
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), store.lock()).await });
+    let Ok(mut store) = acquired else {
+        return Ok(());
+    };
+    let next = next_chain(&plugins, after.as_deref())?;
+    let next = if next.is_none() && after.is_some() {
+        next_chain(&plugins, None)?
+    } else {
+        next
+    };
+    let Some((name, last_part)) = next else {
+        *after = None;
+        return Ok(());
+    };
+    *after = Some(name.clone());
+    let retained_since = fs::symlink_metadata(plugins.join(&name))
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    match retire_chain(root, &plugins, &name, last_part, &store) {
+        Ok(()) => store.sync_runtime_retention_wait(&name, None, crate::common::now_ms()),
+        Err(error)
+            if retained_since.is_none_or(|since| {
+                SystemTime::now().duration_since(since).unwrap_or_default()
+                    >= Duration::from_millis(retention_ms.max(0) as u64)
+            }) =>
+        {
+            let wait = OwnerWait {
+                reason: policy.redact_bounded(&format!("Runtime journal {name} is retained. {}", error.message), 1024),
+                next_step: "The cleanup sweep will recheck the original Runtime receipts and every rollback backup.".to_owned(),
+                next_at_ms: None,
+                owner_action: Some("Preserve the journal and the blocking restore point or receipt. Check the original operation and the retained Store backups.".to_owned()),
+            };
+            store.sync_runtime_retention_wait(&name, Some(&wait), crate::common::now_ms())
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+fn next_chain(plugins: &Path, after: Option<&str>) -> Result<Option<(String, Option<u64>)>> {
+    let mut candidate: Option<(String, Option<u64>)> = None;
+    let entries =
+        fs::read_dir(plugins).map_err(|error| io_error("list Runtime journals", error))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("enumerate Runtime journals", error))?;
+        let file = entry.file_name();
+        let Some(name) = file.to_str() else { continue };
+        let entry = if let Some(base) = name.strip_suffix(RETIREMENT_SUFFIX)
+            && runtime_journal_name(base)
+        {
+            Some((base, Some(0)))
+        } else {
+            runtime_journal_part(name)
+        };
+        let Some((base, part)) = entry else { continue };
+        if after.is_some_and(|after| base <= after) {
+            continue;
+        }
+        if let Some((chosen, last)) = &mut candidate
+            && chosen == base
+        {
+            *last = last
+                .zip(part)
+                .map(|(previous, number)| previous.max(number));
+        } else if candidate
+            .as_ref()
+            .is_none_or(|(chosen, _)| base < chosen.as_str())
+        {
+            candidate = Some((base.to_owned(), part));
+        }
+    }
+    Ok(candidate)
+}
+
+fn restore_points(root: &Path, budget: &mut u64) -> Result<Vec<RuntimeRestorePoint>> {
+    let entries =
+        fs::read_dir(root).map_err(|error| io_error("list Store restore points", error))?;
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| io_error("enumerate Store restore points", error))?;
+        let file = entry.file_name();
+        let Some(id) = file.to_str().and_then(update_backup_id) else {
+            continue;
+        };
+        if update_backup_path(root, id).is_err() {
+            continue;
+        }
+        if ids.len() == MAX_RESTORE_POINTS {
+            return Err(restore_gap(format!(
+                "Restore point {id} exceeds the cleanup proof budget"
+            )));
+        }
+        ids.push(id.to_owned());
+    }
+    if ids.is_empty() {
+        return Err(restore_gap(
+            "No completed Store restore point covers the journal",
+        ));
+    }
+    ids.sort_unstable();
+    ids.into_iter()
+        .map(|id| {
+            let point = update_backup_path(root, &id)?;
+            charge_bytes(&point, budget).map_err(|error| {
+                restore_gap(format!(
+                    "Restore point {id} blocks cleanup. {}",
+                    error.message
+                ))
+            })?;
+            RuntimeRestorePoint::open(root, id)
+        })
+        .collect()
+}
+
+fn retire_chain(
+    root: &Path,
+    plugins: &Path,
+    name: &str,
+    last_part: Option<u64>,
+    store: &Store,
+) -> Result<()> {
+    let last_part =
+        last_part.ok_or_else(|| restore_gap("Runtime journal segment number is invalid"))?;
+    if existing_store_file(&plugins.join(format!("{name}.quarantine")))? {
+        return Err(restore_gap(
+            "The journal is quarantined pending restore evidence",
+        ));
+    }
+    if last_part >= MAX_PARTS {
+        return Err(restore_gap(format!(
+            "Segment {last_part} exceeds the cleanup proof budget"
+        )));
+    }
+    let path = plugins.join(name);
+    let marker = plugins.join(format!("{name}{RETIREMENT_SUFFIX}"));
+    let mut budget = MAX_PROOF_BYTES;
+    if let Some(receipt) = read_receipt(plugins, name)? {
+        require_runtime_exit(store, &receipt.binding)?;
+        for point in restore_points(root, &mut budget)? {
+            require_receipt_coverage(&receipt, &point.id, &point.manifest)?;
+        }
+        return finish_retirement(plugins, name, last_part, &marker, &receipt, &mut budget);
+    }
+    // Rollover must have produced at least one numbered segment.
+    if last_part == 0 {
+        return Ok(());
+    }
+    let part_hashes: Vec<_> = (0..=last_part)
+        .map(|part| hash_part(&part_path(plugins, name, part), &mut budget))
+        .collect::<Result<_>>()?;
+    let mut points = None;
+    let mut start = None;
+    let mut witness = None;
+    let mut repaired_ack = false;
+    Journal::reconcile_restore(
+        &path,
+        last_part,
+        validate_runtime_journal,
+        |binding, record| {
+            match record {
+                RestoreRecord::Start => {
+                    if binding.path(plugins)? != path {
+                        return Err(restore_gap(
+                            "Runtime journal filename differs from its original binding",
+                        ));
+                    }
+                    start = require_runtime_exit(store, binding)?;
+                    let backups = restore_points(root, &mut budget)?;
+                    for backup in &backups {
+                        require_runtime_exit(&backup.store, binding)
+                            .map_err(|error| backup_blocker(backup, error))?;
+                    }
+                    points = Some(backups);
+                    witness = Some(binding.clone());
+                }
+                RestoreRecord::Command(command) => {
+                    let require = |store| {
+                        if !prove_runtime_command(store, binding, start.as_ref(), command, true)? {
+                            return Err(restore_gap(format!(
+                                "Missing terminal receipt for {} operation {}",
+                                command.method, command.op_id
+                            )));
+                        }
+                        Ok(())
+                    };
+                    require(store)?;
+                    for backup in points.as_ref().expect("Runtime start was verified") {
+                        require(&backup.store).map_err(|error| backup_blocker(backup, error))?;
+                    }
+                }
+                RestoreRecord::Source { batch, range } => {
+                    let (source, id) = runtime_batch_identity(batch);
+                    let missing = || {
+                        restore_gap(format!(
+                            "Missing original Store receipt for source {source} batch {id}"
+                        ))
+                    };
+                    let live_ack = runtime_source_ack(store, start.as_ref(), batch)?
+                        .filter(|ack| {
+                            range.is_none_or(|range| (ack.first_seq, ack.last_seq) == range)
+                        })
+                        .ok_or_else(missing)?;
+                    for backup in points.as_ref().expect("Runtime start was verified") {
+                        let watermarks = backup
+                            .manifest
+                            .runtime_sources
+                            .as_deref()
+                            .expect("verified Runtime manifest");
+                        if !has_runtime_watermark(watermarks, binding, source) {
+                            return Err(backup_blocker(
+                                backup,
+                                restore_gap(format!(
+                                    "Missing watermark for source {source} batch {id}"
+                                )),
+                            ));
+                        }
+                        let ack = runtime_source_ack(&backup.store, start.as_ref(), batch)
+                            .map_err(|error| backup_blocker(backup, error))?;
+                        if !ack.is_some_and(|ack| {
+                            ack.cursor == live_ack.cursor
+                                && ack.first_seq == live_ack.first_seq
+                                && ack.last_seq == live_ack.last_seq
+                                && ack.last_seq <= backup.manifest.event_high_water
+                        }) {
+                            return Err(backup_blocker(backup, missing()));
+                        }
+                    }
+                    if range.is_none() {
+                        repaired_ack = true;
+                        return Ok(Some(live_ack));
+                    }
+                }
+            }
+            Ok(None)
+        },
+    )?;
+    if repaired_ack {
+        // The repair changed the sealed bytes. The next sweep scans them again.
+        return Ok(());
+    }
+    let receipt = RetirementReceipt {
+        version: 1,
+        binding: witness.expect("Runtime start was verified"),
+        covered_backups: points
+            .expect("Runtime start was verified")
+            .into_iter()
+            .map(|point| (point.id, point.manifest.backup_hash))
+            .collect(),
+        part_hashes,
+    };
+    let mut lock = lock_base(&path)?;
+    verify_parts(
+        plugins,
+        name,
+        last_part,
+        &receipt,
+        &mut budget,
+        false,
+        Some(&mut lock),
+    )?;
+    let raw = serde_json::to_vec(&receipt)
+        .map_err(|_| restore_gap("Runtime retirement receipt cannot be encoded"))?;
+    replace_file_atomically(plugins, &format!("{name}{RETIREMENT_SUFFIX}"), &raw, true)?;
+    unlink_parts(plugins, name, &marker, &receipt)
+}
+
+fn require_runtime_exit(store: &Store, binding: &Binding) -> Result<Option<CommandScope>> {
+    let identity = format!("{:?}, start {}", binding.scope, binding.start_op_id);
+    let start = prove_runtime_start(store, binding, &identity)?;
+    let closed = match &binding.scope {
+        ExecutionScope::AgentGeneration {
+            agent_id,
+            generation,
+        } => {
+            let ended = store.get_agent(agent_id)?.is_some_and(|agent| {
+                agent.generation > *generation
+                    || (agent.generation == *generation && agent.state.is_terminal())
+            });
+            ended && store.has_owned_exit_and_reader_drain(agent_id, *generation)?
+        }
+        ExecutionScope::TaskAttempt { .. } => {
+            let scope = start.as_ref().expect("verified Task start");
+            store.task_source_runtime(scope)?.as_ref() == Some(scope)
+                && store.task_runtime_intent(scope)?.is_some_and(|intent| {
+                    intent.attempt.status == AttemptStatus::Stopped
+                        && intent.workspace.as_ref().is_some_and(|workspace| {
+                            matches!(&workspace.stop_proof, Some(eliot_store::TaskStopProof::ProcessExited { identity, .. })
+                                if intent.process_identity.as_ref() == Some(identity))
+                        })
+                })
+        }
+    };
+    if !closed {
+        return Err(restore_gap(format!(
+            "Missing terminal custody receipt for {identity}"
+        )));
+    }
+    Ok(start)
+}
+
+fn backup_blocker(point: &RuntimeRestorePoint, error: Error) -> Error {
+    restore_gap(format!(
+        "Restore point {} blocks cleanup. {}",
+        point.id, error.message
+    ))
+}
+
+fn require_receipt_coverage(
+    receipt: &RetirementReceipt,
+    id: &str,
+    manifest: &BackupControlManifest,
+) -> Result<()> {
+    if receipt.covered_backups.get(id) != Some(&manifest.backup_hash) {
+        return Err(restore_gap(format!(
+            "Restore point {id} is absent from the Runtime retirement receipt"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_restored_retirement(
+    plugins: &Path,
+    name: &str,
+    last_part: u64,
+    id: &str,
+    manifest: &BackupControlManifest,
+) -> Result<bool> {
+    let Some(receipt) = read_receipt(plugins, name)? else {
+        return Ok(false);
+    };
+    require_receipt_coverage(&receipt, id, manifest)?;
+    let mut budget = MAX_PROOF_BYTES;
+    verify_parts(plugins, name, last_part, &receipt, &mut budget, true, None)?;
+    Ok(true)
+}
+
+fn read_receipt(plugins: &Path, name: &str) -> Result<Option<RetirementReceipt>> {
+    let path = plugins.join(format!("{name}{RETIREMENT_SUFFIX}"));
+    if !existing_store_file(&path)? {
+        return Ok(None);
+    }
+    validate_private_file(&path)?;
+    let mut raw = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(MAX_RECEIPT_BYTES + 1).read_to_end(&mut raw))
+        .map_err(|error| io_error("read Runtime retirement receipt", error))?;
+    if raw.len() as u64 > MAX_RECEIPT_BYTES {
+        return Err(restore_gap(
+            "Runtime retirement receipt exceeds the proof budget",
+        ));
+    }
+    let receipt: RetirementReceipt = serde_json::from_slice(&raw)
+        .map_err(|_| restore_gap("Runtime retirement receipt is corrupt"))?;
+    if receipt.version != 1
+        || receipt.binding.path(plugins)? != plugins.join(name)
+        || !(2..=MAX_PARTS as usize).contains(&receipt.part_hashes.len())
+        || receipt.covered_backups.is_empty()
+    {
+        return Err(restore_gap(
+            "Runtime retirement receipt has invalid custody",
+        ));
+    }
+    Ok(Some(receipt))
+}
+
+fn part_path(plugins: &Path, name: &str, part: u64) -> PathBuf {
+    if part == 0 {
+        plugins.join(name)
+    } else {
+        plugins.join(format!("{name}.{part}"))
+    }
+}
+
+fn staged_path(plugins: &Path, name: &str, part: u64) -> PathBuf {
+    plugins.join(format!("{name}{RETIREMENT_SUFFIX}.{part}"))
+}
+
+fn charge_bytes(path: &Path, budget: &mut u64) -> Result<()> {
+    let length = fs::symlink_metadata(path)
+        .map_err(|error| io_error("inspect Runtime cleanup evidence", error))?
+        .len();
+    *budget = budget
+        .checked_sub(length)
+        .ok_or_else(|| restore_gap("Runtime cleanup evidence exceeds the proof budget"))?;
+    Ok(())
+}
+
+fn hash_part(path: &Path, budget: &mut u64) -> Result<String> {
+    validate_runtime_journal(path)?;
+    charge_bytes(path, budget)?;
+    hash_file(path, "hash Runtime journal for cleanup")
+}
+
+fn lock_base(path: &Path) -> Result<File> {
+    validate_runtime_journal(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| io_error("open Runtime journal for cleanup lock", error))?;
+    file.try_lock()
+        .map_err(|_| restore_gap("The original Runtime journal is locked"))?;
+    Ok(file)
+}
+
+fn verify_parts(
+    plugins: &Path,
+    name: &str,
+    last_part: u64,
+    receipt: &RetirementReceipt,
+    budget: &mut u64,
+    allow_absent: bool,
+    mut locked_base: Option<&mut File>,
+) -> Result<()> {
+    if last_part >= receipt.part_hashes.len() as u64 {
+        return Err(restore_gap(
+            "Runtime journal gained a segment after retirement proof",
+        ));
+    }
+    for (part, hash) in receipt.part_hashes.iter().enumerate() {
+        let path = part_path(plugins, name, part as u64);
+        let staged = staged_path(plugins, name, part as u64);
+        let path = match (existing_store_file(&path)?, existing_store_file(&staged)?) {
+            (true, false) => path,
+            (false, true) if allow_absent => staged,
+            (false, false) if allow_absent => continue,
+            _ => {
+                return Err(restore_gap(format!(
+                    "Runtime segment {part} has ambiguous retirement custody"
+                )));
+            }
+        };
+        let actual = if part == 0
+            && let Some(lock) = locked_base.take()
+        {
+            charge_bytes(&path, budget)?;
+            lock.rewind()
+                .map_err(|error| io_error("rewind locked Runtime journal", error))?;
+            hash_reader(lock, "hash locked Runtime journal for cleanup")?
+        } else {
+            hash_part(&path, budget)?
+        };
+        if actual != *hash {
+            return Err(restore_gap(format!(
+                "Runtime segment {part} changed after retirement proof"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn finish_retirement(
+    plugins: &Path,
+    name: &str,
+    last_part: u64,
+    marker: &Path,
+    receipt: &RetirementReceipt,
+    budget: &mut u64,
+) -> Result<()> {
+    let path = plugins.join(name);
+    let mut lock = existing_store_file(&path)?
+        .then(|| lock_base(&path))
+        .transpose()?;
+    verify_parts(
+        plugins,
+        name,
+        last_part,
+        receipt,
+        budget,
+        true,
+        lock.as_mut(),
+    )?;
+    unlink_parts(plugins, name, marker, receipt)
+}
+
+fn unlink_parts(
+    plugins: &Path,
+    name: &str,
+    marker: &Path,
+    receipt: &RetirementReceipt,
+) -> Result<()> {
+    for part in (0..receipt.part_hashes.len() as u64).rev() {
+        let path = part_path(plugins, name, part);
+        let staged = staged_path(plugins, name, part);
+        if existing_store_file(&path)? {
+            require_absent(&staged)?;
+            // Use the platform's durable replacement before removing the
+            // payload, so the journal namespace stays retired after a crash.
+            replace_file(&path, &staged)?;
+        }
+        if existing_store_file(&staged)? {
+            fs::remove_file(staged)
+                .map_err(|error| io_error("remove covered Runtime journal segment", error))?;
+        }
+    }
+    sync_directory(plugins)?;
+    fs::remove_file(marker)
+        .map_err(|error| io_error("finish Runtime journal retirement", error))?;
+    sync_directory(plugins)
+}

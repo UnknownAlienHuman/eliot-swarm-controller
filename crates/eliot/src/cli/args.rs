@@ -1029,6 +1029,13 @@ pub(crate) enum TaskCommand {
         #[arg(long)]
         reason: String,
     },
+    /// Retry an infrastructure-held Task after repairing the cause. Requires --id.
+    InfraFixed {
+        #[arg(long)]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+    },
     /// Read the current durable budget for one Task.
     Budget {
         #[arg(value_name = "TASK_ID")]

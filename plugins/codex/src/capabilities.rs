@@ -101,6 +101,7 @@ pub fn declaration() -> HarnessCapabilities {
             TaskRouteCapability::ResumeSessionById,
         ],
         stream_failure_closes_input: true,
+        agent_runtime_deadlines: true,
         legacy_pre_write_refusals: &[LegacyPreWriteRefusal::SendSourceGate {
             location: SEND_SOURCE_GATE_LOCATION,
             origin_evidence: SEND_SOURCE_GATE_EVIDENCE,
@@ -235,7 +236,7 @@ pub fn declaration() -> HarnessCapabilities {
         native_child_families: NATIVE_CHILD_FAMILIES,
         executable_stems: &["codex"],
         windows_detached_stdio: true,
-        local_runtime: true,
+        windows_detached_runtime: true,
         version_prefixes: &["codex-cli", "codex"],
         input_token_accounting: InputTokenAccounting::IncludesCacheReads,
         ..HarnessCapabilities::default()

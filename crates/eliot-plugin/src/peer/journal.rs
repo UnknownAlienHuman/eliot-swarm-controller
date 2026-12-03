@@ -54,6 +54,13 @@ pub struct Sending {
     digest: [u8; 32],
 }
 
+impl Sending {
+    /// Read-only access to the payload digest for restore proofs.
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Batch {
     Agent {

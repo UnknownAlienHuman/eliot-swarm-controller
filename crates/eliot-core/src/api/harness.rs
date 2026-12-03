@@ -537,6 +537,8 @@ pub struct HarnessCapabilities {
     pub compaction_gap_recovery: bool,
     /// An unrecoverable controlled stream failure closes input for the generation.
     pub stream_failure_closes_input: bool,
+    /// Applies workflow turn, tool and daemon-loss deadlines to ordinary managed Agent turns.
+    pub agent_runtime_deadlines: bool,
     /// Enforces one fresh read-only audit turn via native controls.
     pub goal_audit_read_only: bool,
     /// `harness.models` accepts a `workspace` launch-preview argument.
@@ -601,8 +603,8 @@ pub struct HarnessCapabilities {
     /// The controlled Windows plugin and native agent communicate over pipes
     /// and do not require an inherited console.
     pub windows_detached_stdio: bool,
-    /// This adapter implements the managed Runtime and its local deadlines.
-    pub local_runtime: bool,
+    /// This adapter can run in a separately owned Windows Runtime.
+    pub windows_detached_runtime: bool,
     /// Product prefixes stripped when normalizing `--version` strings.
     pub version_prefixes: &'static [&'static str],
     /// Retained turn status can be a native print result subtype.

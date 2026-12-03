@@ -1516,12 +1516,13 @@ pub(crate) async fn run() -> Result<()> {
     let peer = Peer::stdio();
     let client = peer.client();
     let (request_tx, requests) = mpsc::channel(16);
-    let (daemon_attachment, daemon_peer) = watch::channel(Some(client.clone()));
+    let (daemon_attachment, daemon_peer) = watch::channel(Some(client));
+    let reader_attachment = daemon_attachment.clone();
     let reader = tokio::spawn(async move {
         peer.forward_requests(request_tx).await;
-        daemon_attachment.send_replace(None);
+        reader_attachment.send_replace(None);
     });
-    let result = run_attached(None, requests, daemon_peer).await;
+    let result = run_attached(None, requests, daemon_peer, Some(daemon_attachment)).await;
     reader.abort();
     let _ = reader.await;
     result
@@ -1531,6 +1532,7 @@ pub(crate) async fn run_attached(
     binding: Option<eliot_plugin::peer::journal::Binding>,
     mut requests: mpsc::Receiver<(RpcRequest, PeerClient)>,
     daemon_peer: watch::Receiver<Option<PeerClient>>,
+    stdio_attachment: Option<watch::Sender<Option<PeerClient>>>,
 ) -> Result<()> {
     let detached = binding.is_some();
     let mut plugin = CodexPlugin {
@@ -1626,6 +1628,9 @@ pub(crate) async fn run_attached(
         let Some((request, client)) = request else {
             break;
         };
+        if !detached && daemon_peer.borrow().is_none() {
+            break;
+        }
         if client.is_retired() {
             if detached {
                 continue;
@@ -1682,6 +1687,9 @@ pub(crate) async fn run_attached(
     }
 
     if !completed_shutdown && !native_endpoint_retired {
+        if let Some(attachment) = stdio_attachment {
+            attachment.send_replace(None);
+        }
         if let Some(mut session) = plugin.task_session.take() {
             native_retirement = tokio::select! {
                 result = wait_task_events(Some(&mut session.event_actor)) => {

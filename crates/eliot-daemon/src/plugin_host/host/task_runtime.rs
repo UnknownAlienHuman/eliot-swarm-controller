@@ -1120,7 +1120,7 @@ impl PluginHost {
         if !crate::harness_capabilities::HarnessCapabilities::of(
             &intent.attempt.route_binding.harness,
         )
-        .local_runtime
+        .windows_detached_runtime
         {
             return Ok(None);
         }

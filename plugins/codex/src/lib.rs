@@ -25,5 +25,5 @@ pub async fn run_attached_codex(
     requests: tokio::sync::mpsc::Receiver<(eliot_plugin::RpcRequest, eliot_plugin::PeerClient)>,
     attachment: tokio::sync::watch::Receiver<Option<eliot_plugin::PeerClient>>,
 ) -> eliot_core::Result<()> {
-    host::run_attached(Some(binding), requests, attachment).await
+    host::run_attached(Some(binding), requests, attachment, None).await
 }

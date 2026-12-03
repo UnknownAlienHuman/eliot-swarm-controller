@@ -2555,8 +2555,11 @@ async fn reconcile_folder_task_timer(
             }
             let prepared = match plan {
                 Ok(plan) => {
-                    router.sync_folder_timer_wait(&timer.state.id, None).await?;
-                    assignment::prepare_task_source(router, plan, None).await
+                    let prepared = assignment::prepare_task_source(router, plan, None).await;
+                    if prepared.is_err() {
+                        router.sync_folder_timer_wait(&timer.state.id, None).await?;
+                    }
+                    prepared
                 }
                 Err(error) => {
                     let detail = error.clone().sanitized(&router.secret_policy_snapshot());

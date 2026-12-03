@@ -857,7 +857,7 @@ impl PluginHost {
         binding: eliot_plugin::peer::journal::Binding,
     ) -> std::result::Result<StartingPlugin, AgentSpawnError> {
         #[cfg(windows)]
-        if HarnessCapabilities::of(harness).local_runtime {
+        if HarnessCapabilities::of(harness).windows_detached_runtime {
             let bootstrap = self
                 .runtime_bootstrap(binding, namespace, custody_key, generation)
                 .await
@@ -916,7 +916,7 @@ impl PluginHost {
                     agent.id, agent.generation, error.message,
                 )))?;
                 #[cfg(windows)]
-                if HarnessCapabilities::of(&agent.harness).local_runtime
+                if HarnessCapabilities::of(&agent.harness).windows_detached_runtime
                     && matches!(
                         agent.state,
                         AgentState::Idle
@@ -1357,7 +1357,8 @@ impl PluginHost {
                 "Agent profile snapshot must be a JSON object",
             ));
         }
-        let deadlines = if HarnessCapabilities::of(&agent.harness).local_runtime
+        let deadlines = if HarnessCapabilities::for_harness(&agent.harness)
+            .is_some_and(|caps| caps.agent_runtime_deadlines)
             && matches!(command.verb.as_str(), "launch" | "resume")
             && !agent.is_automatic_provider_probe()
             && !agent.is_harness_check()

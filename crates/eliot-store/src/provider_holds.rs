@@ -211,7 +211,7 @@ pub(super) fn task_probe_policy(connection: &Connection) -> Result<core::api::Pr
     })
 }
 
-fn task_probe_at(now: i64, failures: u32, policy: &core::api::ProbeDefinition) -> i64 {
+pub(super) fn task_probe_at(now: i64, failures: u32, policy: &core::api::ProbeDefinition) -> i64 {
     let multiplier = 1_u64.checked_shl(failures).unwrap_or(u64::MAX);
     let minutes = policy
         .probe_min

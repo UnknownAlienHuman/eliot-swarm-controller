@@ -609,7 +609,6 @@ impl Router {
                 "Waiting for legacy folder timer readback",
             ));
         }
-        self.sync_folder_timer_wait(&request.rule, None).await?;
         let task = crate::automation::assignment::prepare_task_source(
             self,
             plan,
