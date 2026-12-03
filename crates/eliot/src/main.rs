@@ -17,6 +17,31 @@ use cli::render;
 use cli::support::Failure;
 
 fn main() -> ExitCode {
+    let mut arguments = env::args_os();
+    if arguments
+        .nth(1)
+        .is_some_and(|value| value == eliot_daemon::HARDENED_GITHUB_HELPER)
+    {
+        let Some(action) = arguments.next().filter(|_| arguments.next().is_none()) else {
+            return ExitCode::FAILURE;
+        };
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return ExitCode::FAILURE;
+        };
+        return if runtime
+            .block_on(eliot_daemon::hardened_github_stdio(
+                action.to_str().unwrap_or_default(),
+            ))
+            .is_ok()
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {

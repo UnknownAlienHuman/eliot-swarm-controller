@@ -135,6 +135,8 @@ struct GitProcessContext {
     toolchain: GitToolchain,
     environment: TransportEnvironment,
     helper: Option<FrozenSetupFile>,
+    hardened: Option<eliot_core::api::HardenedGitHubBinding>,
+    hardened_receipt: Option<String>,
     protocol: String,
     binding: Option<GitProcessBinding>,
     integration_sender: Option<(
@@ -238,6 +240,7 @@ pub(crate) async fn prepare_fetch(
         expected_old_oid,
         timeout_ms,
         credential_helper: helper,
+        hardened: None,
     };
     frozen.validate()?;
     validate_refs(&frozen.remote, &frozen.source_ref, &frozen.tracking_ref)?;
@@ -731,6 +734,7 @@ pub(crate) async fn push_project_publish(
         expected_old_oid: None,
         timeout_ms: frozen.timeout_ms,
         credential_helper: frozen.credential_helper.clone(),
+        hardened: None,
     };
     if transport.validate().is_err() {
         return publish_push_execution(CommandState::Rejected, "native_not_dispatched", None, None);
@@ -2244,6 +2248,8 @@ async fn git_process_context(
         toolchain: git_toolchain(git, repo).await?,
         environment: environment.clone(),
         helper: helper.cloned(),
+        hardened: None,
+        hardened_receipt: None,
         protocol: protocol.to_owned(),
         binding,
         integration_sender: None,
@@ -2466,6 +2472,33 @@ async fn run_owned_git(
     ];
     if helper.is_some() {
         overrides.push(("credential.helper", "manager".to_owned()));
+    }
+    if let Some(hardened) = &context.hardened
+        && args
+            .first()
+            .is_some_and(|arg| matches!(arg.to_str(), Some("push" | "fetch" | "ls-remote")))
+    {
+        let sending = args.first().is_some_and(|arg| arg == "push");
+        let expected =
+            if sending {
+                if context.integration_sender.is_none() {
+                    return Err(not_allowed(
+                        "A hardened Git update requires journal ownership",
+                    ));
+                }
+                Some(context.hardened_receipt.as_deref().ok_or_else(|| {
+                    not_allowed("Hardened publication has no current qualification")
+                })?)
+            } else {
+                None
+            };
+        let helper = task_publication::hardened::git_helper_argument()?;
+        overrides.extend([
+            ("credential.helper", helper),
+            ("credential.useHttpPath", "true".to_owned()),
+            ("http.followRedirects", "false".to_owned()),
+        ]);
+        task_publication::hardened::bind_helper(&mut command, hardened, expected)?;
     }
     command.env("GIT_CONFIG_COUNT", overrides.len().to_string());
     for (index, (key, value)) in overrides.iter().enumerate() {
