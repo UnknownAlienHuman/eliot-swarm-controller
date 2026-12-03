@@ -958,8 +958,8 @@ impl Router {
                 check.output_digest.as_deref(),
             );
             let text = goal_continuation_text(&definition, &check, stage, &policy);
-            let escalation_id =
-                (stage == GoalContinuationStage::Escalate).then(|| ulid::Ulid::new().to_string());
+            let escalation_id = (stage == GoalContinuationStage::Escalate)
+                .then(|| ulid::Ulid::generate().to_string());
             let commit = GoalRoundCommit {
                 id: request.id.clone(),
                 principal: principal.clone(),
@@ -1888,7 +1888,7 @@ async fn drive_goal_at_idle(
             return idle_seq;
         }
         let params = json!({
-            "id": ulid::Ulid::new().to_string(),
+            "id": ulid::Ulid::generate().to_string(),
             "agent": agent,
             "mode": "eliot",
             "idle_seq": idle_seq,

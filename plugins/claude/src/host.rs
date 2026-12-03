@@ -2540,7 +2540,7 @@ fn claude_manifest() -> PluginManifest {
 /// Session and turn uuids: the 128-bit ULID rendered as 8-4-4-4-12 hex for
 /// the CLI's `--session-id <uuid>` / `user.uuid` surface.
 fn new_uuid() -> String {
-    let bits = ulid::Ulid::new().0;
+    let bits = ulid::Ulid::generate().0;
     let hex = format!("{bits:032x}");
     format!(
         "{}-{}-{}-{}-{}",

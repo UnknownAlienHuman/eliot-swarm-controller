@@ -353,10 +353,13 @@ impl PluginHost {
             &self.state.data_root,
             self.state.stand_store_root.as_deref(),
             &agent,
-            &Ulid::new().to_string(),
+            &Ulid::generate().to_string(),
         )?;
-        let mut params =
-            eliot_core::AgentStartParams::new(&agent.id, agent.generation, Ulid::new().to_string());
+        let mut params = eliot_core::AgentStartParams::new(
+            &agent.id,
+            agent.generation,
+            Ulid::generate().to_string(),
+        );
         params.profile = Some(super::start_wire_profile(&agent));
         params.workspace = agent.workspace.clone();
         params.target_environment = Some(environment.clone());
@@ -1062,7 +1065,7 @@ impl PluginHost {
         watch::Receiver<Option<Instant>>,
         watch::Sender<ReaderCleanup>,
     )> {
-        let id = Ulid::new().to_string();
+        let id = Ulid::generate().to_string();
         let (stop_tx, stop_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(ReaderCleanup::Pending);
         let mut readers = self.state.readers.lock_recover();

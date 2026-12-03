@@ -809,7 +809,7 @@ impl State {
         self.clear_fenced();
         self.reset_assistant_text();
         self.assistant_message_seq = 0;
-        let turn = format!("agy-{}", Ulid::new());
+        let turn = format!("agy-{}", Ulid::generate());
         self.pending = Some(Pending {
             command: None,
             turn: turn.clone(),
@@ -1549,7 +1549,7 @@ impl State {
                 "Antigravity permission turn binding changed",
             ));
         }
-        let request_id = format!("agy-request-{}", Ulid::new());
+        let request_id = format!("agy-request-{}", Ulid::generate());
         data["request_id"] = json!(request_id);
         if serde_json::to_vec(&data).map_or(true, |bytes| bytes.len() > MAX_EVENT_BYTES) {
             return Err(Error::new(
@@ -2925,7 +2925,7 @@ impl State {
     }
 
     async fn record_unclassified(&mut self, site: &'static str, native_tag: &str) -> Result<()> {
-        let item = format!("native-unclassified-{}", Ulid::new());
+        let item = format!("native-unclassified-{}", Ulid::generate());
         let native_tag = if native_tag.is_empty() {
             "empty"
         } else {
@@ -3292,7 +3292,7 @@ async fn handle_hook_callback(
         return Ok(());
     };
 
-    let consumer_id = Ulid::new().to_string();
+    let consumer_id = Ulid::generate().to_string();
     let event = HookEvent {
         hook: "before_model".to_owned(),
         turn_id: binding.turn.clone(),

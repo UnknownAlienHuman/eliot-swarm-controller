@@ -547,7 +547,7 @@ impl Router {
             "{} worktrees/artifacts planned for removal. Would remove {}, removed {}, kept {}, unknown {}. {enablement}",
             sweep.planned, sweep.would_remove, sweep.removed, sweep.kept, sweep.unknown
         );
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         let mut progress = self.progress_receiver();
         let request = json!({
             "id": id,
@@ -673,7 +673,7 @@ impl Router {
             .await
             .record_created_artifact(ArtifactView {
                 reconciliation: None,
-                id: ulid::Ulid::new().to_string(),
+                id: ulid::Ulid::generate().to_string(),
                 agent: agent.id,
                 generation: agent.generation,
                 project: String::new(),
@@ -718,7 +718,7 @@ impl Router {
         let directory = parent.create_directory(&format!("{}-{}", agent.id, agent.generation))?;
         let root = ArtifactView {
             reconciliation: None,
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             agent: agent.id.clone(),
             generation: agent.generation,
             project: agent.project.clone(),
@@ -824,7 +824,7 @@ impl Router {
                 {
                     known.push(ArtifactView {
                         reconciliation: None,
-                        id: ulid::Ulid::new().to_string(),
+                        id: ulid::Ulid::generate().to_string(),
                         agent: agent.id.clone(),
                         generation: agent.generation,
                         project: agent.project.clone(),
@@ -871,7 +871,7 @@ impl Router {
             {
                 known.push(ArtifactView {
                     reconciliation: None,
-                    id: ulid::Ulid::new().to_string(),
+                    id: ulid::Ulid::generate().to_string(),
                     agent: agent.id.clone(),
                     generation: agent.generation,
                     project: agent.project.clone(),
@@ -937,7 +937,7 @@ impl Router {
                 continue;
             }
             let mut fresh = row.clone();
-            fresh.id = ulid::Ulid::new().to_string();
+            fresh.id = ulid::Ulid::generate().to_string();
             fresh.identity = tip;
             known.push(fresh);
         }
@@ -1024,7 +1024,7 @@ impl Router {
         };
         known.push(ArtifactView {
             reconciliation: None,
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             agent: agent.id.clone(),
             generation: agent.generation,
             project: agent.project.clone(),
@@ -1049,7 +1049,7 @@ impl Router {
         if oid.code == 0 {
             known.push(ArtifactView {
                 reconciliation: None,
-                id: ulid::Ulid::new().to_string(),
+                id: ulid::Ulid::generate().to_string(),
                 agent: agent.id.clone(),
                 generation: agent.generation,
                 project: agent.project.clone(),
@@ -1604,7 +1604,7 @@ impl Router {
                 request_binding: None,
             });
         let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::new().to_string(),
+            plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
             inventory_issues: Vec::new(),
@@ -2411,7 +2411,7 @@ impl Router {
             .await
             .cleanup_terminal_cargo_targets(&agent)?;
         let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::new().to_string(),
+            plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
             truncated: inventory_issue.is_some(),
@@ -2434,7 +2434,7 @@ impl Router {
             // `cleanup.automatic` event. Rotate the plan ID so readers
             // keyed by `plan_id` do not collapse the truncated notice and
             // the outcome event into one entry.
-            plan.plan_id = ulid::Ulid::new().to_string();
+            plan.plan_id = ulid::Ulid::generate().to_string();
         }
         let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
         for artifact in inventory {
@@ -2521,7 +2521,8 @@ impl Router {
             {
                 continue;
             }
-            let mut request = SubmitCommand::new(ulid::Ulid::new().to_string(), "worktree.remove");
+            let mut request =
+                SubmitCommand::new(ulid::Ulid::generate().to_string(), "worktree.remove");
             request.target = Some(workspace.agent);
             request.expected_generation = Some(workspace.target_generation);
             request.args = json!({"observe_missing": true});
@@ -2627,7 +2628,7 @@ impl Router {
             return Ok(None);
         }
         let request = json!({
-            "id": ulid::Ulid::new().to_string(),
+            "id": ulid::Ulid::generate().to_string(),
             "plan_id": plan.plan_id,
             "artifacts": selected,
         });
@@ -4280,7 +4281,7 @@ fn native_session_artifact(agent: &Agent) -> Option<ArtifactView> {
 pub(super) fn native_session_custody(agent: &Agent, scope: &str, reference: &str) -> ArtifactView {
     ArtifactView {
         reconciliation: None,
-        id: ulid::Ulid::new().to_string(),
+        id: ulid::Ulid::generate().to_string(),
         agent: agent.id.clone(),
         generation: agent.generation,
         project: agent.project.clone(),
@@ -4433,7 +4434,7 @@ impl Router {
             Err(_) => return,
         };
         let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::new().to_string(),
+            plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
             inventory_issues: Vec::new(),
@@ -4463,7 +4464,7 @@ impl Router {
             return;
         }
         let apply = CleanupApplyRequest {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             plan_id: plan.plan_id.clone(),
             delete_remote: false,
             artifacts: None,

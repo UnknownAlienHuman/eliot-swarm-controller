@@ -1067,7 +1067,7 @@ pub(crate) async fn preview_conflicting_paths(
             "invalid Git object directory",
         ));
     }
-    let view = private_view_path(data_root, &Ulid::new().to_string())?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
     create_private_environment_root(&view)?;
     let result = async {
         for directory in ["refs", "objects", "objects/info"] {
@@ -1662,7 +1662,7 @@ async fn advertise_ref(
     helper: Option<&FrozenSetupFile>,
     deadline: Instant,
 ) -> Result<String> {
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let root = private_view_path(data_root, &id)?;
     create_private_environment_root(&root)?;
     let environment = create_transport_environment(&root)?;
@@ -2731,7 +2731,7 @@ pub(crate) async fn run_cleanup_transport(
         )
         .await?,
     )?;
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let view = private_view_path(data_root, &id)?;
     create_private_environment_root(&view)?;
     let environment = create_transport_environment(&view)?;

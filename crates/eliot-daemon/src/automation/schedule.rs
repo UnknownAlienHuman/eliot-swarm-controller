@@ -1,31 +1,28 @@
 //! Pure parsing and UTC-slot calculation for interval, one-shot, and cron timers.
 //!
-//! Cron parsing and civil occurrence search use Croner 4.0.2 from
-//! <https://github.com/Hexagon/croner-rust/tree/v4.0.2> (MIT; inspected tag
-//! commit `24c9bbb02dbcb498a8bbf31a33f1e6416e75ac83`). No donor source is copied.
-//! Croner's built-in DST policy differs from the owning timer contract, so this
-//! module searches its naive civil occurrences and resolves them with chrono-tz.
+//! Croner searches civil occurrences. Swarm resolves them with Jiff using the
+//! timer contract's gap and fold rules.
 
-use chrono::{
-    DateTime, Datelike, Duration as ChronoDuration, LocalResult, NaiveDateTime, TimeZone, Timelike,
-    Utc,
-};
-use chrono_tz::Tz;
 use croner::Cron;
-use eliot_core::ErrorCode;
-use eliot_core::{Error, api::TimerSchedule};
+use eliot_core::{
+    Error, ErrorCode, api::TimerSchedule, parse_elapsed_duration, parse_rfc3339_epoch_nanos,
+};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::DateTime,
+    tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase},
+};
 use std::str::FromStr;
 
-// Chrono offsets are bounded to less than 24 hours in either direction, so a
-// local-time gap or overlap cannot span 48 hours.
+// Bound gap and overlap searches to the supported time-zone shift range.
 const MAX_TIME_ZONE_SHIFT_SECONDS: i64 = 48 * 60 * 60;
-const ONE_SECOND: ChronoDuration = ChronoDuration::seconds(1);
+const ONE_SECOND: SignedDuration = SignedDuration::from_secs(1);
 
-/// Parses a positive interval with humantime, retaining only exact millisecond
+/// Parses a positive elapsed interval, retaining only exact millisecond
 /// periods representable by the persisted signed epoch-millisecond schema.
 pub(crate) fn parse_positive_duration_ms(value: &str) -> Result<i64, Error> {
-    let duration = humantime::parse_duration(value)
-        .map_err(|_| invalid("timer interval must be a positive duration"))?;
+    let duration = parse_elapsed_duration(value)
+        .ok_or_else(|| invalid("timer interval must be a positive duration"))?;
     let nanos = duration.as_nanos();
     const NANOS_PER_MILLI: u128 = 1_000_000;
     if nanos == 0 || nanos % NANOS_PER_MILLI != 0 {
@@ -39,15 +36,14 @@ pub(crate) fn parse_positive_duration_ms(value: &str) -> Result<i64, Error> {
 
 /// Parses an RFC3339 instant without truncating sub-millisecond precision.
 pub(crate) fn parse_rfc3339_epoch_ms(value: &str) -> Result<i64, Error> {
-    let instant = DateTime::parse_from_rfc3339(value)
-        .map_err(|_| invalid("timer instant must be RFC3339"))?;
-    let nanos = instant.timestamp_subsec_nanos();
-    if nanos >= 1_000_000_000 || !nanos.is_multiple_of(1_000_000) {
+    let (nanos, leap_second) =
+        parse_rfc3339_epoch_nanos(value).ok_or_else(|| invalid("timer instant must be RFC3339"))?;
+    if leap_second || nanos % 1_000_000 != 0 {
         return Err(invalid(
             "timer instant must have whole-millisecond precision",
         ));
     }
-    Ok(instant.timestamp_millis())
+    i64::try_from(nanos / 1_000_000).map_err(|_| out_of_range())
 }
 
 /// Builds an interval schedule. An omitted anchor remains unset for Store to
@@ -113,7 +109,7 @@ pub(crate) fn next_after(
         TimerSchedule::Cron { expression, tz } => {
             let cron = parse_cron_expression(expression)?;
             let tz = parse_timezone(tz)?;
-            next_cron_after(&cron, tz, after_utc_ms)
+            next_cron_after(&cron, &tz, after_utc_ms)
         }
     }
 }
@@ -141,7 +137,7 @@ pub(crate) fn latest_due(
         TimerSchedule::Cron { expression, tz } => {
             let cron = parse_cron_expression(expression)?;
             let tz = parse_timezone(tz)?;
-            latest_cron_due(&cron, tz, after_utc_ms, through_utc_ms)
+            latest_cron_due(&cron, &tz, after_utc_ms, through_utc_ms)
         }
     }
 }
@@ -207,21 +203,68 @@ fn parse_cron_expression(expression: &str) -> Result<Cron, Error> {
     if expression.split_whitespace().count() != 5 {
         return Err(invalid("timer cron must contain exactly five fields"));
     }
-    Cron::from_str(expression).map_err(|_| invalid("timer cron expression is invalid"))
+    Cron::from_str(expression)
+        .or_else(|_| parse_legacy_cron_expression(expression))
+        .map_err(|_| invalid("timer cron expression is invalid"))
 }
 
-fn parse_timezone(name: &str) -> Result<Tz, Error> {
+fn parse_legacy_cron_expression(expression: &str) -> Result<Cron, croner::errors::CronError> {
+    // Older accepted definitions may use a month or weekday name as a number
+    // in another field. Keep their original schedule semantics on readback.
+    let mut normalized = expression.to_uppercase().replace("-SUN", "-7");
+    for (index, name) in ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
+        .into_iter()
+        .enumerate()
+    {
+        normalized = normalized.replace(name, &index.to_string());
+    }
+    for (index, name) in [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        normalized = normalized.replace(name, &(index + 1).to_string());
+    }
+    let mut fields: Vec<&str> = normalized.split_whitespace().collect();
+    let weekdays: Vec<&str> = fields[4].split(',').collect();
+    if !weekdays.contains(&"L") {
+        return Cron::from_str(&normalized);
+    }
+
+    // Bare L historically selected no weekday. Preserve that empty weekday
+    // component when the other days are omitted, including its DOM/DOW OR.
+    let days = weekdays
+        .into_iter()
+        .filter(|day| !matches!(*day, "L" | ""))
+        .collect::<Vec<_>>();
+    if days.is_empty() {
+        fields[4] = "1";
+        let mut cron = Cron::from_str(&fields.join(" "))?;
+        cron.pattern.days_of_week = croner::CronPattern::new("").days_of_week;
+        return Ok(cron);
+    }
+    let days = days.join(",");
+    fields[4] = &days;
+    Cron::from_str(&fields.join(" "))
+}
+
+fn parse_timezone(name: &str) -> Result<TimeZone, Error> {
     if name.trim().is_empty() {
         return Err(invalid("timer cron time zone must be nonempty"));
     }
-    Tz::from_str(name).map_err(|_| invalid("timer cron time zone is not a known IANA zone"))
+    TimeZoneDatabase::bundled()
+        .get(name)
+        .ok()
+        .filter(|zone| zone.iana_name() == Some(name))
+        .ok_or_else(|| invalid("timer cron time zone is not a known IANA zone"))
 }
 
-fn next_cron_after(cron: &Cron, tz: Tz, after_ms: i64) -> Result<Option<i64>, Error> {
+fn next_cron_after(cron: &Cron, tz: &TimeZone, after_ms: i64) -> Result<Option<i64>, Error> {
     let local_after = local_at_utc_ms(tz, after_ms)?;
     if matches!(
-        tz.from_local_datetime(&local_after),
-        LocalResult::Ambiguous(_, _)
+        tz.to_ambiguous_timestamp(local_after).offset(),
+        AmbiguousOffset::Fold { .. }
     ) {
         let bounds = overlap_bounds(tz, local_after)?;
         if let Some(slot) = scan_overlap(cron, tz, bounds, FoldSearch::NextAfter { after_ms })? {
@@ -234,8 +277,8 @@ fn next_cron_after(cron: &Cron, tz: Tz, after_ms: i64) -> Result<Option<i64>, Er
 
 fn next_cron_from_local(
     cron: &Cron,
-    tz: Tz,
-    start: NaiveDateTime,
+    tz: &TimeZone,
+    start: DateTime,
     inclusive: bool,
     after_ms: i64,
 ) -> Result<i64, Error> {
@@ -263,14 +306,14 @@ fn next_cron_from_local(
 
 fn latest_cron_due(
     cron: &Cron,
-    tz: Tz,
+    tz: &TimeZone,
     after_ms: i64,
     through_ms: i64,
 ) -> Result<Option<i64>, Error> {
     let local_through = local_at_utc_ms(tz, through_ms)?;
     if matches!(
-        tz.from_local_datetime(&local_through),
-        LocalResult::Ambiguous(_, _)
+        tz.to_ambiguous_timestamp(local_through).offset(),
+        AmbiguousOffset::Fold { .. }
     ) {
         let bounds = overlap_bounds(tz, local_through)?;
         if let Some(slot) = scan_overlap(
@@ -286,8 +329,8 @@ fn latest_cron_due(
         }
         let before_fold = bounds
             .start
-            .checked_sub_signed(ONE_SECOND)
-            .ok_or_else(out_of_range)?;
+            .checked_sub(ONE_SECOND)
+            .map_err(|_| out_of_range())?;
         return latest_cron_before(cron, tz, before_fold, true, after_ms, through_ms);
     }
     latest_cron_before(cron, tz, local_through, true, after_ms, through_ms)
@@ -295,8 +338,8 @@ fn latest_cron_due(
 
 fn latest_cron_before(
     cron: &Cron,
-    tz: Tz,
-    start: NaiveDateTime,
+    tz: &TimeZone,
+    start: DateTime,
     inclusive: bool,
     after_ms: i64,
     through_ms: i64,
@@ -334,8 +377,8 @@ fn latest_cron_before(
                     Error::new(ErrorCode::Internal, "cron gap boundary was not resolved")
                 })?;
                 let before_gap = gap_start
-                    .checked_sub_signed(ONE_SECOND)
-                    .ok_or_else(out_of_range)?;
+                    .checked_sub(ONE_SECOND)
+                    .map_err(|_| out_of_range())?;
                 candidate = cron
                     .find_previous_occurrence(&before_gap, true)
                     .map_err(|_| {
@@ -362,8 +405,8 @@ fn latest_cron_before(
 
 #[derive(Clone, Copy)]
 struct OverlapBounds {
-    start: NaiveDateTime,
-    end: NaiveDateTime,
+    start: DateTime,
+    end: DateTime,
 }
 
 #[derive(Clone, Copy)]
@@ -372,17 +415,20 @@ enum FoldSearch {
     LatestDue { after_ms: i64, through_ms: i64 },
 }
 
-fn overlap_bounds(tz: Tz, local: NaiveDateTime) -> Result<OverlapBounds, Error> {
-    let local = local.with_nanosecond(0).ok_or_else(out_of_range)?;
-    let LocalResult::Ambiguous(earlier, later) = tz.from_local_datetime(&local) else {
+fn overlap_bounds(tz: &TimeZone, local: DateTime) -> Result<OverlapBounds, Error> {
+    let local = local
+        .with()
+        .subsec_nanosecond(0)
+        .build()
+        .map_err(|_| out_of_range())?;
+    let AmbiguousOffset::Fold { before, after } = tz.to_ambiguous_timestamp(local).offset() else {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
             "ambiguous local time lost its overlap mapping",
         ));
     };
-    let overlap_seconds = later
-        .timestamp()
-        .checked_sub(earlier.timestamp())
+    let overlap_seconds = i64::from(before.seconds())
+        .checked_sub(i64::from(after.seconds()))
         .filter(|seconds| (1..=MAX_TIME_ZONE_SHIFT_SECONDS).contains(seconds))
         .ok_or_else(|| invalid("timer time-zone overlap is outside the supported range"))?;
 
@@ -390,29 +436,35 @@ fn overlap_bounds(tz: Tz, local: NaiveDateTime) -> Result<OverlapBounds, Error> 
     // its two mappings. This brackets its first ambiguous second without relying
     // on a fixed one-hour DST assumption.
     let mut low = local
-        .checked_sub_signed(ChronoDuration::seconds(overlap_seconds + 1))
-        .ok_or_else(out_of_range)?;
+        .checked_sub(SignedDuration::from_secs(overlap_seconds + 1))
+        .map_err(|_| out_of_range())?;
     let mut high = local;
-    if !matches!(tz.from_local_datetime(&low), LocalResult::Single(_)) {
+    if !matches!(
+        tz.to_ambiguous_timestamp(low).offset(),
+        AmbiguousOffset::Unambiguous { .. }
+    ) {
         return Err(invalid("timer overlap boundary is outside supported range"));
     }
-    while high.signed_duration_since(low).num_seconds() > 1 {
-        let span = high.signed_duration_since(low).num_seconds();
+    while high.duration_since(low).as_secs() > 1 {
+        let span = high.duration_since(low).as_secs();
         let middle = low
-            .checked_add_signed(ChronoDuration::seconds(span / 2))
-            .ok_or_else(out_of_range)?;
-        match tz.from_local_datetime(&middle) {
-            LocalResult::Ambiguous(_, _) => high = middle,
-            LocalResult::Single(_) => low = middle,
-            LocalResult::None => {
+            .checked_add(SignedDuration::from_secs(span / 2))
+            .map_err(|_| out_of_range())?;
+        match tz.to_ambiguous_timestamp(middle).offset() {
+            AmbiguousOffset::Fold { .. } => high = middle,
+            AmbiguousOffset::Unambiguous { .. } => low = middle,
+            AmbiguousOffset::Gap { .. } => {
                 return Err(invalid("unexpected gap while resolving timer overlap"));
             }
         }
     }
     let end = high
-        .checked_add_signed(ChronoDuration::seconds(overlap_seconds))
-        .ok_or_else(out_of_range)?;
-    if !matches!(tz.from_local_datetime(&end), LocalResult::Single(_)) {
+        .checked_add(SignedDuration::from_secs(overlap_seconds))
+        .map_err(|_| out_of_range())?;
+    if !matches!(
+        tz.to_ambiguous_timestamp(end).offset(),
+        AmbiguousOffset::Unambiguous { .. }
+    ) {
         return Err(invalid("timer overlap end is outside supported range"));
     }
     Ok(OverlapBounds { start: high, end })
@@ -420,7 +472,7 @@ fn overlap_bounds(tz: Tz, local: NaiveDateTime) -> Result<OverlapBounds, Error> 
 
 fn scan_overlap(
     cron: &Cron,
-    tz: Tz,
+    tz: &TimeZone,
     bounds: OverlapBounds,
     search: FoldSearch,
 ) -> Result<Option<i64>, Error> {
@@ -485,27 +537,31 @@ enum LocalResolution {
     Ambiguous(i64, i64),
     Gap {
         slot: i64,
-        first_missing: Option<NaiveDateTime>,
+        first_missing: Option<DateTime>,
     },
 }
 
 fn resolve_local(
-    tz: Tz,
-    local: NaiveDateTime,
+    tz: &TimeZone,
+    local: DateTime,
     need_gap_start: bool,
 ) -> Result<LocalResolution, Error> {
     check_cron_year(local)?;
-    match tz.from_local_datetime(&local) {
-        LocalResult::Single(instant) => Ok(LocalResolution::Single(to_epoch_ms(instant)?)),
-        LocalResult::Ambiguous(first, second) => {
-            let first = to_epoch_ms(first)?;
-            let second = to_epoch_ms(second)?;
+    let resolved = tz.to_ambiguous_timestamp(local);
+    match resolved.offset() {
+        AmbiguousOffset::Unambiguous { .. } => {
+            let instant = resolved.unambiguous().map_err(|_| out_of_range())?;
+            Ok(LocalResolution::Single(to_epoch_ms(instant)?))
+        }
+        AmbiguousOffset::Fold { .. } => {
+            let first = to_epoch_ms(resolved.earlier().map_err(|_| out_of_range())?)?;
+            let second = to_epoch_ms(resolved.later().map_err(|_| out_of_range())?)?;
             Ok(LocalResolution::Ambiguous(
                 first.min(second),
                 first.max(second),
             ))
         }
-        LocalResult::None => {
+        AmbiguousOffset::Gap { .. } => {
             let first_valid = first_valid_after_gap(tz, local)?;
             let first_missing = if need_gap_start {
                 Some(first_missing_in_gap(tz, local)?)
@@ -520,17 +576,14 @@ fn resolve_local(
     }
 }
 
-fn first_valid_after_gap(tz: Tz, local: NaiveDateTime) -> Result<DateTime<Tz>, Error> {
+fn first_valid_after_gap(tz: &TimeZone, local: DateTime) -> Result<Timestamp, Error> {
     let mut probe = local;
     for _ in 0..MAX_TIME_ZONE_SHIFT_SECONDS {
-        probe = probe
-            .checked_add_signed(ONE_SECOND)
-            .ok_or_else(out_of_range)?;
+        probe = probe.checked_add(ONE_SECOND).map_err(|_| out_of_range())?;
         check_cron_year(probe)?;
-        match tz.from_local_datetime(&probe) {
-            LocalResult::Single(instant) => return Ok(instant),
-            LocalResult::Ambiguous(first, _) => return Ok(first),
-            LocalResult::None => {}
+        let resolved = tz.to_ambiguous_timestamp(probe);
+        if !matches!(resolved.offset(), AmbiguousOffset::Gap { .. }) {
+            return resolved.earlier().map_err(|_| out_of_range());
         }
     }
     Err(invalid(
@@ -538,20 +591,16 @@ fn first_valid_after_gap(tz: Tz, local: NaiveDateTime) -> Result<DateTime<Tz>, E
     ))
 }
 
-fn first_missing_in_gap(tz: Tz, local: NaiveDateTime) -> Result<NaiveDateTime, Error> {
+fn first_missing_in_gap(tz: &TimeZone, local: DateTime) -> Result<DateTime, Error> {
     let mut probe = local;
     for _ in 0..MAX_TIME_ZONE_SHIFT_SECONDS {
-        probe = probe
-            .checked_sub_signed(ONE_SECOND)
-            .ok_or_else(out_of_range)?;
+        probe = probe.checked_sub(ONE_SECOND).map_err(|_| out_of_range())?;
         check_cron_year(probe)?;
-        match tz.from_local_datetime(&probe) {
-            LocalResult::Single(_) | LocalResult::Ambiguous(_, _) => {
-                return probe
-                    .checked_add_signed(ONE_SECOND)
-                    .ok_or_else(out_of_range);
-            }
-            LocalResult::None => {}
+        if !matches!(
+            tz.to_ambiguous_timestamp(probe).offset(),
+            AmbiguousOffset::Gap { .. }
+        ) {
+            return probe.checked_add(ONE_SECOND).map_err(|_| out_of_range());
         }
     }
     Err(invalid(
@@ -571,27 +620,23 @@ fn first_slot_after(resolution: LocalResolution, after_ms: i64) -> Option<i64> {
     }
 }
 
-fn local_at_utc_ms(tz: Tz, utc_ms: i64) -> Result<NaiveDateTime, Error> {
-    let instant = Utc
-        .timestamp_millis_opt(utc_ms)
-        .single()
-        .ok_or_else(out_of_range)?;
-    let local = instant.with_timezone(&tz).naive_local();
+fn local_at_utc_ms(tz: &TimeZone, utc_ms: i64) -> Result<DateTime, Error> {
+    let instant = Timestamp::from_millisecond(utc_ms).map_err(|_| out_of_range())?;
+    let local = tz.to_datetime(instant);
     check_cron_year(local)?;
     Ok(local)
 }
 
-fn to_epoch_ms(instant: DateTime<Tz>) -> Result<i64, Error> {
-    let nanos = instant.timestamp_subsec_nanos();
-    if !nanos.is_multiple_of(1_000_000) {
+fn to_epoch_ms(instant: Timestamp) -> Result<i64, Error> {
+    if instant.subsec_nanosecond() % 1_000_000 != 0 {
         return Err(invalid(
             "timer cron occurrence is not on a whole-millisecond boundary",
         ));
     }
-    Ok(instant.timestamp_millis())
+    Ok(instant.as_millisecond())
 }
 
-fn check_cron_year(local: NaiveDateTime) -> Result<(), Error> {
+fn check_cron_year(local: DateTime) -> Result<(), Error> {
     if !(1..5000).contains(&local.year()) {
         return Err(invalid(
             "timer cron date is outside Croner's supported year range",

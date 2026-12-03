@@ -2229,7 +2229,7 @@ pub(super) fn refresh_budget_gate_tx(
     };
     let mut events = Vec::new();
     if old != proposed {
-        proposed.id = ulid::Ulid::new().to_string();
+        proposed.id = ulid::Ulid::generate().to_string();
         events.push(write_budget_gate_tx(tx, task_id, &proposed, now)?);
     }
     Ok(Some((proposed, workflow, events)))
@@ -2241,7 +2241,7 @@ pub(super) fn open_budget_gate_tx(
     now: i64,
 ) -> Result<Event> {
     let task_id = &state.task_id;
-    let (gate, _) = propose_budget_gate(tx, task_id, ulid::Ulid::new().to_string())?;
+    let (gate, _) = propose_budget_gate(tx, task_id, ulid::Ulid::generate().to_string())?;
     db!(tx.execute(
         "UPDATE tasks SET prev_status=?2,held_reason_before=?3 WHERE id=?1",
         params![task_id, enum_text(state.status)?, state.held_reason]
@@ -3292,7 +3292,7 @@ pub(super) fn record_report_gate_tx(
     workflow_rev: i64,
 ) -> Result<()> {
     let gate = json!({
-        "id": ulid::Ulid::new().to_string(),
+        "id": ulid::Ulid::generate().to_string(),
         "kind": "accept_review",
         "to": "done",
         "rev": scope.rev,

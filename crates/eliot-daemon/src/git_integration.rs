@@ -1328,7 +1328,7 @@ pub(crate) async fn execute(
             .map_err(|_| unavailable("integration data root is unavailable"))?;
         Ok(eliot_store::IntegrationCustody {
             command_id: command_id.to_owned(),
-            scratch_id: ulid::Ulid::new().to_string(),
+            scratch_id: ulid::Ulid::generate().to_string(),
             data_root: path_text(&canonical)?.to_owned(),
             checkout: frozen.canonical_checkout.clone(),
             common_dir: frozen.common_dir.clone(),

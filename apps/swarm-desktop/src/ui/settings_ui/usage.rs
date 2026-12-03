@@ -375,10 +375,5 @@ pub(super) fn retention_lines(view: Option<&eliot_core::api::RetentionView>) -> 
 
 /// The start of the local day, in ms since the epoch.
 fn today_start_ms() -> i64 {
-    use chrono::{Local, TimeZone};
-    Local::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|midnight| Local.from_local_datetime(&midnight).earliest())
-        .map_or(0, |start| start.timestamp_millis())
+    crate::monitor::today_start_ms()
 }

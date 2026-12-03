@@ -106,7 +106,7 @@ impl Store {
                         "working project Agent has no active turn",
                     )
                 })?;
-                let command_id = ulid::Ulid::new().to_string();
+                let command_id = ulid::Ulid::generate().to_string();
                 let mut command = super::SubmitCommand::new(command_id.clone(), "inject");
                 command.target = Some(agent.id.clone());
                 command.expected_generation = Some(agent.generation);
