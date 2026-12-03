@@ -677,9 +677,9 @@ fn rule_mail_delivery_prefix(command: &Command) -> Result<String> {
 
 impl Store {
     /// Apply a dispatched or already-unknown stop after the Store has
-    /// committed independent process-custody exit and native-source drain
-    /// proof for its exact generation. This is runtime evidence settlement,
-    /// not owner assertion or native-effect replay.
+    /// committed family exit, native-source drain, and the captured turn's
+    /// terminal outcome for its exact generation. Missing turn evidence keeps
+    /// the original stop unknown for readback.
     pub fn settle_stop_after_proven_exit(
         &mut self,
         id: &str,
@@ -737,6 +737,25 @@ impl Store {
                     ),
                 ));
             }
+            if let Some(turn) = unproven_stop_turn_on(&tx, &record)? {
+                let mut events = Vec::new();
+                defer_stop_turn_tx(
+                    &tx,
+                    &record,
+                    (agent_num, generation),
+                    &turn,
+                    now,
+                    &mut events,
+                )?;
+                let command = load_command(&tx, id)?.ok_or_else(|| {
+                    Error::new(ErrorCode::SourceIntegrity, "deferred stop disappeared")
+                })?;
+                commit_transaction(tx, &self.write_faulted)?;
+                return Ok(Change {
+                    value: command,
+                    events,
+                });
+            }
             let native_ended: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM events WHERE agent=?1 AND generation=?2
@@ -766,14 +785,7 @@ impl Store {
                 json!(proof.native_source_drained || never_spawned),
             );
             fields.insert("native_session_end_observed".into(), json!(native_ended));
-            let interrupt_id: Option<String> = tx
-                .query_row(
-                    "SELECT parent_command FROM commands WHERE id = ?1 AND link_kind = 'interrupt_stop'",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_error)?;
+            let interrupt_id = stop_fallback_interrupt_on(&tx, id)?;
             if let Some(interrupt_id) = interrupt_id.as_deref() {
                 let reason = if core::StopCommandArgs::retained(&record.command.args)
                     .interrupt_runtime_unavailable
@@ -1571,6 +1583,19 @@ fn validate_control_applied_outcome(
     Ok(())
 }
 
+pub(super) fn stop_fallback_interrupt_on(
+    conn: &Connection,
+    stop_id: &str,
+) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT parent_command FROM commands WHERE id=?1 AND link_kind='interrupt_stop'",
+        [stop_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sql_error)
+}
+
 pub(super) fn settle_interrupt_after_fallback_tx(
     tx: &Transaction<'_>,
     interrupt_id: &str,
@@ -2122,6 +2147,12 @@ fn stop_agent_tx(
             "stop command disappeared during settlement",
         )
     })?;
+    if unproven_stop_turn_on(tx, &stop)?.is_some() {
+        return Err(Error::new(
+            ErrorCode::Unknown,
+            "Stop requires the captured turn's terminal outcome",
+        ));
+    }
     let owner_stop = interrupt_owner_turn && stop.command.principal == "owner";
     let captured_turn = stop.expected_turn_id.as_deref().filter(|_| owner_stop);
     if let Some(turn_id) = agent.active_turn.as_deref() {
@@ -2188,11 +2219,6 @@ fn stop_agent_tx(
             "generation_stopped",
             now,
             events,
-        )?;
-    }
-    if let Some(turn_id) = agent.active_turn.as_deref() {
-        settle_stopped_turn_unknown_tx(
-            tx, agent_num, generation, command_id, turn_id, now, events,
         )?;
     }
     db!(tx.execute(
@@ -2314,7 +2340,103 @@ fn settle_owner_interrupted_turn_tx(
     Ok(())
 }
 
-fn settle_stopped_turn_unknown_tx(
+/// The stored dispatch binding survives teardown clearing the active turn.
+/// Legacy stops without a captured ID use only their generation's latest turn.
+pub(super) fn unproven_stop_turn_on(
+    conn: &Connection,
+    record: &CommandRecord,
+) -> Result<Option<String>> {
+    let (Some(agent), Some(generation)) = (record.target, record.command.generation) else {
+        return Ok(None);
+    };
+    let active: Option<Option<String>> = db!(conn
+        .query_row(
+            "SELECT active_turn FROM agents WHERE id=?1 AND generation=?2",
+            params![agent, generation],
+            |row| row.get(0),
+        )
+        .optional());
+    let active = active.flatten();
+    let captured = if record.expected_turn_id.is_none() && active.is_none() {
+        db!(conn
+            .query_row(
+                "SELECT turn_id FROM turns WHERE agent=?1 AND generation=?2
+                 ORDER BY insertion_seq DESC LIMIT 1",
+                params![agent, generation],
+                |row| row.get(0),
+            )
+            .optional())
+    } else {
+        record.expected_turn_id.clone()
+    };
+    for turn_id in active.into_iter().chain(captured) {
+        let proven = load_turn(conn, agent, generation, &turn_id)?.is_some_and(|turn| {
+            turn.state == core::TurnState::Completed
+                && turn
+                    .outcome
+                    .and_then(core::TurnOutcome::terminal_status)
+                    .is_some()
+        });
+        if !proven {
+            return Ok(Some(turn_id));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn defer_stop_turn_tx(
+    tx: &Transaction<'_>,
+    record: &CommandRecord,
+    (agent, generation): (i64, i64),
+    turn_id: &str,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    let command_id = &record.command.id;
+    if load_agent_by_num(tx, agent)?
+        .is_some_and(|current| current.generation == generation && !current.is_terminal())
+    {
+        transition_lost_tx(
+            tx,
+            agent,
+            generation,
+            now,
+            "stop_turn_outcome_unproven",
+            &super::AgentLossEvidence::default(),
+            events,
+        )?;
+    }
+    mark_stop_turn_unknown_tx(tx, agent, generation, command_id, turn_id, now, events)?;
+    if record.state == CommandState::Unknown
+        && record.command.outcome.as_ref().is_some_and(|outcome| {
+            outcome["code"] == "stop_turn_outcome_unproven"
+                && outcome["readback_turn_id"] == turn_id
+        })
+    {
+        return Ok(());
+    }
+    let mut outcome = context::unknown_claim_outcome(
+        record.command.outcome.as_ref(),
+        "stop_turn_outcome_unproven",
+    );
+    outcome["code"] = json!("stop_turn_outcome_unproven");
+    outcome["readback_turn_id"] = json!(turn_id);
+    update_command_state(
+        tx,
+        command_id,
+        CommandState::Unknown,
+        Some(&outcome),
+        None,
+        now,
+    )?;
+    events.push(insert_daemon_command_event(
+        tx, now, "command.unknown", Some(agent), Some(generation), command_id,
+        json!({"command_id": command_id, "reason": "stop_turn_outcome_unproven", "turn_id": turn_id}),
+    )?);
+    Ok(())
+}
+
+fn mark_stop_turn_unknown_tx(
     tx: &Transaction<'_>,
     agent_num: i64,
     generation: i64,
@@ -2323,15 +2445,9 @@ fn settle_stopped_turn_unknown_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
-    if !load_turn(tx, agent_num, generation, turn_id)?
-        .is_some_and(|turn| turn.state == eliot_core::TurnState::Running)
-    {
-        // Keep a drained native terminal result or an earlier unknown fact.
-        return Ok(());
-    }
     let changed = db!(tx.execute(
-        "UPDATE turns SET state = 'unknown', completed_at = ?1
-         WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state = 'running'",
+        "UPDATE turns SET state = 'unknown', completed_at = COALESCE(completed_at, ?1)
+         WHERE agent = ?2 AND generation = ?3 AND turn_id = ?4 AND state <> 'unknown'",
         params![now, agent_num, generation, turn_id],
     ));
     if changed != 1 {
@@ -2350,7 +2466,7 @@ fn settle_stopped_turn_unknown_tx(
             json!({
                 "command_id": command_id,
                 "turn_id": turn_id,
-                "reason": "stopped_without_terminal_result",
+                "reason": "stop_turn_outcome_unproven",
                 "where": "store.stop.turn",
                 "origin": core::FailureOrigin::Swarm,
                 "origin_evidence": "Stop proved exit and reader drain without a native terminal result",

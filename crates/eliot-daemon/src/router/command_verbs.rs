@@ -1225,11 +1225,14 @@ impl Router {
             .terminal_stop_noop_summary(id, agent, &dispatched)
             .await
         {
-            let _ = self.settle_stop_with_proof(id, summary).await;
-            // Assignment retirement runs inline in this stop worker, never in
-            // a second executor. Best effort: refused items stay registered.
-            self.retire_assignment_cleanup(&agent.id, agent.generation)
-                .await;
+            if self
+                .settle_stop_with_proof(id, summary)
+                .await
+                .is_some_and(|command| command.state == CommandState::Applied)
+            {
+                self.retire_assignment_cleanup(&agent.id, agent.generation)
+                    .await;
+            }
             return true;
         }
         let force = eliot_core::StopCommandArgs::retained(&dispatched.args)
@@ -1286,13 +1289,11 @@ impl Router {
                     "stop_basis": "owned_process_exit",
                     "native_stop_error_code": error.code,
                 });
-                if self
-                    .settle_stop_with_proof(id, summary)
-                    .await
-                    .is_some_and(|command| command.state == CommandState::Applied)
-                {
-                    self.retire_assignment_cleanup(&agent.id, agent.generation)
-                        .await;
+                if let Some(command) = self.settle_stop_with_proof(id, summary).await {
+                    if command.state == CommandState::Applied {
+                        self.retire_assignment_cleanup(&agent.id, agent.generation)
+                            .await;
+                    }
                     return true;
                 }
                 self.settle_plugin_error(id, &error).await;

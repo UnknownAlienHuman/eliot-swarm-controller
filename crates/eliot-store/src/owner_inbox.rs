@@ -835,8 +835,17 @@ fn project_unknown_commands(
             }
         };
         let unknown = state == eliot_core::CommandState::Unknown;
+        let stop_turn = if unknown && verb == "stop" {
+            let stop = crate::load_command_record(db, &id)?.ok_or_else(|| {
+                crate::Error::new(ErrorCode::SourceIntegrity, "Projected stop disappeared")
+            })?;
+            super::lifecycle::unproven_stop_turn_on(db, &stop)?
+        } else {
+            None
+        };
         if unknown
             && archived_ended
+            && stop_turn.is_none()
             && let (Some(agent), Some(generation)) = (target, generation)
             && crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
         {
@@ -912,7 +921,7 @@ fn project_unknown_commands(
             .as_ref()
             .is_some_and(|outcome| crate::Store::is_legacy_missing_branch_removal(outcome, &id));
         let mut recommended = None;
-        if method == "command.submit" {
+        if method == "command.submit" && stop_turn.is_none() {
             let stop_applied_proven = match (verb.as_str(), target, generation) {
                 ("stop", Some(agent), Some(generation)) => {
                     crate::capacity::has_owned_exit_and_reader_drain_tx(db, agent, generation)?
@@ -955,7 +964,9 @@ fn project_unknown_commands(
                 ));
             }
         }
-        let reason = if workspace_launch {
+        let reason = if stop_turn.is_some() {
+            "stop_turn_outcome_unproven"
+        } else if workspace_launch {
             "workspace_launch_unknown_requires_guarded_readback"
         } else if verb == "stop" && recommended.is_some() {
             "stop_exit_and_reader_drain_proven"
@@ -973,7 +984,17 @@ fn project_unknown_commands(
             choices,
         );
         projected.detail = detail;
-        if reason == "stop_exit_and_reader_drain_proven" {
+        if let (Some(turn_id), Some(agent), Some(generation)) = (stop_turn, target, generation) {
+            projected.blocks_work = true;
+            projected.outcome_unknown = true;
+            projected.detail = Some(format!(
+                "Stop is waiting for the terminal outcome of turn {turn_id} in a{agent} generation {generation}."
+            ));
+            projected.instructions = Some(
+                "Read the exact turn in the retained native session. Use the Unknown Turn item's resolution action once you verify its terminal outcome. Swarm will recheck the original stop from retained evidence."
+                    .to_owned(),
+            );
+        } else if reason == "stop_exit_and_reader_drain_proven" {
             projected.instructions = Some(
                 "Owned processes exited and the reader drained for this Stop. Reconciliation can complete it as applied. Use `swarm cmd settle-stopped` to review the retained proof."
                     .to_owned(),

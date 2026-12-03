@@ -267,9 +267,31 @@ fn reconcile_command_tx(
         && (agent.generation > generation || agent.is_terminal())
         && super::super::capacity::has_owned_exit_and_reader_drain_tx(tx, target, generation)?
     {
+        if let Some(turn) = super::super::lifecycle::unproven_stop_turn_on(tx, record)? {
+            return super::super::lifecycle::defer_stop_turn_tx(
+                tx,
+                record,
+                (target, generation),
+                &turn,
+                now,
+                events,
+            );
+        }
         events.push(settle_evidence_tx(tx, record, CommandState::Applied,
             json!({"state":"applied","process_custody_exit_proven":true,"native_source_drain_proven":true}),
             &CommandEvidence::OwnedExitAndReaderDrain, now)?);
+        if let Some(interrupt) =
+            super::super::lifecycle::stop_fallback_interrupt_on(tx, &command.id)?
+        {
+            super::super::lifecycle::settle_interrupt_after_fallback_tx(
+                tx,
+                &interrupt,
+                command,
+                (target, generation),
+                now,
+                events,
+            )?;
+        }
         if agent.generation == generation && agent.state == AgentState::Lost {
             super::super::lifecycle::settle_lost_stop_after_owned_exit_tx(
                 tx,

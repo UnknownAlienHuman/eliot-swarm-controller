@@ -263,17 +263,6 @@ impl Store {
                     &mut events,
                 )?;
             }
-            if let Some(turn_id) = &stop.interrupted_turn {
-                let turn = TurnResolveRequest {
-                    id: request.id.clone(),
-                    agent: stop.agent.clone(),
-                    generation: stop.generation,
-                    turn_id: turn_id.clone(),
-                    status: TurnResolveStatus::Interrupted,
-                    reason: "stopped_by_owner".into(),
-                };
-                events.push(resolve_turn_tx(&tx, agent_num, &turn, now)?);
-            }
             if stop.mark_stopped {
                 super::lifecycle::settle_lost_stop_after_owned_exit_tx(
                     &tx,
@@ -644,6 +633,15 @@ impl Store {
             ));
         }
         let state = request.resolution.state();
+        if state == CommandState::Applied
+            && record.command.verb == "stop"
+            && super::lifecycle::unproven_stop_turn_on(&tx, &record)?.is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "Read back the captured native turn and resolve its exact terminal outcome before settling the stop",
+            ));
+        }
         if state == CommandState::Rejected
             && (record.command.method != "command.submit"
                 || !CommandResolution::supports_rejected(
@@ -1048,11 +1046,9 @@ fn historical_settlement_page(
     connection: &Connection,
     request: &SettleStoppedRequest,
 ) -> Result<SettleStoppedResponse> {
-    // Loss clears the projection pointer. An older stop can still recover the
-    // turn captured by the same loss, with journal order proving it was in flight.
     let mut statement = connection
         .prepare(
-            "SELECT c.id, c.target, c.generation, t.turn_id,
+            "SELECT c.id, c.target, c.generation,
                     a.generation = c.generation AND a.state = 'lost',
                     interrupt.id, interrupt.turn_id,
                     CASE WHEN interrupt.id IS NULL THEN NULL
@@ -1060,35 +1056,6 @@ fn historical_settlement_page(
                          THEN 'interrupt_runtime_unavailable_agent_stopped'
                          ELSE 'interrupt_unconfirmed_agent_stopped' END
              FROM commands c JOIN agents a ON a.id = c.target
-         LEFT JOIN turns t ON c.principal = 'owner' AND t.agent = c.target
-            AND t.generation = c.generation AND t.turn_id = COALESCE(
-                c.expected_turn_id,
-                CASE WHEN a.state='lost' AND a.generation=c.generation THEN
-                    COALESCE(a.active_turn, (
-                        SELECT json_extract(turn_loss.data,'$.turn_id')
-                        FROM events AS loss JOIN events AS turn_loss
-                          ON turn_loss.agent=loss.agent AND turn_loss.generation=loss.generation
-                          AND turn_loss.ts=loss.ts AND turn_loss.seq < loss.seq
-                          AND turn_loss.kind='turn.unknown'
-                          AND json_extract(turn_loss.data,'$.reason')=json_extract(loss.data,'$.reason')
-                        WHERE loss.agent=c.target AND loss.generation=c.generation AND loss.kind='agent.lost'
-                          AND EXISTS (
-                            SELECT 1 FROM events AS dispatch
-                            WHERE dispatch.agent=c.target AND dispatch.generation=c.generation
-                              AND dispatch.kind='command.dispatched' AND dispatch.seq < turn_loss.seq
-                              AND json_extract(dispatch.data,'$.command_id')=c.id
-                          )
-                        ORDER BY loss.seq DESC, turn_loss.seq DESC LIMIT 1
-                    )) END
-            )
-            AND t.state = 'unknown'
-            AND NOT EXISTS (
-                SELECT 1 FROM events AS dispatch
-                WHERE dispatch.agent=c.target AND dispatch.generation=c.generation
-                  AND dispatch.source='daemon' AND dispatch.kind='command.dispatched'
-                  AND json_extract(dispatch.data,'$.command_id')=c.id
-                  AND json_type(dispatch.data,'$.live_at_dispatch')='false'
-            )
          LEFT JOIN commands AS interrupt
             ON interrupt.id=c.parent_command AND c.link_kind='interrupt_stop' AND c.ordinal=0
            AND c.principal='owner'
@@ -1112,11 +1079,10 @@ fn historical_settlement_page(
                     row.get::<_, String>(0)?,
                     row.get(1)?,
                     row.get(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, bool>(4)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<String>>(7)?,
                 ))
             },
         )
@@ -1124,16 +1090,8 @@ fn historical_settlement_page(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(sql_error)?;
     let mut candidates = Vec::new();
-    for (
-        command_id,
-        agent,
-        generation,
-        turn,
-        is_lost,
-        interrupt_id,
-        interrupt_turn,
-        interrupt_reason,
-    ) in stop_rows
+    for (command_id, agent, generation, is_lost, interrupt_id, interrupt_turn, interrupt_reason) in
+        stop_rows
     {
         let interrupt_fallback = match (interrupt_id, interrupt_reason) {
             (Some(command_id), Some(reason)) => Some(InterruptFallbackSettlement {
@@ -1154,7 +1112,6 @@ fn historical_settlement_page(
             HistoricalSettlementCandidate::Stop {
                 agent,
                 generation,
-                turn,
                 is_lost,
                 interrupt_fallback,
             },
@@ -1226,7 +1183,6 @@ fn historical_settlement_page(
     let mut stops = Vec::new();
     let mut request_replies = Vec::new();
     let mut awaiting_proof = Vec::new();
-    let mut turns = std::collections::HashSet::new();
     let mut interrupts = std::collections::HashSet::new();
     let mut lost = std::collections::HashSet::new();
     for (command_id, candidate) in candidates.into_iter().take(HISTORICAL_SETTLEMENT_PAGE) {
@@ -1234,21 +1190,25 @@ fn historical_settlement_page(
             HistoricalSettlementCandidate::Stop {
                 agent,
                 generation,
-                turn,
                 is_lost,
                 interrupt_fallback,
             } => {
+                let stop = load_command_record(connection, &command_id)?.ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "reviewed stop command disappeared",
+                    )
+                })?;
                 if super::capacity::has_owned_exit_and_reader_drain_tx(
                     connection, agent, generation,
-                )? {
-                    let interrupted_turn =
-                        turn.filter(|id| turns.insert((agent, generation, id.clone())));
+                )? && super::lifecycle::unproven_stop_turn_on(connection, &stop)?.is_none()
+                {
                     stops.push(StoppedCommandSettlement {
                         agent: super::format_agent_id(agent),
                         generation,
                         command_id,
                         mark_stopped: is_lost && lost.insert(agent),
-                        interrupted_turn,
+                        interrupted_turn: None,
                         interrupt_fallback: interrupt_fallback
                             .filter(|fallback| interrupts.insert(fallback.command_id.clone())),
                     });
@@ -1283,7 +1243,6 @@ enum HistoricalSettlementCandidate {
     Stop {
         agent: i64,
         generation: i64,
-        turn: Option<String>,
         is_lost: bool,
         interrupt_fallback: Option<InterruptFallbackSettlement>,
     },
