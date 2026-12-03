@@ -2912,6 +2912,7 @@ pub(crate) async fn plan_stand_artifact(
     daemon_data_root: &Path,
     stand_root: &Path,
     expected_identity: &str,
+    measure: bool,
 ) -> Result<u64> {
     if directory_identity(stand_root)? != expected_identity {
         return Err(Error::new(
@@ -2938,7 +2939,11 @@ pub(crate) async fn plan_stand_artifact(
         &registration,
     ))
     .await?;
-    stand_tree_bytes(stand_root)
+    if measure {
+        stand_tree_bytes(stand_root)
+    } else {
+        Ok(0)
+    }
 }
 
 pub(crate) async fn apply_stand_artifact(
