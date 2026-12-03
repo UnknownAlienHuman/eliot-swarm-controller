@@ -31,6 +31,11 @@ impl TaskTurnAdmission {
         &self.runtime == runtime && self.receipt.scope.rev == rev && &self.dispatch_digest == digest
     }
 
+    pub fn interrupt_turn(&self, runtime: &CommandScope, rev: i64) -> Option<&str> {
+        (self.interrupt && &self.runtime == runtime && self.receipt.scope.rev == rev)
+            .then_some(self.receipt.turn_id.as_str())
+    }
+
     pub fn decode_source_receipt(&self, data: &Value) -> Result<TaskTurnControlReceipt> {
         let receipt: TaskTurnControlReceipt =
             serde_json::from_value(data["receipt"].clone()).map_err(|_| invalid_receipt())?;
