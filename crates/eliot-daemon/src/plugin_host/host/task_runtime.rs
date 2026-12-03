@@ -1159,14 +1159,12 @@ impl PluginHost {
             )?;
             return Ok(change.value.then_some(change.events));
         }
-        let bootstrap = self
-            .runtime_bootstrap(
-                binding.clone(),
-                &intent.custody_namespace,
-                &key,
-                scope.r#gen,
-            )
-            .await?;
+        let bootstrap = self.runtime_bootstrap(
+            binding.clone(),
+            &intent.custody_namespace,
+            &key,
+            scope.r#gen,
+        )?;
         if !platform::exact_process_alive(&identity)? {
             return Ok(None);
         }

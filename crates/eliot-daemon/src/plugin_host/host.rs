@@ -827,7 +827,7 @@ async fn replay_agent_source(
 
 impl PluginHost {
     #[cfg(windows)]
-    async fn runtime_bootstrap(
+    fn runtime_bootstrap(
         &self,
         binding: eliot_plugin::peer::journal::Binding,
         namespace: &str,
@@ -840,7 +840,6 @@ impl PluginHost {
             eliot_client::identity_data_scope(&self.state.data_root),
             &self.state.owner_token,
         )
-        .await
     }
 
     #[expect(
@@ -860,7 +859,6 @@ impl PluginHost {
         if HarnessCapabilities::of(harness).windows_detached_runtime {
             let bootstrap = self
                 .runtime_bootstrap(binding, namespace, custody_key, generation)
-                .await
                 .map_err(AgentSpawnError::NotSpawned)?;
             let mut command = command;
             command.arg("--detached-runtime");
@@ -1056,9 +1054,8 @@ impl PluginHost {
                     "No journal for the retained Agent start",
                 )
             })?;
-        let bootstrap = self
-            .runtime_bootstrap(binding.clone(), &namespace, &agent.id, generation)
-            .await?;
+        let bootstrap =
+            self.runtime_bootstrap(binding.clone(), &namespace, &agent.id, generation)?;
         if !crate::platform::exact_process_alive(&identity)? {
             return Err(Error::new(
                 ErrorCode::ProcessGone,

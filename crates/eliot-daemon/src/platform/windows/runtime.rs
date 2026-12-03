@@ -2,15 +2,23 @@ use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::ExitStatusExt;
 use std::process::ExitStatus;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use eliot_client::platform::windows::ProcessHandle;
 use eliot_core::{Error, ErrorCode, ProcessIdentity, Result};
 use tokio::process::{Child, Command};
+use windows_sys::Wdk::System::SystemInformation::{
+    SYSTEM_INFORMATION_CLASS, SystemTimeOfDayInformation,
+};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, NTSTATUS, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW, GetProcAddress,
+};
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, GetExitCodeProcess, PROCESS_TERMINATE,
@@ -205,7 +213,7 @@ struct Hello {
 }
 
 impl Bootstrap {
-    pub(crate) async fn new(
+    pub(crate) fn new(
         binding: Binding,
         job_name: String,
         data_scope: String,
@@ -222,7 +230,7 @@ impl Bootstrap {
         Ok(Self {
             binding,
             job_name,
-            boot_id: BOOT_ID.get_or_try_init(query_boot_id).await?.clone(),
+            boot_id: boot_id()?.clone(),
             data_scope,
             proof_key: eliot_core::task_revision_digest(&material),
         })
@@ -362,76 +370,104 @@ where
     }
 }
 
-static BOOT_ID: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-const BOOT_ID_PREFIX: &str = "windows-wmi-last-boot:";
+const BOOT_ID_PREFIX: &str = "windows-kernel-boot-filetime:";
 
 pub(crate) fn matches_boot(identity: &str) -> Result<bool> {
     if identity.starts_with(BOOT_ID_PREFIX) {
-        return BOOT_ID.get().map(|boot| boot == identity).ok_or_else(|| {
-            Error::new(
-                ErrorCode::ProcessIdentity,
-                "Windows Runtime boot has not been verified",
-            )
-        });
+        if boot_id()? == identity {
+            return Ok(true);
+        }
+        // The kernel boot timestamp can move with a wall-clock correction.
+        // A mismatch refuses adoption without granting evidence of exit.
+        return Err(Error::new(
+            ErrorCode::ProcessIdentity,
+            "Retained Windows Runtime boot time differs from the current kernel boot time",
+        ));
+    }
+    if identity.starts_with("windows-wmi-last-boot:") {
+        return Err(Error::new(
+            ErrorCode::ProcessIdentity,
+            "Retained Windows Runtime used a different boot time source",
+        ));
     }
     Ok(super::host_boot_id()? == identity)
 }
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "This process reads the documented Windows WMI boot property once per daemon."
-)]
-async fn query_boot_id() -> Result<String> {
-    // LastBootUpTime comes from Windows, unlike the process-local wall-clock
-    // minus uptime estimate used by legacy in-daemon custody.
-    let system_root = std::env::var_os("SystemRoot").ok_or_else(|| {
-        Error::new(
-            ErrorCode::PlatformIo,
-            "Windows system directory is unavailable",
-        )
-    })?;
-    let executable =
-        std::path::Path::new(&system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let script = "$ErrorActionPreference = 'Stop'; $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime; [Console]::Out.WriteLine($os.LastBootUpTime.ToUniversalTime().ToFileTimeUtc())";
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "Read one documented WMI boot property under owned leaf custody."
-    )]
-    let mut command = Command::new(executable);
-    command
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let mut process = crate::platform::OwnedChild::spawn_leaf(command)?;
-    let stdout = process.take_stdout().ok_or_else(|| {
-        Error::new(
-            ErrorCode::ProcessPipes,
-            "Windows boot query has no output pipe",
-        )
-    })?;
-    let mut bytes = Vec::new();
-    let result = tokio::time::timeout(ATTACH_TIMEOUT, async {
-        stdout
-            .take(64)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|error| io_error("read Windows boot property", error))?;
-        process.wait().await
-    })
-    .await
-    .map_err(|_| Error::new(ErrorCode::Timeout, "Windows boot property query timed out"))??;
-    let ticks = std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|text| text.trim().parse::<u64>().ok());
-    if let Some(ticks) = ticks.filter(|ticks| *ticks > 0 && result.success()) {
-        return Ok(format!("{BOOT_ID_PREFIX}{ticks}"));
+fn boot_id() -> Result<&'static String> {
+    static BOOT_ID: OnceLock<Result<String>> = OnceLock::new();
+    BOOT_ID
+        .get_or_init(query_boot_id)
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn query_boot_id() -> Result<String> {
+    // The SDK declares this 48-byte result opaque. On Windows its first two
+    // aligned LARGE_INTEGERs are the boot and current times in FILETIME units.
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct TimeOfDay {
+        boot_time: i64,
+        current_time: i64,
+        reserved: [u8; 32],
     }
-    Err(Error::new(
-        ErrorCode::ProcessIdentity,
-        "Windows did not report its last boot time",
-    ))
+    type QuerySystemInformation = unsafe extern "system" fn(
+        SYSTEM_INFORMATION_CLASS,
+        *mut std::ffi::c_void,
+        u32,
+        *mut u32,
+    ) -> NTSTATUS;
+
+    let mut module = std::ptr::null_mut();
+    // SAFETY: the module name is NUL-terminated and the out pointer is writable.
+    if unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_PIN,
+            windows_sys::w!("ntdll.dll"),
+            &mut module,
+        )
+    } == 0
+    {
+        return Err(io_error(
+            "resolve Windows kernel time API",
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: the module handle is pinned and the export name is NUL-terminated.
+    let export = unsafe { GetProcAddress(module, c"NtQuerySystemInformation".as_ptr().cast()) };
+    let export = export.ok_or_else(|| {
+        Error::new(
+            ErrorCode::ProcessIdentity,
+            "Windows kernel time API is unavailable",
+        )
+    })?;
+    // SAFETY: this is the windows-sys ABI for the named ntdll export.
+    let query = unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, QuerySystemInformation>(export)
+    };
+    let mut times = TimeOfDay::default();
+    let size = std::mem::size_of::<TimeOfDay>() as u32;
+    let mut written = 0;
+    // SAFETY: the output and length point to initialized, writable storage.
+    let status = unsafe {
+        query(
+            SystemTimeOfDayInformation,
+            (&raw mut times).cast(),
+            size,
+            &mut written,
+        )
+    };
+    if status != 0
+        || written != size
+        || times.boot_time <= 0
+        || times.boot_time > times.current_time
+    {
+        return Err(Error::new(
+            ErrorCode::ProcessIdentity,
+            format!("Windows did not report a valid kernel boot time (NTSTATUS {status:#010x})"),
+        ));
+    }
+    Ok(format!("{BOOT_ID_PREFIX}{}", times.boot_time))
 }
 
 async fn serve_attachments(
