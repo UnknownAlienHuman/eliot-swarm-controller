@@ -478,7 +478,7 @@ macro_rules! swarm_methods {
                 "Record a blocker submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Waiting for the required input."};
             TaskVerdict: "task.verdict", $crate::api::TaskVerdictRequest => $crate::api::TaskMutationResponse,
                 true, [Attempt], false, 30, direct task_verdict(request, principal),
-                "Record a typed review or stagnation-analysis verdict for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"kind":"review","subject":{"kind":"report","task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":1,"payload_digest":"0000000000000000000000000000000000000000000000000000000000000000"},"verdict":"accept","note":"Criteria satisfied"};
+                "Record a typed verdict for the authenticated Task Attempt. Analysis split requires split_plan, using the task.plan child array.", {"id":$crate::api::discovery::EXAMPLE_ID,"kind":"review","subject":{"kind":"report","task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":1,"payload_digest":"0000000000000000000000000000000000000000000000000000000000000000"},"verdict":"accept","note":"Criteria satisfied"};
             OwnerInbox: "owner.inbox", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, current),
                 "Read the Owner decision queue and offered actions.", {};

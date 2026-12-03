@@ -564,6 +564,7 @@ pub enum TaskGateSubject {
     AnalysisVerdict {
         subject: TaskVerdictSubject,
         verdict_id: String,
+        verdict: TaskVerdictDecision,
         analyst_attempt_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_pending_id: Option<String>,
@@ -639,6 +640,7 @@ impl TaskGateView {
             TaskGateSubject::AnalysisVerdict {
                 subject,
                 verdict_id,
+                verdict,
                 analyst_attempt_id,
                 plan_pending_id,
                 split_plan,
@@ -649,6 +651,7 @@ impl TaskGateView {
                     && validate_ulid(verdict_id).is_ok()
                     && validate_ulid(analyst_attempt_id).is_ok()
                     && plan_pending_id.is_some() == split_plan.is_some()
+                    && (split_plan.is_none() || *verdict == TaskVerdictDecision::Split)
                     && plan_pending_id
                         .as_ref()
                         .is_none_or(|id| validate_ulid(id).is_ok())
@@ -845,6 +848,7 @@ pub struct TaskVerdictRequest {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    /// Required for an analyst split. Uses the same child array as task.plan.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

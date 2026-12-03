@@ -1449,6 +1449,7 @@ pub(crate) fn analysis_task_gate_on(conn: &Connection, task: &str) -> Result<Opt
         subject: TaskGateSubject::AnalysisVerdict {
             subject: verdict.request.subject,
             verdict_id: verdict.request.id,
+            verdict: verdict.request.verdict,
             analyst_attempt_id: verdict.author_attempt_id,
             plan_pending_id: verdict.plan_pending_id,
             split_plan: plan.map(|(_, admission)| admission.request.full_next_child_set),
