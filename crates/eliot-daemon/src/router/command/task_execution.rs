@@ -9,8 +9,8 @@ use eliot_core::api::{
 };
 use eliot_core::{
     AcceptedRouteBinding, AttemptRole, ClaimBlocker, ClaimBlockerReason, CommandScope, Error,
-    ErrorCode, Event, NativeWorkEvidence, Result, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams, TaskRuntimeDeadlines,
+    ErrorCode, Event, NativeWorkEvidence, Result, RuntimeDeadlines, TaskNativeSession,
+    TaskRevisionAck, TaskRevisionChangedParams,
 };
 use eliot_store::{
     TaskAnalysisRoute, TaskClaimCandidate, TaskClaimInput, TaskDetectorSteer, TaskDispatchState,
@@ -1291,11 +1291,7 @@ impl Router {
                     "no accepted workflow; Owner can use workflow.edit",
                 )
             })?;
-        let deadlines = TaskRuntimeDeadlines {
-            turn_ms: workflow.limits.turn_max_min * 60_000,
-            tool_ms: workflow.limits.tool_max_min * 60_000,
-            daemon_loss_ms: workflow.limits.daemon_lost_min * 60_000,
-        };
+        let deadlines = RuntimeDeadlines::from(&workflow.limits);
         let binding = &intent.attempt.route_binding;
         let mut profile =
             if binding.process_profile_id == crate::adhoc::adhoc_profile_name(&binding.harness) {

@@ -11,7 +11,7 @@ use crate::CommandScope;
 #[serde(deny_unknown_fields)]
 pub struct TaskAttemptStartParams {
     pub scope: CommandScope,
-    pub deadlines: TaskRuntimeDeadlines,
+    pub deadlines: RuntimeDeadlines,
     pub profile: Value,
     pub workspace: String,
     pub target_environment: Value,
@@ -52,13 +52,23 @@ impl TaskAttemptStartParams {
     }
 }
 
-/// Accepted workflow deadlines carried to the native Task runtime at start.
+/// Accepted workflow deadlines carried to a native runtime at start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TaskRuntimeDeadlines {
+pub struct RuntimeDeadlines {
     pub turn_ms: u64,
     pub tool_ms: u64,
     pub daemon_loss_ms: u64,
+}
+
+impl From<&crate::api::LimitsDefinition> for RuntimeDeadlines {
+    fn from(limits: &crate::api::LimitsDefinition) -> Self {
+        Self {
+            turn_ms: limits.turn_max_min.saturating_mul(60_000),
+            tool_ms: limits.tool_max_min.saturating_mul(60_000),
+            daemon_loss_ms: limits.daemon_lost_min.saturating_mul(60_000),
+        }
+    }
 }
 
 /// Exact native session binding retained before Task's first business turn.
@@ -195,6 +205,10 @@ pub struct AgentStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_mcp_url: Option<String>,
     pub command_id: String,
+    /// Accepted workflow execution bounds for an ordinary managed runtime.
+    /// Older callers omit this field and retain their prior start behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadlines: Option<RuntimeDeadlines>,
     #[serde(default)]
     pub profile: Option<Value>,
     /// Frozen owner rules supplied only to a native adapter's private start
@@ -258,6 +272,7 @@ impl AgentStartParams {
             generation,
             agent_mcp_url: None,
             command_id: command_id.into(),
+            deadlines: None,
             profile: None,
             owner_rules: None,
             workspace: None,
@@ -274,5 +289,17 @@ impl AgentStartParams {
             config_revision: None,
             commit_roots: Vec::new(),
         }
+    }
+
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.deadlines.is_some_and(|deadlines| {
+            deadlines.turn_ms == 0 || deadlines.tool_ms == 0 || deadlines.daemon_loss_ms == 0
+        }) {
+            return Err(crate::Error::new(
+                crate::ErrorCode::Invalid,
+                "Agent runtime deadlines must be positive",
+            ));
+        }
+        Ok(())
     }
 }

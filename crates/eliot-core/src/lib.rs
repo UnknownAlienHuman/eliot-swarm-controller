@@ -39,8 +39,8 @@ mod task_execution;
 mod verbatim;
 
 pub use agent_start::{
-    AgentStartParams, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
-    TaskRevisionAck, TaskRevisionChangedParams, TaskRuntimeDeadlines, TaskSendConfig,
+    AgentStartParams, RuntimeDeadlines, TaskAttemptInitialSendParams, TaskAttemptStartParams,
+    TaskNativeSession, TaskRevisionAck, TaskRevisionChangedParams, TaskSendConfig,
     task_revision_digest,
 };
 pub use background_wake::{
