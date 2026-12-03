@@ -1500,7 +1500,7 @@ target = "daemon.md"
 take = "OS-owned process identity/snapshots and ephemeral counters; workspace mutator observation keyed to exact invocation; separate Git watcher/cache driven by workspace invalidation with bounded quiet reconciliation"
 why = "current keys and Store calls are Agent/generation based, while ProcessProfile is Attempt scoped. Rewrite authority and row binding to Attempt; preserve OS-only process facts (failed probes never mean exit), exact PID birth identity, bounded samples, and Git invalidation/reconciliation separation"
 src = "checked"
-edits = [{ stage = 6, what = "replace Agent generation target with Attempt/ProcessProfile and keep process/Git observers as distinct sources; do not synthesize process exit from observation error", refs = ["crates/eliot-daemon/src/monitor.rs:130-224", "crates/eliot-daemon/src/monitor.rs:419-487", "crates/eliot-daemon/src/monitor.rs:493-580", "crates/eliot-daemon/src/monitor.rs:582-650", "crates/eliot-daemon/src/monitor.rs:1798-1870", "crates/eliot-daemon/src/monitor.rs:2348-2445"], symbols = ["ProcessKey", "WorkspaceProcessContext", "prepare_generation", "attach_workspace_process", "process_put", "sample_generation", "sample_git", "sample_target", "commit_snapshot"] }]
+edits = [{ stage = 6, what = "replace Agent generation target with Attempt/ProcessProfile and keep process/Git observers as distinct sources; do not synthesize process exit from observation error", refs = ["crates/eliot-daemon/src/monitor.rs:130-225", "crates/eliot-daemon/src/monitor.rs:420-491", "crates/eliot-daemon/src/monitor.rs:497-560", "crates/eliot-daemon/src/monitor.rs:586-663", "crates/eliot-daemon/src/monitor.rs:1828-1900", "crates/eliot-daemon/src/monitor.rs:2387-2489"], symbols = ["ProcessKey", "WorkspaceProcessContext", "prepare_generation", "attach_workspace_process", "process_put", "sample_generation", "sample_git", "sample_target", "commit_snapshot"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/operator.rs"
@@ -1641,7 +1641,7 @@ target = "runtime.md"
 take = "spawn в `env_clear` + минимальном allowlist; crash nonce только по первому stdin-line; generation-bound handshake, command-result validation и SecretPolicy redaction; prepare/cleanup принадлежат host"
 why = "новый runtime заменяет плагинный RPC, но это per-agent authority boundary. Сохранять clean process env, spawn/crash attribution и proof полей generation/command/turn; заменить старую protocol-specific валидацию на CommandScope/Receipt contract, а не удалить validation целиком"
 src = "checked"
-edits = [{ stage = 6, what = "перенести безопасный spawn, per-generation crash binding, scoped credentials и proof-based outcomes в ProcessProfile/runtime; Protocol 2.2 адаптирует старые result validators", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:840-926", "crates/eliot-daemon/src/plugin_host/host.rs:2085-2160", "crates/eliot-daemon/src/plugin_host/host.rs:3308-3482"], symbols = ["crash_nonce", "plugin_command", "validate_agent_command_result", "validate_start_result", "validate_configure_result"] }, { stage = 2, what = "Carry the persisted Task start fence through the plugin host to Codex, retaining custody and authenticated receipts. Reuse the explicit environment boundary for the selected Task adapter and leave AgentGeneration starts available.", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:565", "crates/eliot-daemon/src/plugin_host/host.rs:2155", "crates/eliot-daemon/src/plugin_host/host.rs:2599"], symbols = ["PluginHost::start", "initialize_agent"] }]
+edits = [{ stage = 6, what = "перенести безопасный spawn, per-generation crash binding, scoped credentials и proof-based outcomes в ProcessProfile/runtime; Protocol 2.2 адаптирует старые result validators", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:983-1064", "crates/eliot-daemon/src/plugin_host/host.rs:2258-2333", "crates/eliot-daemon/src/plugin_host/host.rs:3513-3689"], symbols = ["crash_nonce", "plugin_command", "validate_agent_command_result", "validate_start_result", "validate_configure_result"] }, { stage = 2, what = "Carry the persisted Task start fence through the plugin host to Codex, retaining custody and authenticated receipts. Reuse the explicit environment boundary for the selected Task adapter and leave AgentGeneration starts available.", refs = ["crates/eliot-daemon/src/plugin_host/host.rs:565", "crates/eliot-daemon/src/plugin_host/host.rs:2155", "crates/eliot-daemon/src/plugin_host/host.rs:2599"], symbols = ["PluginHost::start", "initialize_agent"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/actor.rs"
@@ -1651,7 +1651,7 @@ target = "runtime.md"
 take = "Agent actor start/dispatch/stop lifecycle, generation-fenced routing, source-reader/root-exit arbitration, bounded custody drain and settlement of pending calls after teardown"
 why = "implementation owns process/reader handles and distinguishes EOF, root exit, group drain and unknown custody; replace Agent/Plugin protocol state with Task Attempt/CommandScope, while preserving stop fencing and not reporting death until owned process evidence settles"
 src = "checked"
-edits = [{ stage = 6, what = "map actor phase and process custody to ProcessProfile/Attempt runtime; late commands/events stay fenced; unknown effects remain unknown after bounded drain", refs = ["crates/eliot-daemon/src/plugin_host/host/actor.rs:89-200", "crates/eliot-daemon/src/plugin_host/host/actor.rs:211-305", "crates/eliot-daemon/src/plugin_host/host/actor.rs:743-920", "crates/eliot-daemon/src/plugin_host/host/actor.rs:1157-1195"], symbols = ["settle_observed_root_exit", "run_agent_inner", "run_agent_startup", "drive_agent_dispatch", "settle_agent_actor"] }]
+edits = [{ stage = 6, what = "map actor phase and process custody to ProcessProfile/Attempt runtime; late commands/events stay fenced; unknown effects remain unknown after bounded drain", refs = ["crates/eliot-daemon/src/plugin_host/host/actor.rs:90-201", "crates/eliot-daemon/src/plugin_host/host/actor.rs:212-306", "crates/eliot-daemon/src/plugin_host/host/actor.rs:749-926", "crates/eliot-daemon/src/plugin_host/host/actor.rs:1163-1201"], symbols = ["settle_observed_root_exit", "run_agent_inner", "run_agent_startup", "drive_agent_dispatch", "settle_agent_actor"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/host/discovery.rs"
@@ -2020,7 +2020,7 @@ take = "Reuse the native launch/resume effect and result handling for Task start
 why = "The command dispatcher calls execute_start_command for Agent launch/resume. execute_run_command runs shell workers."
 src = "checked"
 edits = [
-  { stage = 6, what = "reuse Store-only vs native configure proof path for effort; Task configure cannot mutate pinned model; native effort setters wait safe boundary and unknown blocks next send/resume without a second setter", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:925-1124"], symbols = ["execute_configure_command", "execute_native_configure_command"] },
+  { stage = 6, what = "reuse Store-only vs native configure proof path for effort; Task configure cannot mutate pinned model; native effort setters wait safe boundary and unknown blocks next send/resume without a second setter", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:932-1131"], symbols = ["execute_configure_command", "execute_native_configure_command"] },
   { stage = 2, what = "Bind the plugin start and its receipt to the persisted Task op_id and Attempt. Keep shell run and the retained AgentGeneration start path.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:497", "crates/eliot-daemon/src/router/command_verbs.rs:31"], symbols = ["execute_start_command", "execute_run_command"] },
   { stage = 3, what = "New Task retirement follows terminal evidence and Workspace custody.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:1194", "crates/eliot-daemon/src/router/command_verbs.rs:1237", "crates/eliot-daemon/src/router/command_verbs.rs:1257"], symbols = ["retire_assignment_cleanup"] },
   { stage = 4, what = "Keep legacy assignment cleanup callbacks for retained Agent generations.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:1194", "crates/eliot-daemon/src/router/command_verbs.rs:1237", "crates/eliot-daemon/src/router/command_verbs.rs:1257"], symbols = ["retire_assignment_cleanup"] },
@@ -2384,7 +2384,7 @@ target = "automata.md"
 take = "решение владельца по неизвестным командам и ходам переписать на Gate"
 why = "владелец и gate на этапе 7"
 src = "checked"
-edits = [{ stage = 6, what = "obtain qualified effort readback for original native configure op; Store validates exact scope before applying overlay; existing operator decisions remain stage7", refs = ["crates/eliot-daemon/src/router/resolution.rs:402-455"], symbols = ["configure_readback"] }]
+edits = [{ stage = 6, what = "obtain qualified effort readback for original native configure op; Store validates exact scope before applying overlay; existing operator decisions remain stage7", refs = ["crates/eliot-daemon/src/router/resolution.rs:430-486"], symbols = ["configure_readback"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/routing.rs"
@@ -2565,7 +2565,7 @@ target = "config.md"
 take = "Run dispatch: scoped token, pre-spawn source verification, bounded/redacted output, bounded JSONL action records, and applied/failed/unknown settlement"
 why = "этот файл владеет execution/settlement произвольных Runs, а не только timer registration. Этап 12 заменяет Run actions на поддерживаемые cron/on_event triggers; чистое окружение, custody и unknown outcome принадлежат runtime этапа 6"
 src = "checked"
-edits = [{ stage = 6, what = "не передавать role/owner ambient authority дочернему процессу; clean ProcessProfile, scoped SecretRef, process custody и unknown settlement должны принадлежать runtime", refs = ["crates/eliot-daemon/src/scripts.rs:21-80", "crates/eliot-daemon/src/scripts.rs:108-210", "crates/eliot-daemon/src/scripts.rs:251-278", "crates/eliot-daemon/src/scripts.rs:370-386"], symbols = ["execute_dispatched", "scrub_role_environment", "parse_script_output", "settle_unknown"] }, { stage = 12, what = "удалить старый произвольный Run/JSONL action executor после подключения cron/on_event trigger actions", refs = ["crates/eliot-daemon/src/scripts.rs:21-207", "crates/eliot-daemon/src/scripts.rs:324-368"], symbols = ["execute_dispatched", "parse_script_output"] }]
+edits = [{ stage = 6, what = "не передавать role/owner ambient authority дочернему процессу; clean ProcessProfile, scoped SecretRef, process custody и unknown settlement должны принадлежать runtime", refs = ["crates/eliot-daemon/src/scripts.rs:22-81", "crates/eliot-daemon/src/scripts.rs:109-211", "crates/eliot-daemon/src/scripts.rs:252-279", "crates/eliot-daemon/src/scripts.rs:371-387"], symbols = ["execute_dispatched", "scrub_role_environment", "parse_script_output", "settle_unknown"] }, { stage = 12, what = "удалить старый произвольный Run/JSONL action executor после подключения cron/on_event trigger actions", refs = ["crates/eliot-daemon/src/scripts.rs:21-207", "crates/eliot-daemon/src/scripts.rs:324-368"], symbols = ["execute_dispatched", "parse_script_output"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/auth.rs"
@@ -2606,7 +2606,7 @@ why = "this is the concrete process-custody implementation used by both script r
 src = "checked"
 edits = [
   { stage = 4, what = "reuse run_integration_process with its IntegrationLease; do not remove this supervisor before integrator replacement", refs = ["crates/eliot-daemon/src/scripts/process.rs:25-61", "crates/eliot-daemon/src/scripts/process.rs:216-237"], symbols = ["local_process_command", "run_integration_process"] },
-  { stage = 6, what = "adopt as ProcessProfile runtime; retain bounded IO, timeout/cancel, OS family custody and Unknown on unproven settlement", refs = ["crates/eliot-daemon/src/scripts/process.rs:25-87", "crates/eliot-daemon/src/scripts/process.rs:89-150", "crates/eliot-daemon/src/scripts/process.rs:201-309", "crates/eliot-daemon/src/scripts/process.rs:334-623", "crates/eliot-daemon/src/scripts/process.rs:677-1029"], symbols = ["local_process_command", "ProcessOutcome", "run_owned_process", "run_integration_process", "run_supervised_process", "settle_interrupted", "settle_linux_custody", "wait_for_quiescence"] },
+  { stage = 6, what = "adopt as ProcessProfile runtime; retain bounded IO, timeout/cancel, OS family custody and Unknown on unproven settlement", refs = ["crates/eliot-daemon/src/scripts/process.rs:26-88", "crates/eliot-daemon/src/scripts/process.rs:90-151", "crates/eliot-daemon/src/scripts/process.rs:202-310", "crates/eliot-daemon/src/scripts/process.rs:335-624", "crates/eliot-daemon/src/scripts/process.rs:678-1030"], symbols = ["local_process_command", "ProcessOutcome", "run_owned_process", "run_integration_process", "run_supervised_process", "settle_interrupted", "settle_linux_custody", "wait_for_quiescence"] },
   { stage = 3, what = "Use the existing bounded process runner and output/custody facts for independent checks on the frozen Task subject. Keep process ownership and exact Unknown handling.", refs = ["crates/eliot-daemon/src/scripts/process.rs:90", "crates/eliot-daemon/src/scripts/process.rs:174", "crates/eliot-daemon/src/scripts/process.rs:202", "crates/eliot-daemon/src/scripts/process.rs:217"], symbols = ["run_owned_process", "run_owned_process_with_stderr"] },
 ]
 
@@ -2618,7 +2618,7 @@ target = "config.md"
 take = "freeze owner-approved setup entries as bounded executable/file receipts; reverify path, size and SHA-256 before building a clean-environment child command"
 why = "setup accepts only explicit executable plus literal/file arguments, never an import graph; it does not spawn or write Store state. Keep as a ProcessProfile/config input validator and preserve canonical path, no-link and bounded-read checks"
 src = "checked"
-edits = [{ stage = 6, what = "make setup invocation a ProcessProfile action with clean env and custody, not an ambient privileged child", refs = ["crates/eliot-daemon/src/setup.rs:50-126", "crates/eliot-daemon/src/setup.rs:128-206", "crates/eliot-daemon/src/setup.rs:255-369", "crates/eliot-daemon/src/setup.rs:416-458", "crates/eliot-daemon/src/setup.rs:530-558"], symbols = ["validate_entries", "freeze", "verify_command", "build_environment", "capture_file", "verify_file", "check_program", "reject_links"] }]
+edits = [{ stage = 6, what = "make setup invocation a ProcessProfile action with clean env and custody, not an ambient privileged child", refs = ["crates/eliot-daemon/src/setup.rs:51-127", "crates/eliot-daemon/src/setup.rs:129-207", "crates/eliot-daemon/src/setup.rs:256-370", "crates/eliot-daemon/src/setup.rs:417-459", "crates/eliot-daemon/src/setup.rs:531-559"], symbols = ["validate_entries", "freeze", "verify_command", "build_environment", "capture_file", "verify_file", "check_program", "reject_links"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/skill.rs"
@@ -3087,7 +3087,7 @@ target = "routing.md"
 why = "target Attempt pins model; blanket promise to restore mid-attempt model switching contradicted routing/automata. Effort overlay remains useful and must retain native proof/next-turn ordering"
 src = "checked"
 take = "reuse command-id idempotence, requested/effective effort, monotonic config_revision and send binding; overlay belongs to Attempt for Task, model remains immutable route_binding; ordinary chat keeps its existing API"
-edits = [{ stage = 6, what = "transfer overlay to Attempt scope; keep one revision per configure op_id, freeze send revision, separate initial launch effort from mid-session support", refs = ["crates/eliot-store/src/config_overlay.rs:253-315", "crates/eliot-store/src/config_overlay.rs:433-535", "crates/eliot-store/src/dispatch.rs:662-715"], symbols = ["apply_agent_config", "apply_agent_config_native"] }]
+edits = [{ stage = 6, what = "transfer overlay to Attempt scope; keep one revision per configure op_id, freeze send revision, separate initial launch effort from mid-session support", refs = ["crates/eliot-store/src/config_overlay.rs:262-327", "crates/eliot-store/src/config_overlay.rs:446-548", "crates/eliot-store/src/dispatch.rs:681-734"], symbols = ["apply_agent_config", "apply_agent_config_native"] }]
 
 [[entry]]
 path = "crates/eliot-store/src/context.rs"
@@ -3582,8 +3582,8 @@ fate = "rewrite"
 stage = 7
 target = "automata.md"
 why = "ручное разрешение unknown владельцем заменяется held(integration_unknown) и Gate"
-src = "inventory"
-edits = [{ stage = 6, what = "extend current model-only ConfigureReadback to exact effort evidence bound to original command/Attempt/gen/native_ref; preserve unknown if adapter has no authoritative readback, do not fake effective overlay", refs = ["crates/eliot-store/src/resolution.rs:59-65", "crates/eliot-store/src/resolution.rs:1293-1323"], symbols = ["ConfigureReadback", "resolve_configure_overlay"] }]
+src = "checked"
+edits = [{ stage = 6, what = "extend current model-only ConfigureReadback to exact effort evidence bound to original command/Attempt/gen/native_ref; preserve unknown if adapter has no authoritative readback, do not fake effective overlay", refs = ["crates/eliot-store/src/resolution.rs:60-66", "crates/eliot-store/src/resolution.rs:1311-1341"], symbols = ["ConfigureReadback", "resolve_configure_overlay"] }]
 
 [[entry]]
 path = "crates/eliot-store/src/resolution/"
