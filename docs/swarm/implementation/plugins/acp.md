@@ -47,6 +47,6 @@
 
 **Зависит от.** [README.md](README.md), [runtime.md](../runtime.md), [automata.md](../automata.md), [hooks.md](../hooks.md).
 
-**Этап.** [Этап 6: Runtime агента и служба ОС](../../backlog.md#этап-6-runtime-агента-и-служба-ос).
+**Этап.** [Stage 12](../../backlog.md#этап-12-вторая-волна-и-эксплуатация) qualifies the existing Antigravity ACP route and extracts the common ACP behavior it needs. Stage 6 qualifies a second existing adapter on the shared Runtime. Antigravity already owns its ACP initialization, session load and capability checks.
 
-**Донор:** при извлечении адаптерного поведения сверить ACP-пути Gemini и Antigravity и capability-гейтинг: plugins/antigravity/src/profile.rs; Gemini CLI upstream client.ts и config.ts; реализации ACP-сессии в текущих vendor-плагинах. Эти пути не являются целевой схемой.
+**Донор:** при извлечении адаптерного поведения сверить ACP-пути Gemini и Antigravity и capability-гейтинг: plugins/antigravity/src/profile.rs; Gemini CLI upstream client.ts и config.ts; реализации ACP-сессии в текущих vendor-плагинах. Эти пути не являются целевой схемой. Stage 6 source anchors at the opening base are `plugins/antigravity/src/session.rs:322`, `plugins/antigravity/src/session.rs:373`, `plugins/antigravity/src/profile.rs:416`.

@@ -2,10 +2,10 @@
 
 use super::check_runs::{
     ExternalCiObservation, ExternalCiProgress, ExternalCiScope, ExternalCiState, TaskCheckOutcome,
-    TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale, clean_secret_scan_receipt_on,
-    enqueue_integration_checks, integration_check_work_on, passing_external_ci_on,
-    prepare_external_ci_tx, publication_check_receipts_on, settle_external_ci_tx,
-    settle_integration_check_tx, supersede_integration_checks_tx,
+    TaskCheckReceipt, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale,
+    clean_secret_scan_receipt_on, enqueue_integration_checks, integration_check_work_on,
+    passing_external_ci_on, prepare_external_ci_tx, publication_check_receipts_on,
+    settle_external_ci_tx, settle_integration_check_tx, supersede_integration_checks_tx,
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
@@ -228,8 +228,20 @@ impl Store {
     pub fn verify_integration_target(&self, step: &TaskIntegrationStep) -> Result<()> {
         self.ensure_committed_reads()?;
         let summary = task_summary(&self.connection, &step.candidate.author.task)?;
-        verify_publication_target(&self.connection, &summary.project_id, &step.transport)
-            .map(|_| ())
+        verify_publication_target(&self.connection, &summary.project_id, &step.transport)?;
+        if step.transport.hardened.is_some()
+            && matches!(
+                step.phase,
+                IntegrationPhase::BranchPlanned | IntegrationPhase::PrPlanned
+            )
+        {
+            return Err(Error::new(
+                ErrorCode::Unsupported,
+                "The hardened route authorizes direct main publication only",
+            )
+            .with_where("publication.hardened.forge_steps"));
+        }
+        Ok(())
     }
 
     pub fn wait_for_publication_preflight(
@@ -512,6 +524,7 @@ impl Store {
             &self.connection,
             &rebuild_scope(&step),
             &step.rebuild_checks,
+            step.candidate.workflow_rev,
         )
     }
 
@@ -520,6 +533,7 @@ impl Store {
         id: &str,
         run: &TaskCheckRun,
         environment_digest: &str,
+        receipt: &TaskCheckReceipt,
         now: i64,
     ) -> Result<Option<String>> {
         self.ensure_task_control_durable()?;
@@ -530,11 +544,11 @@ impl Store {
                 return Ok(None);
             }
             verify_admission(tx, &step.candidate, &step.transport, false)?;
-            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks)?;
+            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
             if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && !current.running) {
                 return Ok(None);
             }
-            begin_frozen_check_tx(tx, run, environment_digest, now)
+            begin_frozen_check_tx(tx, run, environment_digest, receipt, now)
         })
     }
 
@@ -548,7 +562,7 @@ impl Store {
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             require_rebuild(&step)?;
-            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks)?;
+            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
             if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && current.running) {
                 return Ok(false);
             }
@@ -663,7 +677,7 @@ impl Store {
     pub fn begin_integration_push(
         &mut self,
         id: &str,
-        qualified: (&FrozenGitFetch, &str),
+        qualified: (&FrozenGitFetch, &str, Option<&str>),
         scan: &SecretScanKey,
         sender_boot: &str,
         ci_observed_at: Option<i64>,
@@ -675,6 +689,10 @@ impl Store {
             if step.phase != IntegrationPhase::PushPlanned
                 || &step.transport != qualified.0
                 || step.candidate.base != qualified.1
+                || step.transport.hardened.is_some() != qualified.2.is_some()
+                || qualified.2.is_some_and(|receipt| {
+                    receipt.len() != 64 || !receipt.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
                 || step.new_oid.as_deref() != Some(scan.tip.as_str())
                 || step.candidate.base != scan.base
                 || step.candidate.tree != scan.tree
@@ -704,6 +722,9 @@ impl Store {
                 "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
                 "old_oid":qualified.1,
             });
+            if let Some(receipt) = qualified.2 {
+                admissions["hardened_github"] = json!(receipt);
+            }
             admissions["secret_scan"] = json!({
                 "key":scan, "receipt":clean_secret_scan_receipt_on(tx, scan)?
                     .ok_or_else(|| stale("Outgoing range has no clean secret scan receipt"))?,
@@ -736,6 +757,13 @@ impl Store {
                         == Some("publication.admission.ci_configuration") =>
                 {
                     sync_task_wait_tx(tx, task, Some("integration_ci_configuration"), now)?;
+                    return Ok(TaskExternalCiWork::Waiting);
+                }
+                Err(error)
+                    if error.failure_where.as_deref()
+                        == Some("publication.admission.ci_hardened") =>
+                {
+                    sync_task_wait_tx(tx, task, Some("integration_ci_hardened"), now)?;
                     return Ok(TaskExternalCiWork::Waiting);
                 }
                 Err(error) => return Err(error),
@@ -1200,6 +1228,13 @@ fn external_ci_policy_on(
         return Ok(None);
     };
     let publication = publication_policy(conn, step)?;
+    if publication.hardened.is_some() {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "The hardened publication route does not authorize external CI readback",
+        )
+        .with_where("publication.admission.ci_hardened"));
+    }
     let github = publication
         .github_cli
         .filter(|_| publication.task_publication != TaskPublicationMode::Main)
@@ -1510,12 +1545,20 @@ fn cancel_preparation_tx(
     }
     // A completed CheckRun remains the evidence for the local step even when
     // a control wins the Task transition after a crash or before the next tick.
-    let checked = step.rebuild.is_some()
-        && !step.rebuild_checks.is_empty()
-        && matches!(
-            integration_check_work_on(tx, &rebuild_scope(step), &step.rebuild_checks)?,
-            TaskCheckStep::Empty
-        );
+    let checked = if step.rebuild.is_some() && !step.rebuild_checks.is_empty() {
+        match integration_check_work_on(
+            tx,
+            &rebuild_scope(step),
+            &step.rebuild_checks,
+            step.candidate.workflow_rev,
+        )? {
+            TaskCheckStep::Run(run) if run.running => return Ok(None),
+            TaskCheckStep::Empty => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
     let (state, outcome) = if checked {
         ("done", "rebased")
     } else {
@@ -1616,6 +1659,13 @@ fn verify_admission(
         ));
     }
     let publication = verify_publication_target(conn, &summary.project_id, transport)?;
+    if publication.hardened.is_some() && publication.task_publication != TaskPublicationMode::Main {
+        return Err(Error::new(
+            ErrorCode::Unsupported,
+            "The hardened route authorizes direct main publication only",
+        )
+        .with_where("publication.hardened.forge_steps"));
+    }
     let (workflow_rev, workflow) = budget_workflow(conn)?;
     if (main || publication.task_publication == TaskPublicationMode::Main)
         && workflow.gate.merge != "auto"
@@ -1676,12 +1726,19 @@ fn verify_publication_target(
             stale("The registered publication policy is unavailable")
                 .with_where("publication.target.registration")
         })?;
+    let hardened = publication.hardened.as_ref();
     if project.id != transport.repository
         || project.revision != transport.registration_revision
         || project.checkout != transport.canonical_checkout
         || project.repo_common_dir != transport.common_dir
         || transport.source_ref != "refs/heads/main"
-        || git.and_then(|git| git.credential_helper)
+        || hardened != transport.hardened.as_ref().map(|binding| &binding.policy)
+        || (hardened.is_some()
+            && publication.github_cli.as_ref()
+                != transport.hardened.as_ref().map(|binding| &binding.cli))
+        || git
+            .and_then(|git| git.credential_helper)
+            .filter(|_| hardened.is_none())
             != transport
                 .credential_helper
                 .as_ref()

@@ -411,18 +411,20 @@ fn extend_budget_tx(
         && state.current_attempt.as_ref().is_some_and(|attempt| {
             attempt.status == AttemptStatus::Parked && attempt.budget_charge == BudgetCharge::Spent
         });
-    let pending: Option<(String, String)> = if resume {
-        db!(tx.query_row(
+    let pending: Option<(String, String)> =
+        if resume {
+            db!(tx.query_row(
             "SELECT i.op_id,i.reason FROM task_runtime_intents i JOIN tasks t ON t.id=i.task_id
              WHERE t.id=?1 AND i.attempt_id=t.current_attempt_id AND i.rev=t.rev AND i.gen=t.gen
                AND i.kind='start' AND i.state='planned'
-               AND (i.op_id GLOB 'result-resume-*' OR i.op_id GLOB 'continue-result-park-*' OR i.op_id GLOB 'analysis-resume-*')
+               AND (i.op_id GLOB 'result-resume-*' OR i.op_id GLOB 'continue-result-park-*'
+                 OR i.op_id GLOB 'analysis-resume-*' OR i.op_id GLOB 'review-resume-*')
              ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
             [task_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional())
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     if resume && pending.is_none() {
         db!(tx.execute(
             "UPDATE task_attempt_custody SET process_identity_json=NULL,stop_proof_json=NULL,
@@ -751,6 +753,7 @@ mod runtime {
         }
         let workspace = workspace_json
             .map(|workspace_json| {
+                let stored: StoredTaskWorkspace = decode_runtime_json(&workspace_json)?;
                 let workspace_scope = original_start_scope_json
                     .as_deref()
                     .map(decode_runtime_json)
@@ -760,7 +763,8 @@ mod runtime {
                     scope: workspace_scope,
                     project_id: project_id.clone(),
                     attempt: attempt.clone(),
-                    preparation: Some(decode_runtime_json(&workspace_json)?),
+                    preparation: Some(stored.preparation),
+                    handoff: stored.handoff,
                     ready: workspace_ready,
                     state: workspace_state.clone(),
                     workspace_process: workspace_process_json
@@ -1147,6 +1151,15 @@ mod runtime {
                 {
                     return Ok(Vec::new());
                 }
+                if work == TaskIntentWork::WorkspaceBase
+                    && (kind != "start" || state != "planned"
+                        || load_task_runtime_intent_on(tx, scope)?.is_none_or(|intent| {
+                            intent.attempt.status != AttemptStatus::Starting
+                                || scope.validate_for(&intent.attempt).is_err()
+                        }))
+                {
+                    return Ok(Vec::new());
+                }
                 let mut reason = TaskIntentReason::read(reason)?;
                 let failures = reason.wait.as_ref().map_or(0, |wait| wait.failures);
                 let mut events = Vec::new();
@@ -1200,6 +1213,13 @@ mod runtime {
                     "UPDATE task_runtime_intents SET state=?2,reason=?3,updated_at=?4 WHERE op_id=?1",
                     params![scope.op_id, next_state, encode_runtime_json(&reason)?, now],
                 ).map_err(sql_error)?;
+                if work == TaskIntentWork::WorkspaceBase {
+                    super::super::coordination::sync_owner_wait_tx(
+                        tx, &format!("task-workspace:{}", scope.task),
+                        Some(&task_workspace_owner_wait(Some(retry_at_ms))), now,
+                    )?;
+                    return Ok(events);
+                }
                 if failures != 0 {
                     return Ok(events);
                 }
@@ -1620,12 +1640,9 @@ mod runtime {
                         "Task route entered a provider Hold",
                     ));
                 }
-                let (left, reserved, usd_left, unresolved) =
-                    super::tasks::budget_balance(tx, &scope.task)?;
-                let wall = left.saturating_sub(reserved);
-                if wall <= 0 || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
+                let Some(wall) = task_turn_wall_available(tx, &scope.task)? else {
                     return Ok(None);
-                }
+                };
                 let (_, workflow) = super::tasks::budget_workflow(tx)?;
                 let limit = wall
                     .unsigned_abs()
@@ -2254,9 +2271,10 @@ mod runtime {
                     && intent.attempt.status == AttemptStatus::Starting
                     && intent.attempt.budget_charge == BudgetCharge::Spent
                     && intent.attempt.native_work != NativeWorkEvidence::ConfirmedAbsent
-                    && start.op_id.starts_with("edit-resume-") && intent.initial_turn_op_id.is_none()
+                    && matches!(intent.dispatch_state, TaskDispatchState::Sending | TaskDispatchState::Unknown)
+                    && intent.continuation.is_some() && intent.initial_turn_op_id.is_none()
                 {
-                    // The resumed process exited before a turn was dispatched for the edited Task.
+                    // The resumed process exited before dispatching the continuation turn.
                     // Keep the previous Attempt charge and use the bounded resume failure path.
                     TaskExecutionEvent::LaunchRefused {
                         scope: start.clone(), route_failure: false,
@@ -2939,10 +2957,21 @@ mod workspaces {
     use super::*;
 
     impl Store {
+        pub fn task_workspace_predecessor(
+            &self,
+            scope: &CommandScope,
+            now: i64,
+        ) -> Result<Option<TaskWorkspaceCustody>> {
+            self.ensure_committed_reads()?;
+            let intent = planned_workspace_intent(&self.connection, scope, now)?;
+            workspace_predecessor(&self.connection, &intent)
+        }
+
         pub fn reserve_task_workspace(
             &mut self,
             scope: &CommandScope,
             input: &WorkspacePreparationInput,
+            handoff: Option<&TaskWorkspaceHandoff>,
             now: i64,
         ) -> Result<TaskWorkspaceCustody> {
             self.task_write(|tx| {
@@ -2957,17 +2986,36 @@ mod workspaces {
             {
                 return Err(Error::new(ErrorCode::Invalid, "Task Workspace reservation is invalid"));
             }
-            if let Some(saved) = intent.workspace.and_then(|workspace| workspace.preparation) {
-                if &saved == input {
+            if let Some(saved) = &intent.workspace {
+                if saved.preparation.as_ref() == Some(input) && saved.handoff.as_ref() == handoff {
                     return read_workspace(tx, scope);
                 }
                 return Err(Error::new(ErrorCode::IdentityChanged, "Task Workspace reservation changed"));
             }
+            let predecessor = workspace_predecessor(tx, &intent)?;
+            match (predecessor.as_ref(), handoff) {
+                (None, None) => {}
+                (Some(source), Some(handoff))
+                    if source.scope == handoff.source
+                        && source.attempt.authorized_rev == handoff.source_revision
+                        && source.comparison_base() == Some(handoff.comparison_base.as_str())
+                        && core::api::is_git_oid(&handoff.comparison_base)
+                        && input.base_oid == handoff.tip
+                        && source.preparation.as_ref().is_some_and(|prior|
+                            core::workspace_path_key(&prior.repo_common_dir)
+                                == core::workspace_path_key(&input.repo_common_dir)) => {}
+                _ => return Err(Error::new(ErrorCode::SourceIntegrity,
+                    "Task Workspace handoff does not match verified predecessor custody")),
+            }
+            let stored = StoredTaskWorkspace { preparation: input.clone(), handoff: handoff.cloned() };
             require_workspace_change(tx.execute(
                 "UPDATE task_attempt_custody SET workspace_json=?4,workspace_state='reserved',updated_at=?5
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
-                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(input)?, now],
+                params![scope.task, scope.r#gen, scope.attempt_id, encode_json(&stored)?, now],
             ))?;
+            super::super::coordination::sync_owner_wait_tx(
+                tx, &format!("task-workspace:{}", scope.task), None, now,
+            )?;
             read_workspace(tx, scope)
         })
         }
@@ -3182,6 +3230,82 @@ mod workspaces {
             .collect()
     }
 
+    fn workspace_predecessor(
+        conn: &Connection,
+        start: &TaskRuntimeIntent,
+    ) -> Result<Option<TaskWorkspaceCustody>> {
+        if start.attempt.role != AttemptRole::Executor || start.scope.r#gen <= 1 {
+            return Ok(None);
+        }
+        let scope = &start.scope;
+        let source: Option<(i64, Option<String>, bool)> = db!(conn.query_row(
+            "SELECT a.gen,
+                    (SELECT i.scope_json FROM task_runtime_intents i
+                     WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+                       AND i.kind='start' ORDER BY i.created_at,i.rev,i.op_id LIMIT 1),
+                    EXISTS(SELECT 1 FROM task_runtime_intents i
+                      WHERE i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+                        AND i.kind IN ('start','stop') AND i.state IN ('planned','sending','unknown'))
+             FROM task_attempts a JOIN task_attempt_custody c
+               USING(task_id,gen,attempt_id)
+             WHERE a.task_id=?1 AND a.gen<?2 AND a.role='executor'
+               AND c.workspace_json IS NOT NULL AND c.workspace_state<>'removed'
+               AND (c.workspace_ready=1 OR c.workspace_process_json IS NOT NULL)
+             ORDER BY a.gen DESC,a.n DESC LIMIT 1",
+            params![scope.task, scope.r#gen],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional());
+        let Some((generation, source_scope, has_open_effect)) = source else {
+            return Ok(None);
+        };
+        if super::analysis::restart_clean_applied_on(conn, scope, generation)? {
+            return Ok(None);
+        }
+        let unproven = || {
+            Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "Previous Task Workspace requires verified process exit before handoff",
+            )
+        };
+        let prior = source_scope
+            .as_deref()
+            .map(parse_workspace_scope)
+            .transpose()?
+            .ok_or_else(unproven)?;
+        let source = load_task_runtime_intent_on(conn, &prior)?.ok_or_else(unproven)?;
+        let workspace = source.workspace.ok_or_else(unproven)?;
+        let stopped = match (&workspace.stop_proof, &source.process_identity) {
+            (Some(TaskStopProof::ProcessExited { identity, .. }), Some(recorded)) => {
+                identity == recorded
+            }
+            (Some(TaskStopProof::ConfirmedAbsent { .. }), None) => true,
+            // A refused launch with no process or native work can reach Lost
+            // directly, without a separate stop intent and stop receipt.
+            (None, None) => {
+                source.attempt.status == AttemptStatus::Lost
+                    && source.attempt.native_work == NativeWorkEvidence::ConfirmedAbsent
+            }
+            _ => false,
+        };
+        if has_open_effect
+            || !stopped
+            || !workspace.ready
+            || workspace.state != "ready"
+            || workspace.scope != prior
+            || prior.task != scope.task
+            || prior.r#gen != generation
+            || workspace.project_id != start.project_id
+            || workspace.attempt.role != AttemptRole::Executor
+            || !matches!(
+                workspace.attempt.status,
+                AttemptStatus::Stopped | AttemptStatus::Parked | AttemptStatus::Lost
+            )
+        {
+            return Err(unproven());
+        }
+        Ok(Some(workspace))
+    }
+
     fn planned_workspace_intent(
         conn: &Connection,
         scope: &CommandScope,
@@ -3307,17 +3431,49 @@ pub enum TaskDispatchState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredTaskWorkspace {
+    #[serde(flatten)]
+    pub(crate) preparation: WorkspacePreparationInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) handoff: Option<TaskWorkspaceHandoff>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskWorkspaceHandoff {
+    pub source: CommandScope,
+    pub source_revision: i64,
+    pub tip: String,
+    pub comparison_base: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskWorkspaceCustody {
     pub scope: CommandScope,
     pub project_id: String,
     pub attempt: TaskAttempt,
     pub preparation: Option<WorkspacePreparationInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<TaskWorkspaceHandoff>,
     pub ready: bool,
     pub state: String,
     pub workspace_process: Option<ProcessIdentity>,
     pub task_definition: Option<TaskDefinition>,
     pub stop_proof: Option<TaskStopProof>,
+}
+
+impl TaskWorkspaceCustody {
+    pub fn comparison_base(&self) -> Option<&str> {
+        self.handoff
+            .as_ref()
+            .map(|handoff| handoff.comparison_base.as_str())
+            .or_else(|| {
+                self.preparation
+                    .as_ref()
+                    .map(|input| input.base_oid.as_str())
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3362,11 +3518,24 @@ pub struct TaskRuntimeIntent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
     Dispatch,
+    WorkspaceBase,
     RevisionBoundary,
     Readback,
     RecoverStart,
     ExpireClaim,
     Archive,
+}
+
+pub(super) fn task_workspace_owner_wait(retry_at_ms: Option<i64>) -> core::api::OwnerWait {
+    core::api::OwnerWait {
+        reason: "task_workspace_base_unavailable".into(),
+        next_step: "Swarm will retry the approved origin/main fetch before reserving a Workspace."
+            .into(),
+        next_at_ms: retry_at_ms,
+        owner_action: Some(
+            "Check the Project's approved origin endpoint and its availability.".into(),
+        ),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3723,6 +3892,19 @@ pub(crate) fn persist_task_execution_transition_tx(
 ) -> Result<Vec<Event>> {
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    if transition
+        .state
+        .current_attempt
+        .as_ref()
+        .is_none_or(|attempt| attempt.status != AttemptStatus::Starting)
+    {
+        super::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("task-workspace:{}", transition.state.task_id),
+            None,
+            now,
+        )?;
+    }
     if let Some(attempt) = &transition.state.current_attempt {
         let route_binding = encode_json(&attempt.route_binding)?;
         db!(tx.execute(
@@ -3874,17 +4056,22 @@ fn record_manager_exit_tx(
         .transpose()
 }
 
+fn task_turn_wall_available(conn: &Connection, task: &str) -> Result<Option<i64>> {
+    let (left, reserved, usd, unresolved) = budget_balance(conn, task)?;
+    let wall = left.saturating_sub(reserved);
+    Ok((wall > 0 && !unresolved && usd.is_none_or(|left| left > 0.0)).then_some(wall))
+}
+
 pub(super) fn task_check_continuation_on(
     conn: &Connection,
     task: &str,
     op_id: String,
     text: String,
 ) -> Result<core::TaskCheckContinuation> {
-    let (wall, _, usd, unresolved) = budget_balance(conn, task)?;
     Ok(core::TaskCheckContinuation {
         op_id,
         text,
-        wait_for_budget: wall <= 0 || usd.is_some_and(|left| left <= 0.0) || unresolved,
+        wait_for_budget: task_turn_wall_available(conn, task)?.is_none(),
     })
 }
 
@@ -4120,19 +4307,13 @@ fn task_held_edit_resume_on(
         Err(error) if error.code == ErrorCode::SourceIntegrity => return Ok(None),
         Err(error) => return Err(error),
     }
-    let (wall_left, wall_reserved, usd_left, unresolved) = budget_balance(tx, &state.task_id)?;
-    if wall_left <= wall_reserved || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
-        return Ok(None);
-    }
-    Ok(Some((
-        runtime.attempt,
-        core::TaskCheckContinuation {
-            op_id: format!("edit-resume-{edit_id}"),
-            text: "The Owner updated the Task. Read the new Task definition before continuing."
-                .to_owned(),
-            wait_for_budget: false,
-        },
-    )))
+    let continuation = task_check_continuation_on(
+        tx,
+        &state.task_id,
+        format!("edit-resume-{edit_id}"),
+        "The Owner updated the Task. Read the new Task definition before continuing.".to_owned(),
+    )?;
+    Ok((!continuation.wait_for_budget).then_some((runtime.attempt, continuation)))
 }
 
 fn supersede_unsent_task_commands(

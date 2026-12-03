@@ -391,7 +391,8 @@ mod check_runs;
 mod swarm_usage;
 pub use check_runs::{
     ExternalCiObservation, ExternalCiState, SecretScanOutcome, SecretScanWork, TaskCheckOutcome,
-    TaskCheckRun, TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+    TaskCheckReceipt, TaskCheckRun, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
+    TaskDoneSubmission,
 };
 pub(crate) mod task_attempts;
 mod task_integration;
@@ -400,7 +401,7 @@ pub use task_attempts::{
     TaskAnalysisAdmission, TaskAnalysisRoute, TaskClaimBlockerTransition, TaskClaimCandidate,
     TaskClaimInput, TaskClaimOutcome, TaskDetectorSteer, TaskDispatchState, TaskIntentKind,
     TaskIntentWork, TaskRuntimeIntent, TaskStopProof, TaskTurnCapture, TaskWorkspaceCustody,
-    TaskWorkspaceCustodyRow,
+    TaskWorkspaceCustodyRow, TaskWorkspaceHandoff,
 };
 pub use task_integration::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, TaskExternalCiProbe,

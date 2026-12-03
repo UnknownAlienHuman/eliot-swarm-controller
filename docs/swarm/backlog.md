@@ -173,7 +173,7 @@ Open alongside earlier stages.
   Needs: items 2 and 4.
 - [ ] **Clean up terminal Task Workspaces.** After `done` or `cancelled`, journal cleanup under its own Gate and Workspace custody. Preserve unmerged work under a verified archive ref before deletion. Check the Workspace identity, owned path/ref and absence of live or unknown writers at the effect boundary. Reconcile from Workspace and Git refs. An unresolved cleanup remains visible and preserves the archive or quarantine. Terminal Task state and the publication FIFO stay settled.
   Needs: the merged Stage 4 Task settlement and the existing Workspace custody path.
-- [ ] **Qualify an explicitly selected hardened GitHub route.** Check the actual credential and selected restrictions, including the applicable rules and bypass actors when required. Scope any App installation token to the selected repository and required permissions inside the forge process. Require evidence for requested OS and network capabilities. A route that requires a server-side PR merge or merge queue without the exact expected-old/OID guarantee is unsupported by this sender. Record the reason and recovery action for that route.
+- [x] **Qualify an explicitly selected hardened GitHub route.** Check the actual credential and selected restrictions, including the applicable rules and bypass actors when required. Scope any App installation token to the selected repository and required permissions inside the forge process. Require evidence for requested OS and network capabilities. A route that requires a server-side PR merge or merge queue without the exact expected-old/OID guarantee is unsupported by this sender. Record the reason and recovery action for that route.
   Needs: item 1 and the configured capabilities of the selected profile.
 
 **Что удаляется.** The Task route takes only Candidate and IntegrationStep input. The legacy dirty-worktree publisher and its rule/desktop writers retire with their callers in Stage 7. Use `python -I docs/swarm/tools/codemap.py --open-stage 5` for the current cutover map.
@@ -186,29 +186,43 @@ Open alongside earlier stages.
 
 ## Этап 6. Runtime агента и служба ОС
 
-Контекст: [runtime.md](implementation/runtime.md), [daemon.md](implementation/daemon.md), [plugins/README.md](implementation/plugins/README.md), [plugins/codex.md](implementation/plugins/codex.md), [plugins/acp.md](implementation/plugins/acp.md).
+Context — [runtime.md](implementation/runtime.md), [daemon.md](implementation/daemon.md), [plugins/README.md](implementation/plugins/README.md), [plugins/codex.md](implementation/plugins/codex.md), [plugins/notify.md](implementation/plugins/notify.md).
 
-**Цель.** Runtime переживает рестарт демона; остановка поколения подтверждена фактическим состоянием.
+**Цель.** Keep a Task Attempt and an ordinary chat alive across a daemon restart. After Runtime death, resume the same native session only when prior custody and pending effects are settled. Show the owner what is waiting, what will be retried and what needs their action.
 
-**Что появляется.** Полный протокол поверх минимального CommandScope этапов 2–3: delivery.applied/unknown, error.effect, журнал runtime и курсоры, attach/status/op_id, custody, монотонные дедлайны, ProcessProfile с явным окружением и SecretRef, квалифицированные Claude/Codex/OpenCode/ACP и notify. Local сохраняет нужные native login/MCP/tools/network владельца; hardened ограничения выбираются явно.
+**Что появляется.** A detached Runtime and bounded journal for both immutable ExecutionScopes, qualified Windows and Linux custody, and restart-failure reporting. Ordinary chat keeps its AgentGeneration and native workflow.
 
-Общий `ExecutionScope` — `AgentGeneration | TaskAttempt`. Он покрывает обычный чат без Task и Task runtime едиными runtime/custody/admission правилами, не создавая фиктивный Task для чата.
+Base — `1031f211d81ac2a779f17085f55e3a1cec9d8ebe`, 2026-12-03.
+Open alongside earlier stages.
 
-- [ ] Отсоединить runtime от демона; повторно подключаться по полной identity. Повтор start/op_id не создаёт второй процесс.
-- [ ] Передавать Windows Job runtime; рестарт службы Linux сохраняет процессы runtime. Смерть runtime требует подтверждённой остановки семейства перед resume/новым Workspace.
-- [ ] Выполнить отзыв → cancel → подтверждение; при неизвестной остановке quarantine, WIP только после остановки и сканирования.
-- [ ] Во время простоя демона вести журнал и turn/tool/wall/daemon_lost-дедлайны; после adopt дедуплицировать по источнику/курсору. ACK Store не удаляет кадры, ещё не покрытые backup watermark; журнал сохраняется после выхода Runtime. Поздний Delivery receipt после edit/revoke закрывает только исходную доставку, без нового send и бизнес-полномочий.
-- [ ] Расширить минимальное чистое окружение этапа 2 до явного ProcessProfile: allowlist per harness/route, SecretRef с передачей только выбранному процессу, отдельные custody-права и видимые ограничения платформы. Полное окружение владельца дочернему процессу не передаётся.
-- [ ] Подключить квалифицированный второй харнесс и общий ACP; неподдержанные операции явно отвергать. macOS до отдельной квалификации не стартует с обещанием поддержки.
-- [ ] Сохранить effort/settings overlay и approval/admission в обоих `ExecutionScope`: Task Attempt держит монотонную config_revision и frozen route; обычный чат остаётся Agent-generation-bound со своими native settings и restart/custody. Initial launch capability отличается от mid-session configure; send закрепляет revision и ждёт preceding configure. Native setter только на safe boundary, потерянный ответ требует exact readback; при отсутствии proof исход unknown. Модель Task Attempt меняется только новым bounded Attempt.
+- [ ] **Freeze and qualify the harness launch profile.** Extend the accepted route and existing doctor with executable identity, launch/resume capabilities and a per-adapter ProcessProfile. Resolve only selected SecretRefs into the child that needs them. Keep native login, tools, MCP and network in the ordinary owner session. Refuse unverified requested restrictions with the reason. Retire the background launcher update from Agent start once doctor owns version requalification.
+  Needs: the Stage 2 route qualification and scoped launch.
+- [ ] **Journal commands and source replay on the current transport.** Reuse Store command admission. Fsync the op_id, frozen ExecutionScope and sending record in the Runtime journal before native input. Read back an uncertain effect by its original ID or retain unknown. Move the Codex pending-batch path and ordinary Agent ingestion onto the bounded journal and existing source-batch writer. Store ACK follows COMMIT and binds the exact cursor and digest. An authentic late receipt settles its original Delivery only. Keep the existing native-child and source-handoff writers.
+  Needs: item 1 and the Stage 3 authenticated source receipts.
+- [ ] **Settle stop and recovery from scoped custody evidence.** Reuse the committed revoke, stop and claim-timeout intents for Tasks, and bind the ordinary Agent stop to its generation. Issue `stopped` only after terminal turn evidence, family exit and stream drain. Resume a dead Runtime's exact native session only after that boundary and old command readback. Quarantine a Workspace with an unknown writer, retain its capacity reservation and report the recovery action. Pass custody proof to the existing archive and cleanup paths. Keep the required WIP scan before publication.
+  Needs: item 2 and the existing Task custody, owner-wait and Workspace paths.
+- [ ] **Bound execution while the daemon is offline.** Apply active monotonic turn, tool, wall and daemon-loss deadlines in the Runtime. Preserve elapsed time across reconnect and exclude OS sleep. Use CPU from the verified process family as a silence signal when available. Persist bounded pending facts and replay on adopt. The Store revalidates queued requests before applying business effects. Report and stop dispatch when journal capacity or storage runs out.
+  Needs: items 2 and 3.
+- [ ] **Adopt the detached Codex Runtime on Windows.** Launch it outside the daemon's teardown boundary. The Runtime owns the noninherited Job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and binds the harness before native execution. Read back the original start op_id and authenticated Runtime, boot and process birth identity before dispatch. A repeated start returns the retained outcome or stays unknown without starting a second Runtime. A daemon restart reattaches both kinds of scope. Late claims and Runtime death use item 3. Qualify Task Scheduler restart, nested Job and breakaway behavior on the selected launch path.
+  Needs: items 1–4.
+- [ ] **Adopt the same Runtime across Linux user-service restart.** Keep group-wide teardown on the daemon unit and put each Runtime in an independent systemd user service. Bind the unit and invocation to the committed start and verify identity before adoption or stop. The service manager controls the Runtime cgroup. An empty process group alone cannot release custody. Prove restart with live Task and chat scopes, and prove family exit before reusing a Workspace.
+  Needs: items 1–5.
+- [ ] **Retain replay evidence through backup and Runtime exit.** Save the committed source cursor and original identity in the Store backup manifest. Keep journal frames until all eligible restore points cover their events and retained terminal effects. Quarantine corrupt or mismatched tails and leave unknown effects fenced. Verify restore with a lost ACK, the Runtime already exited and a tail whose start binding is absent from the backup.
+  Needs: item 2 and the retained Store backup and control-log boundary.
+- [ ] **Preserve settings and approval on both scopes.** Freeze the config revision with each send. Keep Store-only effort separate from launch effort and a native setter. Wait for an earlier setter to settle at a safe boundary and read back unknown against its original scope, op_id and native session. Retain ordinary chat settings and approval. A new Task model requires a new bounded Attempt.
+  Needs: items 1 and 2 and the existing configure and dispatch owners.
+- [ ] **Qualify OpenCode on the common Runtime.** Port the existing [OpenCode](implementation/plugins/opencode.md) start, delivery, interrupt and retained-session evidence onto the shared path. Prove both ExecutionScopes on an installed version and expose unsupported capabilities explicitly. Keep the bounded native history and transport readers. General ACP extraction belongs with its first qualified ACP route.
+  Needs: items 3–8.
+- [ ] **Report exhausted daemon restarts outside the daemon.** Keep the per-user service managers and their existing retry limits. Make the native failure evidence visible with the reason and recovery action even when the daemon is down. On recovery, import the stable crash identity into one redacted owner Envelope. Prove the Windows and Linux paths without a running daemon.
+  Needs: items 5 and 6 and the existing crash records and owner inbox.
 
-**Что удаляется.** Убийство агентов как побочный эффект рестарта демона, прежние недостоверные loss/restart пути, повторяемые детали транспорта и handoff после переноса в runtime. Перечень по текущему коду: `python3 -I docs/swarm/tools/codemap.py --stage 6`.
+**Что удаляется.** Replace daemon-owned harness teardown on qualified routes and retire the superseded start, retry and pending-batch paths after their retained work drains. Keep the existing publication, CheckRun, cleanup and source owners. See `python -I docs/swarm/tools/codemap.py --stage 6`.
 
-**Критерии приёмки.** Kill демона и restart службы при трёх агентах сохраняют Task Attempt и ordinary chat AgentGeneration; custody и approval/admission сохраняют исходный scope и не создают fake Task для чата. Час простоя не даёт бесконечного хода; повтор start не запускает дубль; неподтверждённый писатель не получает повторно выданный worktree; settings/readback сохраняют requested/effective distinction для обоих scope. Сценарии 1–2, 6, 12, 20, 23–24. Подробности сценариев — [scenarios.md](implementation/scenarios.md); проверки документации не заменяют эти наблюдения.
+**Критерии приёмки.** Restart the daemon and its OS service with three live sessions spanning both scopes. Verify lost start and Delivery replies, Runtime death, unproven family exit, a long daemon outage, backup replay and the requested/effective settings distinction. The owner sees the state and next action throughout. Walk [scenarios 1–2, 6, 12, 20, 23–24 and 40](implementation/scenarios.md).
 
-**Зависимости.** Этап 5; сохранённые команды и эффекты уже имеют id и правила unknown. Этапы 2–3 уже закрепили CommandScope и admission, этап 6 добавляет полный runtime-протокол и custody.
+**Зависимости.** Build on Stage 2 start custody and Stage 3 scoped execution and receipts. Integrator and CheckRun senders retain their separate custody and recovery.
 
-**На реальной машине.** Linux и Windows, вложенные Job/breakaway, настоящее resume каждого включённого харнесса; аварийное уведомление без живого демона.
+**На реальной машине.** Qualify Windows and Linux, including Windows nested Jobs and breakaway, exact native resume, service restart, and offline failure notification. macOS remains unsupported pending platform qualification.
 
 ## Этап 7. Владелец, Fluent, завершение миграции
 
