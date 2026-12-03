@@ -1,7 +1,8 @@
 //! In-memory RPC observations and request-local Store acquisition timing.
 use eliot_core::api::{
     RPC_LATENCY_SAMPLES_PER_METHOD, RPC_LATENCY_SLOW_CALLS, RPC_LATENCY_WINDOW_SECONDS,
-    RpcLatencyPercentiles, RpcLatencyReport, RpcMethodLatency, SlowRpcCall,
+    RpcAdmissionPercentiles, RpcLatencyPercentiles, RpcLatencyReport, RpcMethodLatency,
+    RpcStoreAdmissionLatency, SlowRpcCall,
 };
 use eliot_plugin::sync::LockExt;
 use eliot_store::Store;
@@ -17,16 +18,87 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard, TryLockError};
 const WINDOW: Duration = Duration::from_secs(RPC_LATENCY_WINDOW_SECONDS);
 
 tokio::task_local! {
-    static STORE_WAIT: Cell<Duration>;
+    static STORE_TIMING: Cell<RequestTiming>;
 }
 
-pub(crate) async fn measure_store_wait<F: Future>(work: F) -> (F::Output, Duration) {
-    STORE_WAIT
-        .scope(Cell::new(Duration::ZERO), async {
-            let result = work.await;
-            (result, STORE_WAIT.with(Cell::get))
-        })
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RequestTiming {
+    ingress: Option<Instant>,
+    pub(crate) wait: Duration,
+    pub(crate) admission: Option<StoreAdmissionTiming>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StoreAdmissionTiming {
+    ingress: Instant,
+    writer_wait: Duration,
+    ingress_to_commit: Duration,
+    sqlite_commit: Duration,
+    owner_ack: Option<Duration>,
+}
+
+pub(crate) async fn measure_store_wait<F: Future>(
+    ingress: Option<Instant>,
+    work: F,
+) -> (F::Output, RequestTiming) {
+    STORE_TIMING
+        .scope(
+            Cell::new(RequestTiming {
+                ingress,
+                ..RequestTiming::default()
+            }),
+            async {
+                let result = work.await;
+                (result, STORE_TIMING.with(Cell::get))
+            },
+        )
         .await
+}
+
+pub(crate) fn observes_admission() -> bool {
+    STORE_TIMING
+        .try_with(|timing| timing.get().ingress.is_some())
+        .unwrap_or(false)
+}
+
+pub(crate) fn measure_admission<T>(work: impl FnOnce() -> T) -> T {
+    if !observes_admission() {
+        return work();
+    }
+    let (result, commit) = eliot_store::observe_commit(work);
+    if let Some(commit) = commit {
+        record_admission(commit, Duration::ZERO);
+    }
+    result
+}
+
+pub(crate) fn record_admission(
+    (committed, sqlite_commit): (Instant, Duration),
+    worker_wait: Duration,
+) {
+    let _ = STORE_TIMING.try_with(|timing| {
+        let mut sample = timing.get();
+        if let Some(ingress) = sample.ingress {
+            sample.admission = Some(StoreAdmissionTiming {
+                ingress,
+                writer_wait: sample.wait + worker_wait,
+                ingress_to_commit: committed.saturating_duration_since(ingress),
+                sqlite_commit,
+                owner_ack: None,
+            });
+            timing.set(sample);
+        }
+    });
+}
+
+pub(crate) fn record_owner_ack() {
+    let _ = STORE_TIMING.try_with(|timing| {
+        let mut sample = timing.get();
+        if let Some(admission) = sample.admission.as_mut() {
+            admission.owner_ack = Some(admission.ingress.elapsed());
+            timing.set(sample);
+        }
+    });
 }
 
 pub(crate) type StoreHandle = Arc<StoreLock>;
@@ -40,7 +112,7 @@ impl StoreLock {
 
     pub(crate) async fn lock(&self) -> MutexGuard<'_, Store> {
         // Dropping a timed-out acquisition counts the wait it actually spent.
-        let _wait = STORE_WAIT.try_with(|_| StoreWait(Instant::now())).ok();
+        let _wait = STORE_TIMING.try_with(|_| StoreWait(Instant::now())).ok();
         self.0.lock().await
     }
 
@@ -53,7 +125,11 @@ struct StoreWait(Instant);
 
 impl Drop for StoreWait {
     fn drop(&mut self) {
-        let _ = STORE_WAIT.try_with(|wait| wait.set(wait.get().saturating_add(self.0.elapsed())));
+        let _ = STORE_TIMING.try_with(|timing| {
+            let mut sample = timing.get();
+            sample.wait += self.0.elapsed();
+            timing.set(sample);
+        });
     }
 }
 
@@ -68,9 +144,30 @@ struct Sample {
 pub(crate) struct RpcLatencies {
     // The only keys are static names from the daemon's method manifest.
     methods: Mutex<BTreeMap<&'static str, VecDeque<Sample>>>,
+    admissions: Mutex<BTreeMap<&'static str, AdmissionHistograms>>,
 }
 
 impl RpcLatencies {
+    pub(crate) fn record_admission(
+        &self,
+        method: &'static str,
+        sample: StoreAdmissionTiming,
+        response_encode: Duration,
+    ) {
+        let mut admissions = self.admissions.lock_recover();
+        let method = admissions.entry(method).or_default();
+        method.writer_wait.record(sample.writer_wait);
+        method.ingress_to_commit.record(sample.ingress_to_commit);
+        method.sqlite_commit.record(sample.sqlite_commit);
+        method.response_encode.record(response_encode);
+        if let Some(ack) = sample.owner_ack {
+            method
+                .owner_ack
+                .get_or_insert_with(Histogram::default)
+                .record(ack);
+        }
+    }
+
     pub(crate) fn record(&self, method: &'static str, duration: Duration, store_wait: Duration) {
         let mut methods = self.methods.lock_recover();
         let sample = Sample {
@@ -141,6 +238,19 @@ impl RpcLatencies {
                     duration_us,
                 })
                 .collect(),
+            store_admission: self
+                .admissions
+                .lock_recover()
+                .iter()
+                .map(|(&method, samples)| RpcStoreAdmissionLatency {
+                    method: method.to_owned(),
+                    writer_wait_us: samples.writer_wait.percentiles(),
+                    ingress_to_commit_us: samples.ingress_to_commit.percentiles(),
+                    sqlite_commit_us: samples.sqlite_commit.percentiles(),
+                    response_encode_us: samples.response_encode.percentiles(),
+                    ingress_to_owner_ack_us: samples.owner_ack.as_ref().map(Histogram::percentiles),
+                })
+                .collect(),
         }
     }
 }
@@ -151,6 +261,88 @@ fn percentiles(sorted: &[u64]) -> RpcLatencyPercentiles {
         p50: sorted[rank(50)],
         p95: sorted[rank(95)],
         max: sorted[sorted.len() - 1],
+    }
+}
+
+#[derive(Default)]
+struct AdmissionHistograms {
+    writer_wait: Histogram,
+    ingress_to_commit: Histogram,
+    sqlite_commit: Histogram,
+    response_encode: Histogram,
+    owner_ack: Option<Histogram>,
+}
+
+// Fixed 100µs buckets through 100ms and 5ms buckets through 10s. A percentile
+// in the overflow bucket reports the observed maximum as its upper bound.
+const FINE_BUCKETS: usize = 1000;
+const COARSE_BUCKETS: usize = 1980;
+const OVERFLOW: usize = FINE_BUCKETS + COARSE_BUCKETS + 1;
+
+struct Histogram {
+    count: u64,
+    max_us: u64,
+    buckets: Box<[u64]>,
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            max_us: 0,
+            buckets: vec![0; OVERFLOW + 1].into_boxed_slice(),
+        }
+    }
+}
+
+impl Histogram {
+    fn record(&mut self, duration: Duration) {
+        let us = micros(duration);
+        let bucket = if us <= 100_000 {
+            us.div_ceil(100) as usize
+        } else if us <= 10_000_000 {
+            FINE_BUCKETS + (us - 100_000).div_ceil(5_000) as usize
+        } else {
+            OVERFLOW
+        };
+        self.count += 1;
+        self.max_us = self.max_us.max(us);
+        self.buckets[bucket] += 1;
+    }
+
+    fn percentiles(&self) -> RpcAdmissionPercentiles {
+        let mut values = [0; 3];
+        let mut ranks = [50, 95, 99]
+            .map(|p| (self.count * p).div_ceil(100))
+            .into_iter();
+        let mut rank = ranks.next();
+        let mut found = 0;
+        let mut seen = 0;
+        for (bucket, count) in self.buckets.iter().enumerate() {
+            seen += count;
+            while rank.is_some_and(|target| seen >= target) {
+                values[found] = if bucket <= FINE_BUCKETS {
+                    bucket as u64 * 100
+                } else if bucket < OVERFLOW {
+                    100_000 + (bucket - FINE_BUCKETS) as u64 * 5_000
+                } else {
+                    self.max_us
+                }
+                .min(self.max_us);
+                found += 1;
+                rank = ranks.next();
+            }
+            if rank.is_none() {
+                break;
+            }
+        }
+        let [p50, p95, p99] = values;
+        RpcAdmissionPercentiles {
+            count: self.count,
+            p50,
+            p95,
+            p99,
+        }
     }
 }
 

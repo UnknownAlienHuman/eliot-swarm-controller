@@ -125,7 +125,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ulid::Ulid;
 use workspace::recover_workspaces;
@@ -513,7 +513,35 @@ fn commit_transaction(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Result
 }
 
 fn commit_sql(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch("COMMIT")
+    let started = COMMIT_OBSERVATION.with(|sample| sample.get().is_some().then(Instant::now));
+    let result = tx.execute_batch("COMMIT");
+    if let Some(started) = started
+        && result.is_ok()
+    {
+        let committed = Instant::now();
+        COMMIT_OBSERVATION.with(|sample| sample.set(Some(Some((committed, committed - started)))));
+    }
+    result
+}
+
+thread_local! {
+    static COMMIT_OBSERVATION: Cell<Option<Option<(Instant, Duration)>>> = const { Cell::new(None) };
+}
+
+/// Observe the successful SQL COMMIT in one synchronous Store operation.
+/// Readbacks and unsuccessful commits leave the observation empty.
+pub fn observe_commit<T>(operation: impl FnOnce() -> T) -> (T, Option<(Instant, Duration)>) {
+    struct Restore(Option<Option<(Instant, Duration)>>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMMIT_OBSERVATION.with(|sample| sample.set(self.0));
+        }
+    }
+
+    let _restore = Restore(COMMIT_OBSERVATION.with(|sample| sample.replace(Some(None))));
+    let result = operation();
+    (result, COMMIT_OBSERVATION.with(Cell::get).flatten())
 }
 
 #[derive(Clone, Debug, PartialEq)]

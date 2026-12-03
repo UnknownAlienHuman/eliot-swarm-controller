@@ -1312,6 +1312,17 @@ impl Router {
             .record(method, duration, store_wait);
     }
 
+    pub(crate) fn record_store_admission(
+        &self,
+        method: &'static str,
+        timing: crate::rpc_latency::StoreAdmissionTiming,
+        response_encode: Duration,
+    ) {
+        self.inner
+            .rpc_latencies
+            .record_admission(method, timing, response_encode);
+    }
+
     pub(crate) async fn request_force(&self) {
         self.inner.plugin_host.close_discovery_admission();
         let _store = self.inner.store.lock().await;
@@ -2372,16 +2383,18 @@ impl Router {
         if request.verb == "answer" {
             validate_answer_request(store, request)?;
         }
-        store.submit_with_context(
-            principal,
-            submission,
-            workspace,
-            SubmissionContext {
-                restart_send: restart_id.as_deref(),
-                ..context
-            },
-            now_ms(),
-        )
+        crate::rpc_latency::measure_admission(|| {
+            store.submit_with_context(
+                principal,
+                submission,
+                workspace,
+                SubmissionContext {
+                    restart_send: restart_id.as_deref(),
+                    ..context
+                },
+                now_ms(),
+            )
+        })
     }
 
     fn check_command_admission_mode(&self, verb: &str) -> Result<()> {
