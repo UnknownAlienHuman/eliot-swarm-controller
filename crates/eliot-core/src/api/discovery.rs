@@ -715,7 +715,7 @@ macro_rules! swarm_methods {
                 true, [Owner], false, 30, direct swarm_reparent(request, principal),
                 "Move one Agent subtree or all children to a controlled manager; Owner only.", {"id":$crate::api::discovery::EXAMPLE_ID,"agent":"a2","expected_generation":1,"parent":"a3","parent_generation":1};
             SwarmSwitch: "swarm.switch", $crate::api::SwitchRequest => $crate::api::SwitchResponse,
-                true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process, no_profile_authority),
+                true, [Owner, Agent], false, 30, direct swarm_switch(request, principal, owner_process),
                 "Move a task to a new session in its worktree; Owner anywhere, manager for a worker in scope; launch.project continues a chat in a project.", {"id":$crate::api::discovery::EXAMPLE_ID,"from":"a1","from_generation":1,"task_command":"retained-task","commands":[],"launch":{"harness":$crate::api::discovery::EXAMPLE_SWITCH_HARNESS,"model":"gemini-4-hydrogen-low"}};
             SwarmHandoff: "swarm.handoff", $crate::api::HandoffRequest => $crate::api::HandoffResponse,
                 true, [Owner, Agent], false, 30, direct swarm_handoff(request, principal, owner_process),

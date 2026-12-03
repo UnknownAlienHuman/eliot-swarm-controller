@@ -10,7 +10,6 @@ use std::collections::HashMap;
 pub(super) struct FleetSummaries {
     revision: (i64, u64),
     select: AgentListSelect,
-    growth: core::SessionGrowthThresholds,
     summaries: Vec<AgentSummary>,
 }
 
@@ -35,9 +34,8 @@ impl Store {
         after: Option<&str>,
         limit: usize,
         now_ms: i64,
-        growth_thresholds: &core::SessionGrowthThresholds,
     ) -> Result<AgentListPage> {
-        self.list_agent_summaries_inner(None, filter, after, limit, now_ms, growth_thresholds)
+        self.list_agent_summaries_inner(None, filter, after, limit, now_ms)
     }
 
     /// Scope-checked fleet projection for an Agent caller: itself for `self`
@@ -50,16 +48,8 @@ impl Store {
         after: Option<&str>,
         limit: usize,
         now_ms: i64,
-        growth_thresholds: &core::SessionGrowthThresholds,
     ) -> Result<AgentListPage> {
-        self.list_agent_summaries_inner(
-            Some(caller),
-            filter,
-            after,
-            limit,
-            now_ms,
-            growth_thresholds,
-        )
+        self.list_agent_summaries_inner(Some(caller), filter, after, limit, now_ms)
     }
 
     fn list_agent_summaries_inner(
@@ -69,19 +59,11 @@ impl Store {
         after: Option<&str>,
         limit: usize,
         now_ms: i64,
-        growth_thresholds: &core::SessionGrowthThresholds,
     ) -> Result<AgentListPage> {
         validate_limit(limit)?;
         filter.validate()?;
         if filter.order == AgentListOrder::Recent {
-            return self.list_agent_summaries_recent(
-                caller,
-                filter,
-                after,
-                limit,
-                now_ms,
-                growth_thresholds,
-            );
+            return self.list_agent_summaries_recent(caller, filter, after, limit, now_ms);
         }
         let after_num = after.map(parse_agent_id).transpose()?.unwrap_or(0);
         // Custody-held archived agents for the default exclusion, collected
@@ -111,7 +93,7 @@ impl Store {
             filter,
             page,
             limit,
-            (now_ms, growth_thresholds),
+            now_ms,
             |scoped, projection| {
                 agent_list_select(
                     scoped,
@@ -136,7 +118,7 @@ impl Store {
         filter: &AgentListFilter,
         page: AgentListSelect,
         limit: usize,
-        (now_ms, growth_thresholds): (i64, &core::SessionGrowthThresholds),
+        now_ms: i64,
         select_page: impl Fn(&AgentListFilter, AgentListProjection) -> Result<AgentListSelect>,
         next_cursor: impl Fn(&AgentSummary) -> String,
     ) -> Result<AgentListPage> {
@@ -151,7 +133,6 @@ impl Store {
         let mut summaries = if let Some(cached) = cached.as_ref()
             && Some(cached.revision) == revision
             && cached.select == page
-            && &cached.growth == growth_thresholds
         {
             let mut summaries = cached.summaries.clone();
             for summary in &mut summaries {
@@ -174,14 +155,13 @@ impl Store {
                 rows.collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(sql_error)?
             };
-            let summaries = self.summaries_from_records(records, now_ms, growth_thresholds)?;
+            let summaries = self.summaries_from_records(records, now_ms)?;
             if let Some(revision) = revision
                 && super::autonomy::revision(&self.connection).ok() == Some(revision)
             {
                 *self.fleet_summaries.borrow_mut() = Some(FleetSummaries {
                     revision,
                     select: page,
-                    growth: *growth_thresholds,
                     summaries: summaries.clone(),
                 });
             }
@@ -261,7 +241,6 @@ impl Store {
         after: Option<&str>,
         limit: usize,
         now_ms: i64,
-        growth_thresholds: &core::SessionGrowthThresholds,
     ) -> Result<AgentListPage> {
         let after_cursor: Option<(i64, i64)> = after
             .map(decode_recent_cursor)
@@ -292,7 +271,7 @@ impl Store {
             filter,
             page,
             limit,
-            (now_ms, growth_thresholds),
+            now_ms,
             |scoped, projection| {
                 agent_list_select_recent(
                     scoped,
@@ -312,7 +291,6 @@ impl Store {
         &self,
         records: Vec<AgentRecord>,
         now_ms: i64,
-        growth_thresholds: &core::SessionGrowthThresholds,
     ) -> Result<Vec<AgentSummary>> {
         let agents: Vec<_> = records
             .iter()
@@ -376,14 +354,7 @@ impl Store {
                             "Agent summary page facts are incomplete",
                         )
                     })?;
-                self.summary_from_record(
-                    record,
-                    now_ms,
-                    growth_thresholds,
-                    last_progress_at,
-                    status,
-                    facts,
-                )
+                self.summary_from_record(record, now_ms, last_progress_at, status, facts)
             })
             .collect()
     }
@@ -392,7 +363,6 @@ impl Store {
         &self,
         record: AgentRecord,
         now_ms: i64,
-        growth_thresholds: &core::SessionGrowthThresholds,
         last_progress_at: Option<i64>,
         status: AgentStatusProjection,
         facts: FleetPageFacts,
@@ -452,8 +422,6 @@ impl Store {
         } else {
             None
         };
-        let session_growth =
-            project_session_growth(&record.harness, session_usage.as_ref(), growth_thresholds);
         let work = Some(git::project_work_summary(
             record.workspace.is_some(),
             facts.git_source,
@@ -511,7 +479,6 @@ impl Store {
             // handoffs; the UI falls back to `project` when absent.
             project_scope: record.project_scope,
             heavy,
-            session_growth,
             organization: facts.organization,
             tags,
             organization_revision: facts.organization_revision,

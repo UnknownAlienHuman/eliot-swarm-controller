@@ -143,28 +143,17 @@ struct State {
     git_unavailable: Mutex<Option<String>>,
     project_readbacks: crate::workspace_git::ProjectReadCache,
     git_base_notices: Mutex<GitBaseNoticeConfig>,
-    observe: Mutex<ObserveThresholds>,
+    heavy_thresholds: Mutex<eliot_core::HeavyThresholds>,
 }
 
-/// Observe thresholds carried from `[daemon]` config and installed once at
-/// startup. Defaults match the core constants; the daemon never re-reads
-/// the config file per sweep.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct ObserveThresholds {
-    pub heavy: eliot_core::HeavyThresholds,
-    pub growth: eliot_core::SessionGrowthThresholds,
-}
-
-/// In-memory observe state for one target: open heavy episodes, warned
-/// growth bands, committed episode keys and the cached harness name.
+/// In-memory observe state for one target: open heavy episodes, committed
+/// episode keys and the latest native usage.
 /// Episodes are keyed by process identity (boot id, pid, start time) so PID
 /// reuse never merges two episodes.
 #[derive(Debug, Default)]
 struct ObserveTracker {
     episodes: HashMap<String, OpenHeavyEpisode>,
-    warned_growth: Option<&'static str>,
     emitted_heavy: HashSet<String>,
-    harness: Option<String>,
     session_usage: Option<SessionUsage>,
 }
 
@@ -186,7 +175,6 @@ struct Target {
     key: ProcessKey,
     agent: String,
     generation: i64,
-    context_ceiling_tokens: Option<i64>,
     owner: String,
     observer: CustodyObserver,
     sampling: AsyncMutex<()>,
@@ -356,7 +344,7 @@ impl Monitoring {
                 git_unavailable: Mutex::new(None),
                 project_readbacks: Default::default(),
                 git_base_notices: Mutex::new(GitBaseNoticeConfig::default()),
-                observe: Mutex::new(ObserveThresholds::default()),
+                heavy_thresholds: Mutex::new(eliot_core::HeavyThresholds::default()),
             }),
         }
     }
@@ -383,13 +371,13 @@ impl Monitoring {
 
     /// Install the [daemon] observe thresholds once at startup. Sweeps read
     /// them from memory; the daemon never re-reads the config file per sweep.
-    pub(crate) fn set_observe_thresholds(&self, thresholds: ObserveThresholds) {
-        *self.inner.observe.lock_recover() = thresholds;
+    pub(crate) fn set_heavy_thresholds(&self, thresholds: eliot_core::HeavyThresholds) {
+        *self.inner.heavy_thresholds.lock_recover() = thresholds;
     }
 
     /// Keep the latest accepted native session snapshot in the live monitor.
     /// Store remains the readback authority; this cache avoids waiting for a
-    /// journal event to refresh session-growth observation.
+    /// journal event to refresh usage readback.
     pub(crate) fn record_session_usage(&self, agent: &str, generation: i64, usage: SessionUsage) {
         let Some(target) = self.target(agent, generation) else {
             return;
@@ -456,11 +444,6 @@ impl Monitoring {
             key: key.clone(),
             agent: agent.id.clone(),
             generation: agent.generation,
-            context_ceiling_tokens: agent
-                .profile_snapshot
-                .get("context_ceiling_tokens")
-                .and_then(Value::as_i64)
-                .filter(|ceiling| *ceiling > 0),
             owner: owner(&agent.id, agent.generation),
             observer,
             sampling: AsyncMutex::new(()),
@@ -534,7 +517,6 @@ impl Monitoring {
             key: key.clone(),
             agent: context.agent.clone(),
             generation: context.target_generation,
-            context_ceiling_tokens: None,
             owner: workspace_owner(&context.agent, context.target_generation),
             observer,
             sampling: AsyncMutex::new(()),
@@ -2494,15 +2476,15 @@ impl Monitoring {
         Ok(())
     }
 
-    /// Observe one sampled agent target: close heavy child-process episodes
-    /// and evaluate session growth. Workspace targets are out of scope: their
+    /// Close heavy child-process episodes for the sampled Agent.
+    /// Workspace targets are out of scope: their
     /// setup runner owns its own lifecycle. Failures here never fail the
     /// sample; the next sweep retries.
     async fn observe_sampled(&self, target: &Arc<Target>, samples: &[ProcessSample], now: i64) {
         if target.workspace.is_some() {
             return;
         }
-        let thresholds = *self.inner.observe.lock_recover();
+        let thresholds = *self.inner.heavy_thresholds.lock_recover();
         let mut seen = HashSet::new();
         let mut probes = Vec::new();
         {
@@ -2626,90 +2608,11 @@ impl Monitoring {
         // console host) merge into one episode per command.
         let mut heavy = Vec::new();
         for episode in eliot_core::merge_heavy_episodes(episodes) {
-            if episode.crosses(&thresholds.heavy) {
+            if episode.crosses(&thresholds) {
                 heavy.push(episode);
             }
         }
-        // Session growth from the retained snapshot; warn once per basis per
-        // generation until the signal clears, then record the recovery. A
-        // profile ceiling uses the latest actual context count independently
-        // of whether the native adapter reports its window capacity.
-        let mut growth_events = Vec::new();
-        {
-            let cached_usage = target.observe.lock_recover().session_usage.clone();
-            let (harness, usage) = {
-                let store = self.inner.store.lock().await;
-                let harness = match target.observe.lock_recover().harness.clone() {
-                    Some(harness) => harness,
-                    None => match store.get_agent(&target.agent).unwrap_or(None) {
-                        Some(agent) => agent.harness.clone(),
-                        None => return,
-                    },
-                };
-                let usage = cached_usage.or_else(|| {
-                    store
-                        .get_session_usage(&target.agent, target.generation)
-                        .unwrap_or(None)
-                });
-                (harness, usage)
-            };
-            target.observe.lock_recover().harness = Some(harness.clone());
-            if let Some(usage) = usage.as_ref() {
-                self.record_session_usage(&target.agent, target.generation, usage.clone());
-            }
-            let mut tracker = target.observe.lock_recover();
-            // The retained session snapshot carries the native session file
-            // size where the harness exposes a documented size source
-            // (transcript/rollout scan); absent sizes never warn.
-            let session_bytes = usage.as_ref().and_then(|usage| usage.session_file_bytes);
-            let ceiling_growth = target.context_ceiling_tokens.and_then(|ceiling| {
-                let used = usage
-                    .as_ref()
-                    .and_then(SessionUsage::valid_context_used_tokens)?;
-                (used > ceiling).then(|| {
-                    (
-                        "context_ceiling",
-                        serde_json::json!({
-                            "basis": "context_ceiling",
-                            "warn": true,
-                            "context_used_tokens": used,
-                            "context_ceiling_tokens": ceiling,
-                            "usage_observed_at": usage.as_ref().and_then(|usage| usage.observed_at),
-                            "message": format!("latest model context {used} tokens exceeds profile ceiling {ceiling} tokens"),
-                            "level": eliot_core::OBSERVE_LEVEL_STANDARD,
-                        }),
-                    )
-                })
-            });
-            let growth = ceiling_growth.or_else(|| {
-                eliot_core::evaluate_session_growth(
-                    &harness,
-                    usage.as_ref(),
-                    session_bytes,
-                    &thresholds.growth,
-                )
-                .map(|warn| (warn.basis_name(), warn.payload()))
-            });
-            let basis = growth.as_ref().map(|(basis, _)| *basis);
-            if tracker.warned_growth != basis {
-                if let Some(previous) = tracker.warned_growth {
-                    growth_events.push((
-                        eliot_core::SESSION_GROWTH_KIND,
-                        serde_json::json!({
-                            "basis": previous,
-                            "warn": false,
-                            "message": "session growth warning cleared",
-                            "level": eliot_core::OBSERVE_LEVEL_STANDARD,
-                        }),
-                    ));
-                }
-                if let Some((_, payload)) = growth {
-                    growth_events.push((eliot_core::SESSION_GROWTH_KIND, payload));
-                }
-                tracker.warned_growth = basis;
-            }
-        }
-        if heavy.is_empty() && growth_events.is_empty() {
+        if heavy.is_empty() {
             return;
         }
         let mut published = Vec::new();
@@ -2721,30 +2624,6 @@ impl Monitoring {
                     Some(target.generation),
                     eliot_core::ACTIVITY_HEAVY_KIND,
                     episode.payload(),
-                    now,
-                ) {
-                    published.push(event);
-                }
-            }
-            let active_turn = if growth_events.is_empty() {
-                None
-            } else {
-                store
-                    .get_agent(&target.agent)
-                    .ok()
-                    .flatten()
-                    .filter(|agent| agent.generation == target.generation)
-                    .and_then(|agent| agent.active_turn)
-            };
-            for (kind, mut data) in growth_events {
-                if let Some(turn_id) = &active_turn {
-                    data["turn_id"] = serde_json::json!(turn_id);
-                }
-                if let Ok(event) = store.commit_observe_event(
-                    Some(&target.agent),
-                    Some(target.generation),
-                    kind,
-                    data,
                     now,
                 ) {
                     published.push(event);

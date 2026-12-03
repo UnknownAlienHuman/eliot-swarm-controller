@@ -21,6 +21,7 @@ pub(super) struct LaunchRouting<'a> {
     pub(super) provider_source: Option<&'a Value>,
     pub(super) switch_source: Option<&'a Agent>,
     pub(super) switch_allows_other_profiles: bool,
+    // Applies only while settling a retained growth switch.
     pub(super) growth_switch: bool,
     pub(super) preview: bool,
     pub(super) harness_check_candidate: Option<&'a eliot_core::api::HarnessCandidate>,

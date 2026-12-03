@@ -3,8 +3,7 @@
 
 use super::instructions::InstructionDeliveryView;
 use super::{
-    GitView, HeavySummaryView, ObservationView, ScriptInterpreter, SessionGrowthView,
-    StatsCoverage, WorkSummaryView,
+    GitView, HeavySummaryView, ObservationView, ScriptInterpreter, StatsCoverage, WorkSummaryView,
 };
 use crate::ErrorCode;
 use crate::{
@@ -367,11 +366,6 @@ pub struct AgentSummary {
     /// episode was ever recorded. Trailing field; absent on old wire payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy: Option<HeavySummaryView>,
-    /// Live session-growth state for the Agent generation, present exactly
-    /// while the retained signal crosses a configured threshold. Trailing
-    /// field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_growth: Option<SessionGrowthView>,
     /// The `chat.organization` group this row reads in, from the same
     /// committed predicate as the projection: the execution project when
     /// it is a retained registration, a chat's placement link when that
@@ -561,15 +555,6 @@ impl AgentSummary {
                     "agent.heavy",
                     agent_id,
                     "must satisfy the heavy summary rules",
-                )
-            })?;
-        }
-        if let Some(growth) = &self.session_growth {
-            growth.validate().map_err(|_| {
-                invalid_response_detail(
-                    "agent.session_growth",
-                    agent_id,
-                    "must satisfy the session growth rules",
                 )
             })?;
         }
@@ -805,11 +790,6 @@ pub struct AgentGetResponse {
     /// episode was ever recorded. Trailing field; absent on old wire payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy: Option<HeavySummaryView>,
-    /// Live session-growth state for the Agent generation, present exactly
-    /// while the retained signal crosses a configured threshold. Trailing
-    /// field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_growth: Option<SessionGrowthView>,
     /// Bounded Git work and current-turn activity summary for the Agent
     /// generation. Trailing field; absent on old wire payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1317,11 +1297,6 @@ pub struct AgentStatsResponse {
     /// episode was ever recorded. Trailing field; absent on old wire payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy: Option<HeavySummaryView>,
-    /// Live session-growth state for the Agent generation, present exactly
-    /// while the retained signal crosses a configured threshold. Trailing
-    /// field; absent on old wire payloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_growth: Option<SessionGrowthView>,
     /// Bounded Git work and current-turn activity summary for the Agent
     /// generation. Trailing field; absent on old wire payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]

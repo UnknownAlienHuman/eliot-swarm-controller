@@ -7,7 +7,7 @@ use eliot_core::api::{
     ATTENTION_TOPIC, AttentionEventBinding, EmitDefinitionArgs, MailMode, MailSendRequest,
     UserEventCommand,
 };
-use eliot_core::{Agent, AgentState, AttentionStep, CommandState, Error, Result};
+use eliot_core::{AgentState, CommandState, Error, Result};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -335,51 +335,6 @@ async fn route_notice(
         wait_for_applied(router, owner_id).await?;
     }
     Ok(())
-}
-
-impl Router {
-    pub(in crate::router) async fn report_session_growth(
-        &self,
-        agent: &Agent,
-        reaction: &AttentionStep,
-    ) -> Result<()> {
-        // Bind the report before routing. The manager's attention thread
-        // needs this committed subject to make its one eligible wake.
-        let emit_id = ulid::Ulid::generate().to_string();
-        let args = EmitDefinitionArgs {
-            topic: ATTENTION_TOPIC.to_owned(),
-            data: json!({
-                "schema": 1,
-                "incident_id": reaction.incident_id,
-                "phase": "incident",
-                "reason": "session_growth",
-                "agent_id": agent.id,
-                "generation": agent.generation,
-                "turn_id": reaction.turn_id,
-            }),
-            key: None,
-        };
-        self.submit_attention_event(
-            &json!({"id": emit_id, "verb": "attention.emit", "args": args}),
-        )
-        .await?;
-        wait_for_applied(self, &emit_id).await?;
-        let id = ulid::Ulid::generate().to_string();
-        let text = format!(
-            "{} has session growth. Can you check it with `swarm show {} --json`?",
-            agent.id, agent.id
-        );
-        route_notice(
-            self,
-            agent.parent.as_deref(),
-            &id,
-            &id,
-            &reaction.incident_id,
-            "Agent attention",
-            text,
-        )
-        .await
-    }
 }
 
 /// A retained loss has a single manager or Owner notice, even on retries.

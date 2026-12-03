@@ -634,12 +634,9 @@ async fn initialize_runtime(
     let cloud_mcp_config =
         crate::config::load_cloud_mcp_config(data_dir.path()).map_err(startup_config_failure)?;
     let attention_config = router.attention_config();
-    // Install [daemon] observe thresholds once: monitor sweeps and Router
-    // readbacks share them; the daemon never re-reads the file per sweep.
-    router.set_observe_thresholds(crate::monitor::ObserveThresholds {
-        heavy: daemon_config.heavy_thresholds()?,
-        growth: daemon_config.session_growth_thresholds()?,
-    });
+    router
+        .monitoring()
+        .set_heavy_thresholds(daemon_config.heavy_thresholds()?);
     // Install `[daemon.limits]` once, before IPC binds: every launch and
     // selector admission in this run checks these bounds.
     {

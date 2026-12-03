@@ -120,7 +120,6 @@ callers = [
     "src/router/provider_resilience.rs",
     "src/router/resolution.rs",
     "src/router/routing.rs",
-    "src/router/session_growth.rs",
     "src/router/sources.rs",
     "src/router/status.rs",
     "src/router/switch.rs",
@@ -295,7 +294,6 @@ callers = [
     "src/router/provider_resilience.rs",
     "src/router/resolution.rs",
     "src/router/rules.rs",
-    "src/router/session_growth.rs",
     "src/router/status.rs",
     "src/router/task_card.rs",
     "src/router/wake.rs",
@@ -362,7 +360,6 @@ callers = [
     "src/router/provider_resilience.rs",
     "src/router/resolution.rs",
     "src/router/rules.rs",
-    "src/router/session_growth.rs",
     "src/router/wake.rs",
     "src/router/work_truth.rs",
     "src/update_backup.rs",
@@ -862,7 +859,6 @@ callers = [
     "src/router/attention/steps.rs",
     "src/router/diagnose.rs",
     "src/router/loss_recovery.rs",
-    "src/router/session_growth.rs",
 ]
 
 [[table]]
@@ -954,7 +950,6 @@ callers = [
     "src/router/insertion_facts.rs",
     "src/router/provider_resilience.rs",
     "src/router/resolution.rs",
-    "src/router/session_growth.rs",
     "src/router/work_truth.rs",
     "src/workspaces.rs",
 ]
@@ -1034,7 +1029,6 @@ callers = [
     "src/router/coordination.rs",
     "src/router/launch_refusal.rs",
     "src/router/owner_inbox_bulk.rs",
-    "src/router/session_growth.rs",
     "src/router/wake.rs",
     "src/scripts.rs",
     "src/workspaces.rs",

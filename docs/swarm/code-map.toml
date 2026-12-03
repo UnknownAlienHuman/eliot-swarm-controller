@@ -1297,7 +1297,7 @@ src = "checked"
 edits = [
   { stage = 2, what = "Keep the pure legacy scope classifier used by daemon configured_provider_account_scopes, status and fleet. Map each explicit legacy (harness, account) identity to its accepted Account id and preserve harness qualification unless the owner explicitly shares an Account.", refs = ["crates/eliot-core/src/routing.rs:735", "crates/eliot-core/src/routing.rs:743"], symbols = ["frozen_provider_scope", "frozen_provider_scope_for"] },
   { stage = 12, what = "Keep URL origin normalization. The scanner matches Url::origin by name against the Antigravity hook module.", refs = ["crates/eliot-core/src/routing.rs:408"], symbols = ["Url::origin"] },
-  { stage = 7, what = "Remove the growth-only authority matcher and retain explicit handoff and switch bounds.", refs = ["crates/eliot-core/src/routing.rs:174"] },
+  { stage = 7, what = "Keep the legacy authority matcher only for previously admitted switches. Preserve explicit handoff and switch bounds.", refs = ["crates/eliot-core/src/routing.rs:174"] },
 ]
 
 [[entry]]
@@ -2155,7 +2155,7 @@ edits = [
   { stage = 7, what = "Keep the explicit Project note on the ordinary Agent recipient path. Task child outcomes use parent Events and Envelopes.", refs = ["crates/eliot-daemon/src/router.rs:48"], symbols = ["crate::router::project_broadcast"] },
   { stage = 7, what = "Remove native session-growth dispatch and thresholds. Keep process census and version signals independent.", refs = ["crates/eliot-daemon/src/router.rs:54"], symbols = ["crate::router::session_growth"] },
   { stage = 7, what = "Retire checked-Goal authority for legacy publication in both rule submission paths with caller migration.", refs = ["crates/eliot-daemon/src/router.rs:3072", "crates/eliot-daemon/src/router.rs:3148", "crates/eliot-daemon/src/router.rs:3383", "crates/eliot-daemon/src/router.rs:3452"], symbols = ["prepare_git_publish_submission", "verify_git_publish_state"] },
-  { stage = 7, what = "Retire dirty-worktree admission and retained freeze after the last legacy publication caller drains.", refs = ["crates/eliot-daemon/src/router.rs:3072", "crates/eliot-daemon/src/router.rs:3137"] },
+  { stage = 7, what = "Retire dirty-worktree admission and retained freeze after the last legacy publication caller drains.", refs = ["crates/eliot-daemon/src/router.rs:3072", "crates/eliot-daemon/src/router.rs:3137"], symbols = ["crate::publication::freeze"] },
   { stage = 8, what = "Remove the insertion-facts module declaration after edit evidence and the Task Stop decision move to their shared paths.", refs = ["crates/eliot-daemon/src/router.rs:31"], symbols = ["insertion_facts"] },
   { stage = 8, what = "mod insertion_facts; (router.rs:30) убирается вместе с файлом на этапе 8 (NoCheckBeforeEnd переходит в Stop hook)" },
   { stage = 12, what = "mod agent_retirement (router.rs:1), mod checkpoint_reads (router.rs:9), mod checkpoint_restore (router.rs:10) убираются на этапе 12; use eliot_core::{...scripts, timers} (router.rs:95), use crate::{...definition} (router.rs:86) и use eliot_store::{...rule_timers} (router.rs:127) переходят на этапе 12" },
