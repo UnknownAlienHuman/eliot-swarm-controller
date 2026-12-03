@@ -714,6 +714,7 @@ impl PluginHost {
                 state: Arc::downgrade(&self.state),
                 runtime: request.scope.clone(),
                 expected_credential: credential.clone(),
+                journal: endpoint.journal.clone(),
             },
         ));
         tokio::spawn(async move {
@@ -1114,7 +1115,11 @@ impl PluginHost {
             self.state.bus.publish(&change.events);
             journal.ack(frame, digest, &change.value).await?;
         }
-        Ok(())
+        self.state.store.lock().await.sync_runtime_journal_wait(
+            &runtime.execution_scope(),
+            false,
+            now_ms(),
+        )
     }
 
     // Existing installations can still have one file staged by the old writer.

@@ -187,6 +187,7 @@ pub(super) fn project_into(
     project_task_owner_waits(connection, now, items, None)?;
     project_held_tasks(connection, now, items, None)?;
     project_task_cleanup_waits(connection, now, items, None)?;
+    project_runtime_journal_waits(connection, now, items, None)?;
     project_assignment_waits(connection, now, items, &mut liveness, &[])?;
     project_folder_timer_waits(connection, now, items, None)?;
     project_timers(connection, now, items, &mut liveness, &[])?;
@@ -224,6 +225,11 @@ pub(crate) fn project_item(
     if kind == OwnerInboxKind::LaunchQueue && subject.starts_with("task-cleanup:") {
         let mut items = Vec::new();
         project_task_cleanup_waits(db, now, &mut items, Some(subject))?;
+        return Ok(items.pop());
+    }
+    if kind == OwnerInboxKind::Stuck && subject.starts_with("runtime-journal:") {
+        let mut items = Vec::new();
+        project_runtime_journal_waits(db, now, &mut items, Some(subject))?;
         return Ok(items.pop());
     }
     if kind == OwnerInboxKind::LaunchQueue
@@ -504,6 +510,60 @@ fn project_task_cleanup_waits(
         apply_owner_wait(&mut entry, Some(delivery), wait);
         entry.blocks_work = false;
         entry.outcome_unknown = row.get(5).map_err(sql_error)?;
+        items.push(entry);
+    }
+    Ok(())
+}
+
+fn project_runtime_journal_waits(
+    db: &Connection,
+    now: i64,
+    items: &mut dyn OwnerInboxItemSink,
+    exact: Option<&str>,
+) -> eliot_core::Result<()> {
+    let mut statement = db
+        .prepare_cached(
+            "SELECT thread,delivery_id,admitted_at,text FROM messages
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND thread GLOB 'runtime-journal:*' AND (?1 IS NULL OR thread=?1)",
+        )
+        .map_err(sql_error)?;
+    let mut rows = statement.query([exact]).map_err(sql_error)?;
+    while let Some(row) = rows.next().map_err(sql_error)? {
+        let subject: String = row.get(0).map_err(sql_error)?;
+        let delivery: String = row.get(1).map_err(sql_error)?;
+        let admitted = row.get(2).map_err(sql_error)?;
+        let raw: String = row.get(3).map_err(sql_error)?;
+        let wait: OwnerWait = serde_json::from_str(&raw).map_err(|_| {
+            crate::Error::new(
+                ErrorCode::Corrupt,
+                "Runtime journal wait Envelope is invalid",
+            )
+        })?;
+        let inspect = match subject.split(':').collect::<Vec<_>>().as_slice() {
+            [_, "agent", agent_id, _] => action("inspect", "agent.get", json!({"id": agent_id})),
+            [_, "task", task_id, _, _] => {
+                action("inspect", "task.get", json!({"task_id": task_id}))
+            }
+            _ => {
+                return Err(crate::Error::new(
+                    ErrorCode::Corrupt,
+                    "Runtime journal wait scope is invalid",
+                ));
+            }
+        };
+        let mut entry = item(
+            OwnerInboxKind::Stuck,
+            subject,
+            delivery.clone(),
+            now,
+            admitted,
+            &wait.reason,
+            None,
+            vec![inspect],
+        );
+        apply_owner_wait(&mut entry, Some(delivery), wait);
+        entry.blocks_work = true;
         items.push(entry);
     }
     Ok(())
