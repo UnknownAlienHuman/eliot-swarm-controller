@@ -29,11 +29,13 @@ pub(crate) async fn freeze(
         .as_ref()
         .and_then(|policy| policy.remotes.get("origin"))
         .ok_or_else(missing_target)?;
-    validate_approved_endpoint(endpoint)?;
+    validate_approved_endpoint(endpoint)
+        .map_err(|error| error.with_where("publication.target.configuration"))?;
     let credential_helper = match git.credential_helper {
         Some(GitCredentialHelper::Manager) => Some(
             resolve_publication_helper(&registration.checkout, &registration.repo_common_dir)
-                .await?,
+                .await
+                .map_err(|error| error.with_where("publication.target.helper"))?,
         ),
         None => None,
     };
@@ -64,6 +66,7 @@ pub(crate) struct PublicationGit {
 #[derive(PartialEq, Eq)]
 pub(crate) enum PushReply {
     LeaseLost,
+    AccessDenied,
     Other,
 }
 
@@ -83,7 +86,9 @@ impl PublicationGit {
         }
         let git = GitProbe::new()?;
         let repo = repository_binding(&frozen.canonical_checkout, &frozen.common_dir).await?;
-        verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref()).await?;
+        verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
+            .await
+            .map_err(|error| error.with_where("publication.target.helper"))?;
         if verify_transport_view(root, &step.id, frozen).is_err() {
             ensure_transport_view(
                 root,
@@ -186,6 +191,10 @@ impl PublicationGit {
         &self,
         input: &IntegrationRebuildInput,
     ) -> Result<Vec<String>> {
+        self.changed_paths(&input.base, &input.commit).await
+    }
+
+    pub(crate) async fn changed_paths(&self, base: &str, commit: &str) -> Result<Vec<String>> {
         let output = self
             .require_success(&[
                 "diff",
@@ -194,8 +203,8 @@ impl PublicationGit {
                 "--no-renames",
                 "--no-ext-diff",
                 "--no-textconv",
-                &input.base,
-                &input.commit,
+                base,
+                commit,
                 "--",
             ])
             .await?;
@@ -455,6 +464,16 @@ impl PublicationGit {
         parse_remote_ref(&output, MAIN)
     }
 
+    pub(crate) async fn qualify_target(&self) -> Result<String> {
+        self.tip().await?.ok_or_else(|| {
+            Error::new(
+                ErrorCode::NotFound,
+                "The approved Git endpoint does not advertise refs/heads/main",
+            )
+            .with_where("publication.target.ref")
+        })
+    }
+
     pub(crate) async fn reachability(&self, new_oid: &str, tip: &str) -> Result<(String, bool)> {
         if new_oid == tip {
             return Ok((tip.to_owned(), true));
@@ -526,6 +545,8 @@ impl PublicationGit {
             });
         Ok(if lease_lost {
             PushReply::LeaseLost
+        } else if result.quiescent && !result.interrupted && result.access_denied {
+            PushReply::AccessDenied
         } else {
             PushReply::Other
         })
@@ -553,6 +574,16 @@ impl PublicationGit {
 }
 
 fn successful(result: ProcessResult) -> Result<Vec<u8>> {
+    if result.quiescent
+        && !result.interrupted
+        && result.exit_code != Some(0)
+        && result.access_denied
+    {
+        return Err(Error::new(
+            ErrorCode::AuthenticationFailed,
+            "Git reported a credential or access refusal",
+        ));
+    }
     if !result.quiescent || result.interrupted || result.exit_code != Some(0) {
         return Err(unavailable("Git publication observation did not complete"));
     }
@@ -564,6 +595,7 @@ fn missing_target() -> Error {
         ErrorCode::Unavailable,
         "Task project has no approved origin publication endpoint",
     )
+    .with_where("publication.target.configuration")
 }
 
 #[expect(
@@ -591,6 +623,7 @@ pub(super) async fn run_sender(
         exit_code: capture.status.code(),
         stdout: capture.stdout,
         stderr_len: 0,
+        access_denied: git_access_denied(capture.stderr.text.as_bytes()),
         quiescent,
         quiescence_class: None,
         interrupted: false,

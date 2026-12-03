@@ -8,6 +8,7 @@ use eliot_core::{Error, ErrorCode, Result};
 use eliot_store::{
     IntegrationOutcome, IntegrationPhase, IntegrationRebuildInput, SecretScanOutcome,
     SecretScanWork, TaskCheckOutcome, TaskCheckRun, TaskCheckStep, TaskIntegrationStep,
+    TaskPublicationCandidate,
 };
 use std::{collections::HashSet, time::Duration};
 use tokio::{sync::watch, task::JoinSet, time::Instant};
@@ -110,45 +111,60 @@ impl Router {
         repository: &str,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        match self.prepare_publication(task, project, repository).await {
+        let candidate = match self.inner.store.lock().await.integration_candidate(task) {
+            Ok(candidate) => candidate,
+            Err(error) if publication_preflight_wait(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match self
+            .prepare_publication(&candidate, project, repository)
+            .await
+        {
             Ok(step) => self.advance_publication(step, shutdown).await,
             Err(error) if publication_preflight_wait(&error) => self
                 .inner
                 .store
                 .lock()
                 .await
-                .wait_for_publication_preflight(task, now_ms()),
+                .wait_for_publication_preflight(
+                    &candidate,
+                    publication_wait_reason(&error),
+                    now_ms(),
+                ),
             Err(error) => Err(error),
         }
     }
 
     async fn prepare_publication(
         &self,
-        task: &str,
+        candidate: &TaskPublicationCandidate,
         project: &str,
         repository: &str,
     ) -> Result<TaskIntegrationStep> {
-        let (candidate, registration) = {
+        let registration = {
             let store = self.inner.store.lock().await;
             let registration = store
                 .get_project_registration("owner", project)?
                 .ok_or_else(|| {
                     Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
+                        .with_where("publication.target.registration")
                 })?;
             if registration.repo_common_dir != repository {
                 return Err(Error::new(
                     ErrorCode::IdentityChanged,
                     "Publication Project changed repository before preflight",
-                ));
+                )
+                .with_where("publication.target.registration"));
             }
-            (store.integration_candidate(task)?, registration)
+            registration
         };
         crate::automation::verify_project_registration(&self.inner.data_root, &registration)
-            .await?;
+            .await
+            .map_err(|error| error.with_where("publication.target.registration"))?;
         let transport = task_publication::freeze(&registration, &candidate.base).await?;
         let id = Ulid::generate().to_string();
         let mut store = self.inner.store.lock().await;
-        let event = store.plan_task_integration(&id, &candidate, &transport, now_ms())?;
+        let event = store.plan_task_integration(&id, candidate, &transport, now_ms())?;
         self.publish_locked(&[event]);
         store.integration_step(&id)
     }
@@ -173,16 +189,35 @@ impl Router {
             }
         }
         if step.origin_wait_expired {
-            if let Ok(git) = PublicationGit::open(&self.inner.data_root, &step, shutdown).await
-                && let Ok(Some(tip)) = git.tip().await
-            {
-                let events = self.inner.store.lock().await.finish_unsent_origin_wait(
-                    &step.id,
-                    &tip,
-                    now_ms(),
-                )?;
-                self.publish_locked(&events);
-                self.cleanup_publication_view(&step.id);
+            let target = self
+                .inner
+                .store
+                .lock()
+                .await
+                .verify_integration_target(&step);
+            if let Err(error) = target {
+                return self.defer_unsent_publication(&step, error, &shutdown).await;
+            }
+            let probe = async {
+                let git =
+                    PublicationGit::open(&self.inner.data_root, &step, shutdown.clone()).await?;
+                git.qualify_target().await
+            }
+            .await;
+            match probe {
+                Ok(tip) => {
+                    let events = self.inner.store.lock().await.finish_unsent_origin_wait(
+                        &step.id,
+                        &tip,
+                        now_ms(),
+                    )?;
+                    self.publish_locked(&events);
+                    self.cleanup_publication_view(&step.id);
+                }
+                Err(error) => {
+                    self.defer_unsent_publication(&step, error, &shutdown)
+                        .await?;
+                }
             }
             return Ok(());
         }
@@ -196,12 +231,7 @@ impl Router {
                     .await
                     .begin_integration_preparation(&step.id, now_ms());
                 if let Err(error) = started {
-                    return if publication_preflight_wait(&error) {
-                        self.finish_publication(&step, IntegrationOutcome::Unexpected, None, true)
-                            .await
-                    } else {
-                        Err(error)
-                    };
+                    return self.defer_unsent_publication(&step, error, &shutdown).await;
                 }
                 let result = async {
                     let mut git =
@@ -222,10 +252,9 @@ impl Router {
                         self.publish_locked(&events);
                         self.cleanup_publication_view(&step.id);
                     }
-                    Err(_) if *shutdown.borrow() => {}
-                    Err(_) => {
-                        self.finish_publication(&step, IntegrationOutcome::Unexpected, None, true)
-                            .await?
+                    Err(error) => {
+                        self.defer_unsent_publication(&step, error, &shutdown)
+                            .await?;
                     }
                 }
             }
@@ -243,20 +272,7 @@ impl Router {
         let result = self.prepare_or_check_rebuild(step, shutdown.clone()).await;
         match result {
             Ok(()) => Ok(()),
-            Err(_) if *shutdown.borrow() => Ok(()),
-            Err(error)
-                if publication_preflight_wait(&error)
-                    || matches!(
-                        error.code,
-                        ErrorCode::SecretInConfig
-                            | ErrorCode::UnsafeDataDir
-                            | ErrorCode::UnsafePrivateFile
-                    ) =>
-            {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await
-            }
-            Err(error) => Err(error),
+            Err(error) => self.defer_unsent_publication(step, error, &shutdown).await,
         }
     }
 
@@ -270,34 +286,17 @@ impl Router {
             .lock()
             .await
             .begin_integration_preparation(&step.id, now_ms())?;
-        let mut git = match PublicationGit::open(&self.inner.data_root, step, shutdown.clone())
-            .await
-        {
-            Ok(git) => git,
-            Err(error) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::NotFound) => {
-                return self.wait_for_integration_origin(step, &shutdown).await;
-            }
-            Err(error) => return Err(error),
-        };
+        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
         if let Some(rebuild) = &step.rebuild {
             return self
                 .drive_rebuild_checks(step, &git, rebuild, shutdown)
                 .await;
         }
-        let before = match git.tip().await {
-            Ok(Some(tip)) => tip,
-            _ => return self.wait_for_integration_origin(step, &shutdown).await,
-        };
+        let before = git.qualify_target().await?;
         let base = if step.candidate.base == before {
             before
         } else {
-            match git.fetch_tip().await {
-                Ok(tip) => tip,
-                Err(error) if error.code == ErrorCode::Unavailable => {
-                    return self.wait_for_integration_origin(step, &shutdown).await;
-                }
-                Err(error) => return Err(error),
-            }
+            git.fetch_tip().await?
         };
         if step.candidate.base == base {
             let next = Ulid::generate().to_string();
@@ -502,20 +501,6 @@ impl Router {
     ) -> Result<()> {
         let new_oid = outgoing_oid(step)?;
         let old_oid = &step.candidate.base;
-        let mut git = match PublicationGit::open(&self.inner.data_root, step, shutdown.clone())
-            .await
-        {
-            Ok(git) => git,
-            Err(_) if *shutdown.borrow() => return Ok(()),
-            Err(error) if matches!(error.code, ErrorCode::Unavailable | ErrorCode::NotFound) => {
-                return self.wait_for_integration_origin(step, &shutdown).await;
-            }
-            Err(_) => {
-                return self
-                    .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await;
-            }
-        };
         let scan = self
             .scan_integration_range(
                 step,
@@ -533,36 +518,37 @@ impl Router {
                     .await
             };
         };
-        if !git.ancestor(old_oid, new_oid).await.unwrap_or(false) {
-            return if *shutdown.borrow() {
-                Ok(())
-            } else {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await
-            };
-        }
-        let Ok(before) = git.tip().await else {
-            return self.wait_for_integration_origin(step, &shutdown).await;
+        let admission = self
+            .qualify_publication_send(step, new_oid, &shutdown)
+            .await;
+        let (mut git, before) = match admission {
+            Ok(qualified) => qualified,
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
-        if before.as_deref() != Some(old_oid) {
+        match git.ancestor(old_oid, new_oid).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return self
+                    .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                    .await;
+            }
+            Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
+        }
+        if &before != old_oid {
             return self
-                .finish_publication(step, IntegrationOutcome::LeaseLost, before.as_deref(), true)
+                .finish_publication(step, IntegrationOutcome::LeaseLost, Some(&before), true)
                 .await;
         }
         let sender_boot = boot_id()?;
         let committed = self.inner.store.lock().await.begin_integration_push(
             &step.id,
+            (&step.transport, &before),
             &scan,
             &sender_boot,
             now_ms(),
         );
         if let Err(error) = committed {
-            return if publication_preflight_wait(&error) {
-                self.finish_publication(step, IntegrationOutcome::Unexpected, None, true)
-                    .await
-            } else {
-                Err(error)
-            };
+            return self.defer_unsent_publication(step, error, &shutdown).await;
         }
         let lease = IntegrationLease::for_task_step(&self.inner.store, &step.id);
         let reply = git
@@ -580,7 +566,58 @@ impl Router {
                 .await;
         }
         let current = self.inner.store.lock().await.integration_step(&step.id)?;
-        self.read_publication(&current, &git).await
+        self.read_publication(&current, &git, matches!(reply, Ok(PushReply::AccessDenied)))
+            .await
+    }
+
+    async fn qualify_publication_send(
+        &self,
+        step: &TaskIntegrationStep,
+        new_oid: &str,
+        shutdown: &watch::Receiver<bool>,
+    ) -> Result<(PublicationGit, String)> {
+        let (registration, definition) = {
+            let store = self.inner.store.lock().await;
+            store.verify_integration_target(step)?;
+            let (_, definition) = store.task_definition(&step.candidate.author.task)?;
+            let registration = store
+                .get_project_registration("owner", &definition.project_id)?
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::NotFound, "Publication Project is unavailable")
+                        .with_where("publication.target.registration")
+                })?;
+            (registration, definition)
+        };
+        crate::automation::verify_project_registration(&self.inner.data_root, &registration)
+            .await
+            .map_err(|error| error.with_where("publication.target.registration"))?;
+        let project = crate::config::load_project_registration_config(&self.inner.data_root)?
+            .into_iter()
+            .find(|project| project.id == definition.project_id)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::NotFound,
+                    "Publication Project is no longer configured",
+                )
+                .with_where("publication.target.registration")
+            })?;
+        let git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+        let paths = git.changed_paths(&step.candidate.base, new_oid).await?;
+        if super::goal_scope::task_result_finding(
+            &paths,
+            &definition.scope,
+            project.policy.as_ref(),
+        )
+        .is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Publication exceeds the current write scope",
+            )
+            .with_where("publication.admission.scope"));
+        }
+        let observed = git.qualify_target().await?;
+        Ok((git, observed))
     }
 
     async fn scan_integration_range(
@@ -645,8 +682,12 @@ impl Router {
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         match PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await {
-            Ok(git) => self.read_publication(step, &git).await,
+            Ok(git) => self.read_publication(step, &git, step.access_unknown).await,
             Err(_) if *shutdown.borrow() => Ok(()),
+            Err(error) if error.failure_where.as_deref() == Some("publication.target.helper") => {
+                self.finish_publication(step, IntegrationOutcome::AccessUnknown, None, false)
+                    .await
+            }
             Err(_) => {
                 self.finish_publication(step, IntegrationOutcome::OriginUnreadable, None, false)
                     .await
@@ -654,21 +695,55 @@ impl Router {
         }
     }
 
-    async fn wait_for_integration_origin(
+    async fn defer_unsent_publication(
         &self,
         step: &TaskIntegrationStep,
+        error: Error,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<()> {
         if *shutdown.borrow() {
             return Ok(());
         }
-        let events = self
-            .inner
-            .store
-            .lock()
-            .await
-            .wait_for_integration_origin(&step.id, now_ms())?;
+        let reason = publication_wait_reason(&error);
+        let location = error.failure_where.as_deref();
+        if location == Some("publication.admission.scope") && !step.origin_wait_expired {
+            return self
+                .finish_publication(step, IntegrationOutcome::Rejected, None, true)
+                .await;
+        }
+        let refresh = matches!(
+            reason,
+            "integration_target_configuration"
+                | "integration_owner_gate"
+                | "integration_workflow_changed"
+        ) && location != Some("publication.target.ref");
+        let events = if refresh {
+            self.inner
+                .store
+                .lock()
+                .await
+                .requalify_unpublished_integration(&step.id, reason, now_ms())?
+        } else if matches!(
+            reason,
+            "integration_target_access" | "integration_origin_unreadable"
+        ) || location == Some("publication.target.ref")
+        {
+            self.inner
+                .store
+                .lock()
+                .await
+                .wait_for_integration_origin(&step.id, reason, now_ms())?
+        } else if publication_preflight_wait(&error) {
+            return self
+                .finish_publication(step, IntegrationOutcome::Unexpected, None, true)
+                .await;
+        } else {
+            return Err(error);
+        };
         self.publish_locked(&events);
+        if refresh {
+            self.cleanup_publication_view(&step.id);
+        }
         Ok(())
     }
 
@@ -676,6 +751,7 @@ impl Router {
         &self,
         step: &TaskIntegrationStep,
         git: &PublicationGit,
+        access_reported: bool,
     ) -> Result<()> {
         use IntegrationOutcome::*;
         let new_oid = outgoing_oid(step)?;
@@ -699,10 +775,19 @@ impl Router {
                     (NotSent, Some(observed))
                 }
                 Ok((observed, false)) => (Unknown, Some(observed)),
+                Err(error) if error.code == ErrorCode::AuthenticationFailed => {
+                    (AccessUnknown, None)
+                }
                 Err(_) => (OriginUnreadable, None),
             },
             Ok(None) => (Unknown, None),
+            Err(error) if error.code == ErrorCode::AuthenticationFailed => (AccessUnknown, None),
             Err(_) => (OriginUnreadable, None),
+        };
+        let outcome = if access_reported && matches!(outcome, Unknown | OriginUnreadable) {
+            AccessUnknown
+        } else {
+            outcome
         };
         self.finish_publication(step, outcome, observed.as_deref(), gone)
             .await
@@ -724,7 +809,9 @@ impl Router {
         self.publish_locked(&events);
         if !matches!(
             outcome,
-            IntegrationOutcome::Unknown | IntegrationOutcome::OriginUnreadable
+            IntegrationOutcome::Unknown
+                | IntegrationOutcome::OriginUnreadable
+                | IntegrationOutcome::AccessUnknown
         ) && sender_gone
         {
             self.cleanup_publication_view(&step.id);
@@ -747,14 +834,31 @@ fn outgoing_oid(step: &TaskIntegrationStep) -> Result<&str> {
 }
 
 fn publication_preflight_wait(error: &Error) -> bool {
-    matches!(
-        error.code,
-        ErrorCode::StaleSubject
-            | ErrorCode::StaleRevision
-            | ErrorCode::Unavailable
-            | ErrorCode::NotFound
-            | ErrorCode::NotAllowed
-            | ErrorCode::Busy
-            | ErrorCode::IdentityChanged
-    )
+    publication_wait_reason(error) != "integration_preflight"
+        || matches!(
+            error.code,
+            ErrorCode::StaleSubject
+                | ErrorCode::StaleRevision
+                | ErrorCode::Unavailable
+                | ErrorCode::NotFound
+                | ErrorCode::NotAllowed
+                | ErrorCode::Busy
+                | ErrorCode::IdentityChanged
+                | ErrorCode::SecretInConfig
+                | ErrorCode::UnsafeDataDir
+                | ErrorCode::UnsafePrivateFile
+        )
+}
+
+fn publication_wait_reason(error: &Error) -> &'static str {
+    match error.failure_where.as_deref() {
+        Some("publication.admission.owner_gate") => "integration_owner_gate",
+        Some("publication.admission.workflow") => "integration_workflow_changed",
+        Some(location) if location.starts_with("publication.target.") => {
+            "integration_target_configuration"
+        }
+        _ if error.code == ErrorCode::AuthenticationFailed => "integration_target_access",
+        _ if error.code == ErrorCode::Unavailable => "integration_origin_unreadable",
+        _ => "integration_preflight",
+    }
 }
