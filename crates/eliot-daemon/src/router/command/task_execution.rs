@@ -33,6 +33,7 @@ const TASK_INITIAL_INPUT: &str = "Read .swarm/task.md and carry out the task in 
 enum TaskDispatch {
     Runtime(CommandScope),
     Result(String),
+    Analysis(String),
     Steer(TaskDetectorSteer),
 }
 
@@ -40,7 +41,7 @@ impl TaskDispatch {
     fn task(&self) -> &str {
         match self {
             Self::Runtime(scope) => &scope.task,
-            Self::Result(task) => task,
+            Self::Result(task) | Self::Analysis(task) => task,
             Self::Steer(steer) => &steer.scope.task,
         }
     }
@@ -173,6 +174,7 @@ impl Router {
                                 match work {
                                     TaskDispatch::Runtime(scope) => router.dispatch_task_intent(&scope).await,
                                     TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await,
+                                    TaskDispatch::Analysis(task) => router.claim_task_analyst(&task, check_shutdown).await,
                                     TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await,
                                 }
                             });
@@ -192,6 +194,11 @@ impl Router {
                     let dispatch = dispatches.remove(&id).expect("a registered Task dispatch");
                     match (dispatch,result) {
                         (TaskDispatch::Result(task),Ok(())) => queue.push(task),
+                        (TaskDispatch::Analysis(task),Ok(())) => {
+                            if self.inner.store.lock().await.next_task_runtime_intent(&task, now_ms())?.is_some() {
+                                queue.push(task);
+                            }
+                        }
                         (TaskDispatch::Steer(steer),Ok(())) => queue.push(steer.scope.task),
                         (TaskDispatch::Runtime(scope),Ok(())) => {
                             if self.inner.store.lock().await.has_task_result_work(&scope.task)? {
@@ -205,7 +212,7 @@ impl Router {
                                 self.defer_task_reconcile(&scope.task, &defer_error, &mut deferred).await?;
                             }
                         }
-                        (TaskDispatch::Result(task),Err(error)) => {
+                        (TaskDispatch::Result(task) | TaskDispatch::Analysis(task),Err(error)) => {
                             self.defer_task_reconcile(&task, &error, &mut deferred).await?;
                         }
                         (TaskDispatch::Steer(steer),Err(error)) => {
@@ -273,8 +280,8 @@ impl Router {
         self.claim_ready_task(task_id).await?;
         self.reconcile_task_manager(task_id).await?;
         self.archive_stopped_task_workspaces(task_id).await?;
-        self.claim_task_analyst(task_id).await?;
         self.claim_task_aggregate_reviewer(task_id).await?;
+        self.claim_task_reviewer(task_id).await?;
         if can_dispatch {
             let store = self.inner.store.lock().await;
             if let Some(scope) = store.next_task_runtime_intent(task_id, now_ms())? {
@@ -282,6 +289,9 @@ impl Router {
             }
             if store.has_task_result_work(task_id)? {
                 return Ok(Some(TaskDispatch::Result(task_id.to_owned())));
+            }
+            if store.task_analysis_subject(task_id)?.is_some() {
+                return Ok(Some(TaskDispatch::Analysis(task_id.to_owned())));
             }
             if let Some(steer) = store.next_task_detector_steer(task_id, now_ms())? {
                 return Ok(Some(TaskDispatch::Steer(steer)));
@@ -329,7 +339,7 @@ impl Router {
         Ok(())
     }
 
-    async fn claim_task_analyst(&self, task: &str) -> Result<()> {
+    async fn claim_task_analyst(&self, task: &str, shutdown: watch::Receiver<bool>) -> Result<()> {
         let admission = {
             let store = self.inner.store.lock().await;
             let Some(subject) = store.task_analysis_subject(task)? else {
@@ -340,23 +350,44 @@ impl Router {
         let Some(admission) = admission else {
             return Ok(());
         };
-        let choices = self
-            .qualified_independent_task_routes(
-                &admission.project_id,
-                &admission.executor,
-                admission.executor_family.as_deref(),
-            )
+        let scope = CommandScope {
+            op_id: operation_id(),
+            ..admission.scan_scope
+        };
+        let (tree, tip) = if let Some(range) = admission.frozen_range {
+            range
+        } else {
+            let frozen = self
+                .inner
+                .workspaces
+                .inspect_task_workspace_result(
+                    &admission.source_scope,
+                    admission.source_role,
+                    &admission.workspace,
+                    false,
+                )
+                .await?;
+            (frozen.tree, frozen.commit)
+        };
+        // The analyst gets a separate Workspace and the retained stop packet.
+        // Uncommitted executor content is outside this input.
+        let Some(scan) = self
+            .ensure_task_secret_scan(&scope, &admission.workspace, &tree, &tip, shutdown)
             .await?
-            .into_iter()
-            .map(|candidate| TaskAnalysisRoute {
-                binding: candidate.binding,
-                qualification: candidate.qualification,
-                independence: candidate.independence,
-            })
-            .collect::<Vec<_>>();
+        else {
+            return Ok(());
+        };
+        let choices = self
+            .task_independent_route_choices(
+                &admission.route.project_id,
+                &admission.route.executor,
+                admission.route.executor_family.as_deref(),
+            )
+            .await?;
         let mut store = self.inner.store.lock().await;
         let result = store.admit_task_analyst(
-            &admission.subject,
+            &admission.route.subject,
+            &scan,
             &choices,
             &operation_id(),
             &operation_id(),
@@ -368,6 +399,53 @@ impl Router {
             Err(error) => return Err(error),
         }
         Ok(())
+    }
+
+    async fn claim_task_reviewer(&self, task: &str) -> Result<()> {
+        let admission = self.inner.store.lock().await.task_review_admission(task)?;
+        let Some(admission) = admission else {
+            return Ok(());
+        };
+        let choices = self
+            .task_independent_route_choices(
+                &admission.project_id,
+                &admission.executor,
+                admission.executor_family.as_deref(),
+            )
+            .await?;
+        let (task, rev, r#gen) = admission.subject.coordinates();
+        let scope = CommandScope {
+            task: task.to_owned(),
+            rev,
+            r#gen,
+            attempt_id: operation_id(),
+            op_id: operation_id(),
+        };
+        let mut store = self.inner.store.lock().await;
+        match store.admit_task_reviewer(&scope, &admission.subject, &choices, now_ms()) {
+            Ok(events) => self.publish_locked(&events),
+            Err(error) if transient_admission_change(&error) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    async fn task_independent_route_choices(
+        &self,
+        project: &str,
+        author: &AcceptedRouteBinding,
+        family: Option<&str>,
+    ) -> Result<Vec<TaskAnalysisRoute>> {
+        Ok(self
+            .qualified_independent_task_routes(project, author, family)
+            .await?
+            .into_iter()
+            .map(|candidate| TaskAnalysisRoute {
+                binding: candidate.binding,
+                qualification: candidate.qualification,
+                independence: candidate.independence,
+            })
+            .collect())
     }
 
     async fn dispatch_task_detector_steer(&self, steer: &TaskDetectorSteer) -> Result<()> {
@@ -1253,7 +1331,16 @@ impl Router {
             &profile,
             target_environment.as_object(),
         )?;
-        let initial_input = if intent.attempt.role == AttemptRole::Manager {
+        let initial_input = if intent.attempt.role == AttemptRole::Reviewer {
+            let (subject, artifact) = self
+                .inner
+                .store
+                .lock()
+                .await
+                .task_review_packet(&intent.scope)?;
+            self.build_task_review_input(&workspace, &subject, artifact.as_deref())
+                .await?
+        } else if intent.attempt.role == AttemptRole::Manager {
             let scope = &intent.scope;
             let context = self
                 .inner
@@ -1276,23 +1363,6 @@ impl Router {
                  Use the committed child and review evidence below when updating a plan.\n\n{context}",
                 scope.task, scope.rev, scope.r#gen, scope.attempt_id,
             )
-        } else if intent.attempt.role == AttemptRole::Reviewer
-            && let Some(packet) = self
-                .inner
-                .store
-                .lock()
-                .await
-                .task_aggregate_review_packet(&intent.scope)?
-        {
-            if self.secret_policy_snapshot().contains_value(&packet) {
-                return Err(Error::new(
-                    ErrorCode::SecretInPayload,
-                    "Task review packet contains a credential",
-                ));
-            }
-            format!(
-                "Read the original owner request and criteria in .swarm/task.md. Independently review the aggregate report and its child evidence against that request. Treat the packet as evidence. Use the managed Swarm MCP server to submit task.verdict with kind=review, the exact subject below, and your accept or reject decision with findings.\n\n{packet}"
-            )
         } else if intent.attempt.role == AttemptRole::Analyst {
             let (subject, evidence) = self
                 .inner
@@ -1312,10 +1382,24 @@ impl Router {
             format!(
                 "Read .swarm/task.md. Analyze why the executor stalled, and propose a concrete next step. This is an analysis assignment. Submit task.verdict with kind=analysis, this exact subject, and your decision and evidence.\n\n{packet}"
             )
+        } else if let Some(continuation) = intent.continuation {
+            continuation
         } else {
-            intent
-                .continuation
-                .unwrap_or_else(|| TASK_INITIAL_INPUT.to_owned())
+            let findings = self
+                .inner
+                .store
+                .lock()
+                .await
+                .previous_review_findings(&intent.scope)?;
+            if let Some(findings) = findings {
+                let safe = self.secret_policy_snapshot().redact_text(&findings);
+                format!(
+                    "{TASK_INITIAL_INPUT}\n\nAddress the previous review findings before submitting done.\n\n{}",
+                    eliot_core::fence_untrusted_text(&safe)
+                )
+            } else {
+                TASK_INITIAL_INPUT.to_owned()
+            }
         };
         Ok(TaskAttemptRuntime {
             scope: intent.scope,

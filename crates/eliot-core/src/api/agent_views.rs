@@ -2517,6 +2517,9 @@ impl DiskUsageView {
 #[serde(deny_unknown_fields)]
 pub struct DaemonHealthSummary {
     pub goals_without_progress: usize,
+    /// Kept on the wire for clients whose status decoder requires this field.
+    #[serde(default)]
+    pub active_repeat_windows: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated_failure_inbox_items: Option<usize>,
 }

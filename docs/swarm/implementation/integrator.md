@@ -4,7 +4,7 @@
 
 **Зачем.** Один детерминированный владелец очереди публикации на репозиторий. Допуск проверяется по кандидату, а main меняется только на проверенный OID.
 
-**Владеет.** Очередь merge как выборка Task/IntegrationStep; проверка предусловий; журнал шагов до эффекта; check runner с явно собранным окружением; запросы отдельному forge/Git-процессу; gitleaks на коммитах агентов. В local этот процесс работает под текущим владельцем; отдельная служба/ОС-identity относится к выбранному hardened режиму. Workspace интегратор не владеет: запрашивает операции порта workspace (worktree, ветки, archive-ref, карантин).
+**Владеет.** Очередь merge как выборка Task/IntegrationStep; проверка предусловий; журнал шагов до эффекта; check runner с явно собранным окружением; запросы отдельному forge/Git-процессу; Betterleaks на коммитах агентов. В local этот процесс работает под текущим владельцем; отдельная служба/ОС-identity относится к выбранному hardened режиму. Workspace интегратор не владеет: запрашивает операции порта workspace (worktree, ветки, archive-ref, карантин).
 
 **Вход.** Candidate {rev, gen, base, tree, commit, source} в состоянии queued; команда swarm merge (только ставит в очередь); события Store.
 
@@ -13,7 +13,7 @@
 **Инварианты.**
 - Шаг пишется в Store до эффекта, sending — до вызова remote; в одной транзакции с переходом Task.
 - Доказательство merge — достижимость IntegrationStep.new_oid (фактически отправленного squash-коммита) из origin/main (merge-base --is-ancestor); трейлеры Swarm-Task/Swarm-Gen — только индекс.
-- Push main — только fast-forward на проверенный OID, без force; rev, gen и запрет владельца перепроверяются непосредственно перед push main.
+- Before sending a main push, prove locally with `git merge-base --is-ancestor <old_oid> <new_oid>` that the recorded update is a fast-forward. A failed ancestry check stops the step before sending. Recheck rev, gen and owner controls, then use `--force-with-lease=refs/heads/main:<old_oid>` for the server-enforced expected-old update. Main history must never be rewritten.
 - Непроверенное дерево в main не уходит; пересборка на свежий main — проверки заново.
 - Unknown решается по авторитетному источнику именно этого шага: origin для push, CheckRun для checks, локальный Git для squash, forge для PR, Workspace для cleanup. Нечитаемый origin блокирует очередь публикации этого репозитория; cleanup сверяется отдельно и не меняет terminal Task.
 - Один пишущий Attempt на worktree; карантин не удаляется до сверки.
@@ -41,7 +41,7 @@ Publish target — выбранный в Project Git remote и main ref; `origin
 
 Принятый Verdict переносится на пересобранный Candidate, когда проверялся тот же патч: пересборка прошла без конфликта, стабильный patch-id диффа без контекста (`git diff -U0 <base> <commit> | git patch-id --stable`) нового Candidate от нового base равен patch-id проверенного (с контекстом соседняя правка main меняет patch-id и при том же патче), rev/gen и политика ревью прежние, непустой набор обязательных проверок зелёный на новом base/tree (условие `verdict_carries` в [automata.md](automata.md)). Перенос записывается Event с обоими patch-id; Verdict остаётся привязан к исходному subject. Сдвиг main сам второго ревью не требует: совместимость с новой базой доказывают механические проверки. Изменённый патч (разрешение конфликта, правка исполнителя) либо пустой набор проверок возвращает задачу в review с новым Candidate, сохраняя место очереди на ограниченное время. При выключенном review достаточно непустого набора обязательных механических проверок и актуальных gates; если required set пуст, review всё равно обязателен. Незавершённого push во время такого review нет.
 
-swarm merge только ставит кандидата в очередь. Перед `queue_turn` проверяются допуски существующего Candidate, текущие rev/gen, scope и запреты. Проверки ещё не построенного дерева на свежем main не являются предусловием входа: интегратор строит его в integrating. Конфликт или красный результат дают step_rejected с конкретным наблюдением и освобождают очередь. До sending push проверяются gitleaks, обязательные checks, требуемый Verdict/Gate на фактически публикуемом основании и текущая политика.
+swarm merge только ставит кандидата в очередь. Перед `queue_turn` проверяются допуски существующего Candidate, текущие rev/gen, scope и запреты. Проверки ещё не построенного дерева на свежем main не являются предусловием входа: интегратор строит его в integrating. Конфликт или красный результат дают step_rejected с конкретным наблюдением и освобождают очередь. До sending push проверяются Betterleaks, обязательные checks, требуемый Verdict/Gate на фактически публикуемом основании и текущая политика.
 
 Выбор события после rebase и переход Task выполняются одной Store-транзакцией: если push ещё не начинался и текущие pending содержат cancel/edit/owner_stop, применяется step_cancelled; только иначе — step_rebased. Проверка pending до транзакции недостаточна. Завершённый локальный merge_test остаётся done, даже если Task получает step_cancelled. После sending публикации сначала устанавливается её исход, и уже он определяет продолжение. При успешном push сохраняются done и фактический `merged_oid`; pending cancel подавляет создание follow-up из pending edit. Содержимое и admission pending edit задаёт [контракт отложенной правки](automata.md#отложенная-правка-определения); здесь оно не дублируется. То же правило cancel действует для `step_empty_squash`.
 
@@ -50,6 +50,22 @@ swarm merge только ставит кандидата в очередь. Пе
 Rev, gen, Candidate, текущая политика и действующий запрет владельца проверяются непосредственно перед отправкой. Новая база требует нового допуска и прогонов по ключу проверки. Claim ограничивает поступление работы: durable-очереди ниже лимитов и кандидатов в checking/review/queued меньше max(2, число step_merged за 60 минут). Это стартовая гипотеза; единое определение — [task-controller.md](task-controller.md).
 
 Ключ переиспользования результата проверки — дерево, база, версия команды проверки и окружения; смена любого — новый прогон (ADA SYS-D67). Это ключ результата проверки, а не допуск: допуск кандидата (проверки, ревью, одобрение) связан с его (ревизия, gen, база, дерево) и снимается правкой задачи, даже если результат проверки переиспользуется.
+
+Secret scans bind the exact range tip, Betterleaks name and version, and effective configuration hash.
+The runner selects `.betterleaks.toml` from the frozen base, then `.gitleaks.toml` if absent, then
+the installed Betterleaks v2 binary's built-in rules if both are absent. The base file must be
+self-contained, UTF-8, and at most 16 KiB, and its contents must pass Betterleaks v2 parsing. A missing or
+unusable scanner holds the Task and creates one owner Envelope with recovery instructions. Findings
+hold the Task without retaining scanner output. A cancelled or interrupted run is reconciled from its
+own CheckRun before the Task can continue. [Betterleaks v2.0.0-rc.16 configuration](https://github.com/betterleaks/betterleaks/blob/v2.0.0-rc.16/docs/config.md)
+
+Analysis admission freezes the parked executor's committed range under the original Workspace
+base. The analyst uses a separate Workspace and receives the retained stop packet. The admission
+transaction checks the active analysis subject and the exact passing scan receipt together.
+
+The publication transaction uses the passing SecretScan CheckRun for its own `old_oid..new_oid`
+and corresponding tree, command, environment and rules digests. A receipt on the executor's tip
+cannot authorize a different outgoing range, including one produced by rebase or squash.
 
 ### Журнал шагов
 
@@ -60,7 +76,7 @@ Rev, gen, Candidate, текущая политика и действующий �
 - Сеть, 5xx, занятый GitHub до отметки sending — повтор с backoff и jitter. После отметки sending ответа нет — это всегда unknown и чтение origin, слепого повтора нет.
 - Красная проверка — один повтор от нестабильного теста, затем задача возвращается исполнителю.
 - Push не fast-forward — не ошибка, а новый круг от свежего main.
-- Исход неизвестен — интегратор читает origin и проверяет достижимость нового OID из целевой ветки (git merge-base --is-ancestor). Пока отправитель ещё может выполнить запрос, чтение старого head не доказывает отсутствия эффекта. Вершина ветки не годится: следующая задача могла уже продвинуть main. Достижим IntegrationStep.new_oid — push выполнен, сохранить его в Task.merged_oid и отметить done. Candidate.commit исполнителя после squash может быть недостижим; это не ошибка интеграции. Целевая ветка всё ещё на ожидаемом старом OID и исходный отправитель достоверно завершён без остающегося запроса — шаг не выполнен (failed, класс not\_sent): сначала атомарно применяются pending cancel/edit/owner_stop, и лишь если продолжение ещё разрешено, интегратор ставит новый IntegrationStep planned для того же кандидата и ожидаемого OID; второй not\_sent подряд — step\_unexpected. origin не читается — очередь стоит; через integrate\_ttl — step\_unknown и held(integration\_unknown). Иначе — задача уходит в held(integration\_unknown). Трейлеры Swarm-Task и Swarm-Gen помогают найти коммит, но доказательством не считаются.
+- Исход неизвестен — интегратор читает origin и проверяет достижимость нового OID из целевой ветки (git merge-base --is-ancestor). Пока отправитель ещё может выполнить запрос, чтение старого head не доказывает отсутствия эффекта. Вершина ветки не годится: следующая задача могла уже продвинуть main. Достижим IntegrationStep.new_oid — push выполнен, сохранить его в Task.merged_oid и отметить done. Candidate.commit исполнителя после squash может быть недостижим; это не ошибка интеграции. Целевая ветка всё ещё на ожидаемом старом OID и исходный отправитель достоверно завершён без остающегося запроса — шаг не выполнен (failed, класс not\_sent): сначала атомарно применяются pending cancel/edit/owner_stop, и лишь если продолжение ещё разрешено, интегратор ставит новый IntegrationStep planned для того же кандидата и ожидаемого OID; второй not\_sent подряд — step\_unexpected. origin не читается — очередь стоит; через integrate\_ttl — step\_unknown и held(integration\_unknown). Иначе — задача уходит в held(integration\_unknown). Unresolved publication produces an owner Envelope. Трейлеры Swarm-Task и Swarm-Gen помогают найти коммит, но доказательством не считаются.
 - Неожиданный исход шага публикации (исключение, непонятный ответ) — незавершённая Task уходит в held(integration\_unexpected) без повтора. Для cleanup после terminal Task неизвестный исход удерживает Workspace в archived/quarantine и сверяется отдельно.
 
 Незавершённая Task в held(integration\_\*) выходит из активного шага; integration\_unknown продолжает ограниченную сверку источника с backoff. Held\_ttl даёт уведомление владельцу, но не запускает платного разборщика только из-за недоступной сети. Ни время, ни мнение LLM не доказывают исход push. Следующая публикация пересчитывается от фактического origin/main лишь когда remote прочитан и нет неизвестного ещё выполняющегося эффекта; иначе очередь публикации этого репозитория ждёт сверки, агенты и другие репозитории работают. Reconcile cleanup не участвует в этой блокировке: он продвигает только IntegrationStep/Workspace, сохраняя terminal Task. Разбор конкретной неожиданной ошибки может предложить исправление, но переходы reconcile остаются результатом авторитетного readback интегратора.
@@ -103,7 +119,7 @@ Squash: принятый кандидат пересобирается на св
 
 ### Чистка
 
-Cleanup — операция над принадлежащим Task Workspace после того, как Task стал terminal (done или cancelled). Gate cleanup разрешает переход Workspace `archived → removed`; отказ Gate оставляет Workspace archived, а неизвестный исход — в archived/quarantine, не переоткрывая Task. Перед удалением workspace-модуль проверяет свою Workspace.id, отсутствие живого/неподтверждённого writer, принадлежность пути и сохранность нужного archive-ref; затем удаляет только свою ветку/worktree и выполняет prune. Не смёрженную работу сначала сохраняют в `refs/swarm/archive/<task>-g<n>`. Потерянный ответ сверяется по состоянию именно этой Workspace и её refs; если readback не решает исход, Workspace остаётся сохранённой и удаление не повторяется вслепую. Reconcile cleanup продолжает IntegrationStep/Workspace независимо от Task, который остаётся done/cancelled. Quarantine sweeper не трогает до сверки. Периодический backup ветки проходит gitleaks и тот же forge-push. Перенос прежних archive-ref выполняется при открытии этапа без удаления единственной копии работы.
+Cleanup — операция над принадлежащим Task Workspace после того, как Task стал terminal (done или cancelled). Gate cleanup разрешает переход Workspace `archived → removed`; отказ Gate оставляет Workspace archived, а неизвестный исход — в archived/quarantine, не переоткрывая Task. Перед удалением workspace-модуль проверяет свою Workspace.id, отсутствие живого/неподтверждённого writer, принадлежность пути и сохранность нужного archive-ref; затем удаляет только свою ветку/worktree и выполняет prune. Не смёрженную работу сначала сохраняют в `refs/swarm/archive/<task>-g<n>`. Потерянный ответ сверяется по состоянию именно этой Workspace и её refs; если readback не решает исход, Workspace остаётся сохранённой и удаление не повторяется вслепую. Reconcile cleanup продолжает IntegrationStep/Workspace независимо от Task, который остаётся done/cancelled. Quarantine sweeper не трогает до сверки. Периодический backup ветки проходит Betterleaks и тот же forge-push. Перенос прежних archive-ref выполняется при открытии этапа без удаления единственной копии работы.
 
 ## Контракт: журнал интегратора (раздел 14)
 
@@ -127,7 +143,7 @@ outcome = ""           # ok | rebase_passed | empty_squash | conflict | red | le
 attempt = 1
 ```
 
-squash строит коммит из candidate.tree поверх origin/main только если candidate.base = origin/main. Если main сдвинулся, merge_test считает merge-tree кандидата и нового main: конфликт — outcome conflict; новое дерево проходит проверки и требуемый review по правилам выше. Push main выполняется только fast-forward; отказ из-за сдвинувшегося main — outcome lease_lost и возврат в хвост очереди, без force. Force-with-lease допустим только для собственной рабочей ветки, не main.
+squash строит коммит из candidate.tree поверх origin/main только если candidate.base = origin/main. Если main сдвинулся, merge_test считает merge-tree кандидата и нового main: конфликт — outcome conflict; новое дерево проходит проверки и требуемый review по правилам выше. For main, the integrator requires the local fast-forward proof and the explicit expected-old lease above. A changed main at push admission or a confirmed stale lease yields `lease_lost` and returns the candidate to the tail of the queue.
 
 Пустой squash не является зависанием или доказательством успеха сам по себе. Если итоговое проверенное дерево уже совпадает с прочитанным origin/main, актуальны ревизия и допуски, шаг фиксирует empty_squash и существующий head как new_oid/merged_oid; push не нужен. Если условия не доказаны, результат остаётся отказом/unknown. Это не фиктивный Candidate.commit и не принятие слов агента.
 

@@ -7,10 +7,13 @@
 mod custody;
 use crate::{
     git_monitor::{GitProbe, git_path_argument},
+    scripts::process::{
+        LocalProcessEnvironment, ProcessFailure, ProcessOutcome, run_owned_process,
+    },
     workspace_git::WorkspaceGit,
 };
-pub(crate) use custody::{IntegrationLease, reconcile};
-use custody::{Scratch, boot_id};
+use custody::Scratch;
+pub(crate) use custody::{IntegrationLease, boot_id, reconcile, sender_closed};
 use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, Error, Result, SecretPolicy,
@@ -19,15 +22,358 @@ use eliot_core::{
         GitIntegrateCheckClassification, GitIntegrateCheckFailure, GitIntegrateDefinitionArgs,
         GitIntegrateOutcome, GitIntegrateRefUpdate, GitIntegrateStatus,
         MAX_GIT_INTEGRATE_CHECK_TAIL_BYTES, MAX_GIT_INTEGRATE_CONFLICT_PATHS,
-        ProjectRegistrationView, is_git_oid,
+        ProjectRegistrationView, SecretScanKey, inference::sha256_hex, is_git_oid,
     },
 };
 use serde_json::json;
-use std::{fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{sync::watch, time::Instant};
 
 const REF_READ_BUDGET: Duration = Duration::from_secs(10);
 const MAX_CONFLICT_PATH_BYTES: usize = 4 * 1024;
+const SECRET_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
+const SECRET_SCANNER: &str = "betterleaks";
+const MAX_SECRET_SCAN_CONFIG_BYTES: usize = 16 * 1024;
+
+pub(crate) struct PreparedSecretScan {
+    pub(crate) key: SecretScanKey,
+    scanner: PathBuf,
+    scanner_digest: String,
+    source: String,
+    revision: String,
+    environment: LocalProcessEnvironment,
+}
+
+impl PreparedSecretScan {
+    pub(crate) async fn run(
+        &self,
+        policy: Arc<SecretPolicy>,
+        shutdown: watch::Receiver<bool>,
+    ) -> eliot_store::SecretScanOutcome {
+        use eliot_store::SecretScanOutcome;
+        if ensure_no_scan_ignore(Path::new(&self.source)).is_err() {
+            return SecretScanOutcome::Unavailable;
+        }
+        let mut command = self.environment.command(&self.scanner);
+        command
+            .current_dir(&self.source)
+            .args(secret_scan_args(&self.revision));
+        let output =
+            run_owned_process(command, Vec::new(), SECRET_SCAN_TIMEOUT, policy, shutdown).await;
+        // Only the fixed exit classification crosses the scanner boundary.
+        // Even redacted scanner output can contain sensitive paths and rule text.
+        let outcome = match output {
+            ProcessOutcome::Completed(capture)
+                if capture.status.success()
+                    && capture.custody_proven()
+                    && capture.stderr.eof
+                    && !capture.stderr.read_error
+                    && !capture.stderr.truncated
+                    && capture.stderr.text.is_empty() =>
+            {
+                SecretScanOutcome::Passed
+            }
+            ProcessOutcome::Failed {
+                reason: ProcessFailure::Exit,
+                capture: Some(capture),
+            } if capture.status.code() == Some(42) && capture.custody_proven() => {
+                SecretScanOutcome::Finding
+            }
+            _ => return SecretScanOutcome::Unavailable,
+        };
+        if executable_digest(&self.scanner)
+            .await
+            .is_ok_and(|digest| digest == self.scanner_digest)
+            && ensure_no_scan_ignore(Path::new(&self.source)).is_ok()
+        {
+            outcome
+        } else {
+            SecretScanOutcome::Unavailable
+        }
+    }
+}
+
+pub(crate) async fn prepare_secret_scan(
+    workspace: &str,
+    base: &str,
+    tree: &str,
+    tip: &str,
+) -> Result<PreparedSecretScan> {
+    if ![base, tree, tip].into_iter().all(is_git_oid) {
+        return Err(unavailable("Secret scan requires full Git object IDs"));
+    }
+    let mut environment = LocalProcessEnvironment::capture()?;
+    let scanner = scan_executable(&environment, SECRET_SCANNER)?;
+    let scanner_digest = executable_digest(&scanner).await?;
+    let (_, common_dir) = WorkspaceGit::new()?.repository_identity(workspace).await?;
+    let root = Path::new(&common_dir);
+    ensure_no_scan_ignore(root)?;
+    let source = git_path_argument(root)?;
+    let deadline = Instant::now() + REF_READ_BUDGET;
+    let git = GitProbe::new()?;
+    let live_tree = read_git_line(
+        &git,
+        root,
+        &["rev-parse", "--verify", &format!("{tip}^{{tree}}")],
+        deadline,
+    )
+    .await?;
+    let live_base = read_git_line(
+        &git,
+        root,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+        deadline,
+    )
+    .await?;
+    if live_tree != tree
+        || live_base != base
+        || read_git_line(
+            &git,
+            root,
+            &["rev-parse", "--is-shallow-repository"],
+            deadline,
+        )
+        .await?
+            != "false"
+    {
+        return Err(unavailable(
+            "Secret scan could not prove the complete frozen Git range",
+        ));
+    }
+    if let Some(rules) = frozen_secret_scan_rules(&git, root, base, deadline).await? {
+        environment.set("BETTERLEAKS_CONFIG_TOML", rules);
+    }
+    let (version, rules_digest) = tokio::try_join!(
+        scanner_metadata(&environment, &scanner, &source, &["--version"]),
+        scanner_metadata(&environment, &scanner, &source, &["config", "hash"]),
+    )?;
+    if !matches!(
+        eliot_plugin::install::parse_cli_version(version.strip_prefix('v').unwrap_or(&version)),
+        Some((2, _, _))
+    ) || !version
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte))
+        || !eliot_core::is_lowercase_hex(&rules_digest, 64)
+    {
+        return Err(unavailable(
+            "Betterleaks v2 version or effective configuration hash is unavailable",
+        ));
+    }
+    if executable_digest(&scanner).await? != scanner_digest {
+        return Err(unavailable(
+            "Betterleaks executable changed during scan preparation",
+        ));
+    }
+    let revision = format!("{base}..{tip}");
+    let command_digest = sha256_hex(
+        &serde_json::to_vec(&json!({
+            "scanner": SECRET_SCANNER, "version": version, "executable_digest": scanner_digest,
+            "argv": secret_scan_args(&revision), "timeout_seconds": SECRET_SCAN_TIMEOUT.as_secs(),
+        }))
+        .map_err(|_| unavailable("Secret scan command identity is malformed"))?,
+    );
+    Ok(PreparedSecretScan {
+        key: SecretScanKey {
+            base: base.to_owned(),
+            tree: tree.to_owned(),
+            tip: tip.to_owned(),
+            command_digest,
+            environment_digest: environment.digest(),
+            rules_digest,
+        },
+        scanner,
+        scanner_digest,
+        source,
+        revision,
+        environment,
+    })
+}
+
+fn secret_scan_args(revision: &str) -> [&str; 14] {
+    [
+        "git",
+        "--silent",
+        "--no-color",
+        "--redact=100",
+        "--log-level=warn",
+        "--exit-code=42",
+        "--no-allow-signatures",
+        "--analyze=false",
+        "--validate=false",
+        "--platform=none",
+        "--include=merges",
+        "--revision",
+        revision,
+        ".",
+    ]
+}
+
+fn ensure_no_scan_ignore(root: &Path) -> Result<()> {
+    // The scanner's target is the Git directory rather than the checkout.
+    // Its automatic ignore-file lookup must not add input to the frozen rules.
+    match fs::symlink_metadata(root.join(".betterleaksignore")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(unavailable(
+            "Secret scan found an unfrozen Betterleaks ignore file",
+        )),
+    }
+}
+
+async fn scanner_metadata(
+    environment: &LocalProcessEnvironment,
+    scanner: &Path,
+    source: &str,
+    args: &[&str],
+) -> Result<String> {
+    let mut command = environment.command(scanner);
+    command.current_dir(source).args(args);
+    let (_sender, shutdown) = watch::channel(false);
+    let output = run_owned_process(
+        command,
+        Vec::new(),
+        REF_READ_BUDGET,
+        Arc::new(SecretPolicy::default()),
+        shutdown,
+    )
+    .await;
+    let ProcessOutcome::Completed(capture) = output else {
+        return Err(unavailable("Betterleaks metadata probe failed"));
+    };
+    let value = std::str::from_utf8(&capture.stdout).ok().map(str::trim);
+    match value {
+        Some(value)
+            if capture.status.success()
+                && capture.custody_proven()
+                && capture.stdout_complete
+                && (1..=64).contains(&value.len()) =>
+        {
+            Ok(value.to_owned())
+        }
+        _ => Err(unavailable(
+            "Betterleaks metadata probe returned an invalid result",
+        )),
+    }
+}
+
+fn scan_executable(environment: &LocalProcessEnvironment, name: &str) -> Result<PathBuf> {
+    let basename = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    let path = environment.get("PATH").unwrap_or_else(|| OsStr::new(""));
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(&basename))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| unavailable(format!("{name} is unavailable on the daemon's PATH")))
+}
+
+async fn executable_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut file = fs::File::open(path)
+            .map_err(|_| unavailable("Secret scan executable is unreadable"))?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .map_err(|_| unavailable("Secret scan executable is unreadable"))?;
+            if count == 0 {
+                return Ok(hash
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect());
+            }
+            hash.update(&buffer[..count]);
+        }
+    })
+    .await
+    .map_err(|_| unavailable("Secret scan executable read was interrupted"))?
+}
+
+async fn frozen_secret_scan_rules(
+    git: &GitProbe,
+    root: &Path,
+    base: &str,
+    deadline: Instant,
+) -> Result<Option<String>> {
+    for path in [".betterleaks.toml", ".gitleaks.toml"] {
+        let entry = git
+            .workspace_command(root, &["ls-tree", "-z", base, "--", path], deadline)
+            .await?;
+        if entry.code != 0 {
+            return Err(unavailable(
+                "Frozen Betterleaks configuration could not be read",
+            ));
+        }
+        if !entry.stdout.is_empty() {
+            return read_secret_scan_rules_blob(git, root, path, &entry.stdout, deadline)
+                .await
+                .map(Some);
+        }
+    }
+    Ok(None)
+}
+
+async fn read_secret_scan_rules_blob(
+    git: &GitProbe,
+    root: &Path,
+    path: &str,
+    entry: &[u8],
+    deadline: Instant,
+) -> Result<String> {
+    let entry = std::str::from_utf8(entry)
+        .map_err(|_| unavailable("Frozen Betterleaks configuration entry is invalid"))?;
+    let suffix = format!("\t{path}\0");
+    let oid = entry
+        .strip_suffix(suffix.as_str())
+        .and_then(|entry| {
+            entry
+                .strip_prefix("100644 blob ")
+                .or_else(|| entry.strip_prefix("100755 blob "))
+        })
+        .filter(|oid| is_git_oid(oid))
+        .ok_or_else(|| unavailable("Frozen Betterleaks configuration must be a regular file"))?;
+    let length = read_git_line(git, root, &["cat-file", "-s", oid], deadline)
+        .await?
+        .parse::<usize>()
+        .ok()
+        .filter(|size| *size <= MAX_SECRET_SCAN_CONFIG_BYTES)
+        .ok_or_else(|| {
+            unavailable("Frozen Betterleaks configuration exceeds the supported size")
+        })?;
+    let raw = git.workspace_blob(root, oid, length, deadline).await?;
+    let rules = String::from_utf8(raw)
+        .map_err(|_| unavailable("Frozen Betterleaks configuration must be UTF-8"))?;
+    let parsed: toml::Table = toml::from_str(&rules)
+        .map_err(|_| unavailable("Frozen Betterleaks configuration is invalid"))?;
+    if rules.trim().is_empty()
+        || rules.contains('\0')
+        || parsed.iter().any(|(name, entry)| {
+            name.eq_ignore_ascii_case("extend")
+                && entry
+                    .as_table()
+                    .is_some_and(|table| table.keys().any(|key| key.eq_ignore_ascii_case("path")))
+        })
+    {
+        return Err(unavailable(
+            "Frozen Betterleaks configuration must provide self-contained rules",
+        ));
+    }
+    Ok(rules)
+}
 
 pub(crate) struct GitIntegrateExecution {
     pub state: CommandState,
@@ -558,6 +904,7 @@ async fn run_policy_check(
             // unset selects build/check.py's worktree-local target/project-check.
             // The integration lease owns and removes the containing scratch root.
             artifact_root: None,
+            process: None,
         },
         Some((index, run.lease.clone())),
     )

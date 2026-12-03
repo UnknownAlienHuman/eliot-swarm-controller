@@ -282,6 +282,37 @@ pub enum TaskVerdictSubject {
     },
 }
 
+impl TaskVerdictSubject {
+    pub fn coordinates(&self) -> (&str, i64, i64) {
+        match self {
+            Self::CodeCandidate {
+                task_id,
+                rev,
+                r#gen,
+                ..
+            }
+            | Self::Report {
+                task_id,
+                rev,
+                r#gen,
+                ..
+            }
+            | Self::NoChange {
+                task_id,
+                rev,
+                r#gen,
+                ..
+            }
+            | Self::Analysis {
+                task_id,
+                rev,
+                r#gen,
+                ..
+            } => (task_id, *rev, *r#gen),
+        }
+    }
+}
+
 /// Authenticated reviewer/analyst submission.  `author_attempt_id` is never
 /// accepted from the wire: the daemon obtains it from the Attempt principal.
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -682,9 +713,14 @@ impl TaskEditRequest {
             || self.expected_rev.checked_add(1) != Some(reply.rev)
             || !matches!(
                 reply.status,
-                TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running
+                TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Held
             )
-            || reply.held_reason.is_some()
+            || reply.held_reason.is_some() != (reply.status == TaskStatus::Held)
+            || reply
+                .held_reason
+                .as_deref()
+                .is_some_and(|reason| !valid_text(reason))
+            || (self.definition.mode == TaskMode::Aggregate && reply.status != TaskStatus::Held)
             || reply.plan_ready
             || validate_ulid(&reply.budget_root_id).is_err()
         {
@@ -955,12 +991,35 @@ pub enum TaskResult {
         check_run_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_scan: Option<Box<SecretScanKey>>,
+    },
+    NoChange {
+        scope: crate::CommandScope,
+        base_oid: String,
+        tree: String,
+        explanation: String,
+        payload_digest: String,
+        workflow_rev: i64,
+        check_run_ids: Option<Vec<String>>,
     },
     Report {
         scope: TaskReportScope,
         artifact: String,
         payload_digest: String,
     },
+}
+
+/// Immutable input to a local secret scan of the exact base..tip range.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretScanKey {
+    pub base: String,
+    pub tree: String,
+    pub tip: String,
+    pub command_digest: String,
+    pub environment_digest: String,
+    pub rules_digest: String,
 }
 
 impl TaskGetRequest {

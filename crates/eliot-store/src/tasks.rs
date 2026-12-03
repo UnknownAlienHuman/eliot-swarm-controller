@@ -279,6 +279,7 @@ impl Store {
         principal: &str,
         request: &TaskCreateRequest,
         policy: Result<AcceptedWorkflowPolicy>,
+        scope_admission: Result<()>,
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
@@ -292,6 +293,7 @@ impl Store {
             |tx| {
                 request.validate()?;
                 require_registered_task_project(tx, &request.definition.project_id)?;
+                scope_admission?;
                 let policy = policy?;
                 let budget_error = || {
                     Error::new(
@@ -680,12 +682,14 @@ impl Store {
                     "owner",
                     &decode_control_payload(&record)?,
                     policy,
+                    Ok(()),
                     secrets,
                     record.at,
                 ),
                 "task.edit" => self.edit_task(
                     "owner",
                     &decode_control_payload(&record)?,
+                    Ok(()),
                     secrets,
                     record.at,
                 ),
@@ -1320,7 +1324,9 @@ pub(super) fn sync_task_wait_tx(
     reason: Option<&str>,
     now: i64,
 ) -> Result<()> {
-    let wait = reason.map(task_owner_wait);
+    let wait = reason
+        .map(|reason| task_owner_wait_on(tx, task, reason))
+        .transpose()?;
     super::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), wait.as_ref(), now)
 }
 
@@ -1336,12 +1342,31 @@ pub(super) fn set_provider_wait_tx(
     Ok(())
 }
 
-pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
+fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
     let (reason, next_step, owner_action) = match reason {
         "queued" => (
             "queued",
-            "The checked change waits in queued for integration, which arrives with Stage 4. No owner action is needed.",
+            "The integrator will prepare this change when its repository is available.",
             None,
+        ),
+        "integration_unknown" => (
+            "integration_unknown",
+            "The recorded publication has no proven outcome. Swarm will read the recorded origin ref again before allowing another push.",
+            None,
+        ),
+        "integration_preflight" => (
+            "integration_preflight",
+            "Swarm will recheck the frozen Candidate, its admissions and the registered publication target.",
+            Some(
+                "If the wait persists, inspect the Task's workflow, review evidence and approved origin endpoint.",
+            ),
+        ),
+        "integration_unexpected" => (
+            "integration_unexpected",
+            "Publication preparation or a confirmed unsent retry stopped.",
+            Some(
+                "Check the Task integration events and restore any missing admission or Git inputs.",
+            ),
         ),
         "gate" => (
             "gate",
@@ -1355,8 +1380,22 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
         ),
         "infra" => (
             "infra",
-            "Recheck the failed infrastructure before dispatch.",
-            None,
+            "Inspect the Task and its latest runtime receipt before retrying.",
+            Some("Restore the unavailable resource or resolve the reported failure."),
+        ),
+        "infra:secret_scan" => (
+            "infra:secret_scan",
+            "The Task stays held until its frozen range can be scanned.",
+            Some(
+                "Install Betterleaks v2 on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
+            ),
+        ),
+        "blocked:secret_scan" => (
+            "blocked:secret_scan",
+            "The affected range is held before review, analysis, or publication.",
+            Some(
+                "Remove the secret from the candidate commit range and rotate the exposed credential.",
+            ),
         ),
         "children" => (
             "children",
@@ -1369,24 +1408,228 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Park the executor, then assign an analyst when custody and route capacity permit.",
             None,
         ),
+        "gate:claim" => (
+            reason,
+            "Wait for the claim decision before assigning the executor.",
+            Some("Review the proposed Task claim."),
+        ),
+        "gate:merge" => (
+            reason,
+            "Wait for the merge decision on the checked Candidate.",
+            Some("Review the Candidate and approve the merge gate when ready."),
+        ),
+        "review_custody" => (
+            "review_custody",
+            "Swarm will assign a reviewer when the previous Runtime has drained.",
+            None,
+        ),
+        "review_route" => (
+            "review_route",
+            "Swarm will retry reviewer admission when a qualified route has capacity.",
+            None,
+        ),
+        "review_independent_route" => (
+            "review_independent_route",
+            "Swarm will retry reviewer admission when a different qualified model has capacity.",
+            None,
+        ),
+        "review_budget_reserved" => (
+            "review_budget_reserved",
+            "Swarm will retry reviewer admission when the previous wall time reservation is released.",
+            None,
+        ),
+        "review_scan_pending" => (
+            "review_scan_pending",
+            "Swarm will admit a reviewer after the frozen Candidate has an exact clean secret scan.",
+            None,
+        ),
         "gate:analysis_verdict" | "gate:replace_executor" | "gate:accept_review" => (
             reason,
             "Drain the assigned role and retain the verdict for a gate decision.",
             Some("Review the proposed verdict."),
         ),
-        "budget" => (
+        "budget" | "gate:budget_extend" => (
             "budget",
             "Recheck the Task budget.",
             Some("Review the budget extension if automatic extensions are exhausted."),
         ),
-        _ => ("task_held", "Recheck when the Task blocker changes.", None),
+        "blocked:unclear" => (
+            reason,
+            "Wait for an updated Task definition.",
+            Some("Edit the Task to clarify the request or its constraints."),
+        ),
+        "blocked:owner_stop" => (
+            reason,
+            "The Task waits for the Owner to lift the stop.",
+            Some("Review the Task before lifting the stop."),
+        ),
+        "blocked:permission" => (
+            reason,
+            "Wait for the required permission.",
+            Some("Review the reported operation and grant the required permission if appropriate."),
+        ),
+        "integration_failed" => (
+            reason,
+            "Reconcile the recorded integration step with the remote branch.",
+            Some("Inspect the integration receipt and resolve any reported remote failure."),
+        ),
+        _ => (
+            reason,
+            "Wait until the recorded Task blocker is resolved.",
+            Some("Read the Task and resolve the reported blocker."),
+        ),
     };
     eliot_core::api::OwnerWait {
         reason: reason.to_owned(),
         next_step: next_step.to_owned(),
         next_at_ms: None,
-        owner_action: owner_action.map(str::to_owned),
+        owner_action: owner_action
+            .map(str::to_owned)
+            .or_else(|| Some("No action is needed now.".to_owned())),
     }
+}
+
+const LEGACY_SCOPE_FINDING: &str = "Task result changes paths outside its write scope";
+
+fn task_result_wait_on(
+    conn: &Connection,
+    task: &str,
+    first: &str,
+    second: &str,
+) -> Result<Option<(i64, String)>> {
+    Ok(db!(conn
+        .query_row(
+            "SELECT json_extract(submitted.data,'$.scope.rev'),
+                COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason'))
+         FROM tasks t JOIN events submitted ON submitted.seq=t.done_seq
+         JOIN events e ON e.seq>submitted.seq
+         WHERE t.id=?1 AND submitted.kind='task.done_submitted' AND submitted.source='daemon'
+           AND e.source='daemon' AND e.kind IN (?2,?3)
+           AND json_extract(e.data,'$.scope.task')=t.id
+           AND json_extract(e.data,'$.scope.gen')=t.gen
+           AND json_extract(e.data,'$.scope')=json_extract(submitted.data,'$.scope')
+           AND COALESCE(json_extract(e.data,'$.submission_seq'),t.done_seq)=t.done_seq
+           AND NOT EXISTS (
+               SELECT 1 FROM task_runtime_intents i
+                WHERE i.task_id=t.id AND i.gen=t.gen AND i.kind='start'
+                  AND i.rev>json_extract(submitted.data,'$.scope.rev')
+           )
+           AND COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason')) IS NOT NULL
+         ORDER BY e.seq DESC LIMIT 1",
+            params![task, first, second],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()))
+}
+
+fn task_scope_at_revision(conn: &Connection, task: &str, rev: i64) -> Result<Vec<String>> {
+    let raw: String = db!(conn.query_row(
+        "SELECT json_extract(definition,'$.scope') FROM export_pending WHERE task_id=?1 AND rev=?2",
+        params![task, rev],
+        |row| row.get(0),
+    ));
+    decode(&raw)
+}
+
+pub(super) fn legacy_task_scope_repaired_on(
+    conn: &Connection,
+    task: &str,
+    scope: &[String],
+) -> Result<bool> {
+    let Some((rev, detail)) = task_result_wait_on(
+        conn,
+        task,
+        "task.result_unavailable",
+        "task.result_unavailable",
+    )?
+    else {
+        return Ok(false);
+    };
+    // Only the complete, pre-fix scope finding can release this legacy hold.
+    // The result remains superseded; any new submission is verified normally.
+    let Some((header, paths)) = detail.split_once('\n') else {
+        return Ok(false);
+    };
+    let Some(count) = header
+        .strip_prefix(LEGACY_SCOPE_FINDING)
+        .and_then(|suffix| suffix.strip_prefix(" ("))
+        .and_then(|suffix| suffix.strip_suffix(" paths):"))
+        .and_then(|count| count.parse::<usize>().ok())
+    else {
+        return Ok(false);
+    };
+    let old = task_scope_at_revision(conn, task, rev)?;
+    let covers = |globs: &[String], path| {
+        globs.is_empty()
+            || globs
+                .iter()
+                .any(|glob| eliot_core::api::claim_glob_matches(glob, path))
+    };
+    let paths = paths
+        .lines()
+        .map(|line| line.strip_prefix("- "))
+        .collect::<Option<Vec<_>>>();
+    Ok(paths.is_some_and(|paths| {
+        count > 0
+            && paths.len() == count
+            && paths.iter().any(|path| !covers(&old, path))
+            && paths
+                .iter()
+                .all(|path| *path != ".swarm/task.md" && covers(scope, path))
+    }))
+}
+
+pub(super) fn task_owner_wait_on(
+    conn: &Connection,
+    task: &str,
+    reason: &str,
+) -> Result<eliot_core::api::OwnerWait> {
+    let mut wait = task_owner_wait(reason);
+    let result_evidence = match reason {
+        "infra" => task_result_wait_on(conn, task, "task.result_unavailable", "task.check_infra")?,
+        "analysis" | "budget" => {
+            task_result_wait_on(conn, task, "task.checks_red", "task.false_done")?
+        }
+        _ => None,
+    };
+    if let Some((rev, mut detail)) = result_evidence {
+        if detail.starts_with(LEGACY_SCOPE_FINDING) {
+            if reason == "infra" {
+                let scope = task_scope_at_revision(conn, task, rev)?;
+                detail.push_str(&format!("\nTask write scope: {}", scope.join(", ")));
+                wait.next_step = "Wait for a corrected Task write scope.".to_owned();
+            }
+            let action = "Edit the Task if its write scope is incorrect.";
+            wait.owner_action = Some(match wait.owner_action {
+                Some(next) if reason == "budget" => format!("{action} {next}"),
+                _ => action.to_owned(),
+            });
+        }
+        wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);
+    } else if reason != "queued" {
+        let detail: String = db!(conn.query_row(
+            "SELECT CASE ?2
+                WHEN 'infra' THEN CASE WHEN json_extract(t.counters,'$.launch_failures')>0
+                    THEN printf('Recorded launch failures: %d.',json_extract(t.counters,'$.launch_failures'))
+                    ELSE 'An infrastructure receipt requires attention.' END
+                WHEN 'provider' THEN COALESCE('Provider hold ' || t.provider_wait_scope || '.',
+                    'The selected route could not start or continue.')
+                WHEN 'budget' THEN printf('Attempts left: %d. Wall time left: %d ms.',t.attempts_left,t.wall_left_ms)
+                WHEN 'dependency' THEN COALESCE('Waiting for ' || (
+                    SELECT GROUP_CONCAT(dep.value, ', ') FROM json_each(t.depends) dep
+                    WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done')
+                ) || '.', 'Dependency admission is pending.')
+                WHEN 'children' THEN CASE WHEN t.plan_ready=0 THEN 'The current revision needs a child plan.'
+                    ELSE printf('Current children: %d.',json_array_length(t.children)) END
+                ELSE COALESCE('Gate ' || json_extract(t.gate_wait,'$.id') || '.',
+                    'Task revision ' || t.rev || COALESCE(', Attempt ' || t.current_attempt_id,'') || '.')
+             END FROM tasks t WHERE t.id=?1",
+            params![task, reason],
+            |row| row.get(0),
+        ));
+        wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);
+    }
+    Ok(wait)
 }
 
 pub(super) fn replay<T: serde::de::DeserializeOwned>(
@@ -1466,8 +1709,11 @@ pub(super) fn edit_task_definition_tx(
     tx: &Transaction<'_>,
     request: &TaskEditRequest,
     now: i64,
-    apply_execution: impl FnOnce(&TaskDefinition, Option<String>) -> Result<i64>,
-) -> Result<TaskMutationResponse> {
+    apply_execution: impl FnOnce(
+        &TaskDefinition,
+        Option<String>,
+    ) -> Result<core::TaskExecutionTransition>,
+) -> Result<(TaskMutationResponse, core::TaskExecutionTransition)> {
     request.validate()?;
     let task = task_summary(tx, &request.task_id)?;
     if request.expected_rev != task.rev {
@@ -1481,11 +1727,24 @@ pub(super) fn edit_task_definition_tx(
     }
     if !matches!(
         task.status,
-        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running
+        TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Held
     ) {
         return Err(Error::new(
             ErrorCode::TransitionNotAllowed,
-            "Only ready, claimed, or running Tasks can be edited",
+            "Only ready, claimed, running, or held Tasks can be edited here",
+        ));
+    }
+    let integration_owned: bool = db!(tx.query_row(
+        "SELECT COALESCE(held_reason GLOB 'integration_*',0)
+             OR (COALESCE(held_reason,'')='blocked:owner_stop' AND COALESCE(held_reason_before GLOB 'integration_*',0))
+         FROM tasks WHERE id=?1",
+        [&task.task_id],
+        |row| row.get(0),
+    ));
+    if integration_owned {
+        return Err(Error::new(
+            ErrorCode::TransitionNotAllowed,
+            "Task edit must wait for integration custody to be reconciled.",
         ));
     }
     if request.definition.mode != task.mode {
@@ -1537,10 +1796,27 @@ pub(super) fn edit_task_definition_tx(
     } else {
         None
     };
-    let rev = apply_execution(&definition, unmet_dependency)?;
+    let budget_gate = current_budget_gate(tx, &task.task_id)?.map(|(_, gate, _)| gate);
+    let execution = apply_execution(&definition, unmet_dependency)?;
+    let rev = execution.state.rev;
+    let reset_plan = task.mode == TaskMode::Aggregate && task.status == TaskStatus::Held;
     db!(tx.execute(
         "UPDATE tasks SET rev=?2,request=?3,scope=?4,kind=?5,review=?6,depends=?7,
-        gate_wait=NULL,updated_at=?8,project_id=?9 WHERE id=?1",
+          gate_wait=NULL,result=NULL,queue_ticket=0,updated_at=?8,project_id=?9,
+          prev_status=CASE WHEN ?10 THEN NULL
+              WHEN held_reason='budget' AND NOT ?11
+                AND (prev_status IN ('checking','review','queued') OR held_reason_before='analysis')
+              THEN CASE WHEN EXISTS (
+                  SELECT 1 FROM task_attempts a WHERE a.attempt_id=tasks.current_attempt_id
+                    AND a.role='executor' AND a.status IN ('parked','stopping') AND a.budget_charge='spent'
+              ) THEN 'running' ELSE 'ready' END
+              ELSE prev_status END,
+          held_reason_before=CASE WHEN ?10 THEN NULL
+              WHEN ?11 AND held_reason IN ('budget','blocked:owner_stop') THEN 'children'
+              WHEN held_reason='budget' AND held_reason_before='analysis' THEN NULL
+              ELSE held_reason_before END,
+          plan_ready=CASE WHEN ?11 THEN 0 ELSE plan_ready END
+         WHERE id=?1",
         params![
             task.task_id,
             rev,
@@ -1551,24 +1827,31 @@ pub(super) fn edit_task_definition_tx(
             encode_json(&definition.depends)?,
             now,
             definition.project_id,
+            task.status == TaskStatus::Held && execution.state.status != TaskStatus::Held,
+            reset_plan,
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
+    if let Some(mut gate) = budget_gate {
+        gate.id = request.id.clone();
+        write_budget_gate_tx(tx, &task.task_id, &gate, now)?;
+    }
     super::coordination::sync_owner_wait_tx(
         tx,
         &format!("task-claim:{}", task.task_id),
         None,
         now,
     )?;
-    Ok(TaskMutationResponse {
+    let response = TaskMutationResponse {
         id: request.id.clone(),
         task_id: task.task_id,
         rev,
-        status: task.status,
+        status: execution.state.status,
         budget_root_id: task.budget_root_id,
-        held_reason: task.held_reason,
-        plan_ready: task.plan_ready,
-    })
+        held_reason: execution.state.held_reason.clone(),
+        plan_ready: task.plan_ready && !reset_plan,
+    };
+    Ok((response, execution))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1943,6 +2226,21 @@ pub(super) fn apply_task_execution_state_tx(
             "Task execution state changed during transition",
         ));
     }
+    if state.current_attempt.as_ref().is_some_and(|attempt| {
+        attempt.role == eliot_core::AttemptRole::Reviewer
+            && (state.status != TaskStatus::Review
+                || !matches!(
+                    attempt.status,
+                    eliot_core::AttemptStatus::Starting | eliot_core::AttemptStatus::Running
+                ))
+    }) {
+        super::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("task-review-route:{}", state.task_id),
+            None,
+            now,
+        )?;
+    }
     if state.status != TaskStatus::Ready {
         super::coordination::sync_owner_wait_tx(
             tx,
@@ -1964,6 +2262,14 @@ pub(super) fn apply_task_execution_state_tx(
     let wait = match state.status {
         TaskStatus::Held => state.held_reason.as_deref(),
         TaskStatus::Queued => Some("queued"),
+        TaskStatus::Review
+            if state
+                .current_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.status == eliot_core::AttemptStatus::Stopping) =>
+        {
+            Some("review_custody")
+        }
         _ => None,
     };
     sync_task_wait_tx(tx, &state.task_id, wait, now)
@@ -2184,7 +2490,9 @@ pub(super) fn task_aggregate_review_on(
 
 fn task_result_scope(result: &TaskResult) -> (&str, i64, i64) {
     match result {
-        TaskResult::Change { scope, .. } => (&scope.task, scope.rev, scope.r#gen),
+        TaskResult::Change { scope, .. } | TaskResult::NoChange { scope, .. } => {
+            (&scope.task, scope.rev, scope.r#gen)
+        }
         TaskResult::Report { scope, .. } => (scope.task(), scope.rev(), scope.r#gen()),
     }
 }
@@ -2338,6 +2646,31 @@ fn bound_aggregate_artifact(value: &mut Value) -> Result<String> {
     })
 }
 
+pub(super) fn bind_task_secret_scan_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+    key: &eliot_core::api::SecretScanKey,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET result=json_set(result,'$.secret_scan',json(?5))
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4 AND status='checking'",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            encode_json(key)?
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleSubject,
+            "Task result changed before scan settlement",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn settle_task_submission_tx(
     tx: &Transaction<'_>,
     scope: &eliot_core::CommandScope,
@@ -2346,7 +2679,7 @@ pub(super) fn settle_task_submission_tx(
 ) -> Result<()> {
     let changed = db!(tx.execute(
         "UPDATE tasks SET done_seq=?4,result=?5,counters=CASE WHEN ?5 IS NOT NULL THEN
-             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0) ELSE counters END
+             json_set(counters,'$.no_progress_turns',0,'$.no_progress',0,'$.aux_restarts',0) ELSE counters END
          WHERE id=?1 AND rev=?2 AND gen=?3 AND done_seq<?4",
         params![
             scope.task,
@@ -2382,9 +2715,74 @@ pub(super) fn record_task_queue_ticket_tx(
     seq: i64,
 ) -> Result<()> {
     db!(tx.execute(
-        "UPDATE tasks SET queue_ticket=?2 WHERE id=?1 AND status='queued'",
+        "UPDATE tasks SET queue_ticket=?2 WHERE id=?1 AND status='queued' AND queue_ticket=0",
         params![task, seq]
     ));
+    Ok(())
+}
+
+pub(super) fn set_publication_result_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    ticket: i64,
+    merged_oid: Option<&str>,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET queue_ticket=?2,merged_oid=?3 WHERE id=?1",
+        params![task, ticket, merged_oid],
+    ));
+    Ok(())
+}
+
+pub(super) fn record_review_decision_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    approved: bool,
+    owner_gate: bool,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET
+           counters=json_set(counters,'$.review_rejects',
+               CASE WHEN ?2 THEN 0 ELSE COALESCE(json_extract(counters,'$.review_rejects'),0)+1 END),
+           queue_ticket=CASE WHEN ?2 AND NOT ?3 THEN queue_ticket ELSE 0 END
+         WHERE id=?1 AND status='review'",
+        params![task, approved, owner_gate],
+    ));
+    Ok(())
+}
+
+pub(super) fn record_review_restart_tx(tx: &Transaction<'_>, task: &str) -> Result<bool> {
+    let restarts: i64 = db!(tx.query_row(
+        "UPDATE tasks SET queue_ticket=0,
+           counters=json_set(counters,'$.aux_restarts',COALESCE(json_extract(counters,'$.aux_restarts'),0)+1)
+         WHERE id=?1 AND status='review' RETURNING json_extract(counters,'$.aux_restarts')",
+        [task],
+        |row| row.get(0),
+    ));
+    Ok(restarts >= 3)
+}
+
+pub(super) fn remember_review_hold_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    db!(tx.execute("UPDATE tasks SET prev_status='review' WHERE id=?1", [task]));
+    Ok(())
+}
+
+pub(super) fn write_task_plan_pending_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    plan: &str,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET plan_pending_id=?2,plan_ready=0
+         WHERE id=?1 AND mode='aggregate' AND plan_pending_id IS NULL",
+        params![task, plan],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "A Task plan is already pending",
+        ));
+    }
     Ok(())
 }
 
@@ -2432,33 +2830,24 @@ pub(super) fn record_report_gate_tx(
         "workflow_rev": workflow_rev,
     });
     db!(tx.execute(
-        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),
-           prev_status=CASE WHEN mode='aggregate' THEN 'review' ELSE 'running' END
+        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev),prev_status='running'
          WHERE id=?1 AND rev=?2 AND gen=?3",
         params![scope.task, scope.rev, scope.r#gen, encode_json(&gate)?],
     ));
     Ok(())
 }
 
-pub(super) fn record_aggregate_review_outcome_tx(
+pub(super) fn record_aggregate_review_rejection_tx(
     tx: &Transaction<'_>,
     scope: &core::CommandScope,
-    accepted: bool,
 ) -> Result<i64> {
     tx.query_row(
         "UPDATE tasks SET counters=json_set(counters,'$.review_rejects',
-            CASE WHEN ?5 THEN 0 ELSE COALESCE(json_extract(counters,'$.review_rejects'),0)+1 END),
-            plan_ready=CASE WHEN ?5 THEN plan_ready ELSE 0 END
+            COALESCE(json_extract(counters,'$.review_rejects'),0)+1),plan_ready=0
          WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4
            AND mode='aggregate' AND status='review' AND plan_ready
          RETURNING CAST(json_extract(counters,'$.review_rejects') AS INTEGER)",
-        params![
-            scope.task,
-            scope.rev,
-            scope.r#gen,
-            scope.attempt_id,
-            accepted
-        ],
+        params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
         |row| row.get(0),
     )
     .optional()
@@ -2471,22 +2860,33 @@ pub(super) fn record_aggregate_review_outcome_tx(
     })
 }
 
-pub(super) fn write_task_plan_pending_tx(
+pub(super) fn record_review_gate_tx(
     tx: &Transaction<'_>,
-    task: &str,
-    plan: &str,
+    scope: &eliot_core::CommandScope,
+    request: &eliot_core::api::TaskVerdictRequest,
+    code_candidate: bool,
 ) -> Result<()> {
-    let changed = db!(tx.execute(
-        "UPDATE tasks SET plan_pending_id=?2,plan_ready=0
-         WHERE id=?1 AND mode='aggregate' AND plan_pending_id IS NULL",
-        params![task, plan],
+    let gate = json!({
+        "id":request.id,
+        "kind":"accept_review",
+        "to":if code_candidate { "queued" } else { "done" },
+        "rev":scope.rev,
+        "gen":scope.r#gen,
+        "subject":request.subject,
+        "author_attempt_id":scope.attempt_id,
+    });
+    db!(tx.execute(
+        "UPDATE tasks SET gate_wait=json_set(?4,'$.policy_rev',policy_rev,
+            '$.workflow_rev',COALESCE(workflow_rev,creation_workflow_rev)),prev_status='review'
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?5 AND status='review'",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            encode_json(&gate)?,
+            scope.attempt_id
+        ],
     ));
-    if changed != 1 {
-        return Err(Error::new(
-            ErrorCode::Conflict,
-            "A Task plan is already pending",
-        ));
-    }
     Ok(())
 }
 

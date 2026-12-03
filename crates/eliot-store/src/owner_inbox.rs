@@ -351,7 +351,7 @@ fn project_held_tasks(
         let updated: i64 = row.get(2).map_err(sql_error)?;
         let delivery: Option<String> = row.get(3).map_err(sql_error)?;
         let admitted: Option<i64> = row.get(4).map_err(sql_error)?;
-        let mut wait = super::tasks::task_owner_wait(&reason);
+        let mut wait = super::tasks::task_owner_wait_on(db, &task, &reason)?;
         wait.next_at_ms = row.get(5).map_err(sql_error)?;
         if row.get::<_, bool>(6).map_err(sql_error)? {
             wait.next_step = "Read the result of the current provider probe.".to_owned();

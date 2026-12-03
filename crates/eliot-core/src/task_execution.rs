@@ -165,7 +165,7 @@ impl TaskFactRequest {
             .text
             .as_deref()
             .is_none_or(|text| text.trim().is_empty())
-            && kind != TaskFactKind::Done
+            && (kind != TaskFactKind::Done || self.no_change)
         {
             return Err(Error::invalid_field("text", "nonblank Task submission"));
         }
@@ -418,10 +418,32 @@ pub struct TaskExecutionState {
     pub pending_cancel: bool,
 }
 
+impl TaskExecutionState {
+    pub fn held_edit_can_resume(&self, legacy_scope_repaired: bool) -> bool {
+        self.status == TaskStatus::Held
+            && (matches!(
+                self.held_reason.as_deref(),
+                Some(
+                    "blocked:unclear"
+                        | "analysis"
+                        | "gate"
+                        | "gate:accept_review"
+                        | "gate:merge"
+                        | "gate:replace_executor"
+                        | "gate:analysis_verdict"
+                )
+            ) || (self.held_reason.as_deref() == Some("infra") && legacy_scope_repaired))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionEvent {
     Claim(ClaimFacts),
+    IntegrationStarted,
+    IntegrationSettled {
+        outcome: IntegrationTaskOutcome,
+    },
     AssignRole {
         attempt: TaskAttempt,
         start_op_id: String,
@@ -481,6 +503,22 @@ pub enum TaskExecutionEvent {
     ReviewVerdictAccepted {
         scope: CommandScope,
         stop_op_id: String,
+        approved: bool,
+        owner_gate: bool,
+        code_candidate: bool,
+    },
+    ReviewRejectionResolved {
+        scope: CommandScope,
+        has_children: bool,
+        escalate: bool,
+        resume: Option<(TaskAttempt, TaskCheckContinuation)>,
+    },
+    ReviewExpired {
+        scope: CommandScope,
+        stop_op_id: String,
+        exhausted: bool,
+        #[serde(default)]
+        runtime_exited: bool,
     },
     /// Mark an aggregate's non-empty child results ready for independent review.
     ///
@@ -489,15 +527,6 @@ pub enum TaskExecutionEvent {
     /// been drained, so this event emits no stop/start intent and admits no
     /// Attempt of its own.
     AggregateChildrenDone,
-    /// Accept an aggregate report without an owner gate.
-    ///
-    /// The reviewer is stopped and drained through the ordinary custody path,
-    /// while the aggregate itself becomes terminal immediately.  The Store
-    /// emits the public `task.done` event alongside this transition.
-    AggregateReviewAccepted {
-        scope: CommandScope,
-        stop_op_id: String,
-    },
     /// Reject an aggregate report and retain the reviewer stop for custody
     /// settlement.  The Store chooses `analysis` only after the bounded
     /// rejection counter crosses its threshold.
@@ -515,6 +544,8 @@ pub enum TaskExecutionEvent {
     AnalysisResolved {
         scope: CommandScope,
         cancelled: bool,
+        #[serde(default)]
+        aggregate: bool,
         resume: Option<(TaskAttempt, TaskCheckContinuation)>,
     },
     LaunchRefused {
@@ -522,6 +553,8 @@ pub enum TaskExecutionEvent {
         route_failure: bool,
         native_work: NativeWorkEvidence,
         stop_op_id: String,
+        #[serde(default)]
+        auxiliary_exhausted: bool,
     },
     ClaimTtl {
         scope: CommandScope,
@@ -568,9 +601,20 @@ pub enum TaskExecutionEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationTaskOutcome {
+    Published,
+    LeaseLost,
+    Unknown,
+    Unexpected,
+    NotSent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TaskResultTransition {
     Change,
+    NoChange,
     MissingChange,
     Report { review: bool },
     ReportOwnerGate,
@@ -584,6 +628,8 @@ pub enum TaskCheckTransition {
     GreenReview,
     Red,
     Error,
+    SecretFound,
+    SecretScannerUnavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -606,9 +652,19 @@ pub enum RecoveryEvidence {
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskEditRuntime {
-    ReplacePlanned { op_id: String },
+    ReplacePlanned {
+        op_id: String,
+    },
     AwaitStart,
-    Existing { op_id: String },
+    Existing {
+        op_id: String,
+    },
+    Held {
+        aggregate: bool,
+        legacy_scope_repaired: bool,
+        resume: Option<Box<(TaskAttempt, TaskCheckContinuation)>>,
+        stop_op_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -744,6 +800,16 @@ lifecycle_rules! {
         CLAIM: [Ready] "claim" ["admitted"] => Some(TaskStatus::Claimed);
         EDIT_READY: [Ready] "edit" ["ready_edit"] => None;
         EDIT_ACTIVE: [Claimed,Running] "edit" ["active_edit"] => None;
+        EDIT_HELD_AGGREGATE: [Held] "edit" ["held_aggregate"] => None;
+        EDIT_HELD_RESUME: [Held] "edit" ["held_resume"] => Some(TaskStatus::Running);
+        EDIT_HELD_READY: [Held] "edit" ["held_ready"] => Some(TaskStatus::Ready);
+        EDIT_HELD_CLAIM_GATE: [Held] "edit" ["held_claim_gate"] => Some(TaskStatus::Ready);
+        EDIT_HELD_GATE_RESUME: [Held] "edit" ["held_gate_resume"] => Some(TaskStatus::Running);
+        EDIT_HELD_GATE_READY: [Held] "edit" ["held_gate_ready"] => Some(TaskStatus::Ready);
+        EDIT_HELD_SCOPE_RESUME: [Held] "edit" ["held_legacy_scope_resume"] => Some(TaskStatus::Running);
+        EDIT_HELD_SCOPE_READY: [Held] "edit" ["held_legacy_scope_ready"] => Some(TaskStatus::Ready);
+        EDIT_HELD_KEEP: [Held] "edit" ["held_keep"] => None;
+        EDIT_HELD_OTHER: [Held] "edit" ["held_other"] => None;
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
         LAUNCH_RETRY: [Claimed] "launch_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
@@ -771,6 +837,11 @@ lifecycle_rules! {
         CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_RED_CONTINUATION_BUDGET: [Checking] "checks_red" ["continuation_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
+        CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
+        CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
+        INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
+        INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
+        INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
         FALSE_DONE_BUDGET: [Running] "continue_false_done" ["budget"] => Some(TaskStatus::Held), "budget";
@@ -855,6 +926,45 @@ pub fn reduce_task_execution(
     let mut intents = Vec::new();
     let mut facts = Vec::new();
     match event {
+        TaskExecutionEvent::IntegrationStarted => {
+            INTEGRATION_START.apply_task(&mut state)?;
+        }
+        TaskExecutionEvent::IntegrationSettled { outcome } => {
+            let reconciling = state.status == TaskStatus::Held
+                && state.held_reason.as_deref() == Some("integration_unknown");
+            if !reconciling && state.status != TaskStatus::Integrating {
+                return Err(invalid_transition(
+                    "Task has no publication step to reconcile",
+                ));
+            }
+            match (outcome, reconciling) {
+                (IntegrationTaskOutcome::Published, _) => {
+                    state.status = TaskStatus::Done;
+                    state.held_reason = None;
+                }
+                (IntegrationTaskOutcome::LeaseLost, false)
+                | (IntegrationTaskOutcome::NotSent, true) => {
+                    state.status = TaskStatus::Queued;
+                    state.held_reason = None;
+                }
+                (IntegrationTaskOutcome::Unknown, false) => {
+                    INTEGRATION_UNKNOWN.apply_task(&mut state)?
+                }
+                (IntegrationTaskOutcome::Unexpected, false) => {
+                    INTEGRATION_UNEXPECTED.apply_task(&mut state)?
+                }
+                (IntegrationTaskOutcome::Unexpected, true) => {
+                    state.held_reason = Some("integration_unexpected".to_owned());
+                }
+                (IntegrationTaskOutcome::Unknown, true)
+                | (IntegrationTaskOutcome::NotSent, false) => {}
+                (IntegrationTaskOutcome::LeaseLost, true) => {
+                    return Err(invalid_transition(
+                        "A confirmed lease rejection must belong to the active send",
+                    ));
+                }
+            }
+        }
         TaskExecutionEvent::ResultSubmitted {
             scope,
             result,
@@ -867,7 +977,7 @@ pub fn reduce_task_execution(
                 ));
             }
             let rule = match result {
-                TaskResultTransition::Change => RESULT_CHANGE,
+                TaskResultTransition::Change | TaskResultTransition::NoChange => RESULT_CHANGE,
                 TaskResultTransition::Report { review: true } => RESULT_REPORT_REVIEW,
                 TaskResultTransition::Report { review: false } => RESULT_REPORT_DONE,
                 TaskResultTransition::ReportOwnerGate => RESULT_REPORT_GATE,
@@ -922,6 +1032,8 @@ pub fn reduce_task_execution(
                     CHECK_GREEN_REVIEW
                 }
                 TaskCheckTransition::Error => CHECK_ERROR,
+                TaskCheckTransition::SecretFound => CHECK_SECRET_FOUND,
+                TaskCheckTransition::SecretScannerUnavailable => CHECK_SECRET_UNAVAILABLE,
                 TaskCheckTransition::Red => {
                     state.false_done = state.false_done.saturating_add(1);
                     if state.false_done >= 2 {
@@ -1134,6 +1246,106 @@ pub fn reduce_task_execution(
                             TaskEditRuntime::Existing { op_id } => {
                                 let scope = edit_scope(&state, next_rev, op_id.clone())?;
                                 intents.push(TaskExecutionIntent::RevisionChanged { scope });
+                            }
+                            TaskEditRuntime::Held { .. } => {
+                                return Err(invalid_transition(
+                                    "active Task edit received held runtime facts",
+                                ));
+                            }
+                        }
+                    }
+                }
+                TaskStatus::Held => {
+                    let Some(TaskEditRuntime::Held {
+                        aggregate,
+                        legacy_scope_repaired,
+                        resume,
+                        stop_op_id,
+                    }) = runtime
+                    else {
+                        return Err(invalid_transition(
+                            "held Task edit requires held runtime facts",
+                        ));
+                    };
+                    let can_resume =
+                        !aggregate && state.held_edit_can_resume(*legacy_scope_repaired);
+                    let reopens = can_resume
+                        || !aggregate && state.held_reason.as_deref() == Some("gate:claim");
+                    let rule = match (*aggregate, state.held_reason.as_deref(), resume.is_some()) {
+                        (true, _, _) => EDIT_HELD_AGGREGATE,
+                        (false, Some("infra"), true) if *legacy_scope_repaired => {
+                            EDIT_HELD_SCOPE_RESUME
+                        }
+                        (false, Some("infra"), false) if *legacy_scope_repaired => {
+                            EDIT_HELD_SCOPE_READY
+                        }
+                        (false, Some("blocked:unclear" | "analysis"), true) => EDIT_HELD_RESUME,
+                        (false, Some("blocked:unclear" | "analysis"), false) => EDIT_HELD_READY,
+                        (false, Some("gate:claim"), _) => EDIT_HELD_CLAIM_GATE,
+                        (false, _, true) if can_resume => EDIT_HELD_GATE_RESUME,
+                        (false, _, false) if can_resume => EDIT_HELD_GATE_READY,
+                        (
+                            false,
+                            Some(
+                                "blocked:owner_stop" | "budget" | "provider" | "infra"
+                                | "dependency" | "children" | "gate:budget_extend",
+                            ),
+                            _,
+                        ) => EDIT_HELD_KEEP,
+                        _ => EDIT_HELD_OTHER,
+                    };
+                    rule.apply_task(&mut state)?;
+                    state.rev = next_rev;
+                    if reopens {
+                        state.held_reason = None;
+                    } else if *aggregate
+                        && !matches!(
+                            state.held_reason.as_deref(),
+                            Some(
+                                "blocked:owner_stop"
+                                    | "budget"
+                                    | "provider"
+                                    | "infra"
+                                    | "dependency"
+                            )
+                        )
+                    {
+                        state.held_reason = Some("children".to_owned());
+                    }
+                    if let Some(resume) = resume {
+                        let (attempt, continuation) = resume.as_ref();
+                        if !can_resume
+                            || attempt.role != AttemptRole::Executor
+                            || attempt.task != state.task_id
+                            || attempt.r#gen != state.r#gen
+                            || continuation.wait_for_budget
+                        {
+                            return Err(invalid_transition(
+                                "held Task edit cannot use this resume",
+                            ));
+                        }
+                        let mut attempt = attempt.clone();
+                        attempt.authorized_rev = next_rev;
+                        let scope = stop_scope(&attempt, continuation.op_id.clone())?;
+                        state.current_attempt = Some(attempt);
+                        intents.push(check_continuation(&mut state, &scope, continuation)?);
+                    } else if let Some(attempt) = state.current_attempt.as_mut() {
+                        if (reopens || attempt.role != AttemptRole::Executor)
+                            && matches!(
+                                attempt.status,
+                                AttemptStatus::Starting | AttemptStatus::Running
+                            )
+                        {
+                            ATTEMPT_STOP.apply(&mut attempt.status)?;
+                            intents.push(TaskExecutionIntent::Stop {
+                                scope: stop_scope(attempt, stop_op_id.clone())?,
+                                reason: "task_edit".to_owned(),
+                            });
+                        } else if attempt.status == AttemptStatus::Parked {
+                            if reopens || attempt.role != AttemptRole::Executor {
+                                ATTEMPT_CANCEL_PARKED.apply(&mut attempt.status)?;
+                            } else {
+                                attempt.authorized_rev = next_rev;
                             }
                         }
                     }
@@ -1367,6 +1579,7 @@ pub fn reduce_task_execution(
         TaskExecutionEvent::AnalysisResolved {
             scope,
             cancelled,
+            aggregate,
             resume,
         } => {
             let analyst = validate_current_attempt(&state, scope)?;
@@ -1382,6 +1595,9 @@ pub fn reduce_task_execution(
             state.held_reason = None;
             state.status = if *cancelled {
                 TaskStatus::Cancelled
+            } else if *aggregate {
+                state.held_reason = Some("children".to_owned());
+                TaskStatus::Held
             } else {
                 TaskStatus::Ready
             };
@@ -1392,6 +1608,7 @@ pub fn reduce_task_execution(
             }
             if let Some((executor, continuation)) = resume {
                 if *cancelled
+                    || *aggregate
                     || executor.role != AttemptRole::Executor
                     || executor.task != state.task_id
                     || executor.r#gen != state.r#gen
@@ -1412,7 +1629,13 @@ pub fn reduce_task_execution(
                 )?);
             }
         }
-        TaskExecutionEvent::ReviewVerdictAccepted { scope, stop_op_id } => {
+        TaskExecutionEvent::ReviewVerdictAccepted {
+            scope,
+            stop_op_id,
+            approved,
+            owner_gate,
+            code_candidate,
+        } => {
             if state.status != TaskStatus::Review {
                 return Err(invalid_transition("Task is not awaiting a review verdict"));
             }
@@ -1427,8 +1650,95 @@ pub fn reduce_task_execution(
                 scope: stop_scope(attempt, stop_op_id.clone())?,
                 reason: "review_verdict".to_owned(),
             });
-            state.status = TaskStatus::Held;
-            state.held_reason = Some("gate:accept_review".to_owned());
+            if *approved {
+                state.status = if *owner_gate {
+                    state.held_reason = Some("gate:accept_review".to_owned());
+                    TaskStatus::Held
+                } else if *code_candidate {
+                    TaskStatus::Queued
+                } else {
+                    TaskStatus::Done
+                };
+            }
+        }
+        TaskExecutionEvent::ReviewRejectionResolved {
+            scope,
+            has_children,
+            escalate,
+            resume,
+        } => {
+            let reviewer = validate_current_attempt(&state, scope)?;
+            if state.status != TaskStatus::Review
+                || reviewer.role != AttemptRole::Reviewer
+                || reviewer.status != AttemptStatus::Stopped
+            {
+                return Err(invalid_transition(
+                    "review rejection requires drained reviewer custody",
+                ));
+            }
+            if *escalate {
+                state.status = TaskStatus::Held;
+                state.held_reason = Some("analysis".to_owned());
+            } else if *has_children {
+                state.status = TaskStatus::Held;
+                state.held_reason = Some("children".to_owned());
+            } else if let Some((executor, continuation)) = resume {
+                if executor.role != AttemptRole::Executor
+                    || executor.task != state.task_id
+                    || executor.r#gen != state.r#gen
+                    || executor.authorized_rev != state.rev
+                    || executor.status != AttemptStatus::Parked
+                {
+                    return Err(invalid_transition(
+                        "review continuation requires the parked executor",
+                    ));
+                }
+                let executor_scope = stop_scope(executor, continuation.op_id.clone())?;
+                state.current_attempt = Some(executor.clone());
+                state.status = TaskStatus::Running;
+                intents.push(check_continuation(
+                    &mut state,
+                    &executor_scope,
+                    continuation,
+                )?);
+            } else {
+                state.status = TaskStatus::Ready;
+            }
+        }
+        TaskExecutionEvent::ReviewExpired {
+            scope,
+            stop_op_id,
+            exhausted,
+            runtime_exited,
+        } => {
+            if state.status != TaskStatus::Review {
+                return Err(invalid_transition("Task is not awaiting review"));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.role != AttemptRole::Reviewer
+                || !matches!(
+                    attempt.status,
+                    AttemptStatus::Starting | AttemptStatus::Running
+                )
+            {
+                return Err(invalid_transition(
+                    "review TTL requires the active reviewer",
+                ));
+            }
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, stop_op_id.clone())?,
+                reason: if *runtime_exited {
+                    "review_runtime_exited"
+                } else {
+                    "review_ttl"
+                }
+                .to_owned(),
+            });
+            if *exhausted {
+                state.status = TaskStatus::Held;
+                state.held_reason = Some("infra".to_owned());
+            }
         }
         TaskExecutionEvent::AggregateChildrenDone => {
             if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("children")
@@ -1440,26 +1750,6 @@ pub fn reduce_task_execution(
             state.status = TaskStatus::Review;
             state.held_reason = None;
             state.current_attempt = None;
-        }
-        TaskExecutionEvent::AggregateReviewAccepted { scope, stop_op_id } => {
-            if state.status != TaskStatus::Review {
-                return Err(invalid_transition(
-                    "Task is not awaiting an aggregate review verdict",
-                ));
-            }
-            let attempt = current_attempt_mut(&mut state, scope)?;
-            if attempt.role != AttemptRole::Reviewer || attempt.status != AttemptStatus::Running {
-                return Err(invalid_transition(
-                    "aggregate review verdict requires a running reviewer",
-                ));
-            }
-            ATTEMPT_STOP.apply(&mut attempt.status)?;
-            intents.push(TaskExecutionIntent::Stop {
-                scope: stop_scope(attempt, stop_op_id.clone())?,
-                reason: "review_verdict".to_owned(),
-            });
-            state.status = TaskStatus::Done;
-            state.held_reason = None;
         }
         TaskExecutionEvent::AggregateReviewRejected {
             scope,
@@ -1508,10 +1798,11 @@ pub fn reduce_task_execution(
             route_failure,
             native_work,
             stop_op_id,
+            auxiliary_exhausted,
         } => {
             let proven_absent = *native_work == NativeWorkEvidence::ConfirmedAbsent;
             let resuming = RESUME_ROUTE.applies(state.status);
-            let executor = validate_current_attempt(&state, scope)?.role == AttemptRole::Executor;
+            let role = validate_current_attempt(&state, scope)?.role;
             let (refund, stop_scope) = {
                 let attempt = current_attempt_mut(&mut state, scope)?;
                 if attempt.status != AttemptStatus::Starting {
@@ -1541,7 +1832,10 @@ pub fn reduce_task_execution(
             if refund {
                 state.attempts_left = state.attempts_left.saturating_add(1);
             }
-            if executor {
+            if role == AttemptRole::Reviewer && *auxiliary_exhausted {
+                state.status = TaskStatus::Held;
+                state.held_reason = Some("infra".to_owned());
+            } else if role == AttemptRole::Executor {
                 if !route_failure {
                     state.launch_failures = state.launch_failures.saturating_add(1);
                 }
