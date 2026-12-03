@@ -2066,7 +2066,7 @@ mod runtime {
                    AND kind='stop' AND scope_json=?7
                    AND (state='planned' OR (state IN ('sending','unknown') AND
                        (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*'
-                        OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?2 AND t.plan_pending_id=?1))))",
+                        OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?3 AND t.plan_pending_id=?1))))",
                         params![
                             scope.op_id,
                             now,
