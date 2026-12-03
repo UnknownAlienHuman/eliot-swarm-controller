@@ -289,7 +289,7 @@ target = "operations.md"
 take = "keep is_terminal for ui.rs/chat_ui callers and the positive-list, env_clear editor launcher only if workflow editing keeps Open in editor; remove timer/script Run presentation with scripts_ui at stage12"
 why = "is_terminal has callers outside scripts_ui; timers_in/running_timers/outcome_line are script-run UI only. Editor helpers accept only absolute approved .exe and a small GUI environment, so they are not arbitrary script execution"
 src = "checked"
-edits = [{ stage = 12, what = "remove script timer and Run status helpers with the script screen; migrate is_terminal only if client state exposes a shared terminal predicate", refs = ["apps/swarm-desktop/src/scripts.rs:21-67", "apps/swarm-desktop/src/scripts.rs:189-226", "apps/swarm-desktop/src/ui/scripts_ui.rs:197-201", "apps/swarm-desktop/src/ui/scripts_ui.rs:281", "apps/swarm-desktop/src/ui/scripts_ui.rs:378", "apps/swarm-desktop/src/ui.rs:902", "apps/swarm-desktop/src/ui/chat_ui.rs:1300"], symbols = ["running_timers", "editor_executable", "editor_command", "is_terminal", "outcome_line"] }]
+edits = [{ stage = 12, what = "remove script timer and Run status helpers with the script screen; migrate is_terminal only if client state exposes a shared terminal predicate", refs = ["apps/swarm-desktop/src/scripts.rs:21-67", "apps/swarm-desktop/src/scripts.rs:189-226", "apps/swarm-desktop/src/ui/scripts_ui.rs:198-202", "apps/swarm-desktop/src/ui/scripts_ui.rs:282", "apps/swarm-desktop/src/ui/scripts_ui.rs:379", "apps/swarm-desktop/src/ui.rs:903", "apps/swarm-desktop/src/ui/chat_ui.rs:1300"], symbols = ["running_timers", "editor_executable", "editor_command", "is_terminal", "outcome_line"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/state.rs"
@@ -1542,7 +1542,7 @@ target = "operations.md"
 take = "best-effort standard/debug diagnostics with allow-listed IDs, typed counts, SecretPolicy redaction, 32 KiB record bound and 1 MiB current/rotated private file"
 why = "diagnostics are explicitly non-authoritative: write failure disables this sink and never changes settlement/ack/custody; keep bounded evidence separate from Store replay and Task events"
 src = "checked"
-edits = [{ stage = 12, what = "keep private bounded/rotated logs and exact-ID admission-refusal lookup; never log payloads, prompts/output, env or raw plugin frames", refs = ["crates/eliot-daemon/src/logging.rs:1-38", "crates/eliot-daemon/src/logging.rs:77-139", "crates/eliot-daemon/src/logging.rs:392-582", "crates/eliot-daemon/src/logging.rs:599-731"], symbols = ["init", "logging::record", "write_record", "encode_record", "admission_refusal", "LogFile"] }]
+edits = [{ stage = 12, what = "keep private bounded/rotated logs and exact-ID admission-refusal lookup; never log payloads, prompts/output, env or raw plugin frames", refs = ["crates/eliot-daemon/src/logging.rs:1-39", "crates/eliot-daemon/src/logging.rs:78-140", "crates/eliot-daemon/src/logging.rs:393-583", "crates/eliot-daemon/src/logging.rs:600-732"], symbols = ["init", "logging::record", "write_record", "encode_record", "admission_refusal", "LogFile"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/maintenance.rs"
@@ -1946,7 +1946,7 @@ target = "operations.md"
 take = "advisory claims persist in Store but never start work; notify only on fresh conflict admission. `who` composes bounded roster, live claims, current Git edits/dirty paths, frozen-base commits and shared-checkout dirty attribution"
 why = "the current roster and attribution are Agent/generation based. Keep claims advisory and preserve permission/redaction/byte bounds, then project onto Task/Attempt and managed-worktree ownership in operations"
 src = "checked"
-edits = [{ stage = 12, what = "rewrite claim holder identity and `who` projection from Agent/workspace rows to Task/Attempt/worktree while retaining advisory-only semantics and bounded response", refs = ["crates/eliot-daemon/src/router/attribution.rs:44-107", "crates/eliot-daemon/src/router/attribution.rs:109-200", "crates/eliot-daemon/src/router/attribution.rs:220-269", "crates/eliot-daemon/src/router/attribution.rs:272-330", "crates/eliot-daemon/src/router/attribution.rs:332-431"], symbols = ["claim_set", "claim_list", "claim_release", "router::Router::who", "gather_who_inputs", "notify_claim_conflicts", "build_who_worker", "build_shared_workspaces"] }]
+edits = [{ stage = 12, what = "rewrite claim holder identity and `who` projection from Agent/workspace rows to Task/Attempt/worktree while retaining advisory-only semantics and bounded response", refs = ["crates/eliot-daemon/src/router/attribution.rs:46-121", "crates/eliot-daemon/src/router/attribution.rs:123-221", "crates/eliot-daemon/src/router/attribution.rs:241-290", "crates/eliot-daemon/src/router/attribution.rs:293-351", "crates/eliot-daemon/src/router/attribution.rs:353-452"], symbols = ["claim_set", "claim_list", "claim_release", "router::Router::who", "gather_who_inputs", "notify_claim_conflicts", "build_who_worker", "build_shared_workspaces"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/auth.rs"
@@ -2691,7 +2691,12 @@ target = "config.md"
 take = "Run dispatch: scoped token, pre-spawn source verification, bounded/redacted output, bounded JSONL action records, and applied/failed/unknown settlement"
 why = "этот файл владеет execution/settlement произвольных Runs, а не только timer registration. Этап 12 заменяет Run actions на поддерживаемые cron/on_event triggers; чистое окружение, custody и unknown outcome принадлежат runtime этапа 6"
 src = "checked"
-edits = [{ stage = 6, what = "Resolve the explicit ProcessProfile and selected SecretRef before process launch. Preserve role-environment scrubbing, bounded output and unproven-effect settlement for the legacy Run executor.", refs = ["crates/eliot-daemon/src/scripts.rs:21-80", "crates/eliot-daemon/src/scripts.rs:108-210", "crates/eliot-daemon/src/scripts.rs:251-278", "crates/eliot-daemon/src/scripts.rs:370-386"], symbols = ["execute_dispatched", "scrub_role_environment", "parse_script_output", "settle_unknown"] }, { stage = 12, what = "удалить старый произвольный Run/JSONL action executor после подключения cron/on_event trigger actions", refs = ["crates/eliot-daemon/src/scripts.rs:21-207", "crates/eliot-daemon/src/scripts.rs:324-368"], symbols = ["execute_dispatched", "parse_script_output"] }]
+edits = [
+  { stage = 6, what = "Resolve the explicit ProcessProfile and selected SecretRef before process launch. Preserve role-environment scrubbing, bounded output and unproven-effect settlement for the legacy Run executor.", refs = ["crates/eliot-daemon/src/scripts.rs:21-80", "crates/eliot-daemon/src/scripts.rs:108-210", "crates/eliot-daemon/src/scripts.rs:251-278", "crates/eliot-daemon/src/scripts.rs:370-386"], symbols = ["execute_dispatched", "scrub_role_environment", "parse_script_output", "settle_unknown"] },
+  { stage = 12, what = "удалить старый произвольный Run/JSONL action executor после подключения cron/on_event trigger actions", refs = ["crates/eliot-daemon/src/scripts.rs:22-208", "crates/eliot-daemon/src/scripts.rs:325-369"], symbols = ["execute_dispatched", "parse_script_output"] },
+  { stage = 6, what = "не передавать role/owner ambient authority дочернему процессу; clean ProcessProfile, scoped SecretRef, process custody и unknown settlement должны принадлежать runtime", refs = ["crates/eliot-daemon/src/scripts.rs:21-80", "crates/eliot-daemon/src/scripts.rs:108-210", "crates/eliot-daemon/src/scripts.rs:251-278", "crates/eliot-daemon/src/scripts.rs:370-386"], symbols = ["execute_dispatched", "scrub_role_environment", "parse_script_output", "settle_unknown"] },
+  { stage = 12, what = "удалить старый произвольный Run/JSONL action executor после подключения cron/on_event trigger actions", refs = ["crates/eliot-daemon/src/scripts.rs:22-208", "crates/eliot-daemon/src/scripts.rs:325-369"], symbols = ["execute_dispatched", "parse_script_output"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/auth.rs"
@@ -2710,7 +2715,7 @@ stage = 12
 take = "удалить script.list/read/save; workflow edit пишет целую проверенную ревизию в Store с expected_rev/id, а не редактирует файл скрипта"
 why = "файл редактирует существующие scripts только в approved roots с path/secret guard и expected SHA-256; workflow.toml имеет отдельный versioned Store writer, поэтому этот API не является его заменой"
 src = "checked"
-edits = [{ stage = 12, what = "удалить специализированный script editor; сохранить общий workflow/config version admission", refs = ["crates/eliot-daemon/src/scripts/edit.rs:1-20", "crates/eliot-daemon/src/scripts/edit.rs:144-226", "crates/eliot-daemon/src/scripts/edit.rs:322-412"], symbols = ["scripts::edit::list", "scripts::edit::read", "save", "known_secret", "encode_like"] }]
+edits = [{ stage = 12, what = "удалить специализированный script editor; сохранить общий workflow/config version admission", refs = ["crates/eliot-daemon/src/scripts/edit.rs:1-21", "crates/eliot-daemon/src/scripts/edit.rs:145-227", "crates/eliot-daemon/src/scripts/edit.rs:323-419"], symbols = ["scripts::edit::list", "scripts::edit::read", "save", "known_secret", "encode_like"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/freeze.rs"
@@ -2720,7 +2725,7 @@ target = "config.md"
 take = "owner-approved Run snapshot: resolve interpreter/path, capture bounded source receipts, freeze event context and allow-listed env/cwd, reject known secrets, reverify source/grant before spawn"
 why = "freezing implementation is the authority and source-integrity boundary for event Runs. Trigger rewrite must preserve a bounded action contract and source/secret checks; arbitrary script engine remains deferred"
 src = "checked"
-edits = [{ stage = 12, what = "replace arbitrary script freeze with frozen/validated cron and on_event action definitions; retain exact source/revision/secret boundaries for supported actions", refs = ["crates/eliot-daemon/src/scripts/freeze.rs:65-155", "crates/eliot-daemon/src/scripts/freeze.rs:158-285", "crates/eliot-daemon/src/scripts/freeze.rs:313-360", "crates/eliot-daemon/src/scripts/freeze.rs:547-562"], symbols = ["freeze_project_run", "freeze_global_run", "verify_project_run", "verify_global_run", "validate_run_environment", "capture_file"] }]
+edits = [{ stage = 12, what = "replace arbitrary script freeze with frozen/validated cron and on_event action definitions; retain exact source/revision/secret boundaries for supported actions", refs = ["crates/eliot-daemon/src/scripts/freeze.rs:66-156", "crates/eliot-daemon/src/scripts/freeze.rs:159-286", "crates/eliot-daemon/src/scripts/freeze.rs:314-361", "crates/eliot-daemon/src/scripts/freeze.rs:548-563"], symbols = ["freeze_project_run", "freeze_global_run", "verify_project_run", "verify_global_run", "validate_run_environment", "capture_file"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/scripts/process.rs"
