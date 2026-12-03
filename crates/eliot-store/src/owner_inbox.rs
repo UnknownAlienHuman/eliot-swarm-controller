@@ -225,7 +225,7 @@ pub(crate) fn project_item(
     if kind == OwnerInboxKind::Stuck
         && (subject.starts_with("runtime-journal:")
             || subject.starts_with("runtime-adoption:")
-            || subject.starts_with("daemon-restart:")
+            || super::coordination::is_daemon_incident_subject(subject)
             || subject.starts_with("update-stop:"))
     {
         let mut items = Vec::new();
@@ -633,7 +633,8 @@ fn project_supervisor_waits(
             "SELECT thread,delivery_id,admitted_at,text FROM messages
          WHERE recipient=0 AND owner_wait_closed_at IS NULL
            AND (thread GLOB 'runtime-journal:*' OR thread GLOB 'runtime-adoption:*'
-                OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*')
+                OR thread GLOB 'update-stop:*' OR thread GLOB 'daemon-restart:*'
+                OR thread GLOB 'daemon-panic:*')
            AND (?1 IS NULL OR thread=?1)",
         )
         .map_err(sql_error)?;
@@ -656,7 +657,9 @@ fn project_supervisor_waits(
                 vec![action("inspect", "task.get", json!({"task_id": task_id}))],
             ),
             [_, "retention", name] if !name.is_empty() => (true, Vec::new()),
-            ["daemon-restart", id] if ulid::Ulid::from_string(id).is_ok() => (true, Vec::new()),
+            ["daemon-restart" | "daemon-panic", id] if ulid::Ulid::from_string(id).is_ok() => {
+                (true, Vec::new())
+            }
             ["update-stop", id] if !id.is_empty() => (
                 false,
                 vec![action("inspect", "command.get", json!({"id": id}))],

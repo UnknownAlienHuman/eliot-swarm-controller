@@ -18,12 +18,10 @@
 //! observing daemon (plugin), never inside the hook. Arbitrary panic
 //! payloads are never classified as safe, even when no policy is available.
 //!
-//! Markers are consumed once: daemon startup loads the latest
-//! `daemon.panicked` marker into `daemon.status` and deletes it; status
-//! reads consume validated `plugin.panicked` markers. Plugin error
-//! settlement also reads only the exact owned plugin's stderr pipe.
-//! Restart exhaustion uses a separate manager record, retired after the
-//! corresponding Owner Envelope commits.
+//! Daemon startup commits an Owner Envelope for each valid daemon marker
+//! before consuming it. Status and diagnosis can display the latest one from
+//! that startup. Plugin error settlement reads only the exact owned plugin's
+//! stderr pipe. Restart exhaustion has its own manager evidence and identity.
 
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -32,6 +30,7 @@ use eliot_core::{
 };
 use eliot_plugin::sync::LockExt;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
@@ -461,16 +460,9 @@ pub(crate) fn write_marker(dir: &Path, marker: &CrashMarker) {
     }
 }
 
-/// Read and consume (delete) every valid marker of one code, oldest first.
-/// Published but malformed markers are discarded. Temporary files and
-/// files with an inconclusive read failure stay available for later reads.
-fn take_markers(dir: &Path, code: &str, policy: &SecretPolicy) -> Vec<CrashMarker> {
-    let mut markers = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return markers;
-    };
+fn marker_paths(dir: &Path, code: &str) -> std::io::Result<Vec<PathBuf>> {
     let prefix = format!("{code}-");
-    let mut paths: Vec<PathBuf> = entries
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(std::result::Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .map(|entry| entry.path())
@@ -481,13 +473,28 @@ fn take_markers(dir: &Path, code: &str, policy: &SecretPolicy) -> Vec<CrashMarke
         })
         .collect();
     paths.sort();
+    Ok(paths)
+}
+
+fn read_marker(path: &Path, code: &str) -> eliot_core::Result<Option<CrashMarker>> {
+    match crate::platform::data_dir::read_private_bytes(path, MAX_MARKER_BYTES) {
+        Ok(bytes) => Ok(serde_json::from_slice::<CrashMarker>(&bytes)
+            .ok()
+            .filter(|marker| marker.code == code && marker.validate().is_ok())),
+        Err(error) if error.code == ErrorCode::SourceIntegrity => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read and consume legacy plugin markers. Keep inconclusive reads for retry.
+fn take_markers(dir: &Path, code: &str, policy: &SecretPolicy) -> Vec<CrashMarker> {
+    let mut markers = Vec::new();
+    let Ok(paths) = marker_paths(dir, code) else {
+        return markers;
+    };
     for path in paths {
-        let parsed = match crate::platform::data_dir::read_private_bytes(&path, MAX_MARKER_BYTES) {
-            Ok(bytes) => serde_json::from_slice::<CrashMarker>(&bytes)
-                .ok()
-                .filter(|marker| marker.code == code && marker.validate().is_ok()),
-            Err(error) if error.code == ErrorCode::SourceIntegrity => None,
-            Err(_) => continue,
+        let Ok(parsed) = read_marker(&path, code) else {
+            continue;
         };
         if std::fs::remove_file(path).is_ok() {
             if let Some(marker) = parsed {
@@ -506,12 +513,98 @@ fn take_markers(dir: &Path, code: &str, policy: &SecretPolicy) -> Vec<CrashMarke
     markers
 }
 
-/// Previous-run crash for `daemon.status` and startup output: the latest
-/// consumed `daemon.panicked` marker, redacted with the daemon secrets.
-/// Consumption is once-only: files are deleted on read.
-pub(crate) fn load_previous_crash(data_root: &Path, policy: &SecretPolicy) -> Option<CrashMarker> {
-    let mut markers = take_markers(&crash_dir(data_root), "daemon.panicked", policy);
-    markers.pop().map(|marker| redact_marker(marker, policy))
+/// Import each private panic marker under its original identity before removal.
+pub(crate) fn import_daemon_panics(
+    data_root: &Path,
+    store: &mut eliot_store::Store,
+    policy: &SecretPolicy,
+) -> eliot_core::Result<Option<CrashMarker>> {
+    let dir = crash_dir(data_root);
+    let unavailable = || {
+        eliot_core::Error::new(
+            ErrorCode::SourceIntegrity,
+            "Daemon panic evidence is unavailable",
+        )
+    };
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => eliot_client::data_dir::validate_private_root(&dir)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unavailable()),
+    }
+    let wait = eliot_core::api::OwnerWait {
+        reason: policy.redact_text("The Swarm daemon panicked before shutdown."),
+        next_step: policy.redact_text("Swarm has restarted and will reconcile retained work."),
+        next_at_ms: None,
+        owner_action: Some(policy.redact_text(CrashMarker::DAEMON_RECOVERY_ACTION)),
+    };
+    let mut latest: Option<CrashMarker> = None;
+    let paths = marker_paths(&dir, "daemon.panicked").map_err(|_| unavailable())?;
+    for path in paths.into_iter().take(MAX_MARKERS_PER_CODE) {
+        let marker = match read_marker(&path, "daemon.panicked") {
+            Ok(marker) => marker,
+            Err(error) => {
+                crate::logging::record(policy, "daemon.panic_evidence_pending", &[], Some(&error));
+                continue;
+            }
+        };
+        let incident = marker
+            .and_then(|marker| panic_marker_id(&path, marker.timestamp).map(|id| (marker, id)));
+        let malformed = incident.is_none();
+        if let Some((marker, incident)) = incident {
+            store.record_daemon_panic(incident, &wait, marker.timestamp)?;
+            if latest
+                .as_ref()
+                .is_none_or(|previous| previous.timestamp <= marker.timestamp)
+            {
+                latest = Some(marker);
+            }
+        }
+        // An interrupted removal leaves the original id ready for Store replay.
+        match std::fs::remove_file(path) {
+            Ok(()) if malformed => crate::logging::record(
+                policy,
+                "daemon.crash_marker_discarded",
+                &[("operation", "daemon.panicked")],
+                None,
+            ),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => crate::logging::record(
+                policy,
+                "daemon.panic_evidence_pending",
+                &[],
+                Some(&unavailable()),
+            ),
+            _ => {}
+        }
+    }
+    Ok(latest.map(|marker| redact_marker(marker, policy)))
+}
+
+fn panic_marker_id(path: &Path, timestamp: i64) -> Option<ulid::Ulid> {
+    let name = path.file_name()?.to_str()?;
+    let identity = name
+        .strip_prefix("daemon.panicked-")?
+        .strip_suffix(".json")?;
+    let (pid, rest) = identity.split_once('-')?;
+    let process = pid.parse::<u32>().ok()?;
+    let (when, sequence) = rest
+        .split_once('-')
+        .map_or((rest, None), |(when, sequence)| (when, Some(sequence)));
+    if process == 0 || pid != process.to_string() || when != timestamp.to_string() {
+        return None;
+    }
+    // Older daemons wrote the same identity without a sequence suffix.
+    if let Some(sequence) = sequence
+        && sequence.parse::<u64>().ok()?.to_string() != sequence
+    {
+        return None;
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let mut entropy = [0; 16];
+    entropy[6..].copy_from_slice(&digest[..10]);
+    Some(ulid::Ulid::from_parts(
+        u64::try_from(timestamp).ok()?,
+        u128::from_be_bytes(entropy),
+    ))
 }
 
 /// Read, redact and consume plugin panic markers for the status snapshot.

@@ -42,6 +42,10 @@ const VAR_SET_METHOD: &str = "var.set";
 pub(super) const RUNTIME_JOURNAL_WAIT_REASON: &str =
     "The Runtime journal is full of unacknowledged source batches";
 
+pub(super) fn is_daemon_incident_subject(subject: &str) -> bool {
+    subject.starts_with("daemon-restart:") || subject.starts_with("daemon-panic:")
+}
+
 pub(super) fn owner_wait_delivery_on(
     connection: &rusqlite::Connection,
     blocker: &str,
@@ -428,13 +432,34 @@ impl Store {
         wait: &eliot_core::api::OwnerWait,
         occurred_at: i64,
     ) -> Result<()> {
-        let subject = format!("daemon-restart:{incident}");
+        self.record_daemon_incident(&format!("daemon-restart:{incident}"), wait, occurred_at)
+    }
+
+    pub fn record_daemon_panic(
+        &mut self,
+        incident: ulid::Ulid,
+        wait: &eliot_core::api::OwnerWait,
+        occurred_at: i64,
+    ) -> Result<()> {
+        self.ensure_writer_healthy()?;
+        let result =
+            self.record_daemon_incident(&format!("daemon-panic:{incident}"), wait, occurred_at);
+        self.fault_on_persistence_error(&result);
+        result
+    }
+
+    fn record_daemon_incident(
+        &mut self,
+        subject: &str,
+        wait: &eliot_core::api::OwnerWait,
+        occurred_at: i64,
+    ) -> Result<()> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        if owner_wait_delivery_on(&tx, &subject)?.is_none() {
-            sync_owner_wait_tx(&tx, &subject, Some(wait), occurred_at)?;
+        if owner_wait_delivery_on(&tx, subject)?.is_none() {
+            sync_owner_wait_tx(&tx, subject, Some(wait), occurred_at)?;
         }
         commit_transaction(tx, &self.write_faulted)
     }

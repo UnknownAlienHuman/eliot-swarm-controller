@@ -1,6 +1,8 @@
 use super::*;
 
-use eliot_core::api::{TaskDefinition, TaskKind, TaskMode};
+use eliot_core::api::{
+    TASK_RECORD_TEXT_PAGE_BYTES, TaskDefinition, TaskKind, TaskMode, TaskReportScope, TaskResult,
+};
 
 pub(crate) fn render_task_definition(
     id: &str,
@@ -52,6 +54,59 @@ pub(crate) fn render_task_definition(
         text.push('\n');
     }
     Ok(text)
+}
+
+/// Render a bounded next-input packet from the caller's committed Task read.
+/// A receipt from an earlier revision or Attempt is never context for this one.
+pub(crate) fn render_task_input_context(
+    scope: &eliot_core::CommandScope,
+    definition: &TaskDefinition,
+    result: Option<&TaskResult>,
+    policy: &SecretPolicy,
+) -> Result<String> {
+    const EVIDENCE_BYTES: usize = 4096;
+    const HEADING: &str = "\n\n# Current Task context from Swarm\n";
+    const OMITTED: &str =
+        "\n[Task context shortened. See the Task card for the complete definition.]\n";
+
+    let evidence = result
+        .filter(|result| {
+            let recorded = match result {
+                TaskResult::Change { scope, .. } | TaskResult::NoChange { scope, .. } => scope,
+                TaskResult::Report {
+                    scope: TaskReportScope::Attempt(scope),
+                    ..
+                } => scope,
+                TaskResult::Report { .. } => return false,
+            };
+            recorded.rev == scope.rev && recorded.execution_scope() == scope.execution_scope()
+        })
+        .map(|result| {
+            let encoded = serde_json::to_string(result).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Task context evidence could not be encoded",
+                )
+            })?;
+            Ok::<_, Error>(format!(
+                "\n\n# Current Task result evidence excerpt\n{}",
+                policy.redact_bounded(&encoded, EVIDENCE_BYTES)
+            ))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let brief = render_task_definition(&scope.task, scope.rev, definition)?;
+    let brief = policy.redact_text(&brief);
+    let available = TASK_RECORD_TEXT_PAGE_BYTES - HEADING.len() - evidence.len();
+    let mut packet = String::from(HEADING);
+    if brief.len() > available {
+        packet.push_str(&brief[..brief.floor_char_boundary(available - OMITTED.len())]);
+        packet.push_str(OMITTED);
+    } else {
+        packet.push_str(&brief);
+    }
+    packet.push_str(&evidence);
+    Ok(packet)
 }
 use eliot_core::ErrorCode;
 use eliot_store::{

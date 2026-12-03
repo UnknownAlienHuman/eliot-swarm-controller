@@ -2343,6 +2343,30 @@ fn qualification_credential_selector(
     stand_home: Option<&std::path::Path>,
 ) -> Result<CredentialRouteSelector> {
     let capabilities = HarnessCapabilities::of(harness);
+    if matches!(
+        capabilities.native_route,
+        eliot_core::api::harness::NativeRoute::AuthIntegration
+    ) {
+        // The adapter checks nonsecret native auth metadata at the exact
+        // launch boundary. A path to the owner's login would not prove it.
+        let integration = profile["auth_integration"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty());
+        let local_provider = profile["local_provider"].as_object();
+        let selected_refs: Vec<_> = crate::config::harness_secret_refs(profile).collect();
+        return Ok(CredentialRouteSelector {
+            identity: qualification_metadata_digest(&json!([
+                "auth_integration",
+                integration,
+                profile["local_provider"]["id"],
+                selected_refs
+            ]))?,
+            applicable: (integration.is_some() || local_provider.is_some())
+                && selected_refs
+                    .iter()
+                    .all(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())),
+        });
+    }
     let mut environment = serde_json::Map::new();
     if let Some(native) = capabilities.frozen_store_environment {
         for &selector in native.selectors {
