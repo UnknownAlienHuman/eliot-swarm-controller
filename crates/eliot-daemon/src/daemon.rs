@@ -564,7 +564,7 @@ async fn initialize_runtime(
 
     crate::bootstrap::ensure_hot_start(data_dir.path(), &store, &policy).await?;
 
-    {
+    let previous_crash = {
         let mut writer = store.lock().await;
         if let Err(error) =
             crate::crash::import_restart_failures(data_dir.path(), &mut writer, &policy)
@@ -576,14 +576,16 @@ async fn initialize_runtime(
                 Some(&error),
             );
         }
-    }
+        match crate::crash::import_daemon_panics(data_dir.path(), &mut writer, &policy) {
+            Ok(previous) => previous,
+            Err(error) => {
+                crate::logging::record(&policy, "daemon.panic_evidence_pending", &[], Some(&error));
+                None
+            }
+        }
+    };
 
-    // A previous run's panic is reported once: in the log as
-    // `daemon.panicked` (with when, where and which code in ids), in
-    // `daemon.status`, and in `swarm daemon` startup output. Markers are
-    // consumed on read, so a later restart does not repeat the report.
-    // A WMI-started daemon has no console, so this file is the durable path.
-    if let Some(previous) = crate::crash::load_previous_crash(data_dir.path(), &policy) {
+    if let Some(previous) = previous_crash {
         let when = previous.timestamp;
         let summary = previous.summary();
         crate::logging::record(
