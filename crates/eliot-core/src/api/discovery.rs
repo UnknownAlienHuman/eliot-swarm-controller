@@ -1020,6 +1020,7 @@ checked_requests! {
     super::GoalPauseRequest => super::GoalView, GoalPause;
     super::GoalResumeRequest => super::GoalView, GoalResume;
     super::GoalClearRequest => super::GoalView, GoalClear;
+    super::ProjectBroadcastRequest => super::ProjectBroadcastResponse, ProjectBroadcast;
 }
 
 /// The event reads check their reply against the cursor they read after.
