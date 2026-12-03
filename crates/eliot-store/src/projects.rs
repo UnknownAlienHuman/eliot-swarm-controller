@@ -1588,7 +1588,7 @@ fn list_project_registrations_tx(
     Ok(registrations)
 }
 
-pub(super) fn load_project_registration(
+fn load_project_registration(
     connection: &Connection,
     id: &str,
 ) -> Result<Option<core::api::ProjectRegistrationView>> {

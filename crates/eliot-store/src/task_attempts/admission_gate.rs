@@ -3,8 +3,8 @@
 use super::runtime::decode_runtime_json;
 use super::*;
 use crate::tasks::{
-    open_task_gate_on, require_open_task_gate, set_task_gate_wait_tx, task_gate_event,
-    task_gate_policy_revision,
+    open_task_gate_on, require_open_task_gate, set_executor_replacement_authority_tx,
+    set_task_gate_wait_tx, task_gate_event, task_gate_policy_revision,
 };
 use eliot_core::api::{
     HarnessCapabilities, RouteDefinition, TaskGateDecisionRequest, TaskGateState, TaskGateSubject,
@@ -23,6 +23,8 @@ pub(super) struct ExecutorGate {
     decision_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement: Option<ReplacementAuthority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement_gate_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +59,16 @@ struct PriorExecutor {
     route: AcceptedRouteBinding,
     custody: String,
     quarantined: bool,
+}
+
+struct PriorExecutorRow {
+    route: String,
+    status: String,
+    native_work: String,
+    workspace: String,
+    stop: Option<String>,
+    unresolved: bool,
+    workspace_identity: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +118,9 @@ pub(super) fn claim_sender_admitted_on(
         return Ok(true);
     };
     let mut task = super::super::tasks::task_summary(conn, &scope.task)?;
+    if task.status != TaskStatus::Claimed {
+        return Ok(true);
+    }
     let (workflow_rev, workflow) = super::super::tasks::budget_workflow(conn)?;
     task.r#gen = scope.r#gen - 1;
     if let Some(replacement) = &authority.replacement
@@ -132,7 +147,46 @@ pub(super) fn claim_sender_admitted_on(
         )? == authority.route_basis)
 }
 
+pub(super) fn supersede_unsent_start_tx(
+    tx: &Transaction<'_>,
+    intent: &TaskRuntimeIntent,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<Option<core::ExecutorGateRevocation>> {
+    let scope = &intent.scope;
+    let Some(authority) = claim_authority_on(tx, scope)? else {
+        return Ok(None);
+    };
+    if claim_sender_admitted_on(tx, scope, &intent.attempt.route_binding)? {
+        return Ok(None);
+    }
+    if let Some(gate) = authority.gate {
+        events.push(task_gate_event(tx, &gate, "task.gate_superseded", now)?);
+    }
+    if let Some(mut replacement) = authority.replacement {
+        events.push(task_gate_event(
+            tx,
+            &replacement.view,
+            "task.gate_superseded",
+            now,
+        )?);
+        replacement.view.state = TaskGateState::Superseded;
+        persist_replacement_authority_tx(tx, &scope.task, Some(&replacement))?;
+        return Ok(Some(core::ExecutorGateRevocation::Replacement));
+    }
+    Ok(Some(core::ExecutorGateRevocation::Claim))
+}
+
 impl Store {
+    pub fn executor_start_gate_current(&self, intent: &TaskRuntimeIntent) -> Result<bool> {
+        self.ensure_committed_reads()?;
+        claim_sender_admitted_on(
+            &self.connection,
+            &intent.scope,
+            &intent.attempt.route_binding,
+        )
+    }
+
     pub fn select_task_executor_route(
         &self,
         task: &str,
@@ -156,7 +210,8 @@ impl Store {
                 workflow.gate.claim == "owner" && gate_current_on(conn, &summary, rev, &gate)?
             }
             TaskGateSubject::ReplaceExecutor { .. } => {
-                workflow.gate.replace_executor == "owner"
+                summary.status == TaskStatus::Held
+                    && workflow.gate.replace_executor == "owner"
                     && gate
                         .replacement
                         .as_ref()
@@ -232,6 +287,11 @@ fn replacement_context_on(conn: &Connection, task: &str) -> Result<Option<Replac
     {
         return Ok(Some(replacement.proposal));
     }
+    if let Some(replacement) = pending_replacement_on(conn, task)?
+        && replacement.view.rev == super::super::tasks::task_summary(conn, task)?.rev
+    {
+        return Ok(Some(replacement.proposal));
+    }
     proposed_replacement_on(conn, task)
 }
 
@@ -289,16 +349,28 @@ fn prior_executor_on(
     task: &str,
     attempt: &str,
 ) -> Result<Option<PriorExecutor>> {
-    let row: Option<(String,String,String,String,Option<String>,bool,bool)> = db!(conn.query_row(
+    let row = db!(conn.query_row(
         "SELECT a.route_binding_json,a.status,a.native_work,c.workspace_state,c.stop_proof_json,
                 EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.attempt_id=a.attempt_id
                   AND (i.state IN ('sending','unknown') OR (i.kind='stop' AND i.state='planned'))),
-                c.workspace_json IS NOT NULL
+                c.workspace_json
          FROM task_attempts a JOIN task_attempt_custody c USING(task_id,gen,attempt_id)
          WHERE a.task_id=?1 AND a.attempt_id=?2 AND a.role='executor'",
-        params![task,attempt], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?)),
+        params![task,attempt], |r| Ok(PriorExecutorRow {
+            route:r.get(0)?,status:r.get(1)?,native_work:r.get(2)?,workspace:r.get(3)?,
+            stop:r.get(4)?,unresolved:r.get(5)?,workspace_identity:r.get(6)?,
+        }),
     ).optional());
-    let Some((route, status, native_work, workspace, stop, unresolved, owned)) = row else {
+    let Some(PriorExecutorRow {
+        route,
+        status,
+        native_work,
+        workspace,
+        stop,
+        unresolved,
+        workspace_identity,
+    }) = row
+    else {
         return Ok(None);
     };
     let settled = !unresolved
@@ -306,14 +378,21 @@ fn prior_executor_on(
             || status == "lost" && native_work == "confirmed_absent");
     let quarantined = !settled
         && status == "lost"
-        && owned
+        && workspace_identity.is_some()
         && matches!(workspace.as_str(), "reserved" | "unknown" | "ready");
     if !settled && !quarantined {
         return Ok(None);
     }
     Ok(Some(PriorExecutor {
         route: decode_runtime_json(&route)?,
-        custody: encode_json(&(status, native_work, workspace, stop, unresolved))?,
+        custody: encode_json(&(
+            status,
+            native_work,
+            workspace,
+            workspace_identity,
+            stop,
+            unresolved,
+        ))?,
         quarantined,
     }))
 }
@@ -341,7 +420,7 @@ fn replacement_route_on(
     else {
         return Ok(None);
     };
-    let Some(project) = super::super::projects::load_project_registration(conn, project)? else {
+    let Some(project) = super::super::projects::project_registration_tx(conn, project)? else {
         return Ok(None);
     };
     let fallback = source.fallback.iter().find_map(|id| {
@@ -374,13 +453,22 @@ fn replacement_basis_on(
         return Ok(None);
     };
     let applies = match &proposal.reason {
-        ReplacementReason::Provider { hold_scope } => provider_holds::task_route_hold_on(conn, &prior.route, None)?
-            .is_some_and(|(scope, _)| &scope == hold_scope),
+        ReplacementReason::Provider { hold_scope } => {
+            provider_holds::task_route_hold_on(conn, &prior.route, None)?
+                .is_some_and(|(scope, _)| &scope == hold_scope)
+        }
         ReplacementReason::Analysis { verdict_id } => db!(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects WHERE task_id=?1 AND rev=?2 AND gen=?3
-               AND executor_attempt_id=?4 AND json_extract(verdict,'$.request.id')=?5
+            "SELECT EXISTS(SELECT 1 FROM task_analysis_subjects WHERE task_id=?1 AND rev=?2
+               AND gen=(SELECT gen FROM task_attempts WHERE task_id=?1 AND attempt_id=?3)
+               AND executor_attempt_id=?3 AND json_extract(verdict,'$.request.id')=?4
                AND json_extract(verdict,'$.request.verdict') IN ('replace','restart_clean'))",
-            params![task.task_id,task.rev,task.r#gen,proposal.prior_attempt_id,verdict_id], |row| row.get::<_,bool>(0),
+            params![
+                task.task_id,
+                task.rev,
+                proposal.prior_attempt_id,
+                verdict_id
+            ],
+            |row| row.get::<_, bool>(0),
         )),
     };
     if !applies {
@@ -389,12 +477,16 @@ fn replacement_basis_on(
     let Some(route_basis) = route_basis_on(conn, &task.project_id, route, Some(proposal))? else {
         return Ok(None);
     };
-    let source = definitions::routes(conn)?.definition.and_then(|routes| {
-        routes
-            .route
-            .into_iter()
-            .find(|candidate| candidate.id == prior.route.route_id)
-    });
+    let source = if matches!(proposal.reason, ReplacementReason::Provider { .. }) {
+        definitions::routes(conn)?.definition.and_then(|routes| {
+            routes
+                .route
+                .into_iter()
+                .find(|candidate| candidate.id == prior.route.route_id)
+        })
+    } else {
+        None
+    };
     let basis = encode_json(&(
         task.rev,
         task.r#gen,
@@ -438,9 +530,26 @@ pub(super) fn approved_replacement_on(
     conn: &Connection,
     task: &str,
 ) -> Result<Option<ReplacementAuthority>> {
-    Ok(read_executor_gate_on(conn, task)?
-        .and_then(|gate| gate.replacement)
+    Ok(pending_replacement_on(conn, task)?
         .filter(|replacement| replacement.view.state == TaskGateState::Approved))
+}
+
+fn pending_replacement_on(conn: &Connection, task: &str) -> Result<Option<ReplacementAuthority>> {
+    let raw: Option<String> = db!(conn.query_row(
+        "SELECT json_extract(counters,'$.executor_replacement') FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0),
+    ));
+    raw.as_deref().map(decode_runtime_json).transpose()
+}
+
+fn persist_replacement_authority_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    authority: Option<&ReplacementAuthority>,
+) -> Result<()> {
+    let raw = authority.map(encode_json).transpose()?;
+    set_executor_replacement_authority_tx(tx, task, raw.as_deref())
 }
 
 pub(super) fn refresh_replacement_for_claim_tx(
@@ -450,16 +559,19 @@ pub(super) fn refresh_replacement_for_claim_tx(
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<Option<ReplacementAuthority>> {
-    let Some(gate) = read_executor_gate_on(tx, &task.task_id)? else {
+    let Some(mut replacement) = approved_replacement_on(tx, &task.task_id)? else {
         return Ok(None);
     };
-    let Some(replacement) = gate
-        .replacement
-        .as_ref()
-        .filter(|r| r.view.state == TaskGateState::Approved)
-    else {
+    if task.rev != replacement.view.rev {
+        persist_replacement_authority_tx(tx, &task.task_id, None)?;
+        events.push(task_gate_event(
+            tx,
+            &replacement.view,
+            "task.gate_superseded",
+            now,
+        )?);
         return Ok(None);
-    };
+    }
     let (revision, workflow) = super::super::tasks::budget_workflow(tx)?;
     let TaskGateSubject::ReplaceExecutor { route_binding, .. } = &replacement.view.subject else {
         return Err(missing_route());
@@ -470,56 +582,41 @@ pub(super) fn refresh_replacement_for_claim_tx(
         .as_ref()
         .map(AcceptedRouteBinding::scope)
         .transpose()?;
-    if replacement_current_on(tx, task, revision, replacement)?
+    if replacement_current_on(tx, task, revision, &replacement)?
         && scoped_route
             .as_ref()
             .is_none_or(|scope| scope == &approved_route_scope)
         && (workflow.gate.replace_executor == "auto" || replacement.decision_id.is_some())
     {
-        return Ok(Some(replacement.clone()));
+        return Ok(Some(replacement));
     }
-    let old_kind = if matches!(gate.view.subject, TaskGateSubject::Claim { .. }) {
-        "claim"
-    } else {
-        "replace_executor"
-    };
-    set_task_gate_wait_tx(tx, &task.task_id, old_kind, None, None)?;
-    let mut state = load_task_execution_state_on(tx, &task.task_id)?;
-    state.status = TaskStatus::Held;
-    state.held_reason = Some(
-        match replacement.proposal.reason {
-            ReplacementReason::Provider { .. } => "provider",
-            ReplacementReason::Analysis { .. } => REPLACE_WAIT,
-        }
-        .to_owned(),
-    );
-    super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
-    // A settled analysis verdict remains the proposal when a new Gate is needed.
-    if matches!(
-        replacement.proposal.reason,
-        ReplacementReason::Analysis { .. }
-    ) {
-        let retained = ExecutorGate {
-            view: replacement.view.clone(),
-            basis: replacement.basis.clone(),
-            qualification: gate.qualification,
-            decision_id: replacement.decision_id.clone(),
-            replacement: Some(replacement.clone()),
-        };
-        write_replacement_gate_tx(tx, &task.task_id, &retained)?;
+    if let Some(gate) = read_executor_gate_on(tx, &task.task_id)? {
+        write_claim_gate_tx(tx, &task.task_id, None)?;
+        events.push(task_gate_event(
+            tx,
+            &gate.view,
+            "task.gate_superseded",
+            now,
+        )?);
     }
-    super::super::tasks::sync_task_wait_tx(tx, &task.task_id, state.held_reason.as_deref(), now)?;
     events.push(task_gate_event(
         tx,
-        &gate.view,
+        &replacement.view,
         "task.gate_superseded",
         now,
     )?);
+    replacement.view.state = TaskGateState::Superseded;
+    persist_replacement_authority_tx(tx, &task.task_id, Some(&replacement))?;
+    let mut state = load_task_execution_state_on(tx, &task.task_id)?;
+    state.status = TaskStatus::Held;
+    state.held_reason = Some(REPLACE_WAIT.to_owned());
+    super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
+    super::super::tasks::sync_task_wait_tx(tx, &task.task_id, Some("replacement_route"), now)?;
     Ok(None)
 }
 
 pub(super) fn consume_replacement_gate_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
-    set_task_gate_wait_tx(tx, task, "replace_executor", None, None)
+    persist_replacement_authority_tx(tx, task, None)
 }
 
 fn decide_replacement_gate_tx(
@@ -532,13 +629,20 @@ fn decide_replacement_gate_tx(
     now: i64,
 ) -> Result<Vec<Event>> {
     let replacement = gate.replacement.as_mut().ok_or_else(missing_route)?;
+    let TaskGateSubject::ReplaceExecutor { route_binding, .. } = &gate.view.subject else {
+        return Err(missing_route());
+    };
+    let provider_wait = matches!(
+        replacement.proposal.reason,
+        ReplacementReason::Provider { .. }
+    ) && task.held_reason.as_deref() == Some("provider");
     if task.status != TaskStatus::Held
-        || task.held_reason.as_deref() != Some(REPLACE_WAIT)
+        || (task.held_reason.as_deref() != Some(REPLACE_WAIT) && !provider_wait)
         || workflow.gate.replace_executor != "owner"
         || !replacement_current_on(tx, task, workflow_rev, replacement)?
         || (request.reject.is_none()
-            && definitions::check_route_qualification(tx, &gate.qualification)?
-                != RouteQualificationStatus::Qualified)
+            && (!qualified_binding_matches(tx, route_binding, &gate.qualification)?
+                || provider_holds::task_route_hold_on(tx, route_binding, None)?.is_some()))
     {
         return Err(Error::new(
             ErrorCode::StaleSubject,
@@ -569,11 +673,14 @@ fn decide_replacement_gate_tx(
             Some("replacement_gate_rejected"),
             now,
         )?;
+        write_replacement_gate_tx(tx, &task.task_id, gate)?;
         Vec::new()
     } else {
-        authorize_replacement_tx(tx, task, replacement, now)?
+        let events = authorize_replacement_tx(tx, task, replacement, now)?;
+        persist_replacement_authority_tx(tx, &task.task_id, Some(replacement))?;
+        set_task_gate_wait_tx(tx, &task.task_id, "replace_executor", None, None)?;
+        events
     };
-    write_replacement_gate_tx(tx, &task.task_id, gate)?;
     Ok(events)
 }
 
@@ -607,6 +714,47 @@ fn write_replacement_gate_tx(tx: &Transaction<'_>, task: &str, gate: &ExecutorGa
     )
 }
 
+pub(super) fn supersede_provider_gate_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let mut events = Vec::new();
+    if let Some(gate) = read_executor_gate_on(tx, task)?
+        && gate.replacement.as_ref().is_some_and(|replacement| {
+            matches!(
+                replacement.proposal.reason,
+                ReplacementReason::Provider { .. }
+            )
+        })
+    {
+        set_task_gate_wait_tx(tx, task, "replace_executor", None, None)?;
+        events.push(task_gate_event(
+            tx,
+            &gate.view,
+            "task.gate_superseded",
+            now,
+        )?);
+    }
+    if let Some(replacement) = pending_replacement_on(tx, task)?
+        && matches!(
+            replacement.proposal.reason,
+            ReplacementReason::Provider { .. }
+        )
+    {
+        persist_replacement_authority_tx(tx, task, None)?;
+        if replacement.view.state != TaskGateState::Superseded {
+            events.push(task_gate_event(
+                tx,
+                &replacement.view,
+                "task.gate_superseded",
+                now,
+            )?);
+        }
+    }
+    Ok(events)
+}
+
 impl Store {
     pub fn task_replacement_candidate(&self, task: &str) -> Result<Option<TaskClaimCandidate>> {
         self.ensure_committed_reads()?;
@@ -622,8 +770,9 @@ impl Store {
         let Some(proposal) = replacement_context_on(&self.connection, task)? else {
             return Ok(None);
         };
-        if replacement_route_on(&self.connection, &summary.project_id, &proposal)?.is_none()
-            || prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none()
+        if read_executor_gate_on(&self.connection, task)?.is_none()
+            && (replacement_route_on(&self.connection, &summary.project_id, &proposal)?.is_none()
+                || prior_executor_on(&self.connection, task, &proposal.prior_attempt_id)?.is_none())
         {
             return Ok(None);
         }
@@ -683,6 +832,10 @@ impl Store {
                     "task.gate_superseded",
                     now,
                 )?);
+                if let Some(mut replacement) = gate.replacement {
+                    replacement.view.state = TaskGateState::Superseded;
+                    persist_replacement_authority_tx(tx, &task.task_id, Some(&replacement))?;
+                }
             }
             let (Some(route), Some(qualification)) =
                 (&input.route_binding, &input.qualification_binding)
@@ -697,9 +850,23 @@ impl Store {
             };
             let Some((basis, quarantined)) = replacement_basis_on(tx, &task, &proposal, route)?
             else {
+                super::super::tasks::sync_task_wait_tx(
+                    tx,
+                    &task.task_id,
+                    Some("replacement_route"),
+                    now,
+                )?;
                 return Ok(events);
             };
-            if !qualified_binding_matches(tx, route, qualification)? {
+            if !qualified_binding_matches(tx, route, qualification)?
+                || provider_holds::task_route_hold_on(tx, route, None)?.is_some()
+            {
+                super::super::tasks::sync_task_wait_tx(
+                    tx,
+                    &task.task_id,
+                    Some("replacement_route"),
+                    now,
+                )?;
                 return Ok(events);
             }
             let reason = match &proposal.reason {
@@ -728,24 +895,29 @@ impl Store {
                 quarantined,
             };
             if owner {
-                let mut state = load_task_execution_state_on(tx, &task.task_id)?;
-                state.held_reason = Some(REPLACE_WAIT.to_owned());
-                super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
+                if task.held_reason.as_deref() != Some("provider") {
+                    let mut state = load_task_execution_state_on(tx, &task.task_id)?;
+                    state.held_reason = Some(REPLACE_WAIT.to_owned());
+                    super::super::tasks::apply_task_execution_state_tx(tx, &state, now)?;
+                }
                 super::super::tasks::sync_task_wait_tx(tx, &task.task_id, Some(REPLACE_WAIT), now)?;
+                persist_replacement_authority_tx(tx, &task.task_id, None)?;
+                write_replacement_gate_tx(
+                    tx,
+                    &task.task_id,
+                    &ExecutorGate {
+                        view: view.clone(),
+                        basis,
+                        qualification: qualification.clone(),
+                        decision_id: None,
+                        replacement: Some(replacement),
+                        replacement_gate_id: None,
+                    },
+                )?;
             } else {
                 events.extend(authorize_replacement_tx(tx, &task, &replacement, now)?);
+                persist_replacement_authority_tx(tx, &task.task_id, Some(&replacement))?;
             }
-            write_replacement_gate_tx(
-                tx,
-                &task.task_id,
-                &ExecutorGate {
-                    view: view.clone(),
-                    basis,
-                    qualification: qualification.clone(),
-                    decision_id: None,
-                    replacement: Some(replacement),
-                },
-            )?;
             events.push(task_gate_event(
                 tx,
                 &view,
@@ -782,7 +954,10 @@ pub(super) fn selected_executor_route_on(
     conn: &Connection,
     project: &str,
 ) -> Result<Option<(i64, RouteDefinition)>> {
-    let Some(project) = super::super::projects::load_project_registration(conn, project)? else {
+    if project.is_empty() {
+        return Ok(None);
+    }
+    let Some(project) = super::super::projects::project_registration_tx(conn, project)? else {
         return Ok(None);
     };
     let accepted = definitions::routes(conn)?;
@@ -837,12 +1012,7 @@ fn route_basis_on(
         .filter_map(|id| routes.route.iter().find(|candidate| &candidate.id == id))
         .collect();
     let scope = binding.scope()?;
-    let basis = encode_json(&(
-        route.clone(),
-        fallbacks,
-        routes.account.get(&route.account),
-        scope,
-    ))?;
+    let basis = encode_json(&(&route, fallbacks, routes.account.get(&route.account), scope))?;
     Ok(Some(core::task_revision_digest(basis.as_bytes())))
 }
 
@@ -855,24 +1025,26 @@ fn gate_current_on(
     let TaskGateSubject::Claim { route_binding } = &gate.view.subject else {
         return Ok(false);
     };
+    let replacement = approved_replacement_on(conn, &task.task_id)?;
     Ok(task.status == TaskStatus::Held
         && task.held_reason.as_deref() == Some(CLAIM_WAIT)
         && task.rev == gate.view.rev
         && task.r#gen == gate.view.r#gen
         && workflow_rev == gate.view.workflow_rev
         && task_gate_policy_revision(conn, &task.task_id)? == gate.view.policy_rev
+        && replacement.as_ref().map(|replacement| &replacement.view.id)
+            == gate.replacement_gate_id.as_ref()
         && route_basis_on(
             conn,
             &task.project_id,
             route_binding,
-            gate.replacement
+            replacement
                 .as_ref()
                 .map(|replacement| &replacement.proposal),
         )?
         .as_ref()
             == Some(&gate.basis)
-        && gate
-            .replacement
+        && replacement
             .as_ref()
             .map(|replacement| replacement_current_on(conn, task, workflow_rev, replacement))
             .transpose()?
@@ -953,9 +1125,6 @@ pub(super) fn open_claim_gate_tx(
             .map(|replacement| &replacement.proposal),
     )?
     .ok_or_else(missing_route)?;
-    if replacement.is_some() {
-        set_task_gate_wait_tx(tx, &task.task_id, "replace_executor", None, None)?;
-    }
     let gate = ExecutorGate {
         view: open_task_gate_on(
             tx,
@@ -968,7 +1137,8 @@ pub(super) fn open_claim_gate_tx(
         basis,
         qualification,
         decision_id: None,
-        replacement,
+        replacement: None,
+        replacement_gate_id: replacement.map(|replacement| replacement.view.id),
     };
     let mut state = load_task_execution_state_on(tx, &task.task_id)?;
     state.status = TaskStatus::Held;

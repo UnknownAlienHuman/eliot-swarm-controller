@@ -2939,6 +2939,40 @@ fn project_task_owner_wait(
         json!({"task_id": row.task_id}),
     ));
     let mut detail = row.detail;
+    let mut executor_gate_id = None;
+    if row.status == TaskStatus::Held
+        && matches!(wait.reason.as_str(), "gate:claim" | "gate:replace_executor")
+        && let Some(gate) = crate::Store::claim_task_gate_on(db, &row.task_id)?
+        && gate.state == TaskGateState::Open
+    {
+        let (route, evidence) = match &gate.subject {
+            TaskGateSubject::Claim { route_binding } => {
+                (&route_binding.route_id, "Executor claim".to_owned())
+            }
+            TaskGateSubject::ReplaceExecutor {
+                prior_attempt_id,
+                reason,
+                route_binding,
+            } => (
+                &route_binding.route_id,
+                format!("Executor replacement for {prior_attempt_id} ({reason})"),
+            ),
+            _ => {
+                return Err(crate::Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Invalid executor Gate subject",
+                ));
+            }
+        };
+        detail = Some(format!("{evidence} on route {route}."));
+        choices.push(action(
+            "approve_executor",
+            "task.gate.decide",
+            json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id}),
+        ));
+        choices.push(action("reject_executor", "task.gate.decide", json!({"task_id":row.task_id,"expected_rev":gate.rev,"gate_id":gate.id,"reject":"Declined executor admission."})));
+        executor_gate_id = Some(gate.id);
+    }
     if let Some(id) = &delivery
         && row.status == TaskStatus::Held
     {
@@ -2959,7 +2993,7 @@ fn project_task_owner_wait(
             |detail| format!("{detail}\n{evidence}"),
         ));
     }
-    let binding = json!([
+    let mut binding = json!([
         row.project_id,
         row.rev,
         row.status,
@@ -2973,6 +3007,11 @@ fn project_task_owner_wait(
         wait,
         detail,
     ]);
+    if let Some(gate_id) = executor_gate_id
+        && let Some(values) = binding.as_array_mut()
+    {
+        values.push(json!(gate_id));
+    }
     let mut projected = item(
         OwnerInboxKind::TaskWait,
         format!("task:{}", row.task_id),

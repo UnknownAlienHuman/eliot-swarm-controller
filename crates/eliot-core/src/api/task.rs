@@ -256,6 +256,7 @@ pub enum TaskGateState {
     Open,
     Approved,
     Rejected,
+    Superseded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]

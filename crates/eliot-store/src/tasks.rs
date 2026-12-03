@@ -3606,6 +3606,19 @@ pub(super) fn set_task_gate_wait_tx(
     Ok(())
 }
 
+pub(super) fn set_executor_replacement_authority_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    authority: Option<&str>,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET counters=CASE WHEN ?2 IS NULL THEN json_remove(counters,'$.executor_replacement')
+         ELSE json_set(counters,'$.executor_replacement',json(?2)) END WHERE id=?1",
+        params![task,authority],
+    ));
+    Ok(())
+}
+
 pub(super) fn set_publication_result_tx(
     tx: &Transaction<'_>,
     task: &str,

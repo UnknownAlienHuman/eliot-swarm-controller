@@ -849,6 +849,23 @@ impl Router {
         {
             return self.reconcile_edited_task_start(&intent).await;
         }
+        if intent.attempt.role == AttemptRole::Executor
+            && intent.dispatch_state == TaskDispatchState::Planned
+        {
+            let gate_current = self
+                .inner
+                .store
+                .lock()
+                .await
+                .executor_start_gate_current(&intent)?;
+            if !gate_current {
+                let error = Error::new(
+                    ErrorCode::ProfileError,
+                    "Executor Gate basis changed before start",
+                );
+                return self.refuse_task_start(&scope, true, &error).await;
+            }
+        }
         let (qualification, project, task_md) = match self.task_start_inputs(&intent).await {
             Ok(inputs) => inputs,
             Err(error) if transient_admission_change(&error) => return Ok(()),

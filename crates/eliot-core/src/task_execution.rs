@@ -573,6 +573,9 @@ pub enum TaskExecutionEvent {
         stop_op_id: String,
         #[serde(default)]
         auxiliary_exhausted: bool,
+        /// An unsent executor start lost its approved admission basis.
+        #[serde(default)]
+        gate_superseded: Option<ExecutorGateRevocation>,
     },
     ClaimTtl {
         scope: CommandScope,
@@ -747,6 +750,14 @@ pub enum TaskExecutionFact {
 pub enum TaskLaunchFailureClass {
     Route,
     Other,
+    GateSuperseded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutorGateRevocation {
+    Claim,
+    Replacement,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -834,6 +845,8 @@ lifecycle_rules! {
         EDIT_HELD_OTHER: [Held] "edit" ["held_other"] => None;
         LAUNCH_OK: [Claimed] "launch_ok" ["first_running"] => Some(TaskStatus::Running);
         LAUNCH_ROUTE: [Claimed] "launch_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
+        LAUNCH_CLAIM_GATE_STALE: [Claimed] "launch_failed" ["claim_gate_superseded"] => Some(TaskStatus::Ready);
+        LAUNCH_REPLACEMENT_GATE_STALE: [Claimed] "launch_failed" ["replacement_gate_superseded"] => Some(TaskStatus::Held), "gate:replace_executor";
         LAUNCH_RETRY: [Claimed] "launch_failed" ["other_below_limit"] => Some(TaskStatus::Ready);
         LAUNCH_LIMIT: [Claimed] "launch_failed" ["other_at_limit"] => Some(TaskStatus::Held), "infra";
         RESUME_ROUTE: [Running] "resume_failed" ["route_failure"] => Some(TaskStatus::Held), "provider";
@@ -1947,10 +1960,20 @@ pub fn reduce_task_execution(
             native_work,
             stop_op_id,
             auxiliary_exhausted,
+            gate_superseded,
         } => {
             let proven_absent = *native_work == NativeWorkEvidence::ConfirmedAbsent;
             let resuming = RESUME_ROUTE.applies(state.status);
             let role = validate_current_attempt(&state, scope)?.role;
+            if gate_superseded.is_some()
+                && (role != AttemptRole::Executor
+                    || !proven_absent
+                    || state.status != TaskStatus::Claimed)
+            {
+                return Err(invalid_transition(
+                    "Gate supersession requires a proven unsent executor start",
+                ));
+            }
             let (refund, stop_scope) = {
                 let attempt = current_attempt_mut(&mut state, scope)?;
                 if attempt.status != AttemptStatus::Starting {
@@ -1983,6 +2006,12 @@ pub fn reduce_task_execution(
             if role == AttemptRole::Reviewer && *auxiliary_exhausted {
                 state.status = TaskStatus::Held;
                 state.held_reason = Some("infra".to_owned());
+            } else if let Some(revocation) = gate_superseded {
+                match revocation {
+                    ExecutorGateRevocation::Claim => LAUNCH_CLAIM_GATE_STALE,
+                    ExecutorGateRevocation::Replacement => LAUNCH_REPLACEMENT_GATE_STALE,
+                }
+                .apply_task(&mut state)?;
             } else if role == AttemptRole::Executor {
                 if !route_failure {
                     state.launch_failures = state.launch_failures.saturating_add(1);
@@ -2009,7 +2038,9 @@ pub fn reduce_task_execution(
             }
             facts.push(TaskExecutionFact::LaunchFailed {
                 scope: scope.clone(),
-                class: if *route_failure {
+                class: if gate_superseded.is_some() {
+                    TaskLaunchFailureClass::GateSuperseded
+                } else if *route_failure {
                     TaskLaunchFailureClass::Route
                 } else {
                     TaskLaunchFailureClass::Other

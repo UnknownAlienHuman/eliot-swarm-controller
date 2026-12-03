@@ -2127,6 +2127,11 @@ mod runtime {
                 if auxiliary_exhausted {
                     super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
                 }
+                let mut gate_events = Vec::new();
+                let gate_superseded = if state.status == TaskStatus::Claimed && intent.attempt.role == AttemptRole::Executor
+                    && intent.dispatch_state == TaskDispatchState::Planned && current_start_absent {
+                    super::admission_gate::supersede_unsent_start_tx(tx, &intent, now, &mut gate_events)?
+                } else { None };
                 let transition = reduce_task_execution(
                     &state,
                     &TaskExecutionEvent::LaunchRefused {
@@ -2135,10 +2140,14 @@ mod runtime {
                         native_work,
                         stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted,
+                        gate_superseded,
                     },
                 )?;
                 let mut events = persist_task_execution_transition_tx(tx, &transition, intent.qualification_binding.as_ref(), now)?;
-                let message = if route_failure {
+                events.extend(gate_events);
+                let message = if gate_superseded.is_some() {
+                    "The approved executor basis changed before launch. Swarm will recheck admission before trying another start."
+                } else if route_failure {
                     "The selected route refused launch. Review its qualification and availability."
                 } else if transition.state.status == TaskStatus::Held {
                     "Repeated launch failures held the Task. Review its Workspace and launch configuration."
@@ -2485,6 +2494,7 @@ mod runtime {
                         scope: start.clone(), route_failure: false,
                         native_work: intent.attempt.native_work, stop_op_id: stop_op_id.to_owned(),
                         auxiliary_exhausted: false,
+                        gate_superseded:None,
                     }
                 } else if state.status == TaskStatus::Review && intent.attempt.role == AttemptRole::Reviewer {
                     let exhausted = super::super::tasks::record_review_restart_tx(tx, &start.task)?;
@@ -4993,7 +5003,13 @@ pub(super) fn continue_task_provider_tx(
             trial: probe_hold.is_some(),
         },
     )?;
-    let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+    let mut events = admission_gate::supersede_provider_gate_tx(tx, task, now)?;
+    events.extend(persist_task_execution_transition_tx(
+        tx,
+        &transition,
+        None,
+        now,
+    )?);
     if let Some(hold) = probe_hold {
         super::provider_holds::reserve_task_probe_tx(tx, hold, &scope, now)?;
     } else {
@@ -6050,16 +6066,9 @@ impl Store {
                 (Some(route),Some(qualification)) => {
                     let current_route = admission_gate::selected_for_task_on(tx, &input.task_id, &definition.project_id)?;
                     current_route.is_some_and(|(_, current)| current.id==route.route_id
-                        && current.harness==route.harness
-                        && current.model==route.model && current.account==route.account_id
-                        && qualification.target.route_id==route.route_id
-                        && qualification.target.harness==route.harness
-                        && qualification.target.model==route.model
-                        && qualification.target.account_id==route.account_id
-                        && qualification.target.process_profile_id==route.process_profile_id
-                        && qualification.target.process_profile_rev.as_deref()==Some(route.process_profile_rev.as_str())
-                        && qualification.version.as_deref()==Some(route.verified_version.as_str()))
-                        && definitions::check_route_qualification(tx,qualification)?==RouteQualificationStatus::Qualified
+                        && current.harness==route.harness && current.model==route.model
+                        && current.account==route.account_id)
+                        && admission_gate::qualified_binding_matches(tx, route, qualification)?
                 }
                 _ => false,
             };
@@ -6133,7 +6142,8 @@ impl Store {
                 } else {
                     transition.state = current.clone();
                 }
-            } else if replacement.is_some() && transition.state.status == TaskStatus::Claimed {
+            }
+            if replacement.is_some() && transition.state.status == TaskStatus::Claimed {
                 admission_gate::consume_replacement_gate_tx(tx, &input.task_id)?;
             }
             let budget_events = if budget_blocked {

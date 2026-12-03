@@ -192,6 +192,7 @@ edits = [
   { stage = 6, what = "Extend the existing start/revision/stop intent owner with adopted Runtime identity and exact receipts. Keep the Task rev, Workspace, capacity and source fences.", refs = ["crates/eliot-store/src/task_attempts.rs:85", "crates/eliot-store/src/task_attempts.rs:881", "crates/eliot-store/src/task_attempts.rs:996", "crates/eliot-store/src/task_attempts.rs:1234", "crates/eliot-store/src/task_attempts.rs:1274", "crates/eliot-store/src/task_attempts.rs:1446", "crates/eliot-store/src/task_attempts.rs:1562", "crates/eliot-store/src/task_attempts.rs:1951", "crates/eliot-store/src/task_attempts.rs:2088", "crates/eliot-store/src/task_attempts.rs:2206", "crates/eliot-store/src/task_attempts.rs:2477", "crates/eliot-store/src/task_attempts.rs:5428"] },
   { stage = 7, what = "Reuse budget approval, claim admission, scoped revision and custody receipt owners for Task controls.", refs = ["crates/eliot-store/src/task_attempts.rs:332", "crates/eliot-store/src/task_attempts.rs:1072", "crates/eliot-store/src/task_attempts.rs:1497", "crates/eliot-store/src/task_attempts.rs:2172", "crates/eliot-store/src/task_attempts.rs:3850", "crates/eliot-store/src/task_attempts.rs:5826"] },
   { stage = 7, what = "Reuse scope, capacity, budget and parked native custody when a merge rejection can continue the prior executor.", refs = ["crates/eliot-store/src/task_attempts.rs:4502"] },
+  { stage = 7, what = "Check claim and replacement authority while admitting the original start and refund a proven unsent start after supersession.", refs = ["crates/eliot-store/src/task_attempts.rs:1500", "crates/eliot-store/src/task_attempts.rs:5942"], symbols = ["begin_task_start", "claim_task", "settle_task_launch_refused"] },
 ]
 
 [[entry]]
@@ -6446,3 +6447,4 @@ target = "task-controller.md"
 take = "Bind executor claim and replacement Gates to the selected route, proposal, custody and policy. Recheck the committed decision before start."
 why = "The Task controller uses the existing claim transaction and original Start intent for effects and recovery."
 src = "checked"
+edits = [{ stage = 7, what = "Open typed claim and replacement Gates, and revalidate their original Start authority at dispatch.", refs = ["crates/eliot-store/src/task_attempts/admission_gate.rs:112", "crates/eliot-store/src/task_attempts/admission_gate.rs:755", "crates/eliot-store/src/task_attempts/admission_gate.rs:1072"], symbols = ["claim_sender_admitted_on", "reconcile_task_replacement", "open_claim_gate_tx"] }]

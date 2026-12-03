@@ -135,7 +135,7 @@ impl Store {
                     let workflow = task_verdict_workflow(tx,&scope.task)?;
                     let gate = match request.verdict {
                         TaskVerdictDecision::Replace | TaskVerdictDecision::RestartClean
-                            if workflow.gate.replace_executor == "owner" => Some("replace_executor".to_owned()),
+                            if !aggregate && workflow.gate.analysis_verdict == "auto" => Some("replace_executor".to_owned()),
                         TaskVerdictDecision::Edit | TaskVerdictDecision::Split => Some("analysis_verdict".to_owned()),
                         _ if workflow.gate.analysis_verdict == "owner" => Some("analysis_verdict".to_owned()),
                         _ => None,
