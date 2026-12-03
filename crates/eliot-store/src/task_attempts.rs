@@ -3476,6 +3476,7 @@ impl Store {
                 "task.cancel",
                 &digest,
                 payload,
+                policy,
                 &value,
                 &events,
                 now,

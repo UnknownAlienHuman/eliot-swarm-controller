@@ -40,6 +40,15 @@ struct ControlRecord {
     after: i64,
     context: String,
     outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submission: Option<ControlSubmission>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlSubmission {
+    at: i64,
+    data: Value,
 }
 
 const TASK_SUMMARY_COLUMNS: &str = "
@@ -197,6 +206,7 @@ impl Store {
                 method,
                 &digest,
                 payload,
+                secrets,
                 &value,
                 std::slice::from_ref(&event),
                 now,
@@ -403,15 +413,48 @@ impl Store {
 
     /// Decode the frame before boot releases any effect. The file reader checks
     /// its own length, checksum chain and independently stored endpoint.
-    pub fn task_control_coordinates(raw: &str) -> Result<(i64, String, i64, i64)> {
+    pub fn task_control_coordinates(raw: &str) -> Result<(i64, String, i64, i64, i64)> {
         let record = decode_control(raw)?;
-        Ok((record.seq, record.previous, record.before, record.after))
+        let first_boundary = record.before - i64::from(record.submission.is_some());
+        Ok((
+            record.seq,
+            record.previous,
+            first_boundary,
+            record.before,
+            record.after,
+        ))
     }
 
     /// Boot-only replay through normal admission. The transaction checks the
     /// exact regenerated frame before committing any restored mutation.
     pub fn replay_task_control(&mut self, raw: &str, secrets: &core::SecretPolicy) -> Result<()> {
         let record = decode_control(raw)?;
+        if let Some(submission) = &record.submission
+            && self.high_water()? == record.before - 1
+        {
+            if secrets.contains_native_value(&submission.data) {
+                return Err(control_error("owner submission contains a credential"));
+            }
+            // The original RPC committed this audit Event before entering its
+            // Task handler. Preserve the same boundary during recovery.
+            self.task_write(|tx| {
+                let event = insert_daemon_event(
+                    tx,
+                    submission.at,
+                    "owner.submitted",
+                    "owner",
+                    None,
+                    None,
+                    submission.data.clone(),
+                )?;
+                if event.seq != record.before {
+                    return Err(control_error(
+                        "replayed owner submission has a different Event sequence",
+                    ));
+                }
+                Ok(())
+            })?;
+        }
         let hash = core::task_revision_digest(raw.as_bytes());
         self.connection
             .execute_batch(&format!(
@@ -466,7 +509,7 @@ impl Store {
     pub fn record_task_control_notice(&mut self, message: &str, now: i64) -> Result<()> {
         self.task_write(|tx| {
             let exists: bool = db!(tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE kind='x.user.notify' AND source='task.control'
+                "SELECT EXISTS(SELECT 1 FROM events WHERE kind='x.user.notify' AND family='task.control'
                                AND json_extract(data,'$.message')=?1)",
                 [message], |row| row.get(0),
             ));
@@ -496,6 +539,11 @@ fn decode_control(raw: &str) -> Result<ControlRecord> {
         || record.after < record.before
         || record.payload.get("id").and_then(Value::as_str) != Some(&record.id)
         || canonical::digest(&record.payload)? != record.digest
+        || record.submission.as_ref().is_some_and(|submission| {
+            record.before == 0
+                || submission.data.get("method").and_then(Value::as_str) != Some(&record.method)
+                || submission.data.get("mutation_id").and_then(Value::as_str) != Some(&record.id)
+        })
     {
         return Err(control_error(
             "owner control frame failed identity or ordering checks",
@@ -570,6 +618,7 @@ pub(super) fn record_task_control_tx(
     method: &str,
     digest: &[u8],
     payload: Value,
+    secrets: &core::SecretPolicy,
     response: &TaskMutationResponse,
     events: &[Event],
     at: i64,
@@ -578,6 +627,21 @@ pub(super) fn record_task_control_tx(
         return Ok(());
     };
     let (previous_seq, previous) = control_position(tx, false)?;
+    let submission: Option<(i64, String)> =
+        db!(tx.query_row(
+        "SELECT ts,data FROM events WHERE seq=?1 AND kind='owner.submitted' AND family='owner'
+         AND json_extract(data,'$.method')=?2 AND json_extract(data,'$.mutation_id')=?3",
+        params![before, method, response.id], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional());
+    let submission = submission
+        .map(|(at, data)| -> Result<_> {
+            Ok(ControlSubmission {
+                at,
+                data: decode(&data)?,
+            })
+        })
+        .transpose()?
+        .filter(|entry| !secrets.contains_native_value(&entry.data));
     let record = ControlRecord {
         version: 1,
         seq: previous_seq
@@ -594,6 +658,7 @@ pub(super) fn record_task_control_tx(
         after: event_high_water(tx)?,
         context,
         outcome: core::task_revision_digest(encode_json(&(response, events))?.as_bytes()),
+        submission,
     };
     let raw = encode_json(&record)?;
     if raw.len() > MAX_CONTROL_RECORD {

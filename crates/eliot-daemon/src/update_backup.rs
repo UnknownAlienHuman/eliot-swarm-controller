@@ -127,7 +127,7 @@ fn check_control_suffix(file: &mut File, start: u64, expected: &[u8]) -> Result<
 pub(crate) fn drain_task_controls(root: &Path, store: &mut Store) -> Result<()> {
     while let Some((seq, hash, raw)) = store.next_task_control(0)? {
         let watermark = store.task_control_watermark()?;
-        let (frame_seq, previous, _, _) = Store::task_control_coordinates(&raw)?;
+        let (frame_seq, previous, _, _, _) = Store::task_control_coordinates(&raw)?;
         if Some(seq) != watermark.0.checked_add(1)
             || frame_seq != seq
             || previous != watermark.1
@@ -225,9 +225,9 @@ pub(crate) fn recover_task_controls(
     for seq in 1..=head.seq {
         let offset = reader.stream_position().map_err(journal_io)?;
         read_control_frame(&mut reader, &mut raw, head.end)?;
-        let (record, previous, before, after) =
+        let (record, previous, first_boundary, before, after) =
             Store::task_control_coordinates(control_text(&raw)?)?;
-        if record != seq || previous != hash || before < last_event {
+        if record != seq || previous != hash || first_boundary < last_event {
             return Err(control_gap(format!(
                 "record {seq} breaks journal or Store event order"
             )));
@@ -250,7 +250,7 @@ pub(crate) fn recover_task_controls(
             }
             pending = store.next_task_control(seq)?;
         } else {
-            if before != replay_event {
+            if replay_event != first_boundary && replay_event != before {
                 return Err(control_gap(format!(
                     "record {seq} needs Store events through {before}; ordered evidence ends at {replay_event}"
                 )));
@@ -298,7 +298,7 @@ pub(crate) fn recover_task_controls(
         while reader.stream_position().map_err(journal_io)? < head.end {
             read_control_frame(&mut reader, &mut raw, head.end)?;
             let raw = control_text(&raw)?;
-            let (seq, _, _, _) = Store::task_control_coordinates(raw)?;
+            let (seq, _, _, _, _) = Store::task_control_coordinates(raw)?;
             store.replay_task_control(raw, secrets).map_err(|error| {
                 control_gap(format!(
                     "replay of record {seq} stopped ({})",
