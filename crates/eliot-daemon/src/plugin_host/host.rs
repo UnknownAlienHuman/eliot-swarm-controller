@@ -19,8 +19,8 @@ use crate::platform::OwnedChild;
 use crate::platform::custody::{AgentCustodies, AgentSpawnError, LocalPeer};
 use actor::run_agent_inner;
 use eliot_core::{
-    Agent, Command, ContextItem, Error, InjectPoint, Result, SecretPolicy, SourceGap, SourceGapAck,
-    StderrSource,
+    Agent, Command, ContextItem, Error, ExecutionScope, InjectPoint, ProcessExit, ProcessIdentity,
+    Result, SecretPolicy, SourceGap, SourceGapAck, StderrSource,
     api::{ArtifactKind, ArtifactView},
 };
 use eliot_plugin::{
@@ -220,6 +220,15 @@ struct AgentKey {
     generation: i64,
 }
 
+impl AgentKey {
+    fn execution_scope(&self) -> ExecutionScope {
+        ExecutionScope::AgentGeneration {
+            agent_id: self.id.clone(),
+            generation: self.generation,
+        }
+    }
+}
+
 /// The observed loss evidence deferred while a force command settles: the
 /// truthful cause with its process exit status and stderr tail together.
 /// Retention is first-writer-wins so an independently observed root exit is
@@ -299,11 +308,127 @@ impl Drop for ForceStopGuard {
 
 struct RuntimeEntry {
     sender: mpsc::Sender<RuntimeMessage>,
-    client: PluginClient,
     start_command_id: String,
     verbs: HashSet<String>,
+    endpoint: PluginEndpoint,
+}
+
+#[derive(Clone)]
+struct PluginEndpoint {
+    client: PluginClient,
     stderr: StderrView,
     source_credentials: Arc<[String]>,
+}
+
+struct TaskPluginEntry {
+    endpoint: PluginEndpoint,
+    process: Arc<AsyncMutex<TaskPluginProcess>>,
+    identity: ProcessIdentity,
+    instance_dir: PathBuf,
+}
+
+struct TaskPluginProcess {
+    child: OwnedChild,
+    stderr: Option<StderrCapture>,
+    exit: Option<ProcessExit>,
+    family_closed: bool,
+}
+
+enum RunningPlugin {
+    Agent(RuntimeEntry),
+    Task(TaskPluginEntry),
+}
+
+#[derive(Default)]
+struct RunningPlugins(HashMap<ExecutionScope, RunningPlugin>);
+
+impl RunningPlugins {
+    fn get(&self, key: &AgentKey) -> Option<&RuntimeEntry> {
+        match self.0.get(&key.execution_scope())? {
+            RunningPlugin::Agent(entry) => Some(entry),
+            RunningPlugin::Task(_) => None,
+        }
+    }
+
+    fn get_mut(&mut self, key: &AgentKey) -> Option<&mut RuntimeEntry> {
+        match self.0.get_mut(&key.execution_scope())? {
+            RunningPlugin::Agent(entry) => Some(entry),
+            RunningPlugin::Task(_) => None,
+        }
+    }
+
+    fn contains_key(&self, key: &AgentKey) -> bool {
+        self.0.contains_key(&key.execution_scope())
+    }
+
+    fn agents(&self) -> impl Iterator<Item = (AgentKey, &RuntimeEntry)> {
+        self.0.iter().filter_map(|(scope, plugin)| {
+            let (
+                ExecutionScope::AgentGeneration {
+                    agent_id,
+                    generation,
+                },
+                RunningPlugin::Agent(entry),
+            ) = (scope, plugin)
+            else {
+                return None;
+            };
+            Some((
+                AgentKey {
+                    id: agent_id.clone(),
+                    generation: *generation,
+                },
+                entry,
+            ))
+        })
+    }
+
+    fn task(&self, scope: &ExecutionScope) -> Option<&TaskPluginEntry> {
+        match self.0.get(scope)? {
+            RunningPlugin::Task(entry) => Some(entry),
+            RunningPlugin::Agent(_) => None,
+        }
+    }
+}
+
+impl TaskPluginProcess {
+    async fn observe_exit(&mut self, scope: &ExecutionScope, endpoint: &PluginEndpoint) {
+        if self.family_closed {
+            return;
+        }
+        let (closed, exit) =
+            wait_owned_plugin_exit(&mut self.child, STOP_GRACE, STOP_GRACE, None).await;
+        self.exit = exit.or(self.exit.take());
+        if !closed {
+            return;
+        }
+        self.family_closed = true;
+        let Some(capture) = self.stderr.take() else {
+            return;
+        };
+        let snapshot = capture.finish(Instant::now() + STOP_GRACE).await;
+        let exit_code = self
+            .exit
+            .as_ref()
+            .and_then(|exit| exit.exit_code)
+            .and_then(|code| i32::try_from(code).ok());
+        if let ExecutionScope::TaskAttempt {
+            task_id,
+            attempt_id,
+            ..
+        } = scope
+        {
+            let diagnostic = Error::new(ErrorCode::Unavailable, "Task plugin process exited")
+                .with_exit(exit_code)
+                .with_stderr(StderrSource::Plugin, snapshot);
+            crate::logging::record(
+                &SecretPolicy::new(endpoint.source_credentials.iter()),
+                "task.plugin_exit",
+                &[("context_id", task_id), ("attempt", attempt_id)],
+                Some(&diagnostic),
+            );
+        }
+    }
 }
 
 enum RuntimeMessage {
@@ -384,8 +509,7 @@ struct HostState {
     progress: watch::Sender<u64>,
     late_batch_causes: Mutex<HashMap<AgentKey, String>>,
     planned_restart_cutoff: Mutex<Option<String>>,
-    running: Mutex<HashMap<AgentKey, RuntimeEntry>>,
-    task_plugins: Mutex<HashMap<eliot_core::ExecutionScope, task_runtime::TaskPluginRuntime>>,
+    running: Mutex<RunningPlugins>,
     planned_stops: Mutex<HashMap<AgentKey, Arc<Mutex<Option<DeferredLoss>>>>>,
     startup_gate: AsyncMutex<()>,
     startup_closed: AtomicBool,
@@ -530,8 +654,7 @@ impl PluginHost {
                 progress,
                 late_batch_causes: Mutex::new(HashMap::new()),
                 planned_restart_cutoff: Mutex::new(None),
-                running: Mutex::new(HashMap::new()),
-                task_plugins: Mutex::new(HashMap::new()),
+                running: Mutex::new(RunningPlugins::default()),
                 planned_stops: Mutex::new(HashMap::new()),
                 startup_gate: AsyncMutex::new(()),
                 startup_closed: AtomicBool::new(false),
@@ -930,11 +1053,7 @@ impl PluginHost {
         // The plugin reads this line before anything else. A write failure
         // means the plugin already exited; the owned exit path settles it.
         let mut stdin = stdin;
-        {
-            use tokio::io::AsyncWriteExt;
-            let _ = stdin.write_all(format!("{crash_nonce}\n").as_bytes()).await;
-            let _ = stdin.flush().await;
-        }
+        write_plugin_crash_nonce(&mut stdin, &crash_nonce).await;
         let telemetry_policy = Arc::new(SecretPolicy::new(source_credentials.iter()));
         let debug_policy = Arc::clone(&telemetry_policy);
         let debug_agent = agent.id.clone();
@@ -995,19 +1114,21 @@ impl PluginHost {
         let actor_key = key.clone();
         {
             let mut running = self.state.running.lock_recover();
-            running.insert(
-                actor_key.clone(),
-                RuntimeEntry {
+            running.0.insert(
+                actor_key.execution_scope(),
+                RunningPlugin::Agent(RuntimeEntry {
                     sender: message_tx,
-                    client: client.clone(),
                     start_command_id: command.id.clone(),
                     verbs: ["launch", "send", "stop"]
                         .into_iter()
                         .map(str::to_owned)
                         .collect(),
-                    stderr: stderr_view.clone(),
-                    source_credentials: Arc::clone(&source_credentials),
-                },
+                    endpoint: PluginEndpoint {
+                        client: client.clone(),
+                        stderr: stderr_view.clone(),
+                        source_credentials: Arc::clone(&source_credentials),
+                    },
+                }),
             );
         }
         let actor = AgentActorConfig {
@@ -1377,8 +1498,8 @@ impl PluginHost {
                 entry.sender.clone(),
                 turn.map(|(command_id, _)| command_id.to_owned())
                     .unwrap_or_else(|| entry.start_command_id.clone()),
-                entry.stderr.clone(),
-                Arc::clone(&entry.source_credentials),
+                entry.endpoint.stderr.clone(),
+                Arc::clone(&entry.endpoint.source_credentials),
             )
         };
         let (reply, response) = oneshot::channel();
@@ -1427,6 +1548,7 @@ impl PluginHost {
             .get(&key)
             .is_some_and(|entry| {
                 entry
+                    .endpoint
                     .client
                     .terminal_write_in_flight(&agent.id, agent.generation, turn_id)
             })
@@ -1448,8 +1570,8 @@ impl PluginHost {
             self.state
                 .running
                 .lock_recover()
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.sender.clone()))
+                .agents()
+                .map(|(key, entry)| (key, entry.sender.clone()))
                 .collect()
         };
         if !self.cancel_discoveries().await {
@@ -1480,7 +1602,7 @@ impl PluginHost {
     }
 
     pub(crate) fn live_count(&self) -> usize {
-        self.state.running.lock_recover().len()
+        self.state.running.lock_recover().0.len()
     }
 
     /// Exact generations whose native readers are currently owned by this host.
@@ -1489,8 +1611,8 @@ impl PluginHost {
     pub(crate) fn live_source_generations(&self) -> Vec<(String, i64)> {
         let running = self.state.running.lock_recover();
         let mut generations = running
-            .keys()
-            .map(|key| (key.id.clone(), key.generation))
+            .agents()
+            .map(|(key, _)| (key.id, key.generation))
             .collect::<Vec<_>>();
         generations.sort_unstable();
         generations
@@ -1679,7 +1801,10 @@ impl PluginHost {
                     "owned plugin has not advertised model reads",
                 ));
             }
-            (entry.client.clone(), Arc::clone(&entry.source_credentials))
+            (
+                entry.endpoint.client.clone(),
+                Arc::clone(&entry.endpoint.source_credentials),
+            )
         };
         let binding = AgentModelsParams {
             agent_id: key.id.clone(),
@@ -1756,8 +1881,8 @@ impl PluginHost {
                 if entry.verbs.contains(verb) {
                     Ok((
                         entry.sender.clone(),
-                        entry.stderr.clone(),
-                        Arc::clone(&entry.source_credentials),
+                        entry.endpoint.stderr.clone(),
+                        Arc::clone(&entry.endpoint.source_credentials),
                     ))
                 } else {
                     Err(Error::new(
@@ -1781,8 +1906,8 @@ impl PluginHost {
             .map(|entry| {
                 (
                     entry.sender.clone(),
-                    entry.stderr.clone(),
-                    Arc::clone(&entry.source_credentials),
+                    entry.endpoint.stderr.clone(),
+                    Arc::clone(&entry.endpoint.source_credentials),
                 )
             })
             .ok_or_else(|| {
@@ -2175,13 +2300,10 @@ impl PluginHost {
                 command.env(setting, interval);
             }
         }
-        // Debug-only owner fault hook: the plugin entry point panics when
-        // `ELIOT_DEBUG_PLUGIN_PANIC=1`. The child environment is rebuilt from
-        // a fixed base list, so forward this one flag explicitly or the hook
-        // is unreachable through the daemon. Compiled out of release builds
-        // with the trigger itself.
+        // Exercise the owned runtime's authenticated stderr pipe. A reader
+        // used during preflight would fail before the runtime is spawned.
         #[cfg(debug_assertions)]
-        if let Some(value) = std::env::var_os("ELIOT_DEBUG_PLUGIN_PANIC") {
+        if crash_nonce_stdin && let Some(value) = std::env::var_os("ELIOT_DEBUG_PLUGIN_PANIC") {
             command.env("ELIOT_DEBUG_PLUGIN_PANIC", value);
         }
         #[cfg(debug_assertions)]
@@ -4273,13 +4395,34 @@ async fn wait_child_family_with_exit(
     monitoring: &Monitoring,
     agent: &Agent,
 ) -> (bool, Option<eliot_core::ProcessExit>) {
+    wait_owned_plugin_exit(child, leader, family, Some((monitoring, agent))).await
+}
+
+async fn write_plugin_crash_nonce(stdin: &mut (impl tokio::io::AsyncWrite + Unpin), nonce: &str) {
+    use tokio::io::AsyncWriteExt;
+    let _ = stdin.write_all(format!("{nonce}\n").as_bytes()).await;
+    let _ = stdin.flush().await;
+}
+
+async fn sample_plugin_exit(agent_sample: Option<(&Monitoring, &Agent)>) {
+    if let Some((monitoring, agent)) = agent_sample {
+        let _ = monitoring.sample_generation(agent).await;
+    }
+}
+
+async fn wait_owned_plugin_exit(
+    child: &mut OwnedChild,
+    leader: Duration,
+    family: Duration,
+    agent_sample: Option<(&Monitoring, &Agent)>,
+) -> (bool, Option<ProcessExit>) {
     #[cfg(target_os = "linux")]
     {
-        linux_wait_child_family(child, leader, family, monitoring, agent).await
+        linux_wait_child_family(child, leader, family, agent_sample).await
     }
     #[cfg(not(target_os = "linux"))]
     {
-        legacy_wait_child_family(child, leader, family, monitoring, agent).await
+        legacy_wait_child_family(child, leader, family, agent_sample).await
     }
 }
 
@@ -4295,8 +4438,7 @@ async fn linux_wait_child_family(
     child: &mut OwnedChild,
     leader: Duration,
     family: Duration,
-    monitoring: &Monitoring,
-    agent: &Agent,
+    agent_sample: Option<(&Monitoring, &Agent)>,
 ) -> (bool, Option<eliot_core::ProcessExit>) {
     if !matches!(
         timeout_at(Instant::now() + leader, child.wait_exit_unreaped()).await,
@@ -4304,11 +4446,11 @@ async fn linux_wait_child_family(
     ) {
         return (false, None);
     }
-    let _ = monitoring.sample_generation(agent).await;
+    sample_plugin_exit(agent_sample).await;
     if !linux_drain_owned_group(child, family).await {
         return (false, None);
     }
-    let _ = monitoring.sample_generation(agent).await;
+    sample_plugin_exit(agent_sample).await;
     // Reap only after the group is proven empty except the leader: the
     // numeric PGID cannot be reused between the final observation and this
     // reap because the exited leader is still unreaped.
@@ -4353,20 +4495,19 @@ async fn legacy_wait_child_family(
     child: &mut OwnedChild,
     leader: Duration,
     family: Duration,
-    monitoring: &Monitoring,
-    agent: &Agent,
+    agent_sample: Option<(&Monitoring, &Agent)>,
 ) -> (bool, Option<eliot_core::ProcessExit>) {
     let Ok(Ok(status)) = timeout_at(Instant::now() + leader, child.wait()).await else {
         return (false, None);
     };
     let exit = eliot_core::ProcessExit::from_code(status.code());
-    let _ = monitoring.sample_generation(agent).await;
+    sample_plugin_exit(agent_sample).await;
     #[cfg(windows)]
     {
         if matches!(child.wait_family_empty(family).await, Ok(true)) {
             // Consume the OS observer's verified-empty certificate before the
             // owning Job is dropped; exited database rows alone are not proof.
-            let _ = monitoring.sample_generation(agent).await;
+            sample_plugin_exit(agent_sample).await;
             (true, Some(exit))
         } else {
             (false, Some(exit))
@@ -4742,7 +4883,11 @@ fn cleanup_actor(state: &Weak<HostState>, key: &AgentKey, plugin_credential: &st
 
 // Stop new command routing without revoking authorization for buffered source facts.
 fn fence_command_routing(state: &HostState, key: &AgentKey) {
-    state.running.lock_recover().remove(key);
+    state
+        .running
+        .lock_recover()
+        .0
+        .remove(&key.execution_scope());
 }
 
 fn fence_runtime_generation(state: &HostState, key: &AgentKey) {
