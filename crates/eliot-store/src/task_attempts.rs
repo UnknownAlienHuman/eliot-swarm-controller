@@ -4222,11 +4222,14 @@ impl Store {
                 if provider_holds::task_turn_start_receipt_pending(tx, turn)? {
                     break;
                 }
-                let change = provider_holds::apply_task_turn_outcome_tx(tx, turn, &policy, now)?;
+                let change =
+                    provider_holds::apply_task_turn_outcome_tx(tx, *seq, turn, &policy, now)?;
                 events.extend(change.events);
                 match change.value {
-                    Some(provider_holds::TaskProviderTransition::Held(hold)) => {
-                        events.extend(enter_task_provider_hold_tx(tx, &turn.scope, &hold, now)?);
+                    Some(provider_holds::TaskProviderTransition::Held { scope, attempts }) => {
+                        for attempt in attempts {
+                            events.extend(enter_task_provider_hold_tx(tx, &attempt, &scope, now)?);
+                        }
                     }
                     Some(provider_holds::TaskProviderTransition::ProbeSucceeded) => {
                         let state = load_task_execution_state_on(tx, &turn.scope.task)?;

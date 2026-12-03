@@ -660,6 +660,23 @@ impl NativeTurnError {
         }
     }
 
+    pub(crate) fn task_provider_restriction(&self) -> Option<ProviderRestriction> {
+        if self
+            .codex_error_info
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            == Some("modelNotFound")
+        {
+            return Some(ProviderRestriction {
+                kind: ProviderRestrictionKind::ModelRemoved,
+                retry_after: None,
+                code: Some("modelNotFound".to_owned()),
+                http_status: None,
+            });
+        }
+        self.provider_restriction()
+    }
+
     /// Only a structured rejection of an upstream request qualifies. A broken
     /// response stream can follow accepted upstream work.
     pub(crate) fn upstream_request_refused(&self) -> bool {
