@@ -6,12 +6,38 @@ use serde::Serialize;
 use std::{path::Path, time::Duration};
 use tokio::{
     task::JoinSet,
-    time::{Instant, sleep_until, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
+
+use super::Failure;
+use eliot_core::{Error, ErrorCode};
 
 const RPC: &str = "daemon.update.health";
 const OBSERVE_FOR: Duration = Duration::from_secs(30);
 const PROBE_FOR: Duration = Duration::from_secs(12);
+
+pub(super) async fn readiness(path: &Path) -> Result<(String, bool), Failure> {
+    let probe = timeout(
+        Duration::from_secs(3),
+        crate::cli::support::call_typed(path, RPC, &UpdateHealthRequest::ReadinessV1),
+    )
+    .await
+    .map_err(|_| Failure::new(5, "daemon update readiness timed out"))?;
+    match probe {
+        Ok(UpdateHealthResponse::ReadinessV1 {
+            admission,
+            store_write_faulted,
+        }) => Ok((admission, store_write_faulted)),
+        Ok(_) => Err(Failure::for_read(
+            Error::new(
+                ErrorCode::Unknown,
+                "CLI older than daemon, install the new CLI",
+            )
+            .with_where("client.rpc.decode_result"),
+        )),
+        Err(error) => Err(Failure::for_read(error)),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct PreviousHealth {

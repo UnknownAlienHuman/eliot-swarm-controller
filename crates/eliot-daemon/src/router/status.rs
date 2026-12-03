@@ -192,6 +192,7 @@ impl Router {
             liveness,
             health: Some(DaemonHealthSummary {
                 goals_without_progress,
+                active_repeat_windows: 0,
                 repeated_failure_inbox_items: Some(repeated_failure_inbox_items),
             }),
             command_without_dispatcher: Some(command_without_dispatcher),

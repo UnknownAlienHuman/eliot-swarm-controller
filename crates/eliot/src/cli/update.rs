@@ -414,33 +414,57 @@ async fn run_update(
             }
         };
     if let Err(error) = verify_running_release(&startup_path, &replacement, &sha256) {
-        return Ok(rollback(
+        return Ok(retain_candidate(
             &startup_path,
-            &previous,
+            &replacement,
             &backup,
-            RollbackStore::PublishedIdentityUnknown(&replacement),
-            error.message,
+            &error,
             UpdateAgents {
                 before,
                 stopped,
                 mode,
                 health: None,
             },
+            None,
             json_output,
         )
         .await);
     }
-    if let Err(error) = check_health(&startup_path, &replacement, &sha256).await {
-        let store = if error.code.as_deref() == Some("release_identity_mismatch") {
-            RollbackStore::PublishedIdentityUnknown(&replacement)
-        } else {
-            RollbackStore::Published(&replacement, candidate.store_schema)
-        };
+    // Publication by the verified image follows successful Store migration.
+    let schema_advanced = candidate.store_schema > previous.store_schema;
+    if let Err(error) = check_health(
+        &startup_path,
+        &replacement,
+        &sha256,
+        candidate.update_readiness_v1,
+    )
+    .await
+    {
+        if schema_advanced
+            || update_result_decode_failed(&error)
+            || error.code.as_deref() == Some("release_identity_mismatch")
+        {
+            return Ok(retain_candidate(
+                &startup_path,
+                &replacement,
+                &backup,
+                &error,
+                UpdateAgents {
+                    before,
+                    stopped,
+                    mode,
+                    health: None,
+                },
+                None,
+                json_output,
+            )
+            .await);
+        }
         return Ok(rollback(
             &startup_path,
             &previous,
             &backup,
-            store,
+            RollbackStore::Published(&replacement),
             error.message,
             UpdateAgents {
                 before,
@@ -454,6 +478,36 @@ async fn run_update(
     }
     let startup_health = Box::pin(health::assess_update(&startup_path, previous_health)).await;
     let matching_refusal = startup_health.matching_refusal();
+    if let Some(evidence) = matching_refusal
+        && schema_advanced
+    {
+        let error = Failure::new(
+            4,
+            format!(
+                "replacement refused the previously accepted {} generation {} {} startup ({}) after committing Store schema {}",
+                evidence.subject.agent,
+                evidence.subject.generation,
+                evidence.subject.harness,
+                evidence.code.as_deref().unwrap_or("validation"),
+                candidate.store_schema,
+            ),
+        );
+        return Ok(retain_candidate(
+            &startup_path,
+            &replacement,
+            &backup,
+            &error,
+            UpdateAgents {
+                before,
+                stopped,
+                mode,
+                health: Some(startup_health),
+            },
+            Some(candidate.store_schema),
+            json_output,
+        )
+        .await);
+    }
     let decision = match matching_refusal {
         Some(_) if startup_health.rollback_evidence_complete() => "rollback_requested",
         Some(_) => "rollback_held",
@@ -482,7 +536,7 @@ async fn run_update(
             &startup_path,
             &previous,
             &backup,
-            RollbackStore::Published(&replacement, candidate.store_schema),
+            RollbackStore::Published(&replacement),
             error,
             UpdateAgents {
                 before,
@@ -495,13 +549,15 @@ async fn run_update(
         .await);
     }
     let health_uncertain = !startup_health.is_ready();
-    let backup_cleanup = discard_update_backup(&startup_path, backup.id).err();
+    // Deadline Stops are explicit Owner commands and are excluded from boot
+    // recovery. Continue only the exact Stops from this update.
     let (interruptions, resume_failed) = Box::pin(resume_interrupted(
         &data_dir,
         &stopped,
         candidate.store_schema,
     ))
     .await;
+    let backup_cleanup = discard_update_backup(&startup_path, backup.id).err();
 
     #[cfg(windows)]
     let (desktop_result, desktop_failed) =
@@ -565,8 +621,7 @@ struct PreviousRelease<'a> {
 enum RollbackStore<'a> {
     Current,
     Unpublished,
-    Published(&'a DaemonInfo, i64),
-    PublishedIdentityUnknown(&'a DaemonInfo),
+    Published(&'a DaemonInfo),
 }
 
 struct UpdateAgents {
@@ -600,6 +655,7 @@ async fn check_health(
     path: &Path,
     replacement: &DaemonInfo,
     expected_sha256: &str,
+    versioned_readiness: bool,
 ) -> Result<(), Failure> {
     let readiness_deadline = Instant::now() + STARTUP_WAIT;
     let mut healthy_since = None;
@@ -611,8 +667,15 @@ async fn check_health(
                 "replacement exited during the health check",
             ));
         }
-        match status(path).await {
-            Ok(status) if status.admission == "open" && !status.store_write_faulted => {
+        let readiness = if versioned_readiness {
+            health::readiness(path).await
+        } else {
+            status(path)
+                .await
+                .map(|status| (status.admission, status.store_write_faulted))
+        };
+        match readiness {
+            Ok((admission, false)) if admission == "open" => {
                 let since = healthy_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= Duration::from_secs(3) {
                     check_same_daemon(path, replacement)?;
@@ -620,16 +683,19 @@ async fn check_health(
                     return Ok(());
                 }
             }
-            Ok(status) => {
+            Ok((admission, store_write_faulted)) => {
                 return Err(Failure::new(
                     4,
                     format!(
-                        "replacement health check observed admission {} and Store write fault {}",
-                        status.admission, status.store_write_faulted
+                        "replacement health check observed admission {admission} and Store write fault {store_write_faulted}"
                     ),
                 ));
             }
-            Err(error) if healthy_since.is_some() || Instant::now() >= readiness_deadline => {
+            Err(error)
+                if update_result_decode_failed(&error)
+                    || healthy_since.is_some()
+                    || Instant::now() >= readiness_deadline =>
+            {
                 return Err(error);
             }
             Err(_) => {}
@@ -640,6 +706,13 @@ async fn check_health(
         )]
         sleep(Duration::from_millis(250)).await;
     }
+}
+
+fn update_result_decode_failed(error: &Failure) -> bool {
+    error
+        .wire
+        .as_ref()
+        .is_some_and(|error| error.failure_where.as_deref() == Some("client.rpc.decode_result"))
 }
 
 fn verify_running_release(
@@ -1312,6 +1385,50 @@ async fn observe_rollback_candidate(
     }
 }
 
+async fn retain_candidate(
+    path: &Path,
+    candidate: &DaemonInfo,
+    backup: &StoreBackup<'_>,
+    error: &Failure,
+    agents: UpdateAgents,
+    resume_schema: Option<i64>,
+    json_output: bool,
+) -> u8 {
+    let (process, admission) = observe_rollback_candidate(path, candidate).await;
+    let current = process == "alive" && check_same_daemon(path, candidate).is_ok();
+    let (interruptions, _) = match resume_schema {
+        Some(schema) if current && admission.as_deref() == Some("open") => {
+            Box::pin(resume_interrupted(path, &agents.stopped, schema)).await
+        }
+        _ => hold_interrupted(&agents.stopped, "retained for continuation"),
+    };
+    let next = if update_result_decode_failed(error) {
+        "install the new CLI, then run swarm status and resume any held interrupted Agents"
+    } else if current {
+        "run swarm status with the candidate CLI and resolve the reported startup issue"
+    } else {
+        "verify the current daemon identity and restart the candidate on the retained Store if it has exited"
+    };
+    let mut report = json!({
+        "state": if current { "candidate_current" } else { "candidate_unconfirmed" },
+        "restart_id": backup.restart_id,
+        "pid": current.then_some(candidate.pid),
+        "candidate_pid": candidate.pid,
+        "candidate_state": process,
+        "candidate_admission": admission,
+        "update_error": error.message,
+        "backup": backup.retained(),
+        "startup_health": agents.health,
+        "deadline_policy": agents.mode,
+        "agents_before": agents.before,
+        "interrupted_agents": interruptions,
+        "continuation": next,
+    });
+    persist_health_decision(path, backup.restart_id, &mut report);
+    print_update_value(&report, json_output);
+    4
+}
+
 async fn rollback(
     path: &Path,
     previous: &PreviousRelease<'_>,
@@ -1322,19 +1439,11 @@ async fn rollback(
     json_output: bool,
 ) -> u8 {
     let mut store_restored = false;
-    let retained_candidate = match store {
-        RollbackStore::Published(candidate, schema) if schema != previous.store_schema => {
-            Some(candidate.pid)
-        }
-        RollbackStore::PublishedIdentityUnknown(candidate) => Some(candidate.pid),
-        RollbackStore::Published(candidate, _) => Some(candidate.pid),
-        _ => None,
-    };
     let published = match store {
-        RollbackStore::Published(candidate, _)
-        | RollbackStore::PublishedIdentityUnknown(candidate) => Some(candidate),
+        RollbackStore::Published(candidate) => Some(candidate),
         _ => None,
     };
+    let retained_candidate = published.map(|candidate| candidate.pid);
     let mut pending = json!({
         "restart_id": backup.restart_id, "state": "rollback_requested",
         "candidate_pid": retained_candidate, "startup_health": agents_at_update.health,
@@ -1350,27 +1459,28 @@ async fn rollback(
                 "the previous release binary changed on disk",
             ));
         }
-        if let RollbackStore::Published(current, schema) = store {
-            if schema != previous.store_schema {
-                return Err(Failure::new(4, "the candidate published a newer Store schema and may still be serving; the current Store and backup are retained"));
-            }
+        if let RollbackStore::Published(current) = store {
             retire_failed_candidate(path, current).await?;
-        }
-        if let RollbackStore::PublishedIdentityUnknown(candidate) = store {
-            retire_failed_candidate(path, candidate).await?;
-            preflight_store(path, previous.binary).await.map_err(|error| {
-                Failure::new(
-                    4,
-                    format!(
-                        "previous release cannot safely open the current Store: {}",
-                        error.message
-                    ),
-                )
-            })?;
         }
         // Do not race a surviving candidate or open a second writer.
         let offline = lock_offline(path).map_err(Failure::for_read)?;
         if matches!(store, RollbackStore::Unpublished) {
+            // Store migration happens before publication. Check a fresh copy
+            // under the offline fence before replacing any committed data.
+            preflight_store(path, previous.binary)
+                .await
+                .map_err(|error| {
+                    Failure::for_read(
+                        eliot_core::Error::new(
+                            ErrorCode::InvalidStore,
+                            format!(
+                                "previous release cannot safely open the current Store: {}",
+                                error.message
+                            ),
+                        )
+                        .with_where("update.rollback.preflight"),
+                    )
+                })?;
             restore_update_backup(path, backup.id, previous.daemon, &offline)
                 .map_err(Failure::for_read)?;
             store_restored = true;
@@ -1388,7 +1498,11 @@ async fn rollback(
     let (state, pid, rollback_error) = match restored {
         Ok(pid) => ("rolled_back", Some(pid), None),
         Err(error) => (
-            if candidate_state == "alive" || error.code.as_deref() == Some("rollback_held") {
+            if error.wire.as_ref().is_some_and(|error| {
+                error.failure_where.as_deref() == Some("update.rollback.preflight")
+            }) {
+                "recovery_required"
+            } else if candidate_state == "alive" || error.code.as_deref() == Some("rollback_held") {
                 "rollback_held"
             } else {
                 "rollback_failed"
@@ -1425,7 +1539,9 @@ async fn rollback(
         "candidate_state": candidate_state, "candidate_admission": candidate_admission,
         "health_decision_error": pending["health_decision_error"],
         "agents_after": if pid.is_some() { observe_agents(path, &agents_at_update.before).await } else { Value::Null },
-        "continuation": if state == "rollback_held" {
+        "continuation": if state == "recovery_required" {
+            "start the candidate release on the retained Store and inspect its startup log"
+        } else if state == "rollback_held" {
             "unconfirmed candidate is held for settlement"
         } else if retained_candidate.is_some() && pid.is_none() {
             "run swarm daemon update with a healthy release that supports the current Store schema"
@@ -1629,6 +1745,8 @@ struct ReleaseInfo {
     store_schema: i64,
     #[serde(default)]
     backup_update: bool,
+    #[serde(default)]
+    update_readiness_v1: bool,
 }
 
 async fn preflight_store(root: &Path, binary: &Path) -> Result<(), Failure> {

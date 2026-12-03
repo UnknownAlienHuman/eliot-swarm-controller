@@ -771,12 +771,15 @@ fn decode_client_result<R: DeserializeOwned>(method: &str, result: Result<Value>
         "events.bounds" => "events.bounds returned a malformed typed result",
         "events.read" => "events.read returned a malformed typed result",
         "events.subscribe" => "events.subscribe returned a malformed typed result",
+        "daemon.status" | "daemon.update.health" => "CLI older than daemon, install the new CLI",
         _ => "daemon returned a malformed typed result",
     };
+    let decode_error =
+        || Error::new(ErrorCode::Unknown, context).with_where("client.rpc.decode_result");
     if !result.is_object() && !result.is_null() {
-        return Err(Error::new(ErrorCode::Unknown, context));
+        return Err(decode_error());
     }
-    serde_json::from_value(result).map_err(|_| Error::new(ErrorCode::Unknown, context))
+    serde_json::from_value(result).map_err(|_| decode_error())
 }
 
 fn core_error(error: RpcError, policy: &SecretPolicy) -> Error {
