@@ -135,6 +135,7 @@ pub use task_execution::{
     CommandScope, ExecutionScope, NativeWorkEvidence, RecoveryEvidence, TaskAttempt,
     TaskEditRuntime, TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent,
     TaskExecutionState, TaskExecutionTransition, reduce_task_execution,
+    task_execution_transition_table,
 };
 pub use verbatim::{display_path, verbatim_path, workspace_path_key};
 

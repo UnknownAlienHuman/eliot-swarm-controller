@@ -19,6 +19,18 @@
 
 ### check.py — автоматы
 
+The ratchet passes `--reducer` to compare the Task and Attempt tables with
+`cargo run --locked -p eliot-core --example reducer_table`. The example needs
+only Cargo and the pinned Rust toolchain. The check builds it in a temporary
+directory and reads its JSON from stdout. It expands grouped source states
+and resolves `=` to the source state. Named hold destinations keep their
+reason. Refusal rows are outside the lifecycle comparison. A guard uses its
+literal label or the label in a `<!-- reducer: label -->` suffix. The suffix
+also makes the check catch removal of a whole source and event pair from the
+export. Counts include expanded source states. Stage 4 owns the deferred
+cancel rows for integration holds and `integrating`. Equal rows do not prove
+equal guard semantics.
+
 Использование из корня: `python3 -I docs/swarm/tools/check.py docs/swarm/implementation/automata.md`. Скрипт читает события и переходы из канонических таблиц, проверяет достижимость, разрешённые пары, перечисленные числовые/конечные разбиения, fencing и правила счётчиков. Некоторые проверки используют именованные правила конкретных событий; при изменении контракта нужно обновлять таблицы и соответствующий checker. Свободный текст условий не является формально исполняемым языком.
 
 Числовое сравнение сохраняет conjunction одной строки и названные признаки children/session/result/queue; непонятый текст ограничивает сравнение одинаковым текстовым scope. Полнота интервала проверяется для одного счётчика в таком scope; несколько связанных счётчиков не считаются произвольным декартовым произведением. Pending-пути явно перебирают cancel/edit/budget/owner_stop и возможность resume; Verdict/Gate проверяют известные виды. Это ограниченный разбор текущего контракта, не универсальный язык guards и не замена смыслового review.
