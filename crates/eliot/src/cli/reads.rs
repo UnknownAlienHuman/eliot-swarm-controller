@@ -611,6 +611,9 @@ pub(crate) async fn run_doctor(
         print_value(&value, true);
     } else {
         print_doctor_table(&response);
+        if let Some(folders) = &response.folder_compatibility {
+            print_folder_compatibility(folders);
+        }
         if let Some(project_checks) = &response.project_checks {
             use eliot_core::api::ProjectCheckConfiguration;
             match project_checks {
@@ -673,6 +676,71 @@ pub(crate) async fn run_doctor(
         print_foreign_data_dir_aces(&acl_entries);
     }
     Ok(0)
+}
+
+pub(crate) async fn run_folder_compatibility(
+    data_dir: PathBuf,
+    json_output: bool,
+) -> Result<u8, Failure> {
+    let request = HarnessDoctorRequest {};
+    let response: HarnessDoctorResponse =
+        eliot_client::client_call_typed(&data_dir, "harness.doctor", &request)
+            .await
+            .map_err(Failure::for_read)?;
+    request
+        .validate_response(&response)
+        .map_err(Failure::invalid_response)?;
+    let folders = response
+        .folder_compatibility
+        .ok_or_else(|| Failure::new(4, "The daemon did not report folder compatibility"))?;
+    if json_output {
+        let value = serde_json::to_value(&folders)
+            .map_err(|_| Failure::new(4, "Folder compatibility response is invalid"))?;
+        print_value(&value, true);
+    } else {
+        print_folder_compatibility(&folders);
+    }
+    let blocked = match folders {
+        eliot_core::api::FolderCompatibility::Available { definitions } => {
+            definitions.iter().any(|folder| !folder.blockers.is_empty())
+        }
+        eliot_core::api::FolderCompatibility::Unavailable { .. } => true,
+    };
+    Ok(u8::from(blocked))
+}
+
+fn print_folder_compatibility(report: &eliot_core::api::FolderCompatibility) {
+    use eliot_core::api::FolderCompatibility;
+    outln!("\nFolder Task switch compatibility");
+    match report {
+        FolderCompatibility::Available { definitions } if definitions.is_empty() => {
+            outln!("  No folder definitions configured.");
+        }
+        FolderCompatibility::Available { definitions } => {
+            for folder in definitions {
+                let status = if folder.blockers.is_empty() {
+                    "mappable"
+                } else {
+                    "blocks switch"
+                };
+                let active = if folder.enabled { "" } else { ", paused" };
+                outln!(
+                    "  {} ({}) · {status}{active}",
+                    folder.key,
+                    folder.timer.escape_default()
+                );
+                for mapping in &folder.mappings {
+                    outln!("    {mapping}");
+                }
+                for reason in &folder.blockers {
+                    outln!("    {reason}");
+                }
+            }
+        }
+        FolderCompatibility::Unavailable { reason } => {
+            outln!("  Blocks switch. {reason}.");
+        }
+    }
 }
 
 pub(crate) fn report_doctor_acl(

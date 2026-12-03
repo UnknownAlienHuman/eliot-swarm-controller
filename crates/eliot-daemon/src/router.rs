@@ -5719,43 +5719,60 @@ impl Router {
         ) = store.doctor_usage_summaries()?;
         drop(store);
         let data_root = self.inner.data_root.clone();
-        let ((owner_rules_drift, owner_rules_check_unavailable), project_checks) =
-            tokio::task::spawn_blocking(move || {
-                let owner_rules = match owner_rules_doctor::check(&data_root) {
-                    Ok(files) => (files, false),
-                    Err(_) => (Vec::new(), true),
-                };
-                let project_checks =
-                    match crate::config::load_project_registration_config(&data_root) {
-                        Ok(projects) => {
-                            let registered = projects.len();
-                            let mut unconfigured_projects: Vec<_> = projects
-                                .into_iter()
-                                .filter(|project| {
-                                    project
-                                        .policy
-                                        .as_ref()
-                                        .and_then(|policy| policy.check.as_ref())
-                                        .is_none()
-                                })
-                                .map(|project| project.id)
-                                .collect();
-                            let configured = registered - unconfigured_projects.len();
-                            unconfigured_projects.sort_unstable();
-                            unconfigured_projects
-                                .truncate(eliot_core::api::MAX_UNCONFIGURED_PROJECT_CHECKS);
-                            ProjectCheckConfiguration::Available {
-                                registered,
-                                configured,
-                                unconfigured_projects,
-                            }
-                        }
-                        Err(_) => ProjectCheckConfiguration::Unavailable,
-                    };
-                (owner_rules, project_checks)
-            })
-            .await
-            .unwrap_or_else(|_| ((Vec::new(), true), ProjectCheckConfiguration::Unavailable));
+        let secret_policy = self.secret_policy_snapshot();
+        let (
+            (owner_rules_drift, owner_rules_check_unavailable),
+            project_checks,
+            folder_compatibility,
+        ) = tokio::task::spawn_blocking(move || {
+            let owner_rules = match owner_rules_doctor::check(&data_root) {
+                Ok(files) => (files, false),
+                Err(_) => (Vec::new(), true),
+            };
+            let project_checks = match crate::config::load_project_registration_config(&data_root) {
+                Ok(projects) => {
+                    let registered = projects.len();
+                    let mut unconfigured_projects: Vec<_> = projects
+                        .into_iter()
+                        .filter(|project| {
+                            project
+                                .policy
+                                .as_ref()
+                                .and_then(|policy| policy.check.as_ref())
+                                .is_none()
+                        })
+                        .map(|project| project.id)
+                        .collect();
+                    let configured = registered - unconfigured_projects.len();
+                    unconfigured_projects.sort_unstable();
+                    unconfigured_projects
+                        .truncate(eliot_core::api::MAX_UNCONFIGURED_PROJECT_CHECKS);
+                    ProjectCheckConfiguration::Available {
+                        registered,
+                        configured,
+                        unconfigured_projects,
+                    }
+                }
+                Err(_) => ProjectCheckConfiguration::Unavailable,
+            };
+            let folders =
+                crate::automation::folder_compatibility(&data_root).unwrap_or_else(|error| {
+                    eliot_core::api::FolderCompatibility::Unavailable {
+                        reason: error.sanitized(&secret_policy).message,
+                    }
+                });
+            (owner_rules, project_checks, folders)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                (Vec::new(), true),
+                ProjectCheckConfiguration::Unavailable,
+                eliot_core::api::FolderCompatibility::Unavailable {
+                    reason: "The configuration inspection did not finish".to_owned(),
+                },
+            )
+        });
         let response = HarnessDoctorResponse {
             rpc_latency: Some(self.inner.rpc_latencies.report()),
             harnesses,
@@ -5769,6 +5786,7 @@ impl Router {
             owner_rules_drift,
             owner_rules_check_unavailable,
             project_checks: Some(project_checks),
+            folder_compatibility: Some(folder_compatibility),
         };
         request
             .validate_response(&response)

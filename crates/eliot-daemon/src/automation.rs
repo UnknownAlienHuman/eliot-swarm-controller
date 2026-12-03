@@ -7,6 +7,7 @@ mod schedule;
 use definition::RuleEvaluation;
 pub(crate) use definition::{CompletionFields, CompletionRuleInterest, RuleDefinition};
 use eliot_core::ErrorCode;
+pub(crate) use reload::folder_compatibility;
 pub(crate) use schedule::parse_positive_duration_ms;
 
 use crate::{common::now_ms, logging, router::Router};

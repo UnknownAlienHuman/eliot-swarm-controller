@@ -28,7 +28,7 @@ pub(crate) mod settings;
 
 pub(crate) use automation::{
     AutomationConfig, GitBaseNoticeConfig, RunGrantConfig, load_automation_config,
-    load_automation_config_snapshot,
+    load_automation_config_snapshot, load_folder_compatibility_config,
 };
 use projects::{ProjectEntry, project_registrations_in};
 pub(crate) use projects::{

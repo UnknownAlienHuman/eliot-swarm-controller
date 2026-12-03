@@ -2154,6 +2154,8 @@ pub(crate) enum TimerCommand {
     List(TimerListArgs),
     /// Show the current timer schedule and durable UTC slot state.
     Show(TimerShowArgs),
+    /// Show which configured folders can switch to Task evidence.
+    ValidateFolders,
     /// Run one timer action using a durable mutation ID.
     Run(TimerRunArgs),
 }
