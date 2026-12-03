@@ -29,6 +29,8 @@ struct UnitPlan {
     unit_file: PathBuf,
     marker: String,
     contents: String,
+    failure_unit_file: PathBuf,
+    failure_contents: String,
 }
 
 pub(super) async fn install(
@@ -38,9 +40,13 @@ pub(super) async fn install(
 ) -> Result<u8, Failure> {
     let plan = build_plan(data_dir, !dry_run, dry_run)?;
     let existing = read_owned_unit(&plan.unit_file, &plan.marker)?;
+    let failure_existing = read_owned_unit(&plan.failure_unit_file, &plan.marker)?;
+    let failure_current = failure_existing.as_deref() == Some(plan.failure_contents.as_str());
     if dry_run {
         let would = match existing.as_deref() {
-            Some(contents) if contents == plan.contents => "enable_unchanged_unit",
+            Some(contents) if contents == plan.contents && failure_current => {
+                "enable_unchanged_unit"
+            }
             Some(_) => "update",
             None => "install",
         };
@@ -49,18 +55,24 @@ pub(super) async fn install(
     }
 
     let state = match existing.as_deref() {
-        Some(contents) if contents == plan.contents => "already_installed",
+        Some(contents) if contents == plan.contents && failure_current => "already_installed",
         Some(_) => "updated",
         None => "installed",
     };
-    if existing.as_deref() != Some(plan.contents.as_str()) {
+    let daemon_current = existing.as_deref() == Some(plan.contents.as_str());
+    if !daemon_current || !failure_current {
         let parent = plan
             .unit_file
             .parent()
             .ok_or_else(|| Failure::new(1, "systemd user unit path has no parent directory"))?;
         fs::create_dir_all(parent)
             .map_err(|error| io_failure("create the systemd user unit directory", error))?;
-        write_unit_atomically(&plan.unit_file, &plan.contents)?;
+        if !failure_current {
+            write_unit_atomically(&plan.failure_unit_file, &plan.failure_contents)?;
+        }
+        if !daemon_current {
+            write_unit_atomically(&plan.unit_file, &plan.contents)?;
+        }
     }
     run_systemctl(&["--user", "daemon-reload"]).await?;
     run_systemctl(&["--user", "enable", plan.unit.as_str()]).await?;
@@ -85,8 +97,9 @@ pub(super) async fn uninstall(
 ) -> Result<u8, Failure> {
     let plan = build_plan(data_dir, false, true)?;
     let existing = read_owned_unit(&plan.unit_file, &plan.marker)?;
+    let failure_existing = read_owned_unit(&plan.failure_unit_file, &plan.marker)?;
     if dry_run {
-        let would = if existing.is_some() {
+        let would = if existing.is_some() || failure_existing.is_some() {
             "remove"
         } else {
             "no_op_not_installed"
@@ -94,7 +107,7 @@ pub(super) async fn uninstall(
         report_plan(&plan, "uninstall", would, json_output);
         return Ok(0);
     }
-    if existing.is_none() {
+    if existing.is_none() && failure_existing.is_none() {
         report_result(
             &json!({
                 "state": "not_installed",
@@ -107,9 +120,15 @@ pub(super) async fn uninstall(
         return Ok(0);
     }
 
-    run_systemctl(&["--user", "disable", plan.unit.as_str()]).await?;
-    fs::remove_file(&plan.unit_file)
-        .map_err(|error| io_failure("remove the verified systemd user unit", error))?;
+    if existing.is_some() {
+        run_systemctl(&["--user", "disable", plan.unit.as_str()]).await?;
+        fs::remove_file(&plan.unit_file)
+            .map_err(|error| io_failure("remove the verified systemd user unit", error))?;
+    }
+    if failure_existing.is_some() {
+        fs::remove_file(&plan.failure_unit_file)
+            .map_err(|error| io_failure("remove the verified systemd failure unit", error))?;
+    }
     run_systemctl(&["--user", "daemon-reload"]).await?;
     report_result(
         &json!({
@@ -138,13 +157,19 @@ fn build_plan(
             "the current Swarm executable is unavailable",
         ));
     }
-    let root_text = valid_systemd_path(&data_root, "data directory")?;
-    let digest = eliot_core::api::inference::sha256_hex(root_text.as_bytes());
+    let digest = unit_digest(&data_root)?;
     let unit = format!("eliot-daemon-{digest}.service");
+    let failure_unit = format!("eliot-daemon-failure-{digest}.service");
     let config_dir = systemd_user_config_dir()?;
     let unit_file = config_dir.join(&unit);
+    let failure_unit_file = config_dir.join(&failure_unit);
     let marker = format!("# eliot-autostart-v1:{digest}");
-    let contents = unit_contents(&marker, &executable, &data_root)?;
+    let contents = unit_contents(&marker, &executable, &data_root, &failure_unit)?;
+    let failure_command = systemd_command(&executable, &data_root, "report-restart-failure")?;
+    let failure_contents = format!(
+        "{marker}\n[Unit]\nDescription=Record Swarm daemon restart exhaustion\n\n\
+         [Service]\nType=oneshot\nExecStart=:{failure_command}\n"
+    );
     Ok(UnitPlan {
         data_dir: data_root,
         executable,
@@ -152,6 +177,8 @@ fn build_plan(
         unit_file,
         marker,
         contents,
+        failure_unit_file,
+        failure_contents,
     })
 }
 
@@ -287,18 +314,23 @@ fn valid_systemd_path<'a>(path: &'a Path, label: &str) -> Result<&'a str, Failur
     Ok(text)
 }
 
-fn unit_contents(marker: &str, executable: &Path, data_dir: &Path) -> Result<String, Failure> {
-    let executable = valid_systemd_path(executable, "Swarm executable")?;
-    let data_dir = valid_systemd_path(data_dir, "data directory")?;
-    let command = [executable, "--data-dir", data_dir, "daemon", "--foreground"]
-        .into_iter()
-        .map(escape_systemd_argument)
-        .collect::<Result<Vec<_>, _>>()?
-        .join(" ");
+fn unit_digest(data_root: &Path) -> Result<String, Failure> {
+    let root = valid_systemd_path(data_root, "data directory")?;
+    Ok(eliot_core::api::inference::sha256_hex(root.as_bytes()))
+}
+
+fn unit_contents(
+    marker: &str,
+    executable: &Path,
+    data_dir: &Path,
+    failure_unit: &str,
+) -> Result<String, Failure> {
+    let command = systemd_command(executable, data_dir, "--foreground")?;
     Ok(format!(
         "{marker}\n\
 [Unit]\n\
 Description=Eliot per-user daemon\n\
+OnFailure={failure_unit}\n\
 StartLimitIntervalSec={START_LIMIT_INTERVAL_SECONDS}s\n\
 StartLimitBurst={START_LIMIT_BURST}\n\
 \n\
@@ -311,6 +343,48 @@ RestartSec={RESTART_DELAY_SECONDS}s\n\
 [Install]\n\
 WantedBy=default.target\n"
     ))
+}
+
+fn systemd_command(executable: &Path, data_dir: &Path, action: &str) -> Result<String, Failure> {
+    let executable = valid_systemd_path(executable, "Swarm executable")?;
+    let data_dir = valid_systemd_path(data_dir, "data directory")?;
+    Ok([executable, "--data-dir", data_dir, "daemon", action]
+        .into_iter()
+        .map(escape_systemd_argument)
+        .collect::<Result<Vec<_>, _>>()?
+        .join(" "))
+}
+
+pub(in crate::cli) fn report_restart_failure(data_dir: &Path) -> Result<u8, Failure> {
+    if !env::var("MONITOR_SERVICE_RESULT").is_ok_and(|result| result == "start-limit-hit") {
+        return Ok(0);
+    }
+    let data = eliot_client::DataDir::open_existing(data_dir).map_err(Failure::for_read)?;
+    let canonical_root = canonical_path(data.path(), "data directory")?;
+    let digest = unit_digest(&canonical_root)?;
+    if !env::var("MONITOR_UNIT").is_ok_and(|unit| unit == format!("eliot-daemon-{digest}.service"))
+    {
+        return Err(Failure::new(1, "systemd reported a different daemon unit"));
+    }
+    let id = env::var("MONITOR_INVOCATION_ID")
+        .ok()
+        .filter(|id| id.len() == 32)
+        .and_then(|id| u128::from_str_radix(&id, 16).ok())
+        .filter(|id| *id != 0)
+        .map(ulid::Ulid::from)
+        .ok_or_else(|| {
+            Failure::new(
+                1,
+                "systemd did not provide the failed daemon invocation identity",
+            )
+        })?;
+    eliot_daemon::crash::record_restart_failure(
+        &canonical_root,
+        id,
+        eliot_daemon::crash::RestartManager::Systemd,
+    )
+    .map_err(Failure::for_read)?;
+    Ok(0)
 }
 
 fn escape_systemd_argument(argument: &str) -> Result<String, Failure> {
@@ -439,6 +513,7 @@ fn report_plan(plan: &UnitPlan, operation: &str, would: &str, json_output: bool)
         _ if would == "remove" => vec![
             format!("systemctl --user disable {}", plan.unit),
             format!("remove {}", plan.unit_file.display()),
+            format!("remove {}", plan.failure_unit_file.display()),
             "systemctl --user daemon-reload".to_owned(),
         ],
         _ => Vec::new(),
@@ -450,6 +525,7 @@ fn report_plan(plan: &UnitPlan, operation: &str, would: &str, json_output: bool)
         "platform": "systemd_user",
         "unit": plan.unit,
         "unit_file": plan.unit_file,
+        "failure_unit_file": plan.failure_unit_file,
         "trigger": "user_default_target",
         "restart_on_failure": restart_policy(),
         "ownership_marker": plan.marker,
@@ -458,6 +534,7 @@ fn report_plan(plan: &UnitPlan, operation: &str, would: &str, json_output: bool)
     });
     if operation == "install" {
         response["unit_contents"] = Value::String(plan.contents.clone());
+        response["failure_unit_contents"] = Value::String(plan.failure_contents.clone());
         response["data_dir"] = json!(plan.data_dir);
         response["executable"] = json!(plan.executable);
     }
@@ -497,6 +574,9 @@ fn report_result(result: &Value, json_output: bool) {
             outln!("Unit file: {unit_file}");
             if let Some(contents) = result.get("unit_contents").and_then(Value::as_str) {
                 outln!("Unit contents:\n{contents}");
+            }
+            if let Some(contents) = result.get("failure_unit_contents").and_then(Value::as_str) {
+                outln!("Failure unit contents:\n{contents}");
             }
             if let Some(commands) = result.get("commands").and_then(Value::as_array) {
                 for command in commands.iter().filter_map(Value::as_str) {

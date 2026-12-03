@@ -22,6 +22,8 @@
 //! `daemon.panicked` marker into `daemon.status` and deletes it; status
 //! reads consume validated `plugin.panicked` markers. Plugin error
 //! settlement also reads only the exact owned plugin's stderr pipe.
+//! Restart exhaustion uses a separate manager record, retired after the
+//! corresponding Owner Envelope commits.
 
 use eliot_core::ErrorCode;
 use eliot_core::{
@@ -29,6 +31,7 @@ use eliot_core::{
     api::{CrashMarker, truncate_bytes},
 };
 use eliot_plugin::sync::LockExt;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, TryLockError};
@@ -41,6 +44,8 @@ static PLUGIN_CRASH_NONCE: OnceLock<String> = OnceLock::new();
 pub const PLUGIN_CRASH_LINE: &str = "eliot_crash";
 const MAX_MARKERS_PER_CODE: usize = 64;
 const MAX_MARKER_BYTES: usize = 64 * 1024;
+const MAX_RESTART_FAILURE_BYTES: usize = 512;
+const RESTART_FAILURE_PREFIX: &str = "daemon.restart-exhausted-";
 const DAEMON_MARKER_LOCK_WAIT: Duration = Duration::from_millis(50);
 static DAEMON_MARKER_WRITER: Mutex<()> = Mutex::new(());
 static PLUGIN_MARKER_WRITER: Mutex<()> = Mutex::new(());
@@ -99,6 +104,154 @@ fn set_plugin_crash_nonce(nonce: &str) {
 /// like the daemon log.
 pub fn crash_dir(data_root: &Path) -> PathBuf {
     data_root.join("crashes")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartManager {
+    Systemd,
+}
+
+impl RestartManager {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Systemd => {
+                "The user systemd manager rejected the Swarm daemon start (start-limit-hit)."
+            }
+        }
+    }
+
+    pub fn recovery_action(self) -> &'static str {
+        match self {
+            Self::Systemd => {
+                "Review the Swarm user unit in the journal, correct the failure, then reset its failed state and start it."
+            }
+        }
+    }
+}
+
+/// Evidence from an external manager. Only a stable identity, time and a
+/// fixed reason enter the crash record. Native logs and paths stay local.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartFailure {
+    pub id: String,
+    pub manager: RestartManager,
+    pub occurred_at: i64,
+}
+
+fn restart_failure_name(id: ulid::Ulid) -> String {
+    format!("{RESTART_FAILURE_PREFIX}{id}.json")
+}
+
+pub fn record_restart_failure(
+    data_root: &Path,
+    id: ulid::Ulid,
+    manager: RestartManager,
+) -> eliot_core::Result<()> {
+    eliot_client::data_dir::validate_private_root(data_root)?;
+    let dir = crash_dir(data_root);
+    crate::platform::data_dir::ensure_private_root(&dir)?;
+    let name = restart_failure_name(id);
+    if dir
+        .join(&name)
+        .try_exists()
+        .map_err(|_| restart_evidence_error())?
+    {
+        return Ok(());
+    }
+    if restart_failure_ids(data_root)?.len() == MAX_MARKERS_PER_CODE {
+        return Err(eliot_core::Error::new(
+            ErrorCode::SourceIntegrity,
+            "Unimported daemon restart evidence has reached its file limit",
+        ));
+    }
+    let marker = RestartFailure {
+        id: id.to_string(),
+        manager,
+        occurred_at: now_ms(),
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(|_| restart_evidence_error())?;
+    crate::platform::data_dir::replace_private_file(&dir, &name, &bytes)
+}
+
+fn restart_evidence_error() -> eliot_core::Error {
+    eliot_core::Error::new(
+        ErrorCode::SourceIntegrity,
+        "Daemon restart evidence is unavailable",
+    )
+}
+
+fn restart_failure_ids(data_root: &Path) -> eliot_core::Result<Vec<ulid::Ulid>> {
+    let dir = crash_dir(data_root);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => eliot_client::data_dir::validate_private_root(&dir)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(restart_evidence_error()),
+    }
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|_| restart_evidence_error())? {
+        let entry = entry.map_err(|_| restart_evidence_error())?;
+        let name = entry.file_name();
+        if let Some(id) = name.to_str().and_then(|name| {
+            let id = name
+                .strip_prefix(RESTART_FAILURE_PREFIX)?
+                .strip_suffix(".json")?;
+            ulid::Ulid::from_string(id)
+                .ok()
+                .filter(|parsed| parsed.to_string() == id)
+        }) {
+            ids.push(id);
+            if ids.len() == MAX_MARKERS_PER_CODE {
+                break;
+            }
+        }
+    }
+    Ok(ids)
+}
+
+pub fn restart_failures(data_root: &Path) -> eliot_core::Result<Vec<RestartFailure>> {
+    let dir = crash_dir(data_root);
+    let mut records = Vec::new();
+    for id in restart_failure_ids(data_root)? {
+        let path = dir.join(restart_failure_name(id));
+        let record =
+            crate::platform::data_dir::read_private_bytes(&path, MAX_RESTART_FAILURE_BYTES)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RestartFailure>(&bytes).ok())
+                .filter(|record| record.id == id.to_string() && record.occurred_at > 0);
+        if let Some(record) = record {
+            records.push(record);
+        }
+    }
+    records.sort_by_key(|record| record.occurred_at);
+    Ok(records)
+}
+
+pub(crate) fn import_restart_failures(
+    data_root: &Path,
+    store: &mut eliot_store::Store,
+    policy: &SecretPolicy,
+) -> eliot_core::Result<()> {
+    let mut cleanup_failed = false;
+    for record in restart_failures(data_root)? {
+        let id = ulid::Ulid::from_string(&record.id).map_err(|_| restart_evidence_error())?;
+        let wait = eliot_core::api::OwnerWait {
+            reason: policy.redact_text(record.manager.reason()),
+            next_step: policy
+                .redact_text("The daemon has restarted. Swarm will reconcile its retained work."),
+            next_at_ms: None,
+            owner_action: Some(policy.redact_text(record.manager.recovery_action())),
+        };
+        store.record_daemon_restart_failure(id, &wait, record.occurred_at)?;
+        // If a crash or I/O error interrupts removal, the same id replays in Store.
+        cleanup_failed |= std::fs::remove_file(crash_dir(data_root).join(restart_failure_name(id)))
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound);
+    }
+    if cleanup_failed {
+        return Err(restart_evidence_error());
+    }
+    Ok(())
 }
 
 /// Install the process panic hook once for this binary: `plugin` selects

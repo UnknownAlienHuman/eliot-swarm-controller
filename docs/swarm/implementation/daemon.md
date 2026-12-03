@@ -34,7 +34,9 @@ Windows uses a per-user Task Scheduler task. On the supported Linux image, Docke
 
 В локальном профиле Runtime и forge process запускаются отдельными процессами под той же учётной записью; отдельная ОС-учётка не требуется и не заявляется как граница. При настроенном App token он остаётся в forge process и не передаётся агенту, но отдельный процесс того же пользователя не защищён от произвольного hostile same-user кода. Hardened deployment может выделить forge process отдельную ОС-учётку. macOS не допускается до платформенной квалификации этапа 6.
 
-Стартовые пределы: агент — не больше 3 падений за скользящие 10 минут; systemd — 4 запуска за 4 минуты с паузой 60 секунд; Windows — 3 перезапуска через минуту. Это политика, не измеренный оптимум. Исчерпание лимита агента даёт Stop restart_limit, Hold cooldown и разбор, а не бесконечный локальный retry. Исчерпание лимита демона вызывает `swarm notify` вне демона.
+Стартовые пределы: агент — не больше 3 падений за скользящие 10 минут; systemd — 4 запуска за 4 минуты с паузой 60 секунд; Windows — 3 перезапуска через минуту. Это политика, не измеренный оптимум. Исчерпание лимита агента даёт Stop restart_limit, Hold cooldown и разбор, а не бесконечный локальный retry.
+
+On native Linux, the per-user systemd unit has a dedicated `OnFailure` service. With systemd 251 or later, the handler takes `start-limit-hit` and the failed invocation ID from the manager. `swarm status` reads the resulting private record while the daemon is down. On recovery the Store imports the record by that identity before Swarm removes the pending file. [Unit and handler](../../../crates/eliot/src/cli/autostart/linux.rs#L322), [Startup import](../../../crates/eliot-daemon/src/crash.rs#L231), [systemd.exec](https://manpages.debian.org/trixie/systemd/systemd.exec.5.en.html).
 
 ### Локальный канал Windows
 

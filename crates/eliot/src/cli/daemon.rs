@@ -138,6 +138,10 @@ pub(crate) async fn run_daemon(
             super::autostart::uninstall(&data_dir, json_output, dry_run).await
         }
         #[cfg(target_os = "linux")]
+        Some(DaemonAction::ReportRestartFailure) => {
+            super::autostart::report_restart_failure(&data_dir)
+        }
+        #[cfg(target_os = "linux")]
         None if args.container_supervisor => {
             let bridge = mcp::AgentMcpBridge::bind(data_dir.clone())
                 .await
@@ -312,6 +316,12 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
             )
             .await
         }
+        Err(error) if error.code == ErrorCode::Unavailable => {
+            if let Some(exit) = offline_restart_status(&data_dir, json_output)? {
+                return Ok(exit);
+            }
+            Err(error)
+        }
         result => result,
     }
     .map_err(Failure::for_read)?;
@@ -419,6 +429,41 @@ pub(crate) async fn run_status(data_dir: PathBuf, json_output: bool) -> Result<u
         }
     }
     Ok(0)
+}
+
+fn offline_restart_status(data_dir: &Path, json_output: bool) -> Result<Option<u8>, Failure> {
+    let Ok(data) = eliot_client::DataDir::open_existing(data_dir) else {
+        return Ok(None);
+    };
+    let failures = eliot_daemon::crash::restart_failures(data.path()).map_err(Failure::for_read)?;
+    if failures.is_empty() {
+        return Ok(None);
+    }
+    if json_output {
+        let evidence = failures
+            .iter()
+            .map(|failure| {
+                json!({
+                    "id": failure.id,
+                    "manager": failure.manager,
+                    "occurred_at": failure.occurred_at,
+                    "reason": failure.manager.reason(),
+                    "recovery_action": failure.manager.recovery_action(),
+                })
+            })
+            .collect::<Vec<_>>();
+        print_value(
+            &json!({"state": "unavailable", "restart_failures": evidence}),
+            true,
+        );
+    } else {
+        outln!("Daemon: unavailable");
+        for failure in failures {
+            outln!("{} ({})", failure.manager.reason(), failure.id);
+            outln!("{}", failure.manager.recovery_action());
+        }
+    }
+    Ok(Some(1))
 }
 
 fn provider_hold_values(holds: &[ProviderHold], now_ms: i64) -> Result<Value, Failure> {

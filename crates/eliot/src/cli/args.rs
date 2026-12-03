@@ -1738,6 +1738,9 @@ pub(crate) struct DaemonArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum DaemonAction {
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ReportRestartFailure,
     /// Shut down the running daemon.
     Stop(ShutdownArgs),
     /// Install current-user daemon autostart.

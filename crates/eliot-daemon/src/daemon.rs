@@ -562,6 +562,20 @@ async fn initialize_runtime(
 
     crate::bootstrap::ensure_hot_start(data_dir.path(), &store, &policy).await?;
 
+    {
+        let mut writer = store.lock().await;
+        if let Err(error) =
+            crate::crash::import_restart_failures(data_dir.path(), &mut writer, &policy)
+        {
+            crate::logging::record(
+                &policy,
+                "daemon.restart_evidence_pending",
+                &[],
+                Some(&error),
+            );
+        }
+    }
+
     // A previous run's panic is reported once: in the log as
     // `daemon.panicked` (with when, where and which code in ids), in
     // `daemon.status`, and in `swarm daemon` startup output. Markers are
