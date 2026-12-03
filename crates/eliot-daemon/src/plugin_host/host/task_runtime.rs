@@ -1123,18 +1123,14 @@ impl PluginHost {
         Ok(client)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) async fn adopt_task_runtime(
         &self,
         intent: &eliot_store::TaskRuntimeIntent,
         readback: &CommandScope,
     ) -> Result<Option<Vec<eliot_core::Event>>> {
         use eliot_plugin::peer::journal::Binding;
-        if !crate::harness_capabilities::HarnessCapabilities::of(
-            &intent.attempt.route_binding.harness,
-        )
-        .windows_detached_runtime
-        {
+        if !self.detached_runtime_enabled(&intent.attempt.route_binding.harness) {
             return Ok(None);
         }
         let identity = intent.process_identity.clone().ok_or_else(|| {
@@ -1178,10 +1174,13 @@ impl PluginHost {
             &key,
             scope.r#gen,
         )?;
-        if !platform::exact_process_alive(&identity)? {
+        if !super::runtime_platform::is_retained_runtime(&identity) {
             return Ok(None);
         }
+        #[cfg(windows)]
         let stream = bootstrap.attach(&identity, false).await?;
+        #[cfg(target_os = "linux")]
+        let stream = super::runtime_platform::attach(&bootstrap, &identity, false).await?;
         let (reader, writer) = tokio::io::split(stream);
         let connection = super::PluginConnection::new(reader, writer);
         let value = super::read_runtime_start(&connection.client(), &binding).await?;
@@ -1275,9 +1274,9 @@ impl PluginHost {
                 .await
         }
         .await;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Err(error) = &recovered
-            && crate::platform::windows::runtime::is_retained_runtime(identity)
+            && super::runtime_platform::is_retained_runtime(identity)
         {
             self.report_runtime_custody(&intent.scope.execution_scope(), identity, error)
                 .await?;
@@ -1380,11 +1379,11 @@ impl PluginHost {
         identity: &ProcessIdentity,
     ) -> Result<Option<i32>> {
         let owner = scope.execution_scope();
-        #[cfg(windows)]
-        let detached = crate::platform::windows::runtime::is_retained_runtime(identity);
-        #[cfg(not(windows))]
+        #[cfg(any(windows, target_os = "linux"))]
+        let detached = super::runtime_platform::is_retained_runtime(identity);
+        #[cfg(not(any(windows, target_os = "linux")))]
         let detached = false;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if detached {
             self.terminate_detached_runtime(
                 &owner,
@@ -1578,7 +1577,7 @@ pub(crate) fn task_scope_key(scope: &CommandScope) -> String {
     format!("task-{}-{}", scope.task, scope.attempt_id)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn task_session_readback(value: &Value) -> TaskNativeSession {
     TaskNativeSession {
         native_scope: value["native_scope"]

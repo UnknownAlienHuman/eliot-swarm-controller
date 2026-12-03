@@ -447,6 +447,25 @@ pub(super) async fn start_update(
     .await
 }
 
+#[cfg(target_os = "linux")]
+pub(super) async fn wait_for_supervised_daemon(
+    data_dir: &Path,
+    pid: u32,
+    previous: &DaemonInfo,
+    publication_only: bool,
+    since_ms: u128,
+) -> Result<DaemonInfo, Failure> {
+    wait_for_ready(
+        data_dir,
+        pid,
+        Some(previous),
+        since_ms,
+        false,
+        publication_only,
+    )
+    .await
+}
+
 async fn start_owned_inner(
     data_dir: &Path,
     binary: &Path,

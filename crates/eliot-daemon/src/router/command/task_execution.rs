@@ -611,7 +611,7 @@ impl Router {
     }
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
-        self.reconcile_task_start_with_adoption(intent, cfg!(windows))
+        self.reconcile_task_start_with_adoption(intent, cfg!(any(windows, target_os = "linux")))
             .await
     }
 
@@ -662,7 +662,7 @@ impl Router {
         intent: &TaskRuntimeIntent,
         adopt: bool,
     ) -> Result<()> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
         let mut readback_scope = None;
         let mut readback_error = None;
@@ -673,7 +673,7 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if adopt {
                 match self
                     .inner

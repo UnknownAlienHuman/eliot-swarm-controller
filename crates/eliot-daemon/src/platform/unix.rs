@@ -15,6 +15,10 @@ use eliot_client::platform::unix::{
     check_path_components, require_current_owner, validate_private_root,
 };
 use eliot_core::ErrorCode;
+#[cfg(target_os = "linux")]
+pub(crate) mod runtime;
+#[cfg(target_os = "linux")]
+pub(crate) mod supervisor;
 use eliot_core::{Error, ProcessSample, ProcessSnapshot, Result};
 #[cfg(target_os = "linux")]
 use eliot_core::{ProcessIdentity, ProcessRecord, ProcessState};

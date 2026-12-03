@@ -10,6 +10,8 @@ pub mod custody;
 pub mod data_dir;
 pub mod ipc;
 mod process_observation;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod runtime_protocol;
 pub(crate) mod script_file;
 pub(crate) mod worktree_guard;
 

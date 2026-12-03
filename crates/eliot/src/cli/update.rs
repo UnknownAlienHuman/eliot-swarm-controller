@@ -292,14 +292,31 @@ async fn run_update(
         id: &commit.id,
         path: update_backup_path(&startup_path, &commit.id).map_err(Failure::for_read)?,
     };
+    let previous_schema = previous.store_schema;
+    let mut cancel = DaemonShutdownRequest::new(mutation_id(None)?, ShutdownMode::CancelRestart);
+    cancel.restart_id = Some(prepare.id.clone());
+    #[cfg(target_os = "linux")]
+    let supervised = eliot_daemon::stage_container_update(
+        &startup_path,
+        &old,
+        eliot_daemon::ContainerUpdate {
+            attempt: commit.id.clone(),
+            binary: launch_binary.clone(),
+            cwd: working_directory.clone(),
+            sha256: sha256.clone(),
+            protocol: candidate.container_runtime_protocol,
+        },
+    )
+    .await
+    .map_err(Failure::for_read)?;
     let previous = PreviousRelease {
         binary: &previous_binary,
         sha256: &previous_hash,
         daemon: &old,
-        store_schema: previous.store_schema,
+        store_schema: previous_schema,
+        #[cfg(target_os = "linux")]
+        supervised,
     };
-    let mut cancel = DaemonShutdownRequest::new(mutation_id(None)?, ShutdownMode::CancelRestart);
-    cancel.restart_id = Some(prepare.id.clone());
 
     let mut stopped = Vec::new();
     let mode = if interrupt {
@@ -392,27 +409,45 @@ async fn run_update(
         );
         return Ok(error.exit_code);
     }
-    let replacement =
-        match start_update(&startup_path, &launch_binary, backup.id, &working_directory).await {
-            Ok(info) => info,
-            Err(error) => {
-                return Ok(rollback(
-                    &startup_path,
-                    &previous,
-                    &backup,
-                    RollbackStore::Unpublished,
-                    error.message,
-                    UpdateAgents {
-                        before,
-                        stopped,
-                        mode,
-                        health: None,
-                    },
-                    json_output,
-                )
-                .await);
-            }
-        };
+    let next_release = async {
+        #[cfg(target_os = "linux")]
+        if supervised {
+            let since = eliot_client::startup::daemon_now_ms();
+            let pid = eliot_daemon::supervised_update_pid(&startup_path, backup.id)
+                .await
+                .map_err(Failure::for_read)?;
+            return super::operator::wait_for_supervised_daemon(
+                &startup_path,
+                pid,
+                &old,
+                true,
+                since,
+            )
+            .await;
+        }
+        start_update(&startup_path, &launch_binary, backup.id, &working_directory).await
+    }
+    .await;
+    let replacement = match next_release {
+        Ok(info) => info,
+        Err(error) => {
+            return Ok(rollback(
+                &startup_path,
+                &previous,
+                &backup,
+                RollbackStore::Unpublished,
+                error.message,
+                UpdateAgents {
+                    before,
+                    stopped,
+                    mode,
+                    health: None,
+                },
+                json_output,
+            )
+            .await);
+        }
+    };
     if let Err(error) = verify_running_release(&startup_path, &replacement, &sha256) {
         return Ok(retain_candidate(
             &startup_path,
@@ -549,6 +584,12 @@ async fn run_update(
         .await);
     }
     let health_uncertain = !startup_health.is_ready();
+    #[cfg(target_os = "linux")]
+    if supervised && !health_uncertain && !decision_failed {
+        eliot_daemon::accept_container_update(&startup_path, backup.id)
+            .await
+            .map_err(Failure::for_read)?;
+    }
     // Deadline Stops are explicit Owner commands and are excluded from boot
     // recovery. Continue only the exact Stops from this update.
     let (interruptions, resume_failed) = Box::pin(resume_interrupted(
@@ -616,6 +657,8 @@ struct PreviousRelease<'a> {
     sha256: &'a str,
     daemon: &'a DaemonInfo,
     store_schema: i64,
+    #[cfg(target_os = "linux")]
+    supervised: bool,
 }
 
 enum RollbackStore<'a> {
@@ -1493,6 +1536,17 @@ async fn rollback(
             store_restored = true;
         }
         drop(offline);
+        #[cfg(target_os = "linux")]
+        if previous.supervised {
+            let since = eliot_client::startup::daemon_now_ms();
+            let pid = eliot_daemon::rollback_container_update(path, backup.id)
+                .await
+                .map_err(Failure::for_read)?;
+            let old = published.unwrap_or(previous.daemon);
+            return super::operator::wait_for_supervised_daemon(path, pid, old, false, since)
+                .await
+                .map(|info| info.pid);
+        }
         start_owned(path, previous.binary).await
     }
     .await;
@@ -1754,6 +1808,9 @@ struct ReleaseInfo {
     backup_update: bool,
     #[serde(default)]
     update_readiness_v1: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    container_runtime_protocol: u8,
 }
 
 async fn preflight_store(root: &Path, binary: &Path) -> Result<(), Failure> {

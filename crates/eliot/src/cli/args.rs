@@ -1687,6 +1687,9 @@ pub(crate) struct PluginArgs {
 
 #[derive(Args)]
 pub(crate) struct DaemonArgs {
+    #[cfg(target_os = "linux")]
+    #[arg(long, hide = true, conflicts_with = "foreground")]
+    pub(crate) container_supervisor: bool,
     /// Run the daemon in this process instead of detaching it.
     #[arg(long)]
     pub(crate) foreground: bool,

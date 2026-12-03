@@ -33,13 +33,24 @@ pub struct OwnedChild {
     // query handle before Tokio releases the process handle.
     #[cfg(windows)]
     windows: WindowsChild,
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    child: UnixChild,
+    #[cfg(not(any(windows, unix)))]
     child: Child,
     #[cfg(unix)]
     identity: Option<super::unix::ProcessGroupIdentity>,
+    #[cfg(target_os = "linux")]
+    detached_runtime: bool,
     observation: std::sync::Mutex<Option<super::CustodyObserver>>,
     // Keep membership discoverable until the owning Job or group is released.
     local_custody: Option<Arc<LiveAgentCustody>>,
+}
+
+#[cfg(unix)]
+enum UnixChild {
+    Owned(Child),
+    #[cfg(target_os = "linux")]
+    Runtime(super::unix::runtime::DetachedProcess),
 }
 
 #[cfg(windows)]
@@ -70,6 +81,8 @@ type Membership = ();
 struct LiveAgentCustody {
     agent: String,
     membership: Membership,
+    #[cfg(target_os = "linux")]
+    detached_runtime: bool,
 }
 
 /// A daemon-local view of owned Agent generations, independent of sampled
@@ -106,6 +119,7 @@ impl AgentCustodies {
             .agents
             .iter()
             .filter_map(Weak::upgrade)
+            .filter(|agent| !agent.detached_runtime)
             .map(|agent| agent.membership)
             .collect()
     }
@@ -156,6 +170,8 @@ impl AgentCustodies {
         let custody = Arc::new(LiveAgentCustody {
             agent: agent.to_owned(),
             membership,
+            #[cfg(target_os = "linux")]
+            detached_runtime: child.detached_runtime,
         });
         {
             let mut state = self.state.lock_recover();
@@ -258,6 +274,28 @@ impl AgentSpawnError {
 }
 
 impl OwnedChild {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn detached_runtime(
+        identity: eliot_core::ProcessIdentity,
+        _job_name: String,
+    ) -> Result<Self> {
+        let process = super::unix::runtime::DetachedProcess::open(identity.clone())?;
+        let group = super::unix::capture_process_group_identity(identity.pid)?;
+        if group.start_ticks != identity.start_time || group.pgid != identity.pid {
+            return Err(Error::new(
+                ErrorCode::ProcessIdentity,
+                "detached Runtime birth identity or process-group leadership changed while opening custody",
+            ));
+        }
+        Ok(Self {
+            child: UnixChild::Runtime(process),
+            identity: Some(group),
+            detached_runtime: true,
+            observation: std::sync::Mutex::new(None),
+            local_custody: None,
+        })
+    }
+
     #[cfg(windows)]
     pub(crate) fn detached_runtime(
         identity: eliot_core::ProcessIdentity,
@@ -278,7 +316,11 @@ impl OwnedChild {
         {
             matches!(self.windows, WindowsChild::Runtime { .. })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.detached_runtime
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             false
         }
@@ -291,7 +333,13 @@ impl OwnedChild {
             WindowsChild::Owned { child, .. } => child.id(),
             WindowsChild::Runtime { process, .. } => Some(process.identity().pid),
         };
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        match &self.child {
+            UnixChild::Owned(child) => child.id(),
+            #[cfg(target_os = "linux")]
+            UnixChild::Runtime(process) => Some(process.identity().pid),
+        }
+        #[cfg(not(any(windows, unix)))]
         self.child.id()
     }
 
@@ -338,6 +386,11 @@ impl OwnedChild {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn linux_root_identity(&self) -> Option<eliot_core::ProcessIdentity> {
+        if self.detached_runtime {
+            if let UnixChild::Runtime(process) = &self.child {
+                return Some(process.identity().clone());
+            }
+        }
         let group = self.identity?;
         Some(eliot_core::ProcessIdentity {
             pid: group.pid,
@@ -426,9 +479,11 @@ impl OwnedChild {
     pub(crate) fn try_root_exit_if_finished(&mut self) -> Option<eliot_core::ProcessExit> {
         let status = self.try_wait().ok()??;
         if let Some(observer) = self.observation.lock_recover().as_ref() {
-            observer.record_root_exit(status.code());
+            observer.record_root_exit(self.reported_exit_code(status));
         }
-        Some(eliot_core::ProcessExit::from_code(status.code()))
+        Some(eliot_core::ProcessExit::from_code(
+            self.reported_exit_code(status),
+        ))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -438,7 +493,19 @@ impl OwnedChild {
             WindowsChild::Owned { child, .. } => child,
             WindowsChild::Runtime { process, .. } => return process.try_wait(),
         };
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        let child = match &mut self.child {
+            UnixChild::Owned(child) => child,
+            #[cfg(target_os = "linux")]
+            UnixChild::Runtime(process) => {
+                return Ok(if process.try_wait()? {
+                    Some(unknown_exit_status())
+                } else {
+                    None
+                });
+            }
+        };
+        #[cfg(not(any(windows, unix)))]
         let child = &mut self.child;
         child
             .try_wait()
@@ -491,6 +558,11 @@ impl OwnedChild {
     /// Nonblocking, non-reaping Linux exit observation for timeout arbitration.
     #[cfg(target_os = "linux")]
     pub fn try_wait_exit_unreaped(&self) -> Result<bool> {
+        if self.detached_runtime {
+            if let UnixChild::Runtime(process) = &self.child {
+                return process.try_wait();
+            }
+        }
         let identity = self.identity.ok_or_else(|| {
             Error::new(
                 ErrorCode::ProcessCustodyUnknown,
@@ -742,8 +814,10 @@ impl OwnedChild {
                 .id()
                 .and_then(|pid| super::unix::capture_process_group_identity(pid).ok());
             Ok(Self {
-                child,
+                child: UnixChild::Owned(child),
                 identity,
+                #[cfg(target_os = "linux")]
+                detached_runtime: false,
                 observation: std::sync::Mutex::new(None),
                 local_custody: None,
             })
@@ -766,7 +840,7 @@ impl OwnedChild {
         }
         #[cfg(unix)]
         {
-            if self.identity.is_some() {
+            if self.identity.is_some() || self.detached_runtime {
                 CustodyGuarantee::Degraded
             } else {
                 CustodyGuarantee::Unknown
@@ -789,6 +863,11 @@ impl OwnedChild {
         }
         #[cfg(unix)]
         {
+            if self.detached_runtime {
+                if let UnixChild::Runtime(process) = &self.child {
+                    return process.terminate();
+                }
+            }
             match self.identity.as_ref() {
                 Some(identity) => super::unix::terminate_process_group(identity),
                 None => Err(Error::new(
@@ -815,22 +894,50 @@ impl OwnedChild {
                 .map_err(|error| io_error("wait for owned child", error))?,
             WindowsChild::Runtime { process, .. } => process.wait().await?,
         };
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        let status = match &mut self.child {
+            UnixChild::Owned(child) => child
+                .wait()
+                .await
+                .map_err(|error| io_error("wait for owned child", error))?,
+            #[cfg(target_os = "linux")]
+            UnixChild::Runtime(process) => {
+                process.wait().await?;
+                unknown_exit_status()
+            }
+        };
+        #[cfg(not(any(windows, unix)))]
         let status = self
             .child
             .wait()
             .await
             .map_err(|error| io_error("wait for owned child", error))?;
         if let Some(observer) = self.observation.lock_recover().as_ref() {
-            observer.record_root_exit(status.code());
+            observer.record_root_exit(self.reported_exit_code(status));
         }
         #[cfg(unix)]
         {
             // wait reaps the leader, after which its numeric PID/PGID may be
             // reused. Descendant custody remains degraded/unknown from here.
-            self.identity = None;
+            if !self.detached_runtime {
+                self.identity = None;
+            }
         }
         Ok(status)
+    }
+
+    /// Exit codes are unavailable for a Runtime attached after daemon restart.
+    /// Its remote wait protocol proves exit, but does not report a raw status.
+    pub(crate) fn reported_exit_code(&self, status: ExitStatus) -> Option<i32> {
+        #[cfg(target_os = "linux")]
+        if self.detached_runtime {
+            return None;
+        }
+        #[cfg(windows)]
+        if matches!(self.windows, WindowsChild::Runtime { .. }) {
+            return status.code();
+        }
+        status.code()
     }
 
     /// Bounded reap for the spontaneous-exit path. A failed exit observation
@@ -867,7 +974,13 @@ impl OwnedChild {
             WindowsChild::Owned { child, .. } => Some(child.as_mut()),
             WindowsChild::Runtime { .. } => None,
         };
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        match &mut self.child {
+            UnixChild::Owned(child) => Some(child),
+            #[cfg(target_os = "linux")]
+            UnixChild::Runtime(_) => None,
+        }
+        #[cfg(not(any(windows, unix)))]
         Some(&mut self.child)
     }
 }
@@ -921,10 +1034,22 @@ impl Drop for OwnedChild {
         // and Unix does not kill the group automatically when this owner exits.
         // Missing or stale identity is deliberately not converted to a PGID-only
         // kill; Drop cannot report its error, so guarantee() remains non-clean.
+        #[cfg(target_os = "linux")]
+        if self.detached_runtime {
+            return;
+        }
         if let Some(identity) = self.identity.as_ref() {
             let _ = super::unix::terminate_process_group(identity);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn unknown_exit_status() -> ExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    // `reported_exit_code` prevents this placeholder from reaching Store or
+    // protocol outcomes as a claimed successful exit code.
+    ExitStatus::from_raw(0)
 }
 
 /// What a replacement daemon can establish about an earlier daemon's Agent
@@ -1007,6 +1132,15 @@ pub(crate) fn terminate_recorded_task_custody(
     }
     #[cfg(target_os = "linux")]
     {
+        if super::unix::runtime::is_retained_runtime(identity) {
+            // A detached Runtime owns its whole container namespace. The
+            // namespace proof is the only acceptable closure evidence here;
+            // do not fall through to a numeric process-group signal.
+            return Err(Error::new(
+                ErrorCode::ProcessCustodyUnproven,
+                "detached Runtime termination requires the retained namespace owner",
+            ));
+        }
         if identity.host_boot_id != super::unix::host_boot_id()? {
             return Ok(TaskCustodyTermination::AlreadyClosed);
         }
@@ -1188,6 +1322,31 @@ pub fn restart_custody(generation: &eliot_store::RetainedGeneration) -> Result<R
     }
     #[cfg(target_os = "linux")]
     {
+        let detached = generation
+            .processes
+            .iter()
+            .filter(|process| super::unix::runtime::is_retained_runtime(&process.identity))
+            .collect::<Vec<_>>();
+        if !detached.is_empty() {
+            // Detached Runtime records describe the container's private
+            // process namespace. A missing root or process group is not
+            // evidence that descendants are gone; only a changed namespace
+            // epoch proves closure.
+            if detached.len() != 1 || generation.processes.len() != 1 {
+                return Ok(RestartCustody::Retained {
+                    missing: "detached_runtime_namespace_binding_ambiguous",
+                });
+            }
+            return match super::unix::runtime::namespace_ended(&detached[0].identity) {
+                Ok(true) => Ok(RestartCustody::Closed {
+                    evidence: "linux_container_namespace_ended",
+                    orphan_possible: false,
+                }),
+                Ok(false) | Err(_) => Ok(RestartCustody::Retained {
+                    missing: "linux_container_namespace_live_or_unknown",
+                }),
+            };
+        }
         let boot = super::unix::host_boot_id()?;
         let mut leader = None;
         let mut current_boot = false;
