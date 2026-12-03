@@ -333,6 +333,7 @@ struct TaskPluginProcess {
     stderr: Option<StderrCapture>,
     exit: Option<ProcessExit>,
     family_closed: bool,
+    source_drained: watch::Receiver<bool>,
 }
 
 enum RunningPlugin {

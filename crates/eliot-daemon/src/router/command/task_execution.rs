@@ -566,6 +566,7 @@ impl Router {
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
         let mut readback_scope = None;
+        let mut readback_error = None;
         let proof = if intent.process_identity.is_some() {
             let readback = {
                 let mut store = self.inner.store.lock().await;
@@ -581,10 +582,7 @@ impl Router {
             {
                 Ok(receipt)
                     if receipt.scope == readback.scope
-                        && matches!(
-                            receipt.state,
-                            TaskRuntimeState::Ready | TaskRuntimeState::Stopped
-                        ) =>
+                        && receipt.state == TaskRuntimeState::Stopped =>
                 {
                     receipt
                         .process
@@ -594,7 +592,11 @@ impl Router {
                             observed_at_ms: now_ms(),
                         })
                 }
-                Ok(_) | Err(_) => None,
+                Ok(_) => None,
+                Err(error) => {
+                    readback_error = Some(error);
+                    None
+                }
             }
         } else {
             None
@@ -624,10 +626,12 @@ impl Router {
                 .retire_task_plugin(&intent.scope, identity);
         }
         if unproven {
-            return Err(Error::new(
-                ErrorCode::ProcessCustodyUnproven,
-                "Task start readback has not yet proved that its process exited",
-            ));
+            return Err(readback_error.unwrap_or_else(|| {
+                Error::new(
+                    ErrorCode::ProcessCustodyUnproven,
+                    "Task start readback has not yet proved closed Runtime custody",
+                )
+            }));
         }
         Ok(())
     }
