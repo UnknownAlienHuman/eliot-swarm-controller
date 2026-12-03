@@ -85,15 +85,14 @@ pub(crate) async fn task_read(
     .await?;
     let result = read_task_turn(&native.client(), &request).await;
     let cleanup = discovery::finish_reader(&mut native, Some(drainer)).await;
-    let result = result.and(cleanup);
-    result.map(|outcome| {
-        json!({
-            "native_scope": request.native_scope,
-            "native_ref": request.native_ref,
-            "turn_id": request.turn_id,
-            "outcome": outcome,
-        })
-    })
+    let outcome = result?;
+    cleanup?;
+    Ok(json!({
+        "native_scope": request.native_scope,
+        "native_ref": request.native_ref,
+        "turn_id": request.turn_id,
+        "outcome": outcome,
+    }))
 }
 
 fn prepend_history_overrides(args: &mut Vec<OsString>) {
