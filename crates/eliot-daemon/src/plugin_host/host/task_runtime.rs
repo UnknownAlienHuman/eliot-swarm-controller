@@ -9,15 +9,16 @@ use super::{
 use crate::common::now_ms;
 use crate::platform;
 use eliot_core::{
-    CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines, SecretPolicy,
-    TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams, TaskSendConfig,
+    AttemptStatus, CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines,
+    SecretPolicy, TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession,
+    TaskRevisionAck, TaskRevisionChangedParams, TaskSendConfig,
     api::{
-        RouteExecutableIdentity, RouteQualificationBinding, TaskTurnAction, TaskTurnControlReceipt,
+        RouteExecutableIdentity, RouteQualificationBinding, TaskDefinition, TaskTurnAction,
+        TaskTurnControlReceipt,
     },
 };
 use eliot_plugin::sync::LockExt;
-use eliot_store::TaskTurnAdmission;
+use eliot_store::{Store, TaskDispatchState, TaskIntentKind, TaskTurnAdmission};
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -99,6 +100,19 @@ impl PluginEndpoint {
         method: &str,
         params: Value,
     ) -> Result<Value> {
+        self.begin_task_effect(scope, op_id, method, &params)
+            .await?;
+        self.call(method, params, Instant::now() + Duration::from_secs(90))
+            .await
+    }
+
+    async fn begin_task_effect(
+        &self,
+        scope: &CommandScope,
+        op_id: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<()> {
         let mut retained = params.clone();
         if let Some(object) = retained.as_object_mut() {
             object.remove("task_credential");
@@ -106,10 +120,48 @@ impl PluginEndpoint {
         }
         self.journal
             .begin(op_id.to_owned(), Some(scope.rev), method, &retained)
-            .await?;
-        self.call(method, params, Instant::now() + Duration::from_secs(90))
             .await
     }
+}
+
+fn current_task_input_context(
+    store: &Store,
+    scope: &CommandScope,
+) -> Result<(CommandScope, TaskDefinition)> {
+    let unauthorized = || {
+        Error::new(
+            ErrorCode::NativeNotDispatched,
+            "Task context has no authorized Runtime revision for this input",
+        )
+    };
+    let intent = store.task_runtime_intent(scope)?.ok_or_else(unauthorized)?;
+    let (task, definition) = store.task_definition(&intent.scope.task)?;
+    let (attempt, _) = store.task_execution_projection(&intent.scope.task)?;
+    let Some(attempt) = attempt else {
+        return Err(unauthorized());
+    };
+    if task.rev != intent.scope.rev
+        || task.r#gen != intent.scope.r#gen
+        || intent.scope.validate_for(&attempt).is_err()
+        || !attempt
+            .role
+            .matches_task(task.status, task.held_reason.as_deref())
+        || !matches!(
+            attempt.status,
+            AttemptStatus::Starting | AttemptStatus::Running
+        )
+        || !matches!(
+            (intent.intent_kind, intent.dispatch_state),
+            (
+                TaskIntentKind::Start,
+                TaskDispatchState::Sending | TaskDispatchState::Applied
+            ) | (TaskIntentKind::RevisionChanged, TaskDispatchState::Applied)
+        )
+        || store.task_source_runtime(&intent.scope)?.is_none()
+    {
+        return Err(unauthorized());
+    }
+    Ok((intent.scope, definition))
 }
 
 impl PluginHost {
@@ -397,21 +449,7 @@ impl PluginHost {
             budget_ms,
             config,
         };
-        request.validate()?;
-        let client = self.retained_task_plugin(scope)?;
-        let value = client
-            .call_task_effect(
-                scope,
-                op_id,
-                "task.initial_send",
-                serde_json::to_value(request).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task revision turn params could not be encoded",
-                    )
-                })?,
-            )
-            .await?;
+        let value = self.send_task_input_with_context(op_id, request).await?;
         value
             .get("turn_id")
             .and_then(Value::as_str)
@@ -444,21 +482,7 @@ impl PluginHost {
             budget_ms,
             config,
         };
-        request.validate()?;
-        let client = self.retained_task_plugin(scope)?;
-        let value = client
-            .call_task_effect(
-                scope,
-                op_id,
-                "task.initial_send",
-                serde_json::to_value(request).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task detector steer params could not be encoded",
-                    )
-                })?,
-            )
-            .await?;
+        let value = self.send_task_input_with_context(op_id, request).await?;
         value
             .get("turn_id")
             .and_then(Value::as_str)
@@ -470,6 +494,59 @@ impl PluginHost {
                     "Task detector steer omitted its exact turn ID",
                 )
             })
+    }
+
+    /// Codex's Task route uses the next authorized input for compaction
+    /// recovery. Keep the context in that input's original effect journal.
+    async fn send_task_input_with_context(
+        &self,
+        op_id: &str,
+        mut request: TaskAttemptInitialSendParams,
+    ) -> Result<Value> {
+        const METHOD: &str = "task.initial_send";
+        let deadline = Instant::now() + Duration::from_secs(90);
+        request.validate()?;
+        let client = self.retained_task_plugin(&request.scope)?;
+        let policy = SecretPolicy::new(
+            self.state
+                .secrets
+                .lock_recover()
+                .iter()
+                .chain(client.source_credentials.iter()),
+        );
+        tokio::time::timeout_at(deadline, async {
+            let (scope, definition, evidence) = {
+                let store = self.state.store.lock().await;
+                let (scope, definition) = current_task_input_context(&store, &request.scope)?;
+                let evidence = store.task_result(&scope.task)?;
+                (scope, definition, evidence)
+            };
+            request
+                .text
+                .push_str(&crate::work_truth::render_task_input_context(
+                    &scope,
+                    &definition,
+                    evidence.as_ref(),
+                    &policy,
+                )?);
+            let params = serde_json::to_value(request).map_err(|_| {
+                Error::new(
+                    ErrorCode::Internal,
+                    "Task input params could not be encoded",
+                )
+            })?;
+            client
+                .begin_task_effect(&scope, op_id, METHOD, &params)
+                .await?;
+            // An edit or revoke can win while the effect journal is being synced.
+            {
+                let store = self.state.store.lock().await;
+                current_task_input_context(&store, &scope)?;
+            }
+            client.call(METHOD, params, deadline).await
+        })
+        .await
+        .map_err(|_| Error::new(ErrorCode::Unknown, "Task input deadline elapsed"))?
     }
 
     /// Read back a detector steer without reissuing its native effect.
@@ -959,20 +1036,24 @@ impl PluginHost {
             budget_ms,
             config,
         };
-        let turn = self
-            .retained_task_plugin(&request.scope)?
-            .call_task_effect(
-                &request.scope,
-                &request.initial_turn_op_id,
-                "task.initial_send",
-                serde_json::to_value(send).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task initial-send params could not be encoded",
-                    )
-                })?,
-            )
-            .await;
+        let turn = if request.resume_session.is_some() {
+            self.send_task_input_with_context(&request.initial_turn_op_id, send)
+                .await
+        } else {
+            self.retained_task_plugin(&request.scope)?
+                .call_task_effect(
+                    &request.scope,
+                    &request.initial_turn_op_id,
+                    "task.initial_send",
+                    serde_json::to_value(send).map_err(|_| {
+                        Error::new(
+                            ErrorCode::Internal,
+                            "Task initial-send params could not be encoded",
+                        )
+                    })?,
+                )
+                .await
+        };
         let turn = match turn {
             Ok(turn) => turn,
             Err(error) => {

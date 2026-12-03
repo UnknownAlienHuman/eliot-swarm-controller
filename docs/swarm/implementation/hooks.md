@@ -19,6 +19,13 @@
 2. Authenticate the native acceptance before settling its original Delivery. After a lost reply read the original operation. Fallback is available before dispatch or after authoritative proof of absence under the unchanged fence. A hook reply alone leaves Delivery unconfirmed. A late receipt after edit or revoke changes only its original Delivery. Ephemeral observations can be discarded when their buffer is full.
 3. A qualified post-compaction context event rereads the current committed Task packet for the authorized revision. Use one context path per route. If the event or bounded response is unavailable, include that packet in the next eligible input. Recheck its revision before release and reread after revision acknowledgement. Preserve native compaction and history. Codex currently prepares Task instructions at start and resume and fences revision changes on a terminal turn. Explicit ordinary Agent compaction retains its own readback.
 
+Codex `PostCompact` supplies no model context reply on the installed Task
+surface. Its context path is the next admitted continuation input, including
+the first new turn after resuming the exact native session. The daemon renders
+the packet from the committed definition and current Attempt evidence, journals
+it with the existing input operation, and rechecks the revision before dispatch.
+The callback remains an observation. [Codex 0.172.0 runtime](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/hook_runtime.rs)
+
 ## Bounded Task Stop decision
 
 - A live Task executor callback may request a continuation for actionable committed evidence such as a current red CheckRun with a correction. A Note can supply evidence. The Store validates the frozen scope, evidence and deadline, then commits the decision, its key and digest, and any counter change together. The existing false-done controller handles submitted results and their continuation.
