@@ -1512,12 +1512,13 @@ fn admit_worktree_remove_tx(
         })
         || expected_tip.is_some_and(|tip| !tip.as_str().is_some_and(eliot_core::api::is_git_oid))
         || cleanup_mode.is_some_and(|mode| {
-            mode.as_str() != Some("automatic")
+            !matches!(mode.as_str(), Some("automatic" | "automatic_early"))
                 || principal != "owner"
                 || request.expected_generation != Some(agent.generation)
                 || expected_tip.is_none()
                 || observe_missing.is_some()
                 || refused_launch.is_some()
+                || (mode == "automatic_early" && agent.state != AgentState::Stopped)
         })
     {
         return Err(Error::new(
