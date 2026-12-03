@@ -329,7 +329,7 @@ impl Router {
             }
             let now = now_ms();
             let plan = CleanupPlan {
-                plan_id: ulid::Ulid::new().to_string(),
+                plan_id: ulid::Ulid::generate().to_string(),
                 created_at: now,
                 items,
                 inventory_issues: Vec::new(),
@@ -349,7 +349,7 @@ impl Router {
     ) -> Result<()> {
         if plan.items.iter().any(|item| item.verdict == "safe") {
             let request = CleanupApplyRequest {
-                id: ulid::Ulid::new().to_string(),
+                id: ulid::Ulid::generate().to_string(),
                 plan_id: plan.plan_id.clone(),
                 delete_remote: false,
                 artifacts: None,

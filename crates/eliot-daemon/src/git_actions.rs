@@ -86,9 +86,23 @@ pub(crate) struct ProcessResult {
     pub(crate) exit_code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr_len: usize,
+    pub(crate) access_denied: bool,
     pub(crate) quiescent: bool,
     pub(crate) quiescence_class: Option<&'static str>,
     pub(crate) interrupted: bool,
+}
+
+// These Git client diagnostics inform the owner wait only. They never prove
+// that an authorized remote mutation did not take effect.
+fn git_access_denied(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        line.starts_with("fatal: Authentication failed for ")
+            || line.starts_with("fatal: could not read Username for ")
+            || line.starts_with("fatal: could not read Password for ")
+            || (line.starts_with("fatal: unable to access ")
+                && (line.ends_with("The requested URL returned error: 401")
+                    || line.ends_with("The requested URL returned error: 403")))
+    })
 }
 
 fn quiescence_class_for(result: &Result<bool>) -> Option<&'static str> {
@@ -1060,7 +1074,7 @@ pub(crate) async fn preview_conflicting_paths(
             "invalid Git merge preview commits",
         ));
     }
-    let view = private_view_path(data_root, &Ulid::new().to_string())?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
     create_private_environment_root(&view)?;
     let result = async {
         populate_private_object_view(&view, common, head.len() == 64)?;
@@ -1153,7 +1167,7 @@ pub(crate) async fn prove_remote_cleanup_ancestry(
     let common = common.to_str().ok_or_else(unavailable)?;
     let repo = repository_binding(checkout, common).await?;
     let git = GitProbe::new()?;
-    let view = private_view_path(data_root, &Ulid::new().to_string())?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
     create_private_environment_root(&view)?;
     let mut quiescent = true;
     let result = async {
@@ -1765,7 +1779,7 @@ async fn advertise_ref(
     helper: Option<&FrozenSetupFile>,
     deadline: Instant,
 ) -> Result<String> {
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let root = private_view_path(data_root, &id)?;
     create_private_environment_root(&root)?;
     let environment = create_transport_environment(&root)?;
@@ -2292,6 +2306,7 @@ async fn run_owned_git(
             exit_code: None,
             stdout: Vec::new(),
             stderr_len: 0,
+            access_denied: false,
             quiescent: true,
             quiescence_class: None,
             interrupted: true,
@@ -2476,6 +2491,7 @@ async fn run_owned_git(
             exit_code: None,
             stdout: Vec::new(),
             stderr_len: 0,
+            access_denied: false,
             quiescent: true,
             quiescence_class: None,
             interrupted: true,
@@ -2541,6 +2557,7 @@ async fn run_owned_git(
                 exit_code,
                 stdout,
                 stderr_len: stderr.len(),
+                access_denied: git_access_denied(&stderr),
                 quiescent,
                 quiescence_class,
                 interrupted: false,
@@ -2619,6 +2636,7 @@ async fn stop_owned_child(child: &mut OwnedChild) -> ProcessResult {
         exit_code,
         stdout: Vec::new(),
         stderr_len: 0,
+        access_denied: false,
         quiescent,
         quiescence_class,
         interrupted: true,
@@ -2834,7 +2852,7 @@ pub(crate) async fn run_cleanup_transport(
         )
         .await?,
     )?;
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let view = private_view_path(data_root, &id)?;
     create_private_environment_root(&view)?;
     let environment = create_transport_environment(&view)?;

@@ -235,7 +235,10 @@ impl WorkspaceManager {
     ) -> Result<WorkspacePreparationInput> {
         let project_slug = eliot_core::project_slug(project_slug);
         let task_slug = eliot_core::task_slug(task_slug);
-        let pending = format!("pending-{}", Ulid::new().to_string().to_ascii_lowercase());
+        let pending = format!(
+            "pending-{}",
+            Ulid::generate().to_string().to_ascii_lowercase()
+        );
         let (branch, generated_branch) = match explicit_branch {
             Some(branch) => (branch.to_owned(), Some(branch.to_owned())),
             None => (format!("{project_slug}/{pending}"), None),
@@ -1076,6 +1079,12 @@ impl WorkspaceManager {
         let mut files = Vec::with_capacity(candidates.len());
         let mut seen = HashSet::new();
         for candidate in candidates {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch path verification deadline elapsed",
+                ));
+            }
             let file = self.checked_scratch_file(preparation, &scratch, &candidate)?;
             if !seen.insert(file.clone()) {
                 return Err(problem(
@@ -2077,7 +2086,7 @@ impl WorkspaceManager {
                     let Ok(Some(agent)) = store.get_agent(&preparation.agent) else {
                         continue;
                     };
-                    let id = Ulid::new().to_string();
+                    let id = Ulid::generate().to_string();
                     let request = SubmitCommand {
                         id: id.clone(),
                         target: Some(agent.id),

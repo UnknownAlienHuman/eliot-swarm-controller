@@ -32,7 +32,7 @@ take = "Drive the repository FIFO through merge tests, frozen checks and publica
 why = "The Task queue and IntegrationStep are the durable inputs to the publication worker."
 src = "checked"
 edits = [
-  { stage = 5, what = "Move rebuild checks to the common runner with frozen checkout, exact receipts and deadline.", refs = ["crates/eliot-daemon/src/router/task_publication.rs:355", "crates/eliot-daemon/src/router/task_publication.rs:438", "crates/eliot-daemon/src/router/task_publication.rs:446", "crates/eliot-daemon/src/router/task_publication.rs:483", "crates/eliot-daemon/src/router/task_publication.rs:489", "crates/eliot-daemon/src/router/task_publication.rs:494", "crates/eliot-daemon/src/router/task_publication.rs:594"], symbols = ["run_rebuild_check", "workspace_check_lock", "CheckEnvironment", "CheckOutcome", "run_argv_with_index_evidence"] },
+  { stage = 5, what = "Move rebuild checks to the common runner with frozen checkout, exact receipts and deadline.", refs = ["crates/eliot-daemon/src/router/task_publication.rs:437", "crates/eliot-daemon/src/router/task_publication.rs:482", "crates/eliot-daemon/src/router/task_publication.rs:488", "crates/eliot-daemon/src/router/task_publication.rs:493"], symbols = ["run_rebuild_check", "workspace_check_lock", "CheckEnvironment", "CheckOutcome", "run_argv_with_index_evidence", "super::project_checks::CheckOutcome::Passed", "super::project_checks::CheckOutcome::Failed", "super::project_checks::CheckOutcome::Unknown"] },
   { stage = 5, what = "Extend the current worker for target qualification, branch/PR and CI steps, preserving distinct unknown outcomes and the pending controls boundary.", refs = ["crates/eliot-daemon/src/router/task_publication.rs:22", "crates/eliot-daemon/src/router/task_publication.rs:125", "crates/eliot-daemon/src/router/task_publication.rs:498", "crates/eliot-daemon/src/router/task_publication.rs:642", "crates/eliot-daemon/src/router/task_publication.rs:657", "crates/eliot-daemon/src/router/task_publication.rs:675", "crates/eliot-daemon/src/router/task_publication.rs:711"], symbols = ["send_publication", "read_publication", "finish_publication"] },
 ]
 
@@ -5528,7 +5528,7 @@ edits = [
   { stage = 7, what = "Retain project-name validation and placement fields for the preserved Fluent organization contract.", refs = ["crates/eliot-core/src/api/agent_views.rs:600"], symbols = ["super::organization::validate_project_name"] },
   { stage = 7, what = "поле owner_inbox: BTreeMap (agent_views.rs:2505) и organization::validate_project_name (agent_views.rs:593) уходят на этапе 7" },
   { stage = 12, what = "Drop script interpreter metadata from Agent views when arbitrary Run retires. Keep the retained Agent and Task state projections.", refs = ["crates/eliot-core/src/api/agent_views.rs:5"], symbols = ["super::ScriptInterpreter"] },
-  { stage = 5, what = "Use the registered remote and approved transport configuration to qualify the selected forge target.", refs = ["crates/eliot-core/src/api/agent_views.rs:1450-1483"], symbols = ["ProjectGitView", "ProjectGitPublicationView", "ProjectGitHubCliView"] },
+  { stage = 5, what = "Use the registered publication origin and approved manager helper selection as Task qualification inputs.", refs = ["crates/eliot-core/src/api/agent_views.rs:1450-1483"], symbols = ["ProjectGitView", "ProjectGitPublicationView", "ProjectGitHubCliView"] },
 ]
 
 [[entry]]

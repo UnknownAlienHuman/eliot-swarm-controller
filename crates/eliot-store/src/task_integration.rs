@@ -42,6 +42,7 @@ pub struct TaskIntegrationStep {
     pub sender_started: bool,
     pub sender_process: Option<ProcessIdentity>,
     pub origin_wait_expired: bool,
+    pub access_unknown: bool,
     updated_at: i64,
 }
 
@@ -64,6 +65,7 @@ pub enum IntegrationOutcome {
     NotSent,
     Unknown,
     OriginUnreadable,
+    AccessUnknown,
     Unexpected,
 }
 
@@ -117,26 +119,91 @@ impl Store {
         read_step(&self.connection, id)
     }
 
-    pub fn wait_for_publication_preflight(&mut self, task: &str, now: i64) -> Result<()> {
+    pub fn verify_integration_target(&self, step: &TaskIntegrationStep) -> Result<()> {
+        self.ensure_committed_reads()?;
+        let summary = task_summary(&self.connection, &step.candidate.author.task)?;
+        verify_publication_target(&self.connection, &summary.project_id, &step.transport)
+    }
+
+    pub fn wait_for_publication_preflight(
+        &mut self,
+        candidate: &TaskPublicationCandidate,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
         self.task_write(|tx| {
-            if task_summary(tx, task)?.status == TaskStatus::Queued {
-                sync_task_wait_tx(tx, task, Some("integration_preflight"), now)?;
+            let task = &candidate.author.task;
+            if task_summary(tx, task)?.status == TaskStatus::Queued
+                && current_candidate(tx, task)? == *candidate
+            {
+                sync_task_wait_tx(tx, task, Some(reason), now)?;
             }
             Ok(())
         })
     }
 
-    pub fn wait_for_integration_origin(&mut self, id: &str, now: i64) -> Result<Vec<Event>> {
+    pub fn requalify_unpublished_integration(
+        &mut self,
+        id: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if matches!(step.phase, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown) {
                 return Err(stale("An authorized push requires publication readback"));
             }
-            let deadline = integration_deadline(tx, &step)?;
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+                return Ok(events);
+            }
             let task = &step.candidate.author.task;
+            let state = load_task_execution_state_on(tx, task)?;
+            if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
+                return Err(stale("Task changed while requalifying its publish target"));
+            }
+            let outcome = if step.origin_wait_expired {
+                IntegrationTaskOutcome::NotSent
+            } else {
+                IntegrationTaskOutcome::Rebased { review: false }
+            };
+            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome })?;
+            db!(tx.execute(
+                "UPDATE integration_steps SET state='failed',outcome='requalification_required',updated_at=?2 WHERE id=?1",
+                params![id, now],
+            ));
+            supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
+            apply_task_execution_state_tx(tx, &transition.state, now)?;
+            let event = integration_event(tx, task, id, "task.integration_requalification_required", now)?;
+            // An origin-expired step no longer owns a queue ticket.
+            if step.origin_wait_expired {
+                set_publication_result_tx(tx, task, event.seq, None)?;
+            }
+            sync_task_wait_tx(tx, task, Some(reason), now)?;
+            Ok(vec![event])
+        })
+    }
+
+    pub fn wait_for_integration_origin(
+        &mut self,
+        id: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            if matches!(step.phase, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown) {
+                return Err(stale("An authorized push requires publication readback"));
+            }
+            let task = &step.candidate.author.task;
+            if step.origin_wait_expired {
+                sync_task_wait_tx(tx, task, Some(reason), now)?;
+                return Ok(Vec::new());
+            }
+            let deadline = integration_deadline(tx, &step)?;
             if now < deadline {
-                sync_timed_task_wait_tx(tx, task, Some("integration_origin_unreadable"), Some(deadline), now)?;
+                sync_timed_task_wait_tx(tx, task, Some(reason), Some(deadline), now)?;
                 return Ok(Vec::new());
             }
             if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
@@ -153,6 +220,9 @@ impl Store {
                 outcome: IntegrationTaskOutcome::Unknown,
             })?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
+            if reason != "integration_origin_unreadable" {
+                sync_task_wait_tx(tx, task, Some(reason), now)?;
+            }
             Ok(vec![integration_event(tx, task, id, "task.step_unknown", now)?])
         })
     }
@@ -201,6 +271,7 @@ impl Store {
         transport: &FrozenGitFetch,
         now: i64,
     ) -> Result<Event> {
+        transport.validate()?;
         self.ensure_task_control_durable()?;
         self.task_write(|tx| {
             let task = &candidate.author.task;
@@ -474,6 +545,7 @@ impl Store {
     pub fn begin_integration_push(
         &mut self,
         id: &str,
+        qualified: (&FrozenGitFetch, &str),
         scan: &SecretScanKey,
         sender_boot: &str,
         now: i64,
@@ -482,15 +554,21 @@ impl Store {
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             if step.phase != IntegrationPhase::PushPlanned
+                || &step.transport != qualified.0
+                || step.candidate.base != qualified.1
                 || step.new_oid.as_deref() != Some(scan.tip.as_str())
                 || step.candidate.base != scan.base
                 || step.candidate.tree != scan.tree
             {
                 return Err(stale(
-                    "Secret scan does not match the prepared outgoing range",
+                    "Target qualification or secret scan does not match the prepared publication",
                 ));
             }
             let mut admissions = verify_admission(tx, &step.candidate, &step.transport)?;
+            admissions["target_read"] = json!({
+                "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
+                "old_oid":qualified.1,
+            });
             admissions["secret_scan"] = json!({
                 "key":scan, "receipt":clean_secret_scan_receipt_on(tx, scan)?
                     .ok_or_else(|| stale("Outgoing range has no clean secret scan receipt"))?,
@@ -558,7 +636,7 @@ impl Store {
             use IntegrationOutcome::*;
             let step = read_step(tx, id)?;
             match (outcome, step.phase) {
-                (Published | NotSent | Unknown | OriginUnreadable, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
+                (Published | NotSent | Unknown | OriginUnreadable | AccessUnknown, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
                 | (LeaseLost, IntegrationPhase::PushPlanned | IntegrationPhase::PushSending)
                 | (Unexpected | Rejected, IntegrationPhase::MergeTestPlanned | IntegrationPhase::MergeTestSending
                     | IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending | IntegrationPhase::PushPlanned) => {}
@@ -569,12 +647,16 @@ impl Store {
             if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
                 return Err(stale("Publication no longer matches Task revision and generation"));
             }
-            if matches!(outcome, Unknown | OriginUnreadable) {
+            if matches!(outcome, Unknown | OriginUnreadable | AccessUnknown) {
                 if state.status == TaskStatus::Held {
                     db!(tx.execute(
-                        "UPDATE integration_steps SET observed_oid=?2,updated_at=?3 WHERE id=?1",
-                        params![id, observed_oid, now],
+                        "UPDATE integration_steps SET observed_oid=?2,updated_at=?3,
+                         outcome=CASE WHEN ?4 THEN 'access_unknown' ELSE outcome END WHERE id=?1",
+                        params![id, observed_oid, now, outcome == AccessUnknown],
                     ));
+                    if outcome == AccessUnknown {
+                        sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
+                    }
                     return Ok(Vec::new());
                 }
                 if outcome == OriginUnreadable {
@@ -600,6 +682,7 @@ impl Store {
                 Published => ("done", "published", "task.step_merged", IntegrationTaskOutcome::Published),
                 LeaseLost => ("failed", "lease_lost", "task.step_lease_lost", IntegrationTaskOutcome::LeaseLost),
                 Unknown | OriginUnreadable => ("unknown", "unknown", "task.step_unknown", IntegrationTaskOutcome::Unknown),
+                AccessUnknown => ("unknown", "access_unknown", "task.step_unknown", IntegrationTaskOutcome::Unknown),
                 Unexpected => ("failed", "unexpected", "task.step_unexpected", IntegrationTaskOutcome::Unexpected),
                 Rejected => ("failed", "rejected", "task.step_rejected", IntegrationTaskOutcome::Rejected),
                 NotSent => {
@@ -622,15 +705,18 @@ impl Store {
                 "UPDATE integration_steps SET state=?2,outcome=?3,observed_oid=?4,updated_at=?5 WHERE id=?1",
                 params![id, phase, name, observed_oid, now],
             ));
-            if !matches!(outcome, Published | Unknown | OriginUnreadable) && integration_control_pending(tx, task)? {
+            if !matches!(outcome, Published | Unknown | OriginUnreadable | AccessUnknown) && integration_control_pending(tx, task)? {
                 return finish_cancelled_preparation(tx, &step, now);
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
             apply_task_execution_state_tx(tx, &transition.state, now)?;
+            if outcome == AccessUnknown {
+                sync_task_wait_tx(tx, task, Some("integration_sender_access"), now)?;
+            }
             let event = integration_event(tx, task, id, event_kind, now)?;
             supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
             if result == IntegrationTaskOutcome::NotSent && transition.state.status == TaskStatus::Integrating {
-                insert_step(tx, &ulid::Ulid::new().to_string(), "push_main", &step.candidate, &step.transport, step.new_oid.as_deref(), now)?;
+                insert_step(tx, &ulid::Ulid::generate().to_string(), "push_main", &step.candidate, &step.transport, step.new_oid.as_deref(), now)?;
             } else {
                 let ticket = if transition.state.status == TaskStatus::Queued { event.seq } else { 0 };
                 let merged = if outcome == Published { step.new_oid.as_deref() } else { None };
@@ -773,35 +859,39 @@ fn verify_admission(
         [task],
         |row| Ok((row.get(0)?, row.get(1)?)),
     ));
-    let project = super::projects::project_registration_tx(conn, &summary.project_id)?
-        .ok_or_else(|| stale("Publication project registration is unavailable"))?;
-    if pending
-        || !dependencies_done
-        || project.id != transport.repository
-        || project.revision != transport.registration_revision
-        || project.checkout != transport.canonical_checkout
-        || project.repo_common_dir != transport.common_dir
-        || project
-            .git
-            .as_ref()
-            .and_then(|git| git.publication.as_ref())
-            .and_then(|publication| publication.remotes.get(&transport.remote))
-            != Some(&transport.endpoint)
-    {
+    if pending || !dependencies_done {
         return Err(stale(
-            "Publication is blocked by a changed dependency, target or owner control",
+            "Publication is blocked by a dependency or owner control",
         ));
     }
+    verify_publication_target(conn, &summary.project_id, transport)?;
     let (workflow_rev, workflow) = budget_workflow(conn)?;
-    if workflow_rev != candidate.workflow_rev || workflow.gate.merge != "auto" {
-        return Err(stale(
-            "Publication requires the current workflow and merge gate",
-        ));
+    if workflow.gate.merge != "auto" {
+        return Err(
+            stale("The current workflow requires owner approval for merge")
+                .with_where("publication.admission.owner_gate"),
+        );
+    }
+    if workflow_rev != candidate.workflow_rev {
+        let pinned = super::definitions::workflow_at_revision(conn, candidate.workflow_rev)?;
+        let compatible = pinned.is_some_and(|pinned| {
+            pinned.checks == workflow.checks
+                && pinned.review == workflow.review
+                && pinned.merge == workflow.merge
+                && pinned.limits.check_ttl_min == workflow.limits.check_ttl_min
+                && pinned.limits.check_output_max_mib == workflow.limits.check_output_max_mib
+        });
+        if !compatible {
+            return Err(stale(
+                "The current publication policy requires new check or review evidence",
+            )
+            .with_where("publication.admission.workflow"));
+        }
     }
     let checks = publication_check_receipts_on(
         conn,
         &candidate.author,
-        workflow_rev,
+        candidate.workflow_rev,
         &candidate.check_runs,
     )?;
     let review = publication_review_on(conn, candidate)?.map(|review| review.receipt);
@@ -811,7 +901,43 @@ fn verify_admission(
             "Publication requires an accepted Verdict for the exact Candidate",
         ));
     }
-    Ok(json!({"workflow_rev":workflow_rev,"merge_gate":"auto","checks":checks,"review":review}))
+    Ok(json!({
+        "workflow_rev":workflow_rev,"merge_gate":"auto",
+        "check_workflow_rev":candidate.workflow_rev,"checks":checks,"review":review,
+    }))
+}
+
+fn verify_publication_target(
+    conn: &Connection,
+    project_id: &str,
+    transport: &FrozenGitFetch,
+) -> Result<()> {
+    let project = super::projects::project_registration_tx(conn, project_id)?.ok_or_else(|| {
+        stale("Publication project registration is unavailable")
+            .with_where("publication.target.registration")
+    })?;
+    let git = project.git.as_ref();
+    if project.id != transport.repository
+        || project.revision != transport.registration_revision
+        || project.checkout != transport.canonical_checkout
+        || project.repo_common_dir != transport.common_dir
+        || transport.source_ref != "refs/heads/main"
+        || git.and_then(|git| git.credential_helper)
+            != transport
+                .credential_helper
+                .as_ref()
+                .map(|_| core::api::GitCredentialHelper::Manager)
+        || git
+            .and_then(|git| git.publication.as_ref())
+            .and_then(|publication| publication.remotes.get(&transport.remote))
+            != Some(&transport.endpoint)
+    {
+        return Err(
+            stale("Publication target or its registered authority changed")
+                .with_where("publication.target.registration"),
+        );
+    }
+    Ok(())
 }
 
 fn publication_review_on(
@@ -902,12 +1028,13 @@ fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCan
 fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
     let row = db!(conn.query_row(
         "SELECT kind,state,input,transport,new_oid,sender_boot,sender_armed,sender_process,sender_started,admissions,updated_at,
-                COALESCE(outcome='remote_unreadable',0) AND state<>'unknown'
+                COALESCE(outcome='remote_unreadable',0) AND state<>'unknown',
+                COALESCE(outcome='access_unknown',0) AND state='unknown'
          FROM integration_steps WHERE id=?1",
         [id], |row| Ok((
             row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, String>(3)?, row.get(4)?, row.get(5)?, row.get(6)?,
-            row.get::<_, Option<String>>(7)?, row.get(8)?, row.get::<_, Option<String>>(9)?, row.get(10)?, row.get(11)?,
+            row.get::<_, Option<String>>(7)?, row.get(8)?, row.get::<_, Option<String>>(9)?, row.get(10)?, row.get(11)?, row.get(12)?,
         )),
     ));
     let phase = match (row.0.as_str(), row.1.as_str()) {
@@ -941,6 +1068,7 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
         sender_started: row.8,
         updated_at: row.10,
         origin_wait_expired: row.11,
+        access_unknown: row.12,
     })
 }
 

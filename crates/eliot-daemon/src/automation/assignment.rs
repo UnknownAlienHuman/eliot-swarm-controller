@@ -129,7 +129,7 @@ pub(crate) async fn prepare_task_source(
     let (brief, text) = select_brief(router, &target.key, &target.folder, include).await?;
     let project_id = target.project_id.clone();
     let task = TaskCreateRequest {
-        id: ulid::Ulid::new().to_string(),
+        id: ulid::Ulid::generate().to_string(),
         definition: TaskDefinition {
             project_id: project_id.clone(),
             source_request: text.clone(),

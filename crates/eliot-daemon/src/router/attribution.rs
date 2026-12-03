@@ -292,7 +292,7 @@ impl Router {
         }
         for ((holder, generation), text) in holders {
             let notice = json!({
-                "id": ulid::Ulid::new().to_string(),
+                "id": ulid::Ulid::generate().to_string(),
                 "verb": "inject",
                 "target": holder,
                 "expected_generation": generation,

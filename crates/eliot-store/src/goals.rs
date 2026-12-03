@@ -746,7 +746,7 @@ fn audit_stop_request(
     let id = cycle
         .stop_command
         .clone()
-        .unwrap_or_else(|| Ulid::new().to_string());
+        .unwrap_or_else(|| Ulid::generate().to_string());
     let mut stop = SubmitCommand::new(id, "stop");
     stop.target = Some(auditor.id);
     stop.expected_generation = Some(auditor.generation);
@@ -2922,7 +2922,7 @@ impl Store {
                 now,
             ],
         ));
-        let continuation_id = Ulid::new().to_string();
+        let continuation_id = Ulid::generate().to_string();
         if command_binding(&tx, &continuation_id)?.is_some() || write_exists(&tx, &continuation_id)?
         {
             return Err(Error::new(

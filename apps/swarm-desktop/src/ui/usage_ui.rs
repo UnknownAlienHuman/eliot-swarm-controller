@@ -462,19 +462,19 @@ pub(super) fn hold_line(hold: &eliot_core::ProviderHold, now: i64) -> String {
 /// A time on the local clock: "14:20" today, "Fri 09:00" within the
 /// week, "24 Nov 09:00" beyond.
 pub(in crate::ui) fn clock(at_ms: i64, now_ms: i64) -> String {
-    use chrono::{Local, TimeZone};
     let (Some(at), Some(now)) = (
-        Local.timestamp_millis_opt(at_ms).single(),
-        Local.timestamp_millis_opt(now_ms).single(),
+        crate::monitor::local_zoned(at_ms),
+        crate::monitor::local_zoned(now_ms),
     ) else {
         return String::new();
     };
-    let days = (at.date_naive() - now.date_naive()).num_days();
-    if days == 0 {
-        at.format("%H:%M").to_string()
+    let days = at.date().duration_since(now.date()).as_secs() / 86_400;
+    let format = if days == 0 {
+        "%H:%M"
     } else if (-6..=6).contains(&days) {
-        at.format("%a %H:%M").to_string()
+        "%a %H:%M"
     } else {
-        at.format("%-d %b %H:%M").to_string()
-    }
+        "%-d %b %H:%M"
+    };
+    at.strftime(format).to_string()
 }

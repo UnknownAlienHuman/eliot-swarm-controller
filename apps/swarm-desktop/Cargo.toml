@@ -15,9 +15,7 @@ workspace = true
 
 [dependencies]
 eliot-client.workspace = true
-# Local time for the sidebar's "older than today" fold; the workspace
-# chrono already resolves with `clock` (no new crate in the lockfile).
-chrono = { workspace = true, features = ["clock"] }
+jiff = { workspace = true, features = ["tz-system", "tz-fat", "tzdb-bundle-platform", "tzdb-zoneinfo", "tzdb-concatenated"] }
 clap.workspace = true
 eliot-core.workspace = true
 futures-util.workspace = true

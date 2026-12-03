@@ -427,7 +427,7 @@ impl Store {
                 )?;
             }
             if let Some(text) = failure {
-                let mut request = SubmitCommand::new(ulid::Ulid::new().to_string(), "inject");
+                let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "inject");
                 request.target = Some(target.to_owned());
                 request.expected_generation = Some(generation);
                 request.args = serde_json::to_value(InjectArgs {
@@ -584,7 +584,7 @@ impl Store {
         if duplicate {
             return Ok(empty);
         }
-        let id = id.map_or_else(|| ulid::Ulid::new().to_string(), str::to_owned);
+        let id = id.map_or_else(|| ulid::Ulid::generate().to_string(), str::to_owned);
         let mut request = SubmitCommand::new(id, "inject");
         request.target = Some(target.to_owned());
         request.expected_generation = Some(generation);

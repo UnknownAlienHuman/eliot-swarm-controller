@@ -157,7 +157,7 @@ async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
             "seconds must be 1..300; workers 1..128",
         ));
     }
-    let prefix = format!("throughput-{}-", Ulid::new());
+    let prefix = format!("throughput-{}-", Ulid::generate());
     let before = bounds(path).await?;
     let started_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -175,7 +175,7 @@ async fn ingress(path: &Path, seconds: u64, workers: usize) -> Result<Value> {
             let mut counter = 0_u64;
             while Instant::now() < until {
                 let request = eliot_core::api::VarSetRequest {
-                    id: Ulid::new().to_string(),
+                    id: Ulid::generate().to_string(),
                     scope: Some("project:throughput".to_owned()),
                     key: key.clone(),
                     value: json!(counter),

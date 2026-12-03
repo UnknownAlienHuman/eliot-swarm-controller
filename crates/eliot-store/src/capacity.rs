@@ -556,7 +556,7 @@ impl Store {
              ON CONFLICT(singleton) DO UPDATE SET store_id=excluded.store_id,
                data_dir=excluded.data_dir, namespace=excluded.namespace
              WHERE custody_binding.store_id != excluded.store_id OR custody_binding.data_dir != excluded.data_dir",
-            params![store_id, data_dir, Ulid::new().to_string()],
+            params![store_id, data_dir, Ulid::generate().to_string()],
         ).map_err(sql_error)?;
         commit_transaction(tx, &self.write_faulted)
     }
@@ -894,7 +894,7 @@ pub(super) fn create_store_identity_tx(tx: &Transaction<'_>) -> Result<()> {
         "INSERT INTO store_identity(singleton, id, since_seq)
          VALUES (1, ?1, COALESCE(
              (SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0))",
-        [Ulid::new().to_string()],
+        [Ulid::generate().to_string()],
     )
     .map_err(sql_error)?;
     Ok(())

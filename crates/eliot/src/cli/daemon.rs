@@ -17,10 +17,7 @@ use eliot_core::api::{
 use eliot_core::{ProviderHold, ProviderHoldState};
 use serde_json::Value;
 use serde_json::json;
-use std::{
-    path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
-};
+use std::path::{Path, PathBuf};
 use tokio::time::Instant;
 
 pub(crate) async fn run_daemon(
@@ -424,7 +421,7 @@ fn print_provider_holds(holds: &[ProviderHold], now_ms: i64) {
         let age = if hold.held_since > 0 {
             let age_ms = now_ms.saturating_sub(hold.held_since).max(0);
             let age_ms = u64::try_from(age_ms).unwrap_or(u64::MAX);
-            humantime::format_duration(Duration::from_millis(age_ms)).to_string()
+            eliot_core::elapsed_milliseconds_words(age_ms)
         } else {
             "unknown".to_owned()
         };
@@ -484,16 +481,10 @@ fn provider_hold_schedule(hold: &ProviderHold, now_ms: i64) -> String {
 }
 
 pub(super) fn provider_timestamp(millis: i64) -> String {
-    // RFC 3339 uses a four-digit year.
-    const LAST_RFC3339_MILLISECOND: i64 = 253_402_300_799_999;
-    u64::try_from(millis)
-        .ok()
-        .filter(|_| millis <= LAST_RFC3339_MILLISECOND)
-        .and_then(|millis| UNIX_EPOCH.checked_add(Duration::from_millis(millis)))
-        .map_or_else(
-            || format!("{millis} ms since Unix epoch"),
-            |time| humantime::format_rfc3339_millis(time).to_string(),
-        )
+    super::support::utc_datetime(millis).map_or_else(
+        || format!("{millis} ms since Unix epoch"),
+        |time| format!("{time:.3}Z"),
+    )
 }
 
 fn status_now_ms() -> i64 {

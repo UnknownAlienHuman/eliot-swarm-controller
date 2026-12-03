@@ -105,7 +105,7 @@ impl IpcListener {
 
         #[cfg(windows)]
         {
-            let endpoint = format!(r"\\.\pipe\eliot-{}", ulid::Ulid::new());
+            let endpoint = format!(r"\\.\pipe\eliot-{}", ulid::Ulid::generate());
             let server = super::windows::create_pipe_server(&endpoint, true)?;
             Ok(Self {
                 endpoint,

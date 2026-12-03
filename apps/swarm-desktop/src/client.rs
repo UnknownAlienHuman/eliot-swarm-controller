@@ -74,7 +74,7 @@ pub async fn harness_ui(data_dir: &Path) -> Result<Weak<HarnessListResponse>> {
 /// One fresh mutation id per user action. Callers retain it and pass it back
 /// on retry instead of minting a second id.
 pub fn new_mutation_id() -> String {
-    ulid::Ulid::new().to_string()
+    ulid::Ulid::generate().to_string()
 }
 
 /// Drive one async daemon call from a non-async UI worker thread.

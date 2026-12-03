@@ -78,7 +78,7 @@ impl Router {
                 .is_some_and(|used| used > *ceiling)
         }) {
             let incident_id = session_growth_ceiling_incident_id(agent);
-            let action_id = ulid::Ulid::new().to_string();
+            let action_id = ulid::Ulid::generate().to_string();
             let action = if compact {
                 let mut request = SubmitCommand::new(action_id.clone(), "compact");
                 request.target = Some(agent.id.clone());
@@ -173,7 +173,7 @@ impl Router {
         let Some((seq, turn_id)) = warning else {
             return Ok(());
         };
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         let switch = self.inner.attention.session_growth.switch;
         let (step, action, skipped) = if compact {
             let mut request = SubmitCommand::new(id.clone(), "compact");

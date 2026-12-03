@@ -208,7 +208,7 @@ impl Router {
             .map(|choice| choice.role.clone())
             .unwrap_or_else(|| "default".to_owned());
         let request = SwitchRequest {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             from: source.id.clone(),
             from_generation: source.generation,
             task_command: String::new(),

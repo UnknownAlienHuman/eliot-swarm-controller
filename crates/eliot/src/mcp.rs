@@ -387,7 +387,7 @@ fn mutation_caller_id(method: &str, params: &mut Map<String, Value>) -> Option<V
         Some(Value::Null) | None => {}
         _ => return None,
     }
-    let id = ulid::Ulid::new().to_string();
+    let id = ulid::Ulid::generate().to_string();
     params.insert("id".to_owned(), Value::String(id.clone()));
     Some(Value::String(id))
 }
@@ -566,7 +566,7 @@ async fn authenticated_tool_call(
             eliot_client::client_call_with_remote_mcp_tool(data_dir, method, params, remote).await
         }
         None if require_agent => {
-            let call_id = ulid::Ulid::new().to_string();
+            let call_id = ulid::Ulid::generate().to_string();
             if agent_http {
                 match agent_identity {
                     Some(identity) => {
@@ -828,7 +828,7 @@ fn verified_remote(
     let verified = parts.extensions.get::<origin_auth::VerifiedRequest>()?;
     let mut context = verified.context.clone();
     context.mcp_request_id = request_id;
-    context.call_id = ulid::Ulid::new().to_string();
+    context.call_id = ulid::Ulid::generate().to_string();
     context.validate().ok()?;
     (context.expires_at > origin_auth::now_seconds()).then_some(context)
 }
@@ -843,7 +843,7 @@ async fn remote_read<R: serde::de::DeserializeOwned>(
         None => eliot_client::client_call_typed(data_dir, method, params).await,
         Some(context) => {
             let mut context = context.clone();
-            context.call_id = ulid::Ulid::new().to_string();
+            context.call_id = ulid::Ulid::generate().to_string();
             let params = serde_json::to_value(params)
                 .map_err(|_| eliot_core::Error::new(ErrorCode::Invalid, "invalid remote query"))?;
             let response =

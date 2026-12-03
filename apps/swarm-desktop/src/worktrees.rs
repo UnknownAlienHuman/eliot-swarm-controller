@@ -339,10 +339,10 @@ pub fn item_line(item: &CleanupCandidate, title: Option<&str>) -> (String, Strin
         (_, Some(bytes)) => format!("{} · ", size_words(bytes)),
         (_, None) => "size not measured · ".to_owned(),
     };
-    let verdict = if item.verdict == "safe" {
-        "Remove"
-    } else {
-        "Keep"
+    let verdict = match item.verdict.as_str() {
+        "safe" => "Remove",
+        "unmeasured" => "Unmeasured",
+        _ => "Keep",
     };
     let place = match item.artifact.kind {
         ArtifactKind::NativeSession => String::new(),
@@ -410,10 +410,15 @@ pub fn result_lines(
         count("unknown")
     )];
     for item in &reply.items {
-        let reason = item.reason.as_deref().map(reason_words).unwrap_or_default();
+        let reason = item
+            .detail
+            .clone()
+            .or_else(|| item.reason.as_deref().map(reason_words))
+            .unwrap_or_default();
         lines.push(match item.outcome.as_str() {
             "removed" => format!("Removed {}", name(&item.artifact_id)),
             "skipped" => format!("Kept {}: {reason}", name(&item.artifact_id)),
+            "failed" => format!("Failed to remove {}: {reason}", name(&item.artifact_id)),
             _ => format!(
                 "Couldn't confirm {}: {reason}; it is never retried automatically",
                 name(&item.artifact_id)

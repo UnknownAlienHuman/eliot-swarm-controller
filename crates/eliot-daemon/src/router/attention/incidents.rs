@@ -492,9 +492,9 @@ fn timestamp_advanced(current: Option<i64>, baseline: Option<i64>) -> bool {
 pub(super) fn freeze_report(report: AttentionReport) -> FrozenReport {
     FrozenReport {
         report,
-        emit_command_id: ulid::Ulid::new().to_string(),
-        supervisor_mail_id: ulid::Ulid::new().to_string(),
-        owner_notify_id: ulid::Ulid::new().to_string(),
+        emit_command_id: ulid::Ulid::generate().to_string(),
+        supervisor_mail_id: ulid::Ulid::generate().to_string(),
+        owner_notify_id: ulid::Ulid::generate().to_string(),
     }
 }
 
@@ -796,7 +796,7 @@ pub(super) fn incident_id(captured: &CapturedAgent, kind: IncidentKind, activity
         ]);
     }
     let identity = incident_identity(captured, kind, activity);
-    digest_id(&[&identity, &ulid::Ulid::new().to_string()])
+    digest_id(&[&identity, &ulid::Ulid::generate().to_string()])
 }
 
 /// Deterministic incident id for loss evidence, anchored only on the exact
