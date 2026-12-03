@@ -3238,25 +3238,50 @@ pub(super) fn settle_deferred_integration_controls_tx(
         let parent = task_summary(tx, task)?;
         let child_id = ulid::Ulid::generate().to_string();
         insert_task_plan_child_tx(tx, &parent, &child_id, &request.definition, now)?;
-        let (attempts, wall_ms, usd): (i64, i64, Option<f64>) = db!(tx.query_row(
-            "SELECT attempts_left,wall_left_ms,usd_left FROM tasks WHERE id=?1",
-            [task],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        ));
-        transfer_task_plan_budget_tx(
-            tx,
-            task,
-            &child_id,
-            TaskPlanBudget {
-                attempts,
-                wall_ms,
-                usd: usd.unwrap_or_default(),
-            },
-            &edit_id,
-            now,
-        )?;
-        if stop {
-            apply_deferred_owner_stop_tx(tx, &child_id, "ready", now)?;
+        let (wall, reserved, usd, charge_unknown) = budget_balance(tx, task)?;
+        if charge_unknown {
+            let reason = if stop { "blocked:owner_stop" } else { "budget" };
+            db!(tx.execute(
+                "UPDATE tasks SET prev_status=status,
+                   held_reason_before=CASE WHEN ?3 THEN 'budget' ELSE held_reason END,
+                   status='held',held_reason=?2 WHERE id=?1",
+                params![child_id, reason, stop],
+            ));
+            let mut wait = task_owner_wait(reason);
+            if !stop {
+                wait.next_step =
+                    "The follow-up remains held for an Owner budget decision.".to_owned();
+            }
+            wait.owner_action = Some(format!(
+                "Inspect the unresolved charge on published Task {task}. The follow-up inherited no budget. Cancel it or admit the work with an explicitly approved budget."
+            ));
+            super::coordination::sync_owner_wait_tx(
+                tx,
+                &format!("task:{child_id}"),
+                Some(&wait),
+                now,
+            )?;
+        } else {
+            let attempts: i64 = db!(tx.query_row(
+                "SELECT attempts_left FROM tasks WHERE id=?1",
+                [task],
+                |row| row.get(0),
+            ));
+            transfer_task_plan_budget_tx(
+                tx,
+                task,
+                &child_id,
+                TaskPlanBudget {
+                    attempts,
+                    wall_ms: wall.saturating_sub(reserved).max(0),
+                    usd: usd.unwrap_or_default(),
+                },
+                &edit_id,
+                now,
+            )?;
+            if stop {
+                apply_deferred_owner_stop_tx(tx, &child_id, "ready", now)?;
+            }
         }
         let mut receipt: TaskMutationResponse = serde_json::from_value(wrapper["response"].clone())
             .map_err(|_| {
