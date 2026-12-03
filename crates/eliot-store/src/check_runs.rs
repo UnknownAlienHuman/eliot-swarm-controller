@@ -30,7 +30,13 @@ const READY_CHECK: &str = "
 const STALE_CHECK: &str = "
     FROM check_runs r JOIN tasks t ON t.id=r.task_id
     WHERE r.status IN ('queued','running') AND
-       (t.rev<>r.rev OR t.gen<>r.gen OR
+       (t.rev<>r.rev OR t.gen<>r.gen OR t.status='cancelled'
+        OR (r.ci_receipt IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM integration_steps s
+            WHERE s.id=json_extract(r.ci_receipt,'$.subject.step_id') AND s.task_id=r.task_id
+              AND s.kind='push_main' AND s.state='planned'
+        ))
+        OR (r.ci_receipt IS NULL AND (
         (t.current_attempt_id IS NOT r.attempt_id AND NOT EXISTS (
             SELECT 1 FROM integration_steps s
             WHERE s.task_id=r.task_id AND s.rev=r.rev AND s.gen=r.gen
@@ -41,7 +47,6 @@ const STALE_CHECK: &str = "
                   WHERE ids.value=r.id
               )
         ))
-        OR t.status='cancelled'
         OR (r.id NOT GLOB 'secret-scan-*' AND NOT EXISTS (
             SELECT 1 FROM json_each(t.result,'$.check_run_ids') ids WHERE ids.value=r.id
         ) AND NOT EXISTS (
@@ -53,7 +58,7 @@ const STALE_CHECK: &str = "
                   SELECT 1 FROM json_each(s.admissions,'$.check_runs') ids
                   WHERE ids.value=r.id
               )
-        )))";
+        )))))";
 
 pub struct TaskDoneSubmission {
     pub scope: CommandScope,
@@ -1081,4 +1086,356 @@ fn scope_is_current(state: &core::TaskExecutionState, scope: &CommandScope) -> b
             .current_attempt
             .as_ref()
             .is_some_and(|attempt| scope.validate_for(attempt).is_ok())
+}
+/// Normalized evidence returned by the read-only forge adapter. Raw forge
+/// output and credential-bearing URLs are outside this receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalCiState {
+    Missing,
+    Pending,
+    Failed,
+    Passed,
+    Unreadable,
+    WrongProducer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExternalCiObservation {
+    pub state: ExternalCiState,
+    pub native_id: Option<u64>,
+    pub producer_id: Option<u64>,
+    pub result: Option<String>,
+}
+
+impl ExternalCiObservation {
+    pub fn unreadable() -> Self {
+        Self {
+            state: ExternalCiState::Unreadable,
+            native_id: None,
+            producer_id: None,
+            result: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ExternalCiScope {
+    pub step_id: String,
+    pub workflow_rev: i64,
+    pub transport_digest: String,
+    pub github_repository: String,
+    pub expected_repository_id: Option<u64>,
+    pub base: String,
+    pub tree: String,
+    pub outgoing_oid: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ExternalCiReceipt {
+    subject: ExternalCiScope,
+    check: eliot_core::api::ExternalCiCheck,
+    deadline_at: i64,
+    next_probe_at: i64,
+    observed_at: Option<i64>,
+    repository_id: Option<u64>,
+    observation: Option<ExternalCiObservation>,
+}
+
+pub(super) struct ExternalCiProgress {
+    pub deadline_at: i64,
+    pub next_probe_at: i64,
+    pub state: ExternalCiState,
+    pub finding: Option<String>,
+}
+
+type ExternalCiRequirements = std::collections::BTreeMap<String, eliot_core::api::ExternalCiCheck>;
+type ExternalCiObservations = std::collections::BTreeMap<String, ExternalCiObservation>;
+
+pub(super) fn prepare_external_ci_tx(
+    tx: &Transaction<'_>,
+    author: &CommandScope,
+    scope: &ExternalCiScope,
+    requirements: &ExternalCiRequirements,
+    deadline_at: i64,
+    now: i64,
+) -> Result<ExternalCiProgress> {
+    db!(tx.execute(
+        "UPDATE check_runs SET status='superseded',finished_at=?4
+         WHERE task_id=?1 AND status='queued' AND json_extract(ci_receipt,'$.subject.step_id')=?2
+           AND json_extract(ci_receipt,'$.subject.workflow_rev')<>?3",
+        params![author.task, scope.step_id, scope.workflow_rev, now],
+    ));
+    let mut rows = Vec::with_capacity(requirements.len());
+    for (key, check) in requirements {
+        let row = match external_ci_on(tx, author, scope, key, check)? {
+            Some((_, status, receipt)) => (key, status, receipt),
+            None => (
+                key,
+                String::new(),
+                new_ci_receipt(scope, check, deadline_at, now),
+            ),
+        };
+        rows.push(row);
+    }
+    let progress =
+        external_ci_progress(rows.iter().map(|(_, _, row)| row), &scope.outgoing_oid, now)?;
+    if progress.next_probe_at <= now {
+        for (key, status, previous) in rows {
+            if status == "queued" {
+                continue;
+            }
+            let receipt = new_ci_receipt(scope, &previous.check, previous.deadline_at, now);
+            db!(tx.execute(
+                "INSERT INTO check_runs(id,task_id,rev,gen,attempt_id,subject_key,check_id,attempt_n,status,command,ci_receipt)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,1 + COALESCE((SELECT MAX(attempt_n) FROM check_runs
+                     WHERE task_id=?2 AND rev=?3 AND gen=?4 AND subject_key=?6 AND check_id=?7),0),'queued',?8,?9)",
+                params![ulid::Ulid::generate().to_string(), author.task, author.rev, author.r#gen, author.attempt_id,
+                    ci_subject_key(scope, &receipt.check)?, key, encode_json(&json!({"source":"ci"}))?, encode_json(&receipt)?],
+            ));
+        }
+    }
+    Ok(progress)
+}
+
+fn new_ci_receipt(
+    scope: &ExternalCiScope,
+    check: &eliot_core::api::ExternalCiCheck,
+    deadline_at: i64,
+    now: i64,
+) -> ExternalCiReceipt {
+    ExternalCiReceipt {
+        subject: scope.clone(),
+        check: check.clone(),
+        deadline_at,
+        next_probe_at: now,
+        observed_at: None,
+        repository_id: None,
+        observation: None,
+    }
+}
+
+pub(super) fn settle_external_ci_tx(
+    tx: &Transaction<'_>,
+    author: &CommandScope,
+    scope: &ExternalCiScope,
+    requirements: &ExternalCiRequirements,
+    repo_and_results: (Option<u64>, &ExternalCiObservations),
+    recovery_ms: i64,
+    now: i64,
+) -> Result<ExternalCiProgress> {
+    let mut rows = Vec::with_capacity(requirements.len());
+    let repository = repo_and_results.0.filter(|id| {
+        *id > 0
+            && scope
+                .expected_repository_id
+                .is_none_or(|expected| *id == expected)
+    });
+    for (key, check) in requirements {
+        let (id, status, mut receipt) = external_ci_on(tx, author, scope, key, check)?
+            .ok_or_else(|| ci_stale("The CI observation has no committed CheckRun intent"))?;
+        if status != "queued" {
+            return Err(ci_stale(
+                "The CI observation belongs to an already settled CheckRun",
+            ));
+        }
+        let observation = repo_and_results
+            .1
+            .get(key)
+            .filter(|_| repository.is_some())
+            .cloned()
+            .unwrap_or_else(ExternalCiObservation::unreadable);
+        if observation.state == ExternalCiState::Passed && !ci_positive(&observation, check) {
+            return Err(ci_stale(
+                "Passing CI result differs from the required identity or producer",
+            ));
+        }
+        let expired = now >= receipt.deadline_at && observation.state != ExternalCiState::Passed;
+        let status = match observation.state {
+            ExternalCiState::Passed => "passed",
+            ExternalCiState::Failed => "failed",
+            _ if expired => "error",
+            _ => "queued",
+        };
+        let finding = ci_finding(check, &observation, &scope.outgoing_oid);
+        receipt.repository_id = repository;
+        receipt.observed_at = Some(now);
+        receipt.next_probe_at = now.saturating_add(if now >= receipt.deadline_at {
+            recovery_ms
+        } else {
+            5_000
+        });
+        receipt.observation = Some(observation);
+        db!(tx.execute(
+            "UPDATE check_runs SET status=?2,ci_receipt=?3,findings=?4,reason=?5,
+               finished_at=CASE WHEN ?2='queued' THEN NULL ELSE ?6 END
+             WHERE id=?1 AND ci_receipt IS NOT NULL AND status='queued'",
+            params![
+                id,
+                status,
+                encode_json(&receipt)?,
+                finding,
+                expired.then_some("external_ci_deadline"),
+                now
+            ],
+        ));
+        rows.push(receipt);
+    }
+    external_ci_progress(rows.iter(), &scope.outgoing_oid, now)
+}
+
+pub(super) fn passing_external_ci_on(
+    conn: &Connection,
+    author: &CommandScope,
+    scope: &ExternalCiScope,
+    requirements: &ExternalCiRequirements,
+    observed_at: i64,
+) -> Result<Vec<String>> {
+    requirements
+        .iter()
+        .map(|(key, check)| {
+            let (id, status, receipt) = external_ci_on(conn, author, scope, key, check)?
+                .ok_or_else(|| ci_stale("Required external CI receipt is missing"))?;
+            if status != "passed"
+                || receipt.observed_at != Some(observed_at)
+                || !receipt.repository_id.is_some_and(|id| {
+                    id > 0
+                        && scope
+                            .expected_repository_id
+                            .is_none_or(|expected| id == expected)
+                })
+                || !receipt
+                    .observation
+                    .as_ref()
+                    .is_some_and(|result| ci_positive(result, check))
+            {
+                return Err(ci_stale(
+                    "Required external CI is not passing for the prepared OID",
+                ));
+            }
+            Ok(id)
+        })
+        .collect()
+}
+
+fn external_ci_on(
+    conn: &Connection,
+    author: &CommandScope,
+    scope: &ExternalCiScope,
+    key: &str,
+    check: &eliot_core::api::ExternalCiCheck,
+) -> Result<Option<(String, String, ExternalCiReceipt)>> {
+    let row: Option<(String, String, String)> = db!(conn.query_row(
+        "SELECT id,status,ci_receipt FROM check_runs WHERE task_id=?1 AND rev=?2 AND gen=?3
+         AND attempt_id=?4 AND subject_key=?5 AND check_id=?6 AND status<>'superseded' AND ci_receipt IS NOT NULL
+         ORDER BY attempt_n DESC LIMIT 1",
+        params![author.task,author.rev,author.r#gen,author.attempt_id,ci_subject_key(scope,check)?,key],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    ).optional());
+    row.map(|(id, status, raw)| {
+        let receipt: ExternalCiReceipt = serde_json::from_str(&raw)
+            .map_err(|_| ci_stale("Malformed CheckRun external CI receipt"))?;
+        if receipt.subject != *scope || receipt.check != *check {
+            return Err(ci_stale(
+                "CheckRun external CI receipt differs from its subject",
+            ));
+        }
+        Ok((id, status, receipt))
+    })
+    .transpose()
+}
+
+fn ci_subject_key(
+    scope: &ExternalCiScope,
+    check: &eliot_core::api::ExternalCiCheck,
+) -> Result<String> {
+    let value = encode_json(&(scope, check))?;
+    Ok(eliot_core::task_revision_digest(value.as_bytes()))
+}
+
+fn ci_positive(
+    observation: &ExternalCiObservation,
+    check: &eliot_core::api::ExternalCiCheck,
+) -> bool {
+    observation.state == ExternalCiState::Passed
+        && observation.result.as_deref() == Some("success")
+        && observation.native_id.is_some_and(|id| id > 0)
+        && check
+            .producer_id
+            .is_none_or(|expected| observation.producer_id == Some(expected))
+}
+
+fn external_ci_progress<'a>(
+    rows: impl Iterator<Item = &'a ExternalCiReceipt> + Clone,
+    oid: &str,
+    now: i64,
+) -> Result<ExternalCiProgress> {
+    use ExternalCiState::*;
+    fn severity(state: ExternalCiState) -> u8 {
+        match state {
+            Failed => 6,
+            WrongProducer => 5,
+            Unreadable => 4,
+            Missing => 3,
+            Pending => 2,
+            Passed => 1,
+        }
+    }
+    let deadline_at = rows
+        .clone()
+        .map(|row| row.deadline_at)
+        .min()
+        .ok_or_else(|| ci_stale("CI policy has no requirements"))?;
+    let next_probe_at = rows
+        .clone()
+        .map(|row| row.next_probe_at)
+        .max()
+        .unwrap_or(now);
+    let worst = rows
+        .max_by_key(|row| {
+            severity(
+                row.observation
+                    .as_ref()
+                    .map_or(Pending, |observation| observation.state),
+            )
+        })
+        .ok_or_else(|| ci_stale("CI policy has no requirements"))?;
+    let state = worst
+        .observation
+        .as_ref()
+        .map_or(Pending, |observation| observation.state);
+    let finding = worst
+        .observation
+        .as_ref()
+        .and_then(|obs| ci_finding(&worst.check, obs, oid));
+    Ok(ExternalCiProgress {
+        deadline_at,
+        next_probe_at,
+        state,
+        finding,
+    })
+}
+
+fn ci_finding(
+    check: &eliot_core::api::ExternalCiCheck,
+    observation: &ExternalCiObservation,
+    oid: &str,
+) -> Option<String> {
+    match observation.state {
+        ExternalCiState::Failed => Some(format!(
+            "Inspect and rerun external CI '{}' for {oid}. GitHub reported {} (result {}).",
+            check.name,
+            observation.result.as_deref().unwrap_or("failure"),
+            observation.native_id.unwrap_or_default()
+        )),
+        ExternalCiState::WrongProducer => Some(format!(
+            "Check the external CI producer configured for '{}' and rerun it for {oid}.",
+            check.name
+        )),
+        _ => None,
+    }
+}
+
+pub(super) fn ci_stale(message: &str) -> Error {
+    Error::new(ErrorCode::BadState, message).with_where("publication.admission.external_ci")
 }

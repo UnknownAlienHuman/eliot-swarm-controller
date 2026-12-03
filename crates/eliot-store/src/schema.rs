@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_FORGE_PUBLICATION_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_EXTERNAL_CI_RECEIPT_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -69,6 +69,7 @@ const TASK_INTEGRATION_REBUILD_VERSION: i64 = 175;
 const TASK_FOLDER_ADMISSION_VERSION: i64 = 176;
 // 177 and 178 are reserved for the preceding Workspace and CheckRun migrations.
 const TASK_FORGE_PUBLICATION_VERSION: i64 = 179;
+const TASK_EXTERNAL_CI_RECEIPT_VERSION: i64 = 180;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3630,6 +3631,13 @@ impl Store {
                      WHERE state IN ('planned','sending','unknown');
                  CREATE INDEX integration_steps_task ON integration_steps(task_id,rev,gen,updated_at);",
                 Some(TASK_FORGE_PUBLICATION_VERSION),
+            )?;
+        }
+        if current < TASK_EXTERNAL_CI_RECEIPT_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE check_runs ADD COLUMN ci_receipt TEXT
+                     CHECK(ci_receipt IS NULL OR json_valid(ci_receipt));",
+                Some(TASK_EXTERNAL_CI_RECEIPT_VERSION),
             )?;
         }
         Ok(())

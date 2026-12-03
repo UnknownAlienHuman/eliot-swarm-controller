@@ -1592,6 +1592,33 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
                 "Check the recorded owned branch lease and publication events before readmitting the change.",
             ),
         ),
+        "integration_ci_configuration" => (
+            reason,
+            "Swarm will recheck the approved publication and CI policy on the next tick.",
+            Some(
+                "Configure the approved GitHub repository and enable owned branch publication for this project.",
+            ),
+        ),
+        "integration_ci_pending" | "integration_ci_missing" => (
+            reason,
+            "Swarm will read the required CI results for the exact published OID at the next probe.",
+            None,
+        ),
+        "integration_ci_unreadable" => (
+            reason,
+            "Swarm will retry a bounded GitHub read for this OID.",
+            Some("Check read access and the approved GitHub repository configuration."),
+        ),
+        "integration_ci_failed" | "integration_ci_producer" => (
+            reason,
+            "Swarm will check for new CI evidence on the same published OID.",
+            None,
+        ),
+        "integration_ci_deadline" => (
+            reason,
+            "The CI wait expired. Swarm will try another bounded read at the recorded recovery time.",
+            Some("Inspect the required CI checks and rerun them on the published OID."),
+        ),
         "integration_origin_unreadable" => (
             reason,
             "Swarm will retry reading origin/main and hold the Task at its integration deadline if the read still fails. Only this repository's publication queue is waiting.",

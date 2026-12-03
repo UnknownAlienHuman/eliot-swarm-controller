@@ -1,26 +1,29 @@
 //! Durable preparation and publication of an exact Task candidate.
 
 use super::check_runs::{
-    TaskCheckOutcome, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx,
-    clean_secret_scan_receipt_on, enqueue_integration_checks, integration_check_work_on,
-    publication_check_receipts_on, settle_integration_check_tx, supersede_integration_checks_tx,
+    ExternalCiObservation, ExternalCiProgress, ExternalCiScope, ExternalCiState, TaskCheckOutcome,
+    TaskCheckRun, TaskCheckStep, begin_frozen_check_tx, ci_stale, clean_secret_scan_receipt_on,
+    enqueue_integration_checks, integration_check_work_on, passing_external_ci_on,
+    prepare_external_ci_tx, publication_check_receipts_on, settle_external_ci_tx,
+    settle_integration_check_tx, supersede_integration_checks_tx,
 };
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
     apply_task_execution_state_tx, budget_workflow, set_integration_task_result_tx,
     set_publication_result_tx, settle_deferred_integration_controls_tx, sync_task_wait_tx,
-    sync_timed_task_wait_tx, task_result_on, task_summary,
+    sync_timed_task_wait_tx, task_owner_wait_on, task_result_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{
-    FrozenGitFetch, ProjectGitHubCliView, ProjectGitPublicationView, SecretScanKey,
-    TaskPublicationMode, TaskResult, TaskStatus, TaskVerdictSubject,
+    ExternalCiCheck, FrozenGitFetch, ProjectGitHubCliView, ProjectGitPublicationView,
+    SecretScanKey, TaskPublicationMode, TaskResult, TaskStatus, TaskVerdictSubject,
 };
 use eliot_core::{
     AttemptStatus, CommandScope, IntegrationTaskOutcome, ProcessIdentity, TaskExecutionEvent,
     reduce_task_execution,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPublicationCandidate {
@@ -126,6 +129,21 @@ pub enum TaskForgeOutcome {
     Conflict,
     Unreadable,
     Unknown,
+}
+
+pub enum TaskExternalCiWork {
+    NotRequired,
+    Waiting,
+    Probe(Box<TaskExternalCiProbe>),
+}
+
+pub struct TaskExternalCiProbe {
+    pub github: ProjectGitHubCliView,
+    pub requirements: BTreeMap<String, ExternalCiCheck>,
+    pub timeout_ms: u64,
+    pub expected_repository_id: Option<u64>,
+    scope: ExternalCiScope,
+    recovery_ms: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -648,6 +666,7 @@ impl Store {
         qualified: (&FrozenGitFetch, &str),
         scan: &SecretScanKey,
         sender_boot: &str,
+        ci_observed_at: Option<i64>,
         now: i64,
     ) -> Result<()> {
         self.ensure_task_control_durable()?;
@@ -666,6 +685,21 @@ impl Store {
             }
             let mut admissions = verify_admission(tx, &step.candidate, &step.transport, true)?;
             verify_forge_predecessor(tx, &step)?;
+            if let Some(ci) = external_ci_policy_on(tx, &step)? {
+                let timestamp = ci_observed_at
+                    .filter(|observed| {
+                        now >= *observed
+                            && now.saturating_sub(*observed) < ci.recovery_ms.min(60_000)
+                    })
+                    .ok_or_else(|| ci_stale("External CI requires a current exact readback"))?;
+                admissions["ci_check_runs"] = json!(passing_external_ci_on(
+                    tx,
+                    &step.candidate.author,
+                    &ci.scope,
+                    &ci.requirements,
+                    timestamp,
+                )?);
+            }
             admissions["target_read"] = json!({
                 "binding":core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
                 "old_oid":qualified.1,
@@ -685,6 +719,94 @@ impl Store {
                 Some("integration_readback"),
                 now,
             )
+        })
+    }
+
+    pub fn external_ci_work(&mut self, id: &str, now: i64) -> Result<TaskExternalCiWork> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            let task = &step.candidate.author.task;
+            let policy = external_ci_policy_on(tx, &step);
+            let mut probe = match policy {
+                Ok(None) => return Ok(TaskExternalCiWork::NotRequired),
+                Ok(Some(probe)) => probe,
+                Err(error)
+                    if error.failure_where.as_deref()
+                        == Some("publication.admission.ci_configuration") =>
+                {
+                    sync_task_wait_tx(tx, task, Some("integration_ci_configuration"), now)?;
+                    return Ok(TaskExternalCiWork::Waiting);
+                }
+                Err(error) => return Err(error),
+            };
+            verify_admission(tx, &step.candidate, &step.transport, false)?;
+            let progress = prepare_external_ci_tx(
+                tx,
+                &step.candidate.author,
+                &probe.scope,
+                &probe.requirements,
+                now.saturating_add(probe.recovery_ms),
+                now,
+            )?;
+            if progress.state != ExternalCiState::Passed {
+                sync_external_ci_wait(tx, task, &progress, now)?;
+            }
+            if now < progress.next_probe_at {
+                return Ok(TaskExternalCiWork::Waiting);
+            }
+            let remaining = progress.deadline_at.saturating_sub(now);
+            let bound = if remaining > 0 {
+                remaining
+            } else {
+                probe.recovery_ms
+            };
+            probe.timeout_ms = u64::try_from(bound.min(60_000)).unwrap_or_default();
+            Ok(TaskExternalCiWork::Probe(Box::new(probe)))
+        })
+    }
+
+    pub fn record_external_ci(
+        &mut self,
+        id: &str,
+        probe: &TaskExternalCiProbe,
+        repository_id: Option<u64>,
+        observations: &BTreeMap<String, ExternalCiObservation>,
+        now: i64,
+    ) -> Result<Option<i64>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            let Some(current) = external_ci_policy_on(tx, &step)? else {
+                return Ok(None);
+            };
+            if current.scope != probe.scope
+                || current.github != probe.github
+                || current.requirements != probe.requirements
+                || integration_control_pending(tx, &step.candidate.author.task)?
+            {
+                return Ok(None);
+            }
+            let progress = settle_external_ci_tx(
+                tx,
+                &step.candidate.author,
+                &current.scope,
+                &current.requirements,
+                (repository_id, observations),
+                current.recovery_ms,
+                now,
+            )?;
+            if progress.state == ExternalCiState::Passed {
+                sync_task_wait_tx(
+                    tx,
+                    &step.candidate.author.task,
+                    Some("integration_preparing"),
+                    now,
+                )?;
+                return Ok(Some(now));
+            }
+            sync_external_ci_wait(tx, &step.candidate.author.task, &progress, now)?;
+            Ok(None)
         })
     }
 
@@ -1060,6 +1182,92 @@ fn verify_forge_predecessor(conn: &Connection, step: &TaskIntegrationStep) -> Re
             "Main publication has no matching configured forge receipt",
         ))
     }
+}
+
+fn external_ci_policy_on(
+    conn: &Connection,
+    step: &TaskIntegrationStep,
+) -> Result<Option<TaskExternalCiProbe>> {
+    if step.phase != IntegrationPhase::PushPlanned {
+        return Err(ci_stale("External CI requires the planned main step"));
+    }
+    let (workflow_rev, mut workflow) = budget_workflow(conn)?;
+    let Some(requirements) = workflow
+        .external_ci
+        .remove(&step.transport.repository)
+        .filter(|checks| !checks.is_empty())
+    else {
+        return Ok(None);
+    };
+    let publication = publication_policy(conn, step)?;
+    let github = publication
+        .github_cli
+        .filter(|_| publication.task_publication != TaskPublicationMode::Main)
+        .ok_or_else(|| {
+            stale("External CI requires an approved GitHub repository and a published owned branch")
+                .with_where("publication.admission.ci_configuration")
+        })?;
+    verify_forge_predecessor(conn, step)?;
+    let expected_repository_id = if publication.task_publication == TaskPublicationMode::PullRequest
+    {
+        let raw: String = db!(conn.query_row(
+            "SELECT json_extract(admissions,'$.pr_receipt') FROM integration_steps
+             WHERE task_id=?1 AND kind='pr' AND state='done' AND outcome='published' AND input=?2 AND transport=?3
+               AND new_oid=?4 AND json_type(admissions,'$.pr_receipt')='object'
+             ORDER BY updated_at DESC,id DESC LIMIT 1",
+            params![step.candidate.author.task,encode_json(&step.candidate)?,encode_json(&step.transport)?,outgoing_on(step)?],
+            |row| row.get(0),
+        ));
+        Some(decode_step::<TaskPrReceipt>(&raw)?.repository_id)
+    } else {
+        None
+    };
+    let recovery_ms = i64::try_from(workflow.limits.integrate_ttl_min)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(60_000);
+    let scope = ExternalCiScope {
+        step_id: step.id.clone(),
+        workflow_rev,
+        transport_digest: core::task_revision_digest(encode_json(&step.transport)?.as_bytes()),
+        github_repository: format!("{}/{}", github.host, github.repository),
+        expected_repository_id,
+        base: step.candidate.base.clone(),
+        tree: step.candidate.tree.clone(),
+        outgoing_oid: outgoing_on(step)?.to_owned(),
+    };
+    Ok(Some(TaskExternalCiProbe {
+        github,
+        requirements,
+        timeout_ms: 0,
+        expected_repository_id,
+        scope,
+        recovery_ms,
+    }))
+}
+
+fn sync_external_ci_wait(
+    tx: &Transaction<'_>,
+    task: &str,
+    progress: &ExternalCiProgress,
+    now: i64,
+) -> Result<()> {
+    let reason = if now >= progress.deadline_at {
+        "integration_ci_deadline"
+    } else {
+        match progress.state {
+            ExternalCiState::Failed => "integration_ci_failed",
+            ExternalCiState::WrongProducer => "integration_ci_producer",
+            ExternalCiState::Unreadable => "integration_ci_unreadable",
+            ExternalCiState::Missing => "integration_ci_missing",
+            ExternalCiState::Pending | ExternalCiState::Passed => "integration_ci_pending",
+        }
+    };
+    let mut wait = task_owner_wait_on(tx, task, reason)?;
+    wait.next_at_ms = Some(progress.next_probe_at);
+    if let Some(finding) = &progress.finding {
+        wait.owner_action = Some(finding.clone());
+    }
+    super::coordination::sync_owner_wait_tx(tx, &format!("task:{task}"), Some(&wait), now)
 }
 
 fn pr_receipt_matches(receipt: &TaskPrReceipt, intent: &TaskPrIntent) -> bool {

@@ -520,11 +520,6 @@ impl Router {
             Ok(ExternalCiPreflight::NotRequired) => None,
             Ok(ExternalCiPreflight::Ready(observed_at)) => Some(observed_at),
             Ok(ExternalCiPreflight::Waiting) => return Ok(()),
-            Err(error)
-                if error.failure_where.as_deref() == Some("publication.admission.external_ci") =>
-            {
-                return Ok(());
-            }
             Err(error) => return self.defer_unsent_publication(step, error, &shutdown).await,
         };
         let old_oid = &step.candidate.base;
@@ -655,13 +650,16 @@ impl Router {
                     &step.transport.canonical_checkout,
                     &policy,
                     remaining,
-                    shutdown,
+                    shutdown.clone(),
                 )
                 .await
             }
         } else {
             BTreeMap::new()
         };
+        if *shutdown.borrow() {
+            return Ok(ExternalCiPreflight::Waiting);
+        }
         let observed_at = self.inner.store.lock().await.record_external_ci(
             &step.id,
             &probe,
@@ -1229,6 +1227,12 @@ impl Router {
         }
         let reason = publication_wait_reason(&error);
         let location = error.failure_where.as_deref();
+        if matches!(
+            location,
+            Some("publication.admission.external_ci" | "publication.admission.ci_configuration")
+        ) {
+            return Ok(());
+        }
         if location == Some("publication.admission.scope") && !step.origin_wait_expired {
             return self
                 .finish_publication(step, IntegrationOutcome::Rejected, None, true)
