@@ -8,8 +8,8 @@ use eliot_core::api::{
     TaskListResponse, TaskMutationResponse, TaskResult,
 };
 use eliot_store::{
-    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckWork, TaskDoneObservation,
-    TaskDoneSubmission,
+    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckStep, TaskCheckWork,
+    TaskDoneObservation, TaskDoneSubmission,
 };
 
 impl Router {
@@ -278,22 +278,11 @@ impl Router {
                 self.secret_policy_snapshot().redact_text(&finding),
             ));
         }
-        let command = project.policy.and_then(|policy| policy.check);
-        if command.as_ref().is_some_and(|check| {
-            self.secret_policy_snapshot()
-                .contains_value(&json!(check.argv))
-        }) {
-            return Err(Error::new(
-                ErrorCode::SecretInConfig,
-                "The Task check command contains a known credential",
-            ));
-        }
         Ok(TaskDoneObservation::Change {
             base: input.base_oid,
             detector_fingerprint: crate::git_monitor::clean_task_turn_fingerprint(&workspace.tree),
             tree: workspace.tree,
             commit: workspace.commit,
-            command,
         })
     }
 
@@ -329,15 +318,16 @@ impl Router {
         else {
             return Ok(());
         };
-        let outcome = match work.run.as_mut() {
-            None => TaskCheckOutcome::Passed {
-                output_digest: None,
-            },
-            Some(run) if run.running => TaskCheckOutcome::Error(
-                "The daemon lost the outcome of this check. The command was not run again."
-                    .to_owned(),
-            ),
-            Some(run) => {
+        let completed = match &mut work.step {
+            TaskCheckStep::Empty | TaskCheckStep::Missing(_) => None,
+            TaskCheckStep::Run(run) if run.running => Some((
+                &*run,
+                TaskCheckOutcome::Error(
+                    "The daemon lost the outcome of this check. The command was not run again."
+                        .to_owned(),
+                ),
+            )),
+            TaskCheckStep::Run(run) => {
                 let mut environment = LocalProcessEnvironment::capture()?;
                 environment.set(TASK_BASE_ENV, base);
                 let began = self.inner.store.lock().await.begin_task_check(
@@ -349,18 +339,18 @@ impl Router {
                 if !began {
                     return Ok(());
                 }
-                match self
+                let outcome = match self
                     .run_task_check(&work.result, &run.command, &environment, shutdown)
                     .await
                 {
                     Ok(outcome) => outcome,
                     Err(error) => TaskCheckOutcome::Error(self.safe_task_check_error(&error)),
-                }
+                };
+                Some((&*run, outcome))
             }
         };
         let mut store = self.inner.store.lock().await;
-        let events =
-            store.settle_task_check(task_id, work.run.as_ref(), outcome, Some(&scan), now_ms())?;
+        let events = store.settle_task_check(task_id, completed, &scan, now_ms())?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -431,6 +421,13 @@ impl Router {
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TaskCheckOutcome> {
         use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
+        let policy = self.secret_policy_snapshot();
+        if policy.contains_value(&json!(command.argv)) {
+            return Err(Error::new(
+                ErrorCode::SecretInConfig,
+                "The Task check command contains a known credential",
+            ));
+        }
         let TaskResult::Change {
             scope,
             base,
@@ -464,7 +461,7 @@ impl Router {
             &command.argv,
             &input.worktree_path,
             command.fixed_deadline_ms(),
-            self.secret_policy_snapshot(),
+            policy,
             shutdown,
             CheckEnvironment {
                 task_base: Some(base),
