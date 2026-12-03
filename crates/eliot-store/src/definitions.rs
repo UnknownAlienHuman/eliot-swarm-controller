@@ -326,7 +326,7 @@ impl Store {
     pub fn bootstrap_definitions(
         &mut self,
         workflow: Option<&WorkflowDefinition>,
-        routes: Option<RoutesDefinition>,
+        routes: Option<SettingsRouteUpdate>,
         seed_retained_routes: bool,
     ) -> Result<()> {
         if workflow.is_none() && routes.is_none() {
@@ -343,16 +343,20 @@ impl Store {
             workflow.validate()?;
             insert_definition(&tx, WORKFLOW, 1, workflow)?;
         }
-        if let Some(mut routes) = routes
-            && revision(&tx, ROUTES)? == 0
-        {
-            if seed_retained_routes {
-                seed_retained_profiles(&tx, &mut routes)?;
+        if let Some(update) = routes {
+            let mut routes = update.definition;
+            if update.expected_rev != 0 {
+                routes.validate()?;
+                accept_profile_routes_tx(&tx, update.expected_rev, &routes)?;
+            } else if revision(&tx, ROUTES)? == 0 {
+                if seed_retained_routes {
+                    seed_retained_profiles(&tx, &mut routes)?;
+                }
+                routes.validate()?;
+                capacity::migrate_account_bindings_tx(&tx, &routes)?;
+                provider_holds::migrate_route_holds_tx(&tx, 1, &routes)?;
+                insert_definition(&tx, ROUTES, 1, &routes)?;
             }
-            routes.validate()?;
-            capacity::migrate_account_bindings_tx(&tx, &routes)?;
-            provider_holds::migrate_route_holds_tx(&tx, 1, &routes)?;
-            insert_definition(&tx, ROUTES, 1, &routes)?;
         }
         commit_transaction(tx, &self.write_faulted)
     }

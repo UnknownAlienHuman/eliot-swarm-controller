@@ -79,7 +79,7 @@ pub(super) fn profile_source_problem(
             .starts_with('[')
         {
             return Some(
-                "profiles are defined outside [profiles.*] tables; edit config.toml directly",
+                "Profiles are defined outside [profiles.*] tables. Edit config.toml directly and restart the daemon after adding a profile.",
             );
         }
     }
@@ -95,7 +95,7 @@ pub(super) fn profile_source_problem(
         return None;
     }
     Some(
-        "the [profiles.*] sections cannot be separated from the rest of the file; edit config.toml directly",
+        "The [profiles.*] sections cannot be separated from the rest of the file. Edit config.toml directly and restart the daemon after adding a profile.",
     )
 }
 
@@ -124,7 +124,7 @@ pub(super) fn editability(
         });
     if raw_secret || decoded_secret {
         return Some(
-            "the profile sections contain a known secret value; edit config.toml directly",
+            "The profile sections contain a known secret value. Edit config.toml directly and restart the daemon after adding a profile.",
         );
     }
     // The TOML shape above is not enough: an unknown field or a
@@ -134,7 +134,9 @@ pub(super) fn editability(
     // it carries no credentials and the editor can repair it.
     match config {
         Some(config) if !has_unsafe_profile_or_proxy(config) => None,
-        _ => Some("the profiles fail the daemon's strict validation; edit config.toml directly"),
+        _ => Some(
+            "The profiles fail the daemon's strict validation. Edit config.toml directly and restart the daemon after adding a profile.",
+        ),
     }
 }
 
