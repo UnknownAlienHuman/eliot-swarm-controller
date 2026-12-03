@@ -47,11 +47,32 @@ RUN curl -fsSL 'https://storage.googleapis.com/antigravity-public/antigravity-cl
     && ln -s /opt/agy/antigravity /usr/local/bin/agy \
     && agy --version
 
+FROM runtime-base AS scanner
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+WORKDIR /tmp/scanner
+# GitHub CLI 2.106.0 supports public release downloads without credentials.
+RUN curl -fsSLO https://github.com/cli/cli/releases/download/v2.106.0/gh_2.106.0_linux_amd64.tar.gz \
+    && echo 'a476449fa9625413c54a3734eded62e9e480e49f421ff08e7f3b3879c059a033  gh_2.106.0_linux_amd64.tar.gz' | sha256sum --check --strict \
+    && tar -xzf gh_2.106.0_linux_amd64.tar.gz gh_2.106.0_linux_amd64/bin/gh \
+    && archive=betterleaks_2.0.0-rc.16_linux_x64.tar.gz \
+    && GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 ./gh_2.106.0_linux_amd64/bin/gh \
+       release download v2.0.0-rc.16 --repo betterleaks/betterleaks \
+       --pattern checksums.txt --pattern "$archive" \
+    && echo '2fefbf5fb056a59a82c73988fbf2df8609cfa63314e7b2328fedda417def55da  checksums.txt' | sha256sum --check --strict \
+    && expected=13ee803f2e3ce33708937ac8e881979a1c4b935c8fec919c681ef380f429d3bd \
+    && test "$(awk -v asset="$archive" '$2 == asset {print $1}' checksums.txt)" = "$expected" \
+    && printf '%s  %s\n' "$expected" "$archive" | sha256sum --check --strict \
+    && mkdir -p /opt/betterleaks \
+    && tar -xzf "$archive" -C /opt/betterleaks \
+    && test "$(/opt/betterleaks/betterleaks --version)" = 2.0.0-rc.16
+
 FROM runtime-base AS runtime
 COPY --from=harnesses /opt/ /opt/
 COPY --from=harnesses /usr/local/bin/ /usr/local/bin/
+COPY --from=scanner /opt/betterleaks/ /opt/betterleaks/
 COPY --from=build /target/debug/swarm /usr/local/bin/swarm
-RUN useradd --uid 10001 --create-home swarm \
+RUN ln -s /opt/betterleaks/betterleaks /usr/local/bin/betterleaks \
+    && useradd --uid 10001 --create-home swarm \
     && install -d -m 0700 -o 10001 -g 10001 /data /workspace \
        /home/swarm/.codex /home/swarm/.claude /home/swarm/.local \
        /home/swarm/.local/share /home/swarm/.local/share/opencode

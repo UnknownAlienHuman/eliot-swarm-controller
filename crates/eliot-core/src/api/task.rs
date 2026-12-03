@@ -909,12 +909,26 @@ pub enum TaskResult {
         check_run_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check_run_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_scan: Option<Box<SecretScanKey>>,
     },
     Report {
         scope: crate::CommandScope,
         artifact: String,
         payload_digest: String,
     },
+}
+
+/// Immutable input to a local secret scan of the exact base..tip range.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretScanKey {
+    pub base: String,
+    pub tree: String,
+    pub tip: String,
+    pub command_digest: String,
+    pub environment_digest: String,
+    pub rules_digest: String,
 }
 
 impl TaskGetRequest {

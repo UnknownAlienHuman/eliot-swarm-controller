@@ -28,7 +28,7 @@ Use `docker stop eliot` to keep the container stopped.
 
 ## Frozen dependencies
 
-Resolved from official sources on 2026-12-03. The Dockerfile pins the amd64 manifests.
+Resolved from official sources on 2026-12-03. The Dockerfile pins the amd64 manifests and release assets from the sources below.
 
 | Component | Version / digest |
 | --- | --- |
@@ -39,6 +39,7 @@ Resolved from official sources on 2026-12-03. The Dockerfile pins the amd64 mani
 | OpenCode | 2.4.4; [official v2 installer](https://opencode.ai/v2/install) |
 | Muse | 1.4.25-R9361.1; [official Linux release manifest](https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.25-R9361.1&file=manifest.json), SHA-256 checked |
 | Antigravity | 1.5.23; [official Linux installer manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json), frozen URL and SHA-512 checked |
+| Betterleaks | v2.0.0-rc.16 (2026-11-27); [official Linux release](https://github.com/betterleaks/betterleaks/releases/tag/v2.0.0-rc.16), archive and `checksums.txt` pinned by SHA-256 |
 
 Muse and Antigravity both publish Linux builds. Their native payloads are installed
 directly using the vendor manifests, avoiding their moving launcher selection.

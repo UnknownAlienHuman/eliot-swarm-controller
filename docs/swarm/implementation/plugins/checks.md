@@ -28,6 +28,8 @@ artifact = "subject.commit"
 - Интегратор вычисляет required checks из изменённых путей и правил workflow; список от агента может быть дополнительным входом, но не уменьшает обязательный набор.
 - Каждая проверка запускается отдельным check runner процессом над неизменным snapshot `subject.commit` (для no_change — frozen base_oid). В локальном режиме процесс работает под текущим пользователем владельца; сборка и тесты могут запускать код кандидата с правами этого пользователя.
 - CheckRun действителен только для ключа {base, tree, workflow_revision, command_revision, environment}. Новый candidate/revision/gen делает старый результат superseded.
+- The runner hashes the same allowlisted environment snapshot it gives the local process. The Store
+  records that binding before execution. Secret scans and project checks use separate CheckRun kinds.
 - CheckRun с source = ci относится к внешнему CI и candidate_oid; он не подменяет локальный обязательный CheckRun.
 
 ## Инварианты и пределы

@@ -554,6 +554,8 @@ pub enum TaskCheckTransition {
     GreenReview,
     Red,
     Error,
+    SecretFound,
+    SecretScannerUnavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -741,6 +743,8 @@ lifecycle_rules! {
         CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_RED_CONTINUATION_BUDGET: [Checking] "checks_red" ["continuation_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
+        CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
+        CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
         FALSE_DONE_BUDGET: [Running] "continue_false_done" ["budget"] => Some(TaskStatus::Held), "budget";
@@ -892,6 +896,8 @@ pub fn reduce_task_execution(
                     CHECK_GREEN_REVIEW
                 }
                 TaskCheckTransition::Error => CHECK_ERROR,
+                TaskCheckTransition::SecretFound => CHECK_SECRET_FOUND,
+                TaskCheckTransition::SecretScannerUnavailable => CHECK_SECRET_UNAVAILABLE,
                 TaskCheckTransition::Red => {
                     state.false_done = state.false_done.saturating_add(1);
                     if state.false_done >= 2 {

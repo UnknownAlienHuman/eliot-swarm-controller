@@ -160,7 +160,9 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 | `continue_false_done` | task controller receives custody proof after a false done | running |
 | `check_outcome_unknown` | check runner lacks proof of a CheckRun outcome | checking |
 | `cloud_result` | cloud plugin: terminal status всегда закрывает Attempt; immutable result import/SecretScan может быть retried из held(infra) по тому же provider terminal id | running, held |
-| `checks_red` | check runner или gitleaks | checking |
+| `checks_red` | project check runner | checking |
+| `secret_scan_finding` | Betterleaks reports a finding for the frozen Git range | checking, held |
+| `secret_scan_unavailable` | Betterleaks cannot provide a settled result for the frozen Git range | checking, held |
 | `checks_green` | task controller: все configured required checks passed либо набор явно пуст в текущем workflow | checking |
 | `check_infra` | раннер упал или вышел check\_ttl | checking |
 | `review_accept` | ревьюер | review |
@@ -264,6 +266,8 @@ Gate фиксирует `{id, task_id, kind, target, rev, gen, subject, workflow
 | running | `continue_false_done` | No resumable session and attempts remain <!-- reducer: no_session --> | ready | — | Recheck admission for a fresh Attempt. |
 | running | `continue_false_done` | No resumable session and no attempts remain <!-- reducer: budget --> | held(budget) | — | Save the wait and its reason. |
 | checking | `check_outcome_unknown` | Execution cannot be proven, including loss of a running CheckRun at restart <!-- reducer: result_unknown --> | held(infra) | — | Settle the same CheckRun as error and notify the Owner. |
+| checking, held | `secret_scan_finding` | Exact frozen scan records a finding <!-- reducer: secret_found --> | held(blocked:secret_scan) | — | Block result or analyst admission and notify the Owner without recording scanner output. |
+| checking, held | `secret_scan_unavailable` | Scanner is unavailable or its exact CheckRun lacks a proven outcome <!-- reducer: scanner_unavailable --> | held(infra:secret_scan) | — | Hold admission and send one Owner Envelope with the Betterleaks installation or repair step. |
 | review | `review_reject` | Task.children пуст; review\_rejects < 3 после этого; executor Attempt = parked с budget\_charge=spent и подтверждённой resumable session; Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject | running | — | Verdict записан; очистить queue\_ticket/reservation; reviewer Attempt → stopping; scoped resume executor не требует свободной попытки, но ждёт его wall-резерв и проверяет wall/USD; замечания executor после ACK |
 | review | `review_reject` | Task.children пуст; review\_rejects < 3 после этого; attempts\_left > 0; нет подтверждённой resumable session; Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject | ready | — | Verdict записан; очистить queue\_ticket/reservation; reviewer Attempt → stopping; следующий executor запускается новым bounded Attempt/gen с передачей замечаний |
 | review | `review_reject` | Task.children пуст; review\_rejects < 3 после этого; attempts\_left = 0; нет подтверждённой resumable session; Verdict.author\_attempt\_id = текущий reviewer Attempt; Verdict.review\_subject = Task.review\_subject | held(budget) | — | Verdict записан; reviewer Attempt → stopping; prev=ready; сохранить замечания; новый executor или analyst ждёт продления бюджета |

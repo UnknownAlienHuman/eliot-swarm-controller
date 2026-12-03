@@ -1,14 +1,16 @@
 use super::*;
+use crate::scripts::process::{LocalProcessEnvironment, TASK_BASE_ENV};
 use eliot_core::ErrorCode;
 use eliot_core::api::{
-    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse,
+    BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
     TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskKind, TaskListRequest,
     TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse,
     TaskPlanRequest, TaskPlanResponse, TaskResult,
 };
 use eliot_store::{
-    TaskCheckOutcome, TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+    SecretScanOutcome, SecretScanWork, TaskCheckOutcome, TaskCheckStep, TaskCheckWork,
+    TaskDoneObservation, TaskDoneSubmission,
 };
 
 impl Router {
@@ -324,48 +326,135 @@ impl Router {
     async fn drive_task_check(
         &self,
         task_id: &str,
-        work: TaskCheckWork,
+        mut work: TaskCheckWork,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let completed = match &work.step {
+        let TaskResult::Change {
+            scope,
+            base,
+            tree,
+            commit,
+            ..
+        } = &work.result
+        else {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task check has no frozen change",
+            ));
+        };
+        let input = self.inner.store.lock().await.task_result_workspace(scope)?;
+        if input.base_oid != *base {
+            return Err(Error::new(
+                ErrorCode::IdentityChanged,
+                "Task scan Workspace base changed",
+            ));
+        }
+        let Some(scan) = self
+            .ensure_task_secret_scan(scope, &input, tree, commit, shutdown.clone())
+            .await?
+        else {
+            return Ok(());
+        };
+        let completed = match &mut work.step {
             TaskCheckStep::Empty | TaskCheckStep::Missing(_) => None,
             TaskCheckStep::Run(run) if run.running => Some((
-                run,
+                &*run,
                 TaskCheckOutcome::Error(
                     "The daemon lost the outcome of this check. The command was not run again."
                         .to_owned(),
                 ),
             )),
             TaskCheckStep::Run(run) => {
-                if !self
-                    .inner
-                    .store
-                    .lock()
-                    .await
-                    .begin_task_check(task_id, run, now_ms())?
-                {
+                let mut environment = LocalProcessEnvironment::capture()?;
+                environment.set(TASK_BASE_ENV, base);
+                let began = self.inner.store.lock().await.begin_task_check(
+                    task_id,
+                    run,
+                    &environment.digest(),
+                    now_ms(),
+                )?;
+                if !began {
                     return Ok(());
                 }
                 let outcome = match self
-                    .run_task_check(&work.result, &run.command, shutdown)
+                    .run_task_check(&work.result, &run.command, &environment, shutdown)
                     .await
                 {
                     Ok(outcome) => outcome,
                     Err(error) => TaskCheckOutcome::Error(self.safe_task_check_error(&error)),
                 };
-                Some((run, outcome))
+                Some((&*run, outcome))
             }
         };
         let mut store = self.inner.store.lock().await;
-        let events = store.settle_task_check(task_id, completed, now_ms())?;
+        let events = store.settle_task_check(task_id, completed, &scan, now_ms())?;
         self.publish_locked(&events);
         Ok(())
+    }
+
+    pub(super) async fn ensure_task_secret_scan(
+        &self,
+        scope: &eliot_core::CommandScope,
+        input: &eliot_core::WorkspacePreparationInput,
+        tree: &str,
+        tip: &str,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<SecretScanKey>> {
+        // Serialize receipt lookup and scanner execution in the repository's
+        // existing check lane so simultaneous Tasks can reuse the receipt.
+        let scan_lock = self.workspace_check_lock(&input.repo_common_dir);
+        let _scan = scan_lock.lock().await;
+        let prepared = match crate::git_integration::prepare_secret_scan(
+            &input.worktree_path,
+            &input.base_oid,
+            tree,
+            tip,
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                let mut store = self.inner.store.lock().await;
+                let events =
+                    store.hold_task_secret_scan(scope, SecretScanOutcome::Unavailable, now_ms())?;
+                self.publish_locked(&events);
+                return Ok(None);
+            }
+        };
+        let work = self.inner.store.lock().await.begin_secret_scan(
+            scope,
+            &prepared.key,
+            &ulid::Ulid::new().to_string(),
+            now_ms(),
+        )?;
+        let (outcome, receipt) = match work {
+            None => return Ok(None),
+            Some(SecretScanWork::Settled(outcome)) => (outcome, None),
+            Some(SecretScanWork::Interrupted(id)) => (SecretScanOutcome::Unavailable, Some(id)),
+            Some(SecretScanWork::Run(id)) => (
+                prepared.run(self.secret_policy_snapshot(), shutdown).await,
+                Some(id),
+            ),
+        };
+        let mut store = self.inner.store.lock().await;
+        if let Some(id) = receipt
+            && !store.settle_secret_scan(scope, &prepared.key, &id, outcome, now_ms())?
+        {
+            return Ok(None);
+        }
+        if outcome == SecretScanOutcome::Passed {
+            return Ok(Some(prepared.key));
+        }
+        let events = store.hold_task_secret_scan(scope, outcome, now_ms())?;
+        self.publish_locked(&events);
+        Ok(None)
     }
 
     async fn run_task_check(
         &self,
         result: &TaskResult,
         command: &eliot_core::api::ProjectPolicyCheck,
+        environment: &LocalProcessEnvironment,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TaskCheckOutcome> {
         use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
@@ -414,6 +503,7 @@ impl Router {
             CheckEnvironment {
                 task_base: Some(base),
                 artifact_root: None,
+                process: Some(environment),
             },
             None,
         )

@@ -824,6 +824,20 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Recheck the failed infrastructure before dispatch.",
             None,
         ),
+        "infra:secret_scan" => (
+            "infra:secret_scan",
+            "The Task stays held until its frozen range can be scanned.",
+            Some(
+                "Install Betterleaks v2 on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
+            ),
+        ),
+        "blocked:secret_scan" => (
+            "blocked:secret_scan",
+            "The affected range is held before review, analysis, or publication.",
+            Some(
+                "Remove the secret from the candidate commit range and rotate the exposed credential.",
+            ),
+        ),
         "children" => (
             "children",
             "Recheck after child planning or a child outcome.",
@@ -1469,6 +1483,31 @@ pub(super) fn settle_task_submission_tx(
         return Err(Error::new(
             ErrorCode::StaleRevision,
             "Task submission fence changed",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn bind_task_secret_scan_tx(
+    tx: &Transaction<'_>,
+    scope: &core::CommandScope,
+    key: &core::api::SecretScanKey,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET result=json_set(result,'$.secret_scan',json(?5))
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND current_attempt_id=?4 AND status='checking'",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            scope.attempt_id,
+            encode_json(key)?
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task changed before its secret scan receipt was bound",
         ));
     }
     Ok(())
