@@ -162,7 +162,7 @@ pub(super) fn checkpoint_restore_overlaps(conn: &Connection, workspace: &str) ->
     Ok(false)
 }
 
-fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
+pub(super) fn require_restore_workspace_idle(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     let mut statement = tx
         .prepare("SELECT id, workspace, state FROM agents WHERE workspace IS NOT NULL")
         .map_err(sql_error)?;

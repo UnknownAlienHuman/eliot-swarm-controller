@@ -2266,6 +2266,7 @@ pub struct StandWorkspaceRecord {
     /// the exact generated `.swarm/task.md` file as managed scratch.
     pub task_custody: Option<TaskWorkspaceCustody>,
     pub task_attempt_status: Option<eliot_core::AttemptStatus>,
+    pub task_cleanup_pending: bool,
 }
 
 fn ensure_stand_workspace_capacity(current: usize) -> Result<()> {
@@ -2334,6 +2335,7 @@ impl Store {
                     scratch,
                     task_custody: None,
                     task_attempt_status: None,
+                    task_cleanup_pending: false,
                 });
             }
         }
@@ -2361,6 +2363,10 @@ impl Store {
             ));
         }
         if task_tables_exist[0] {
+            let has_task_cleanup_journal: bool = db!(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='integration_steps_workspace_open')",
+                [], |row| row.get(0),
+            ));
             let export_pending_exists: bool = connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='export_pending')",
@@ -2419,6 +2425,14 @@ impl Store {
                         skipped += 1;
                         continue;
                     }
+                    let task_cleanup_pending = has_task_cleanup_journal
+                        && db!(connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM integration_steps WHERE task_id=?1 AND gen=?2
+                         AND kind='cleanup' AND state IN ('planned','sending','unknown')
+                         AND json_extract(input,'$.scope.attempt_id')=?3)",
+                        params![custody.scope.task,custody.scope.r#gen,custody.scope.attempt_id],
+                        |row| row.get::<_, bool>(0),
+                    ));
                     ensure_stand_workspace_capacity(records.len())?;
                     if custody.project_id != input.project
                         || custody
@@ -2467,6 +2481,7 @@ impl Store {
                         scratch: vec![".swarm".to_owned()],
                         task_custody: Some(custody),
                         task_attempt_status: Some(attempt_status),
+                        task_cleanup_pending,
                     });
                 }
             }
