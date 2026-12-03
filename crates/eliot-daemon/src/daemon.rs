@@ -799,23 +799,6 @@ async fn spawn_workers(
         worker_stop.subscribe(),
         attention_factory,
     ));
-    let tool_router = router.clone();
-    let tool_reporter = worker_reporter.clone();
-    let tool_failure_factory = move |shutdown: watch::Receiver<bool>| {
-        let router = tool_router.clone();
-        let reporter = tool_reporter.clone();
-        async move {
-            let result =
-                crate::router::run_tool_failure_attention(router, shutdown.clone(), reporter).await;
-            crate::daemon::workers::from_result(result, &shutdown)
-        }
-    };
-    workers.spawn(crate::daemon::workers::supervise(
-        "tool_failure_attention",
-        worker_reporter.clone(),
-        worker_stop.subscribe(),
-        tool_failure_factory,
-    ));
     let context_router = router.clone();
     workers.spawn(crate::daemon::workers::supervise(
         "context_notes",

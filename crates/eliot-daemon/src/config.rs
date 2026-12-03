@@ -13,7 +13,7 @@ use core::api::harness::NativeRoute;
 use core::api::native_profile::{NativeProfileInput, ProfileEffort};
 use eliot_core as core;
 use eliot_core::ErrorCode;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map as JsonMap, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -1267,6 +1267,13 @@ fn default_attention_enabled() -> bool {
     true
 }
 
+fn ignore_legacy_repeated_command_failure<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| false)
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AttentionConfig {
@@ -1284,8 +1291,13 @@ pub(crate) struct AttentionConfig {
     pub(crate) provider_refusal: SwitchAttentionConfig,
     #[serde(default)]
     pub(crate) session_growth: SessionGrowthAttentionConfig,
-    #[serde(default)]
-    pub(crate) repeated_command_failure: SwitchAttentionConfig,
+    /// Retained only so existing deny-unknown-fields configuration continues to load.
+    #[serde(
+        rename = "repeated_command_failure",
+        default,
+        deserialize_with = "ignore_legacy_repeated_command_failure"
+    )]
+    pub(crate) _legacy_repeated_command_failure: bool,
 }
 
 impl AttentionConfig {

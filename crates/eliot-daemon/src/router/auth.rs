@@ -78,6 +78,17 @@ impl Router {
         let authenticated = match kind {
             "attempt" => {
                 let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
+                let verdict_replay = if method == "task.verdict" {
+                    let store = self.inner.store.lock().await;
+                    payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(|id| store.task_verdict_replay_scope(&digest, id))
+                        .transpose()?
+                        .flatten()
+                } else {
+                    None
+                };
                 let current = self
                     .inner
                     .store
@@ -94,19 +105,22 @@ impl Router {
                             ))
                         }
                     });
-                let scope = match current {
-                    Ok(scope) => scope,
-                    Err(error) if method == "task.plan" => {
-                        let request = serde_json::from_value::<TaskPlanRequest>(payload.clone())
-                            .map_err(|_| error.clone())?;
-                        self.inner
-                            .store
-                            .lock()
-                            .await
-                            .task_plan_replay_scope(&digest, &request)?
-                            .ok_or(error)?
-                    }
-                    Err(error) => return Err(error),
+                let scope = match verdict_replay {
+                    Some(scope) => scope,
+                    None => match current {
+                        Ok(scope) => scope,
+                        Err(error) if method == "task.plan" => {
+                            let request = serde_json::from_value::<TaskPlanRequest>(payload.clone())
+                                .map_err(|_| error.clone())?;
+                            self.inner
+                                .store
+                                .lock()
+                                .await
+                                .task_plan_replay_scope(&digest, &request)?
+                                .ok_or(error)?
+                        }
+                        Err(error) => return Err(error),
+                    },
                 };
                 self.inner
                     .secrets

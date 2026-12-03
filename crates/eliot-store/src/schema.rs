@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_CHECK_RUNS_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_AUXILIARY_GENERATION_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -62,6 +62,8 @@ const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
 const TASK_PROVIDER_RECOVERY_VERSION: i64 = 169;
 const TASK_BUDGET_VERSION: i64 = 170;
 const TASK_CHECK_RUNS_VERSION: i64 = 171;
+const TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION: i64 = 172;
+const TASK_AUXILIARY_GENERATION_VERSION: i64 = 173;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -392,14 +394,7 @@ impl Store {
         tx.commit().map_err(sql_error)
     }
 
-    // Migration 173 is wired after the Stage 3 migrations 170-172 have been
-    // integrated. Keep this helper dormant on older branches so they cannot
-    // record a schema version newer than CURRENT_SCHEMA_VERSION.
-    #[allow(
-        dead_code,
-        reason = "wired when Stage 3 migrations 170-172 are integrated"
-    )]
-    fn migrate_task_auxiliary_generation(&mut self, version: i64) -> Result<()> {
+    fn migrate_task_auxiliary_generation(&mut self) -> Result<()> {
         self.connection
             .execute_batch("PRAGMA foreign_keys=OFF;")
             .map_err(sql_error)?;
@@ -555,7 +550,7 @@ impl Store {
             }
             tx.execute(
                 "INSERT INTO schema_migrations(version) VALUES (?1)",
-                [version],
+                [TASK_AUXILIARY_GENERATION_VERSION],
             )
             .map_err(sql_error)?;
             tx.commit().map_err(sql_error)
@@ -3473,6 +3468,59 @@ impl Store {
                      WHERE status IN ('queued','running');",
                 Some(TASK_CHECK_RUNS_VERSION),
             )?;
+        }
+        if current < TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE task_attempts ADD COLUMN independence TEXT CHECK (
+                     independence IN ('other_family','other_model','same_model'));
+                 ALTER TABLE check_runs ADD COLUMN detector_fingerprint TEXT;
+                 CREATE TABLE task_counter_observations (
+                     attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     runtime_id TEXT NOT NULL,
+                     native_turn_id TEXT NOT NULL,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     source_seq INTEGER NOT NULL UNIQUE,
+                     digest BLOB NOT NULL,
+                     snapshot TEXT CHECK(snapshot IS NULL OR json_valid(snapshot)),
+                     applied INTEGER NOT NULL CHECK(applied IN (0,1)),
+                     outcome TEXT NOT NULL CHECK(json_valid(outcome)),
+                     PRIMARY KEY(attempt_id,runtime_id,native_turn_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_counter_observations_baseline
+                   ON task_counter_observations(task_id,gen,source_seq DESC)
+                   WHERE applied=1 AND snapshot IS NOT NULL;
+                 CREATE TABLE task_detector_steers (
+                     op_id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     source_seq INTEGER NOT NULL UNIQUE REFERENCES task_counter_observations(source_seq),
+                     scope TEXT NOT NULL CHECK(json_valid(scope)),
+                     state TEXT NOT NULL CHECK(state IN ('planned','sending','applied','refused','unknown','superseded')),
+                     updated_at INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 CREATE INDEX task_detector_steers_pending ON task_detector_steers(task_id)
+                   WHERE state='planned';
+                 CREATE TABLE task_analysis_subjects (
+                     packet_digest TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     subject TEXT NOT NULL CHECK(json_valid(subject)),
+                     evidence TEXT NOT NULL CHECK(json_valid(evidence)),
+                     executor_attempt_id TEXT NOT NULL REFERENCES task_attempts(attempt_id),
+                     analyst_attempt_id TEXT REFERENCES task_attempts(attempt_id),
+                     verdict TEXT CHECK(verdict IS NULL OR json_valid(verdict)),
+                     closed_at INTEGER
+                 ) WITHOUT ROWID;
+                 CREATE UNIQUE INDEX task_analysis_active ON task_analysis_subjects(task_id)
+                   WHERE closed_at IS NULL;",
+                Some(TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION),
+            )?;
+        }
+        if current < TASK_AUXILIARY_GENERATION_VERSION {
+            self.migrate_task_auxiliary_generation()?;
         }
         Ok(())
     }

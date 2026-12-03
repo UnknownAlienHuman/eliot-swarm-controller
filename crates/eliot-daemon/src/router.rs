@@ -47,7 +47,6 @@ mod project_broadcast;
 pub(crate) mod project_checks;
 mod provider_resilience;
 mod quota;
-mod repeat_failures;
 mod resolution;
 mod routing;
 mod rules;
@@ -57,7 +56,6 @@ mod status;
 mod swarm_usage;
 mod switch;
 mod task_card;
-mod tool_incident;
 mod turn_preview;
 mod update_health;
 mod update_probe;
@@ -79,7 +77,6 @@ pub(crate) use digests::run_completion_digest;
 use eliot_core::{is_attachment_verb, is_start_verb, is_user_event_verb};
 pub(crate) use goals::{real_goal_check, run_goal_driver};
 pub(crate) use project_checks::run_project_checks;
-pub(crate) use tool_incident::run_tool_failure_attention;
 pub(crate) use wake::run_agent_wakes;
 pub(crate) use work_truth::{run_task_exports, run_work_truth};
 
@@ -276,7 +273,6 @@ struct RouterInner {
     run_credentials: RunCredentialRegistry,
     unknown_commands: UnknownCommands,
     unknown_causes: Mutex<HashMap<String, String>>,
-    repeat_failures: Mutex<repeat_failures::RepeatFailures>,
     rule_definitions: Mutex<HashMap<(String, String), (i64, RuleDefinition)>>,
     rule_inventory_ready: AtomicBool,
     assignment_observations: Mutex<crate::automation::assignment::Observations>,
@@ -826,7 +822,6 @@ impl Router {
                 run_credentials,
                 unknown_commands,
                 unknown_causes: Mutex::new(HashMap::new()),
-                repeat_failures: Mutex::default(),
                 rule_definitions: Mutex::new(HashMap::new()),
                 rule_inventory_ready: AtomicBool::new(false),
                 assignment_observations: Mutex::default(),
@@ -930,16 +925,6 @@ impl Router {
         let result = self
             .handle_authorized(method, params, principal, context)
             .await;
-        if method != "command.submit"
-            && let Err(error) = &result
-        {
-            self.note_rpc_failure(
-                log_principal,
-                registered_method(method).map_or("unsupported", |method| method.name),
-                remote.as_ref(),
-                error,
-            );
-        }
         if let Some(trace) = mcp_trace {
             self.finish_swarm_mcp_tool_call(&trace, result.is_err())
                 .await;
@@ -1024,11 +1009,7 @@ impl Router {
     ) -> Result<RpcReply<CommandSubmitResponse>> {
         let request = params.decode();
         let result = match request {
-            Ok(request) => {
-                let result = self.submit_decoded(request, principal, context).await;
-                self.note_command_submission(principal, context.remote, "command.submit", &result);
-                result
-            }
+            Ok(request) => self.submit_decoded(request, principal, context).await,
             Err(error) => Err(error),
         };
         // Mark a preflight refusal only when this exact ID was never admitted.
@@ -2026,15 +2007,10 @@ impl Router {
         &self,
         params: &Value,
         principal: &Principal,
-        method: &'static str,
+        _method: &'static str,
     ) -> Result<Value> {
-        self.submit_bound(
-            params,
-            principal,
-            SubmissionContext::default(),
-            Some(method),
-        )
-        .await
+        self.submit_bound(params, principal, SubmissionContext::default())
+            .await
     }
 
     /// Mark a refused submission as an admission preflight refusal only when
@@ -2060,14 +2036,9 @@ impl Router {
         params: &Value,
         principal: &Principal,
         context: SubmissionContext<'_>,
-        storm_method: Option<&'static str>,
     ) -> Result<Value> {
         let request = eliot_core::api::discovery::decode_params(params.clone())?;
-        let result = self.submit_decoded(request, principal, context).await;
-        if let Some(method) = storm_method {
-            self.note_command_submission(principal, context.remote, method, &result);
-        }
-        result
+        self.submit_decoded(request, principal, context).await
     }
 
     async fn submit_decoded(
@@ -5378,9 +5349,6 @@ impl Router {
             self.publish_locked(&change.events);
             change
         };
-        if !change.events.is_empty() {
-            self.note_rule_refusals(principal, &change.events);
-        }
         self.signal_progress();
         Ok(change.value)
     }
@@ -8180,7 +8148,6 @@ impl Router {
     }
 
     fn schedule_rule_admission(&self, admission: &eliot_store::Admission) {
-        self.note_rule_command_admission(admission);
         if let Some((id, linked_id)) = rule_admission_dispatch_plan(admission) {
             self.schedule_command(id, linked_id);
         }
@@ -8370,10 +8337,7 @@ impl Router {
         };
         if let Ok(change) = &result
             && !change.events.is_empty()
-        {
-            self.note_script_failure(&change.value);
-            self.note_command_rejection(&change.value, &change.events);
-        }
+        {}
         self.finish_settlement(id, result, write_faulted, &persistence_cause, true)
             .await
     }

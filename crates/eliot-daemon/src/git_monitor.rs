@@ -70,7 +70,7 @@ fn is_metadata_read(args: &[&str]) -> bool {
             "--git-common-dir",
         ] => true,
         ["rev-parse", "--verify", "--end-of-options", reference] => {
-            reference.ends_with("^{commit}")
+            reference.ends_with("^{commit}") || reference.ends_with("^{tree}")
         }
         ["show-ref", "--verify", "--quiet" | "--hash", reference] => {
             reference.starts_with("refs/heads/") || reference.starts_with("refs/remotes/")
@@ -1058,31 +1058,98 @@ impl GitProbe {
         self.work_observation(workspace).await?.fingerprint
     }
 
+    /// Capture the Task detector's F component from the bounded Git pipeline.
+    ///
+    /// The digest includes only the HEAD tree identity and the dirty-content
+    /// digest produced by the status/content pipeline.  Commit metadata such
+    /// as branch names and messages is intentionally excluded.  An unborn
+    /// HEAD is incomplete evidence, while readback failures remain errors so
+    /// callers can retry instead of treating them as progress.
+    pub(crate) async fn task_turn_fingerprint(&self, root: &Path) -> Result<Option<String>> {
+        let workspace = root
+            .to_str()
+            .ok_or_else(|| unavailable("workspace is not UTF-8"))?;
+        let root = canonical_root(workspace)?;
+        let deadline = Instant::now() + PROBE_TIME;
+        let overrides = self.safe_overrides(&root, deadline).await?;
+        self.require_exact_root(&root, &overrides, deadline).await?;
+        let (status, dirty_result) = self
+            .bounded_status_dirty(&root, &overrides, deadline)
+            .await?;
+        let dirty_digest = dirty_result?;
+        let Some(head) = status.head.as_deref() else {
+            return Ok(None);
+        };
+        let tree = self
+            .checked(
+                &root,
+                &["rev-parse", "--verify", "--end-of-options", "HEAD^{tree}"],
+                &overrides,
+                &[],
+                deadline,
+            )
+            .await?;
+        let tree = std::str::from_utf8(&tree)
+            .map_err(|_| unavailable("Git HEAD tree is not UTF-8"))?
+            .strip_suffix('\n')
+            .ok_or_else(|| unavailable("Git HEAD tree omitted its terminator"))?;
+        if !is_git_oid(tree) {
+            return Err(unavailable("Git HEAD tree is malformed"));
+        }
+        let (final_status, final_dirty_result) = self
+            .bounded_status_dirty(&root, &overrides, deadline)
+            .await?;
+        let final_dirty_digest = final_dirty_result?;
+        if final_status.head.as_deref() != Some(head)
+            || final_status.dirty != status.dirty
+            || final_dirty_digest != dirty_digest
+        {
+            return Err(unavailable(
+                "Git worktree changed during Task fingerprint capture",
+            ));
+        }
+        Ok(Some(work_fingerprint_from_parts(Some(tree), &dirty_digest)))
+    }
+
     /// A failed content digest leaves the successful status facts available.
     pub(crate) async fn work_observation(&self, workspace: &str) -> Result<WorkObservation> {
         let root = canonical_root(workspace)?;
         let deadline = Instant::now() + PROBE_TIME;
         let overrides = self.safe_overrides(&root, deadline).await?;
         self.require_exact_root(&root, &overrides, deadline).await?;
-        let status = parse_status(
-            &self
-                .checked(
-                    &root,
-                    &status_args("--untracked-files=all"),
-                    &overrides,
-                    &[],
-                    deadline,
-                )
-                .await?,
-        )?;
-        let fingerprint = dirty_worktree_digest(&root, &status.dirty)
-            .map(|(digest, _)| work_fingerprint_from_parts(status.head.as_deref(), &digest))
-            .map_err(|reason| unavailable(&format!("workspace content digest: {reason}")));
+        let (status, dirty_result) = self
+            .bounded_status_dirty(&root, &overrides, deadline)
+            .await?;
+        let fingerprint = dirty_result
+            .map(|dirty_digest| work_fingerprint_from_parts(status.head.as_deref(), &dirty_digest));
         Ok(WorkObservation {
             head: status.head,
             dirty: !status.dirty.is_empty(),
             fingerprint,
         })
+    }
+
+    async fn bounded_status_dirty(
+        &self,
+        root: &Path,
+        overrides: &[(String, String)],
+        deadline: Instant,
+    ) -> Result<(Status, Result<String>)> {
+        let status = parse_status(
+            &self
+                .checked(
+                    root,
+                    &status_args("--untracked-files=all"),
+                    overrides,
+                    &[],
+                    deadline,
+                )
+                .await?,
+        )?;
+        let dirty_digest = dirty_worktree_digest(root, &status.dirty)
+            .map(|(digest, _)| digest)
+            .map_err(|reason| unavailable(&format!("workspace content digest: {reason}")));
+        Ok((status, dirty_digest))
     }
 
     /// HEAD and the changed paths of a Goal's workspace.
@@ -2697,6 +2764,10 @@ fn work_fingerprint_from_parts(head: Option<&str>, dirty_digest: &str) -> String
     hash_digest_part(&mut hasher, head.unwrap_or("").as_bytes());
     hash_digest_part(&mut hasher, dirty_digest.as_bytes());
     hex_digest(hasher.finalize().as_slice())
+}
+
+pub(crate) fn clean_task_turn_fingerprint(tree: &str) -> String {
+    work_fingerprint_from_parts(Some(tree), &hex_digest(&Sha256::digest([])))
 }
 
 fn hex_digest(bytes: &[u8]) -> String {

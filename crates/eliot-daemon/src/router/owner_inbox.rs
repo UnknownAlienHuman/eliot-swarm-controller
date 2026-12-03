@@ -204,13 +204,7 @@ impl Router {
                                 Some("approve" | "deny" | "answer" | "resume" | "stop")
                             ) =>
                         {
-                            self.submit_bound(
-                                &action.args,
-                                principal,
-                                context,
-                                Some("owner.decide"),
-                            )
-                            .await
+                            self.submit_bound(&action.args, principal, context).await
                         }
                         "command.resolve" => self
                             .command_resolve(RpcParams::new(&action.args), principal)
