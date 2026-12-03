@@ -39,13 +39,13 @@ advertise configurable Agent Runtime turn and tool deadlines.
 
 ## Внешние факты и проверка
 
-- The [v2.4.3 session protocol](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/protocol/src/groups/session.ts) defines the prompt and interrupt calls used by the Runtime. Prompt admission returns the native inbox identity. The SSE reader binds that identity to one execution, and bounded native message readback supplies terminal evidence.
+- The [v2.4.3 session protocol](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/protocol/src/groups/session.ts) defines the prompt and interrupt calls used by the Runtime. Prompt admission returns the native inbox identity. SSE events bind that identity to one execution, and bounded native message readback supplies terminal evidence.
 - В документации plugin server не найден idle/session.idle/experimental.idle event. Источник: https://opencode.ai/docs/build/plugins/server/, сверено 2026-12-01; отсутствие в перечне не доказывает отсутствие экспериментального API.
 - A daemon-only restart can reattach to the same live OpenCode server. Recovery from death of that server requires separate native session readback and the common custody and source proofs.
 
 ## Приёмка
 
-- Qualify prompt delivery, interrupt, reconnect and retained-session status on the installed version. For daemon reply loss, read back the original operation and verify one native turn. For a lost native HTTP reply, keep uncertainty fenced unless the native reader proves the exact effect.
+- Qualify prompt delivery, interrupt, reconnect and retained-session status on the installed version. For daemon reply loss, read back the original operation and verify one native turn. For a lost native HTTP reply, keep uncertainty fenced until native readback proves the exact effect.
 - Отмена задачи отзывает поколение до interrupt; старое событие не возобновляет session.
 - Потерянный ответ на prompt не создаёт дубль; если нет надёжного чтения состояния, оператор получает unknown.
 - Idle hook не используется для enforce stop; если он включён для UX, failure/timeout отдельно квалифицированы по версии.
