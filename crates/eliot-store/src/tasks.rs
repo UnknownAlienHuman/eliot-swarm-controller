@@ -2,8 +2,9 @@
 
 use super::*;
 use eliot_core::api::{
-    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskListRequest, TaskListResponse,
-    TaskMode, TaskMutationResponse, TaskStatus, TaskSummary, is_git_oid,
+    TaskBudgetView, TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskListRequest,
+    TaskListResponse, TaskMode, TaskMutationResponse, TaskStatus, TaskSummary, WorkflowDefinition,
+    is_git_oid,
 };
 
 pub struct TaskExport {
@@ -61,6 +62,77 @@ const TASK_SUMMARY_COLUMNS: &str = "
     t.project_id";
 
 impl Store {
+    /// Called by the accepted manager-plan transaction after it inserts the
+    /// new child Tasks and before it publishes the plan receipt.
+    pub fn allocate_task_plan_budget_tx(
+        tx: &Transaction<'_>,
+        parent: &str,
+        new_children: &[String],
+        plan_id: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        let root: String = db!(tx.query_row(
+            "SELECT budget_root_id FROM tasks WHERE id=?1",
+            [parent],
+            |row| row.get(0)
+        ));
+        let (_, workflow) = budget_workflow(tx)?;
+        let attempts =
+            i64::try_from(workflow.budget.child_attempts).map_err(|_| budget_integrity())?;
+        let wall = i64::try_from(workflow.budget.child_wall_hours)
+            .ok()
+            .and_then(|hours| hours.checked_mul(3_600_000))
+            .ok_or_else(budget_integrity)?;
+        let raw: String = db!(tx.query_row(
+            "SELECT COALESCE(json_extract(counters,'$.child_portions'),'[]')
+            FROM tasks WHERE id=?1",
+            [&root],
+            |row| row.get(0)
+        ));
+        let mut granted: Vec<String> = decode(&raw)?;
+        let mut events = Vec::new();
+        for child in new_children {
+            let belongs: bool = db!(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1
+                AND parent=?2 AND budget_root_id=?3 AND gen=0)",
+                params![child, parent, root],
+                |row| row.get(0)
+            ));
+            if !belongs {
+                return Err(budget_integrity());
+            }
+            if granted.len() >= 10 || granted.contains(child) {
+                continue;
+            }
+            granted.push(child.clone());
+            // The external portion enters at the root, then the same credit
+            // is allocated to the child in this transaction.
+            change_budget_tx(tx, &root, attempts, wall)?;
+            change_budget_tx(tx, &root, -attempts, -wall)?;
+            change_budget_tx(tx, child, attempts, wall)?;
+            events.push(insert_daemon_event(
+                tx,
+                now,
+                "task.child_budget_allocated",
+                "task",
+                None,
+                None,
+                json!({"task_id":child,"parent_id":parent,"budget_root_id":root,"plan_id":plan_id,
+                    "attempts":attempts,"wall_ms":wall}),
+            )?);
+        }
+        if !events.is_empty() {
+            db!(tx.execute("UPDATE tasks SET counters=json_set(counters,'$.child_portions',json(?2)) WHERE id=?1",
+                params![root,encode_json(&granted)?]));
+        }
+        Ok(events)
+    }
+
+    pub fn task_budget(&self, task_id: &str) -> Result<TaskBudgetView> {
+        self.ensure_committed_reads()?;
+        read_task_budget(&self.connection, task_id)
+    }
+
     pub fn create_task(
         &mut self,
         principal: &str,
@@ -88,9 +160,9 @@ impl Store {
                 };
                 let attempts_left =
                     i64::try_from(policy.budget.attempts).map_err(|_| budget_error())?;
-                let wall_left_min = i64::try_from(policy.budget.wall_hours)
+                let wall_left_ms = i64::try_from(policy.budget.wall_hours)
                     .ok()
-                    .and_then(|hours| hours.checked_mul(60))
+                    .and_then(|hours| hours.checked_mul(3_600_000))
                     .ok_or_else(budget_error)?;
                 let usd_left = policy.budget.usd.as_f64();
                 check_dependencies(tx, &request.id, &request.definition.depends)?;
@@ -108,14 +180,14 @@ impl Store {
                 });
                 db!(tx.execute(
                 "INSERT INTO tasks(id,rev,status,request,scope,kind,mode,review,depends,held_reason,project_id,
-                   budget_root_id,creation_workflow_rev,attempts_left,wall_left_min,usd_left,
+                   budget_root_id,creation_workflow_rev,attempts_left,wall_left_ms,usd_left,
                    counters,created_at,updated_at)
                  VALUES (?1,1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?1,?11,?12,?13,?14,?15,?16,?16)",
                 params![request.id, enum_text(status)?, definition.source_request,
                     encode_json(&definition.scope)?, enum_text(definition.kind)?,
                     enum_text(definition.mode)?, review, encode_json(&definition.depends)?,
                     held_reason, definition.project_id, policy.workflow_rev, attempts_left,
-                    wall_left_min, usd_left, encode_json(&counters)?, now],
+                    wall_left_ms, usd_left, encode_json(&counters)?, now],
             ));
                 insert_revision(tx, &request.id, 1, None, &definition)?;
                 Ok(TaskMutationResponse {
@@ -487,6 +559,12 @@ impl Store {
                     secrets,
                     record.at,
                 ),
+                "task.budget.approve" => self.approve_task_budget(
+                    "owner",
+                    &decode_control_payload(&record)?,
+                    secrets,
+                    record.at,
+                ),
                 _ => return Err(control_error("unsupported owner control")),
             }?;
             if self
@@ -594,7 +672,7 @@ pub(super) fn task_control_context(
         db!(tx
             .query_row(
                 "SELECT json_array(rev,gen,status,current_attempt_id,scope,budget_root_id,
-                              attempts_left,wall_left_min,usd_left)
+                              attempts_left,wall_left_ms/60000,usd_left)
              FROM tasks WHERE id=?1",
                 [payload.get("task_id").and_then(Value::as_str)],
                 |row| row.get(0),
@@ -861,6 +939,343 @@ pub(super) fn edit_task_definition_tx(
         held_reason: task.held_reason,
         plan_ready: task.plan_ready,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct BudgetAncestor {
+    id: String,
+    rev: i64,
+    policy_rev: Option<i64>,
+    hard: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct BudgetGate {
+    pub(super) id: String,
+    generation: i64,
+    workflow_rev: i64,
+    chain: Vec<BudgetAncestor>,
+    attempts: i64,
+    wall_hours: i64,
+    source: Option<String>,
+}
+
+impl BudgetGate {
+    pub(super) fn hard(&self) -> bool {
+        self.chain.iter().any(|entry| entry.hard)
+    }
+
+    pub(super) fn has_parent_funding(&self) -> bool {
+        self.source.is_some()
+    }
+
+    pub(super) fn root(&self) -> Result<&str> {
+        self.chain
+            .last()
+            .map(|ancestor| ancestor.id.as_str())
+            .ok_or_else(budget_integrity)
+    }
+
+    fn wall_ms(&self) -> Result<i64> {
+        self.wall_hours
+            .checked_mul(3_600_000)
+            .ok_or_else(budget_integrity)
+    }
+}
+
+fn budget_integrity() -> Error {
+    Error::new(
+        ErrorCode::SourceIntegrity,
+        "Task budget exceeds Store bounds or has an invalid ancestry",
+    )
+}
+
+pub(super) fn budget_workflow(conn: &Connection) -> Result<(i64, WorkflowDefinition)> {
+    let (rev, raw): (i64, String) = db!(conn.query_row(
+        "SELECT revision,definition FROM accepted_definitions WHERE kind='workflow' ORDER BY revision DESC LIMIT 1",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    Ok((rev, decode(&raw)?))
+}
+
+pub(super) fn budget_balance(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<(i64, i64, Option<f64>, bool)> {
+    Ok(db!(conn.query_row(
+        "SELECT t.wall_left_ms, COALESCE(SUM(i.budget_wall_ms),0), t.usd_left,
+                COALESCE(MAX(i.budget_unknown_usd=1),0)
+         FROM tasks t LEFT JOIN task_runtime_intents i ON i.task_id=t.id
+           AND (i.budget_wall_ms IS NOT NULL OR i.budget_unknown_usd=1)
+         WHERE t.id=?1 GROUP BY t.id",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )))
+}
+
+pub(super) fn read_task_budget(conn: &Connection, task_id: &str) -> Result<TaskBudgetView> {
+    let task = task_summary(conn, task_id)?;
+    let (attempts_left, auto_extends): (i64, i64) = db!(conn.query_row(
+        "SELECT local.attempts_left, COALESCE(json_extract(root.counters,'$.auto_extends'),0)
+         FROM tasks local JOIN tasks root ON root.id=local.budget_root_id WHERE local.id=?1",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    let (wall_left_ms, wall_reserved_ms, usd_left, _) = budget_balance(conn, task_id)?;
+    let unknown_charge: bool = db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_runtime_intents WHERE task_id=?1
+         AND (budget_unknown_usd<>0 OR (budget_wall_ms IS NOT NULL AND budget_terminal_seq IS NOT NULL)))",
+        [task_id], |row| row.get(0),
+    ));
+    let gate = current_budget_gate(conn, task_id)?;
+    let (gate_id, extend_attempts, extend_wall_hours) = gate
+        .filter(|(old, proposed, _)| old == proposed)
+        .map_or((None, 0, 0), |(gate, _, _)| {
+            (Some(gate.id), gate.attempts, gate.wall_hours)
+        });
+    Ok(TaskBudgetView {
+        task_id: task_id.to_owned(),
+        rev: task.rev,
+        status: task.status,
+        attempts_left,
+        wall_left_ms,
+        wall_reserved_ms,
+        usd_left,
+        unknown_charge,
+        auto_extends,
+        gate_id,
+        extend_attempts,
+        extend_wall_hours,
+    })
+}
+
+fn propose_budget_gate(
+    conn: &Connection,
+    task_id: &str,
+    id: String,
+) -> Result<(BudgetGate, WorkflowDefinition)> {
+    let (root, generation): (String, i64) = db!(conn.query_row(
+        "SELECT budget_root_id,gen FROM tasks WHERE id=?1",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    let (workflow_rev, workflow) = budget_workflow(conn)?;
+    let mut gate = BudgetGate {
+        id,
+        generation,
+        workflow_rev,
+        chain: Vec::new(),
+        attempts: i64::try_from(workflow.budget.extend_attempts).map_err(|_| budget_integrity())?,
+        wall_hours: i64::try_from(workflow.budget.extend_wall_hours)
+            .map_err(|_| budget_integrity())?,
+        source: None,
+    };
+    let wall = gate.wall_ms()?;
+    let mut cursor = task_id.to_owned();
+    loop {
+        let (rev, policy_rev, hard, parent, task_root, attempts) = db!(conn.query_row(
+            "SELECT rev,policy_rev,hard,parent,budget_root_id,attempts_left FROM tasks WHERE id=?1",
+            [&cursor],
+            |row| Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            )),
+        ));
+        if task_root != root || gate.chain.iter().any(|entry| entry.id == cursor) {
+            return Err(budget_integrity());
+        }
+        if cursor != task_id && gate.source.is_none() && attempts >= gate.attempts {
+            let (left, reserved, _, _) = budget_balance(conn, &cursor)?;
+            if left.saturating_sub(reserved) >= wall {
+                gate.source = Some(cursor.clone());
+            }
+        }
+        gate.chain.push(BudgetAncestor {
+            id: cursor.clone(),
+            rev,
+            policy_rev,
+            hard,
+        });
+        if cursor == root {
+            break;
+        }
+        cursor = parent.ok_or_else(budget_integrity)?;
+    }
+    Ok((gate, workflow))
+}
+
+pub(super) fn current_budget_gate(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Option<(BudgetGate, BudgetGate, WorkflowDefinition)>> {
+    let raw: Option<String> = db!(conn
+        .query_row(
+            "SELECT gate_wait FROM tasks WHERE id=?1 AND held_reason='budget'",
+            [task_id],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+    raw.map(|raw| {
+        let old: BudgetGate = decode(&raw)?;
+        let (proposed, workflow) = propose_budget_gate(conn, task_id, old.id.clone())?;
+        Ok((old, proposed, workflow))
+    })
+    .transpose()
+}
+
+fn write_budget_gate_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    gate: &BudgetGate,
+    now: i64,
+) -> Result<Event> {
+    db!(tx.execute(
+        "UPDATE tasks SET gate_wait=?2 WHERE id=?1",
+        params![task_id, encode_json(gate)?]
+    ));
+    insert_daemon_event(
+        tx,
+        now,
+        "task.budget_gate_opened",
+        "task",
+        None,
+        None,
+        json!({"task_id":task_id,"gate_id":gate.id,"kind":"budget_extend","attempts":gate.attempts,
+            "wall_hours":gate.wall_hours,"budget_root_id":gate.root()?,"source_task_id":gate.source,
+            "owner_action":"Read the current Gate with swarm task budget and approve with swarm task budget-approve if eligible."}),
+    )
+}
+
+pub(super) fn refresh_budget_gate_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    now: i64,
+) -> Result<Option<(BudgetGate, WorkflowDefinition, Vec<Event>)>> {
+    let Some((old, mut proposed, workflow)) = current_budget_gate(tx, task_id)? else {
+        return Ok(None);
+    };
+    let mut events = Vec::new();
+    if old != proposed {
+        proposed.id = ulid::Ulid::new().to_string();
+        events.push(write_budget_gate_tx(tx, task_id, &proposed, now)?);
+    }
+    Ok(Some((proposed, workflow, events)))
+}
+
+pub(super) fn open_budget_gate_tx(
+    tx: &Transaction<'_>,
+    state: &eliot_core::TaskExecutionState,
+    now: i64,
+) -> Result<Event> {
+    let task_id = &state.task_id;
+    let (gate, _) = propose_budget_gate(tx, task_id, ulid::Ulid::new().to_string())?;
+    db!(tx.execute(
+        "UPDATE tasks SET prev_status=?2,held_reason_before=?3 WHERE id=?1",
+        params![task_id, enum_text(state.status)?, state.held_reason]
+    ));
+    write_budget_gate_tx(tx, task_id, &gate, now)
+}
+
+pub(super) fn task_budget_previous(
+    tx: &Transaction<'_>,
+    task_id: &str,
+) -> Result<(TaskStatus, Option<String>)> {
+    let (previous, previous_hold): (String, Option<String>) = db!(tx.query_row(
+        "SELECT prev_status,held_reason_before FROM tasks WHERE id=?1",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    let previous = decode(&format!("\"{previous}\""))?;
+    Ok((previous, previous_hold))
+}
+
+pub(super) fn apply_budget_credit_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    gate: &BudgetGate,
+    operation: &str,
+    auto: bool,
+    now: i64,
+) -> Result<Event> {
+    let root = gate.root()?;
+    let wall = gate.wall_ms()?;
+    if let Some(source) = &gate.source {
+        change_budget_tx(tx, source, -gate.attempts, -wall)?;
+    } else {
+        change_budget_tx(tx, root, gate.attempts, wall)?;
+        if auto {
+            db!(tx.execute(
+                "UPDATE tasks SET counters=json_set(counters,'$.auto_extends',
+                COALESCE(json_extract(counters,'$.auto_extends'),0)+1) WHERE id=?1",
+                [root]
+            ));
+        }
+        if task_id != root {
+            change_budget_tx(tx, root, -gate.attempts, -wall)?;
+        }
+    }
+    if task_id != root || gate.source.is_some() {
+        change_budget_tx(tx, task_id, gate.attempts, wall)?;
+    }
+    db!(tx.execute(
+        "UPDATE tasks SET gate_wait=NULL,prev_status=NULL,held_reason_before=NULL WHERE id=?1",
+        [task_id]
+    ));
+    insert_daemon_event(
+        tx,
+        now,
+        "task.budget_gate_approved",
+        "task",
+        None,
+        None,
+        json!({"task_id":task_id,"gate_id":gate.id,"kind":"budget_extend","decided_by":if auto {"auto"} else {"owner"},
+            "operation_id":operation,"budget_root_id":root,"attempts":gate.attempts,"wall_ms":wall,"source_task_id":gate.source}),
+    )
+}
+
+fn change_budget_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    attempts_delta: i64,
+    wall_delta: i64,
+) -> Result<()> {
+    let (attempts, wall): (i64, i64) = db!(tx.query_row(
+        "SELECT attempts_left,wall_left_ms FROM tasks WHERE id=?1",
+        [task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    let attempts = attempts
+        .checked_add(attempts_delta)
+        .filter(|left| *left >= 0)
+        .ok_or_else(budget_integrity)?;
+    let wall = wall
+        .checked_add(wall_delta)
+        .filter(|left| *left >= 0)
+        .ok_or_else(budget_integrity)?;
+    db!(tx.execute(
+        "UPDATE tasks SET attempts_left=?2,wall_left_ms=?3 WHERE id=?1",
+        params![task_id, attempts, wall]
+    ));
+    Ok(())
+}
+
+pub(super) fn debit_task_turn_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    elapsed: Option<i64>,
+    cost: Option<f64>,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET wall_left_ms=MAX(0,wall_left_ms-COALESCE(?2,0)),
+        usd_left=CASE WHEN ?3 IS NULL THEN usd_left ELSE usd_left-?3 END WHERE id=?1",
+        params![task_id, elapsed, cost]
+    ));
+    Ok(())
 }
 
 pub(super) fn apply_task_execution_state_tx(
