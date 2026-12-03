@@ -10,7 +10,9 @@ use super::tasks::{
     record_task_queue_ticket_tx, settle_task_submission_tx, task_summary,
 };
 use super::*;
-use eliot_core::api::{ProjectPolicyCheck, SecretScanKey, TaskKind, TaskResult, TaskStatus};
+use eliot_core::api::{
+    ProjectPolicyCheck, SecretScanKey, TaskKind, TaskReportScope, TaskResult, TaskStatus,
+};
 use eliot_core::{
     AttemptStatus, CommandScope, TaskCheckTransition, TaskExecutionEvent, TaskFactRequest,
     TaskResultTransition, WorkspacePreparationInput, reduce_task_execution,
@@ -145,21 +147,7 @@ impl Store {
                 "Task result scope is no longer current",
             ));
         }
-        let raw: Option<String> = db!(self
-            .connection
-            .query_row(
-                "SELECT workspace_json FROM task_attempt_custody
-             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
-                params![scope.task, scope.r#gen, scope.attempt_id],
-                |row| row.get(0),
-            )
-            .optional())
-        .flatten();
-        decode(
-            &raw.ok_or_else(|| {
-                Error::new(ErrorCode::Unavailable, "Task Workspace is unavailable")
-            })?,
-        )
+        task_scope_workspace_on(&self.connection, scope)
     }
 
     pub fn record_task_done_observation(
@@ -182,13 +170,28 @@ impl Store {
             let mut result = None;
             let (disposition, event_kind, detail) = match observation {
                 TaskDoneObservation::Change { base, tree, commit, detector_fingerprint } if task.kind == TaskKind::Change => {
+                    let explanation = if submission.request.no_change {
+                        if base != commit {
+                            return Err(Error::new(ErrorCode::SourceIntegrity, "No-change observation differs from the frozen base"));
+                        }
+                        Some(submission.request.text.as_ref().filter(|text| !text.trim().is_empty())
+                            .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "No-change submission has no explanation"))?)
+                    } else {
+                        None
+                    };
+                    let payload_digest = explanation.map(|text| core::task_revision_digest(text.as_bytes()));
+                    let (kind, transition, event_kind) = if explanation.is_some() {
+                        ("no_change", TaskResultTransition::NoChange, "task.result_no_change")
+                    } else {
+                        ("change", TaskResultTransition::Change, "task.result_change")
+                    };
                     let workflow_rev = db!(tx.query_row(
                         "SELECT COALESCE(workflow_rev,creation_workflow_rev) FROM tasks WHERE id=?1",
                         [&scope.task], |row| row.get::<_, i64>(0),
                     ));
                     let subject = json!({
                             "task": scope.task, "rev": scope.rev, "gen": scope.r#gen, "attempt_id": scope.attempt_id,
-                            "kind": "change", "base": base, "tree": tree, "commit": commit,
+                            "kind": kind, "base": base, "tree": tree, "commit": commit, "payload_digest": payload_digest,
                             "workflow_rev": workflow_rev,
                     });
                     let (check_run_ids, disposition) = match required_task_checks(tx, workflow_rev) {
@@ -197,17 +200,23 @@ impl Store {
                             for (check_id, command) in checks {
                                 ids.push(insert_check_run(tx, scope, &subject, &check_id, &command, &detector_fingerprint)?);
                             }
-                            (Some(ids), (TaskResultTransition::Change, "task.result_change", None))
+                            (Some(ids), (transition, event_kind, None))
                         }
                         Err(error) if matches!(error.code, ErrorCode::Unsupported | ErrorCode::SourceIntegrity) => {
                             (None, (TaskResultTransition::Unavailable, "task.result_unavailable", Some(*error.message)))
                         }
                         Err(error) => return Err(error),
                     };
-                    result = Some(TaskResult::Change {
-                        scope: scope.clone(), base, tree, commit, workflow_rev,
-                        check_run_ids, check_run_id: None,
-                        secret_scan: None,
+                    result = Some(if let Some((explanation, payload_digest)) = explanation.zip(payload_digest) {
+                        TaskResult::NoChange {
+                            scope: scope.clone(), base_oid: base, tree, explanation: explanation.clone(),
+                            payload_digest, workflow_rev, check_run_ids,
+                        }
+                    } else {
+                        TaskResult::Change {
+                            scope: scope.clone(), base, tree, commit, workflow_rev,
+                            check_run_ids, check_run_id: None, secret_scan: None,
+                        }
                     });
                     disposition
                 }
@@ -225,7 +234,7 @@ impl Store {
                     } else {
                         TaskResultTransition::Report { review: task.review }
                     };
-                    result = Some(TaskResult::Report { scope: scope.clone(), artifact: artifact.clone(), payload_digest });
+                    result = Some(TaskResult::Report { scope: TaskReportScope::Attempt(scope.clone()), artifact: artifact.clone(), payload_digest });
                     (disposition, "task.result_report", None)
                 }
                 TaskDoneObservation::Unavailable(detail) => {
@@ -240,13 +249,13 @@ impl Store {
             })?;
             settle_task_submission_tx(tx, scope, submission.seq, result.as_ref())?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
-            let fact = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
+            let event = insert_daemon_event(tx, now, event_kind, "task", None, None, json!({
                 "scope":scope,"submission_seq":submission.seq,"detail":detail,"false_done":transition.state.false_done,
             }))?;
             if event_kind == "task.false_done" && transition.state.false_done >= 2 {
-                events.extend(enter_task_analysis_tx(tx,scope,&fact,now)?);
+                events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
-            events.push(fact);
+            events.push(event);
             if transition.state.status == TaskStatus::Done {
                 events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
                     "scope":scope,"submission_seq":submission.seq,"kind":"report",
@@ -324,15 +333,17 @@ impl Store {
         &mut self,
         task: &str,
         completed: Option<(&TaskCheckRun, TaskCheckOutcome)>,
-        scan: &SecretScanKey,
+        scan: Option<&SecretScanKey>,
         now: i64,
     ) -> Result<Vec<Event>> {
         self.task_write(|tx| {
             let Some(work) = read_check_work(tx, task)? else {
                 return Ok(Vec::new());
             };
-            let TaskResult::Change { scope, base, tree, commit, check_run_ids, .. } = work.result else {
-                return Err(Error::new(ErrorCode::SourceIntegrity, "Checking Task has no frozen change"));
+            let (scope, check_run_ids, force_review) = match &work.result {
+                TaskResult::Change { scope, check_run_ids, .. } => (scope, check_run_ids, false),
+                TaskResult::NoChange { scope, check_run_ids, .. } => (scope, check_run_ids, true),
+                TaskResult::Report { .. } => return Err(Error::new(ErrorCode::SourceIntegrity, "A report has no CheckRun")),
             };
             let (run, outcome) = match (work.step, completed) {
                 (TaskCheckStep::Run(current), Some((run, outcome))) if same_check(&current, run) => {
@@ -345,20 +356,11 @@ impl Store {
             let state = load_task_execution_state_on(tx, task)?;
             let task_summary = task_summary(tx, task)?;
             let (status, exit_code, findings, reason, output_digest, disposition, event_kind) = match outcome {
-                TaskCheckOutcome::Passed { output_digest } => {
-                    if scan.base != base || scan.tree != tree || scan.tip != commit {
-                        return Err(Error::new(ErrorCode::SourceIntegrity, "Task result has no exact secret scan key"));
-                    }
-                    if clean_secret_scan_receipt_on(tx, scan)?.is_none() {
-                        return Err(Error::new(ErrorCode::SourceIntegrity, "Task result has no clean secret scan receipt"));
-                    }
-                    bind_task_secret_scan_tx(tx, &scope, scan)?;
-                    (
-                        "passed", Some(0), None, None, output_digest,
-                        if run.is_some() && !task_summary.review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
-                        "task.checks_green",
-                    )
-                }
+                TaskCheckOutcome::Passed { output_digest } => (
+                    "passed", Some(0), None, None, output_digest,
+                    if run.is_some() && !task_summary.review && !force_review { TaskCheckTransition::GreenQueue } else { TaskCheckTransition::GreenReview },
+                    "task.checks_green",
+                ),
                 TaskCheckOutcome::Failed { exit_code, findings, output_digest } => (
                     "failed", Some(exit_code), Some(findings), None, output_digest,
                     TaskCheckTransition::Red, "task.checks_red",
@@ -367,6 +369,14 @@ impl Store {
                     "error", None, None, Some(reason), None, TaskCheckTransition::Error, "task.check_infra",
                 ),
             };
+            if status == "passed" && let TaskResult::Change { base, tree, commit, .. } = &work.result {
+                let scan = scan.filter(|scan| &scan.base == base && &scan.tree == tree && &scan.tip == commit)
+                    .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task result has no exact secret scan key"))?;
+                if clean_secret_scan_receipt_on(tx, scan)?.is_none() {
+                    return Err(Error::new(ErrorCode::SourceIntegrity, "Task result has no clean secret scan receipt"));
+                }
+                bind_task_secret_scan_tx(tx, scope, scan)?;
+            }
             if let Some(run) = &run {
                 let changed = db!(tx.execute(
                     "UPDATE check_runs SET status=?3,exit_code=?4,output_digest=?5,findings=?6,reason=?7,finished_at=?8
@@ -380,7 +390,7 @@ impl Store {
                     return Ok(Vec::new());
                 }
             }
-            if status != "passed" && let Some(ids) = &check_run_ids {
+            if status != "passed" && let Some(ids) = check_run_ids {
                 db!(tx.execute(
                     "UPDATE check_runs SET status='superseded',finished_at=?2
                      WHERE task_id=?1 AND status IN ('queued','running')
@@ -408,14 +418,13 @@ impl Store {
                 record_task_queue_ticket_tx(tx, task, event.seq)?;
             }
             if event_kind == "task.checks_red" && transition.state.false_done >= 2 {
-                events.extend(enter_task_analysis_tx(tx,&scope,&event,now)?);
+                events.extend(enter_task_analysis_tx(tx, scope, &event, now)?);
             }
             events.push(event);
             events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
     }
-
     /// Read a passing receipt for the exact range and scanner inputs.
     pub fn clean_secret_scan_receipt(&self, key: &SecretScanKey) -> Result<Option<String>> {
         self.ensure_committed_reads()?;
@@ -442,7 +451,7 @@ impl Store {
             Self::admit_task_analyst_tx(
                 tx,
                 subject,
-                (&scan.base, &receipt),
+                (scan, &receipt),
                 choices,
                 attempt_id,
                 start_op_id,
@@ -629,6 +638,22 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     })
 }
 
+pub(crate) fn task_scope_workspace_on(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<WorkspacePreparationInput> {
+    let raw: Option<String> = db!(conn
+        .query_row(
+            "SELECT workspace_json FROM task_attempt_custody
+             WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_state='ready'",
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+    decode(&raw.ok_or_else(|| Error::new(ErrorCode::Unavailable, "Task Workspace is unavailable"))?)
+}
+
 fn read_submission(conn: &Connection, task: &str) -> Result<Option<TaskDoneSubmission>> {
     let sql = format!(
         "SELECT e.seq,e.data {PENDING_TASK_DONE} {CURRENT_DONE} AND t.id=?1 ORDER BY e.seq LIMIT 1"
@@ -721,16 +746,23 @@ fn read_check_work(conn: &Connection, task: &str) -> Result<Option<TaskCheckWork
     let raw: Option<String> = db!(conn.query_row(&sql, [task], |row| row.get(0)).optional());
     let Some(raw) = raw else { return Ok(None) };
     let result: TaskResult = decode(&raw)?;
-    let TaskResult::Change {
-        scope,
-        check_run_ids,
-        ..
-    } = &result
-    else {
-        return Err(Error::new(
-            ErrorCode::SourceIntegrity,
-            "Checking Task result is not a change",
-        ));
+    let (scope, check_run_ids) = match &result {
+        TaskResult::Change {
+            scope,
+            check_run_ids,
+            ..
+        }
+        | TaskResult::NoChange {
+            scope,
+            check_run_ids,
+            ..
+        } => (scope, check_run_ids),
+        TaskResult::Report { .. } => {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "A report has no CheckRun",
+            ));
+        }
     };
     let step = match check_run_ids {
         None => {

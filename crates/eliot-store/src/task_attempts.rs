@@ -524,8 +524,9 @@ mod runtime {
           SELECT latest.op_id FROM task_runtime_intents latest
           WHERE latest.task_id=t.id AND latest.gen=t.gen AND latest.attempt_id=a.attempt_id
             AND latest.kind='start' ORDER BY latest.created_at DESC,latest.rev DESC,latest.op_id DESC LIMIT 1)
-        WHERE (t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
-          AND a.status='starting'
+        WHERE (((t.status='claimed' OR (t.status='held' AND t.held_reason='children' AND a.role='manager'))
+                AND a.status='starting')
+            OR (t.status='review' AND a.role='reviewer' AND a.status IN ('starting','running')))
           AND i.state IN ('planned','sending','unknown','applied','refused')";
 
     const TASK_RUNTIME_DISPATCH: &str = "
@@ -550,13 +551,16 @@ mod runtime {
           WHERE (?3 IS NULL OR i.task_id=?3)
           AND i.task_id NOT IN (SELECT value FROM json_each(?2)) AND (
             i.state='planned' AND (i.kind='stop' OR
-              (i.kind='start' AND a.status='starting' AND t.current_attempt_id=a.attempt_id AND (
-                 (a.role='executor' AND t.status IN ('claimed','running'))
-                 OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')
-                 OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
-                 OR (a.role='reviewer' AND t.status='review'))))
+              (i.kind='start' AND a.status='starting' AND t.current_attempt_id=i.attempt_id AND (
+                (a.role='executor' AND t.status IN ('claimed','running'))
+                OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')
+                OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
+                OR (a.role='reviewer' AND t.status='review')
+              )))
             OR (i.kind='stop' AND i.state IN ('sending','unknown') AND
-                (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*' OR
+                (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*'
+                 OR i.op_id GLOB 'review-ttl-stop-*' OR
+                 (a.role='manager' AND i.op_id=t.plan_pending_id) OR
                  CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
                       ELSE i.reason END = 'revision_boundary_timeout'))
             OR (
@@ -1882,6 +1886,12 @@ mod runtime {
                 // only this unspawned start so that stop can prove its absence.
                 Vec::new()
             } else {
+                let auxiliary_exhausted = state.status == TaskStatus::Review
+                    && intent.attempt.role == AttemptRole::Reviewer
+                    && super::super::tasks::record_review_restart_tx(tx, &scope.task)?;
+                if auxiliary_exhausted {
+                    super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
+                }
                 let transition = reduce_task_execution(
                     &state,
                     &TaskExecutionEvent::LaunchRefused {
@@ -1889,6 +1899,7 @@ mod runtime {
                         route_failure,
                         native_work,
                         stop_op_id: stop_op_id.to_owned(),
+                        auxiliary_exhausted,
                     },
                 )?;
                 let mut events = persist_task_execution_transition_tx(tx, &transition, intent.qualification_binding.as_ref(), now)?;
@@ -2024,7 +2035,9 @@ mod runtime {
                 else if park && state.current_attempt.as_ref().is_some_and(|attempt| attempt.role == core::AttemptRole::Executor) { TaskExecutionEvent::BudgetParked { scope: scope.clone() } }
                 else { TaskExecutionEvent::StopConfirmed {
                 scope: scope.clone(),
-                native_work: if native_session { NativeWorkEvidence::Observed } else { NativeWorkEvidence::Unknown },
+                native_work: if native_session { NativeWorkEvidence::Observed }
+                    else if matches!(proof, TaskStopProof::ConfirmedAbsent { .. }) { NativeWorkEvidence::ConfirmedAbsent }
+                    else { NativeWorkEvidence::Unknown },
                 now_ms: now,
                 retry_start_op_id: None,
             }};
@@ -2038,6 +2051,9 @@ mod runtime {
             retire_unknown_task_starts(tx, scope, now)?;
             if stop_reason.as_deref() == Some("analysis_verdict") {
                 events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
+            }
+            if stop_reason.as_deref() == Some("review_verdict") {
+                events.extend(super::analysis::resolve_review_stop_tx(tx, scope, now)?);
             }
             if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
                 let continuation = park.then(|| task_check_continuation_on(
@@ -2064,7 +2080,8 @@ mod runtime {
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
                    AND kind='stop' AND scope_json=?7
                    AND (state='planned' OR (state IN ('sending','unknown') AND
-                       (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*')))",
+                       (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*'
+                        OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?2 AND t.plan_pending_id=?1))))",
                         params![
                             scope.op_id,
                             now,
@@ -2215,10 +2232,21 @@ mod runtime {
                 ).map_err(sql_error)?;
                 (state, decode_runtime_json(&raw)?, Vec::new())
             } else {
-                let recovery = reduce_task_execution(&state, &TaskExecutionEvent::Recover {
-                    scope: start.clone(), now_ms: now, evidence: RecoveryEvidence::Found,
-                    stop_op_id: stop_op_id.to_owned(),
-                })?;
+                let event = if state.status == TaskStatus::Review && intent.attempt.role == AttemptRole::Reviewer {
+                    let exhausted = super::super::tasks::record_review_restart_tx(tx, &start.task)?;
+                    if exhausted {
+                        super::super::tasks::remember_review_hold_tx(tx, &start.task)?;
+                    }
+                    TaskExecutionEvent::ReviewExpired {
+                        scope: start.clone(), stop_op_id: stop_op_id.to_owned(), exhausted, runtime_exited: true,
+                    }
+                } else {
+                    TaskExecutionEvent::Recover {
+                        scope: start.clone(), now_ms: now, evidence: RecoveryEvidence::Found,
+                        stop_op_id: stop_op_id.to_owned(),
+                    }
+                };
+                let recovery = reduce_task_execution(&state, &event)?;
                 let events = persist_task_execution_transition_tx(tx, &recovery, None, now)?;
                 let stop_scope = recovery.intents.iter().find_map(|intent| match intent {
                     TaskExecutionIntent::Stop { scope, .. } => Some(scope.clone()), _ => None,
@@ -2278,6 +2306,9 @@ mod runtime {
             ).map_err(sql_error)?;
             settle_task_readback_on(tx, start, now)?;
             retire_unknown_task_starts(tx, start, now)?;
+            if intent.attempt.role == AttemptRole::Reviewer && stop_scope.op_id.starts_with("verdict-stop-") {
+                events.extend(super::analysis::resolve_review_stop_tx(tx, &stop_scope, now)?);
+            }
             if retry && intent.initial_turn_state == Some(TaskDispatchState::Applied) {
                 // An accepted turn for this revision can be retained on resume.
                 // An older turn cannot stand in for the edited card's first turn.
@@ -2342,27 +2373,53 @@ mod runtime {
             require_nonempty(stop_op_id, "Task stop operation ID")?;
             self.task_write(|tx| {
                 let state = load_task_execution_state_on(tx, &scope.task)?;
-                if state.current_attempt.as_ref().is_none_or(|attempt| {
-                    attempt.id != scope.attempt_id
-                        || now < attempt.deadline_ms
-                        || attempt.status != AttemptStatus::Starting
-                        || state.status == TaskStatus::Running
-                        || !attempt
-                            .role
-                            .matches_task(state.status, state.held_reason.as_deref())
-                }) {
+                let Some(attempt) = state.current_attempt.as_ref().filter(|attempt| {
+                    scope.validate_for(attempt).is_ok() && now >= attempt.deadline_ms
+                }) else {
                     return Ok(Change {
                         value: false,
                         events: Vec::new(),
                     });
-                }
-                let transition = reduce_task_execution(
-                    &state,
-                    &TaskExecutionEvent::ClaimTtl {
+                };
+                let event = match (state.status, attempt.role, attempt.status) {
+                    (TaskStatus::Claimed, AttemptRole::Executor, AttemptStatus::Starting)
+                    | (TaskStatus::Held, AttemptRole::Manager, AttemptStatus::Starting)
+                        if attempt
+                            .role
+                            .matches_task(state.status, state.held_reason.as_deref()) =>
+                    {
+                        TaskExecutionEvent::ClaimTtl {
+                            scope: scope.clone(),
+                            stop_op_id: stop_op_id.to_owned(),
+                        }
+                    }
+                    (
+                        TaskStatus::Review,
+                        AttemptRole::Reviewer,
+                        AttemptStatus::Starting | AttemptStatus::Running,
+                    ) => TaskExecutionEvent::ReviewExpired {
                         scope: scope.clone(),
-                        stop_op_id: stop_op_id.to_owned(),
+                        stop_op_id: format!("review-ttl-stop-{stop_op_id}"),
+                        exhausted: super::super::tasks::record_review_restart_tx(tx, &scope.task)?,
+                        runtime_exited: false,
                     },
-                )?;
+                    _ => {
+                        return Ok(Change {
+                            value: false,
+                            events: Vec::new(),
+                        });
+                    }
+                };
+                if matches!(
+                    event,
+                    TaskExecutionEvent::ReviewExpired {
+                        exhausted: true,
+                        ..
+                    }
+                ) {
+                    super::super::tasks::remember_review_hold_tx(tx, &scope.task)?;
+                }
+                let transition = reduce_task_execution(&state, &event)?;
                 let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
                 tx.execute(
                     "UPDATE task_runtime_intents SET state='superseded',updated_at=?2
@@ -2425,6 +2482,9 @@ mod runtime {
             self.ensure_committed_reads()?;
             let ready = format!(
                 "SELECT id AS task_id FROM tasks WHERE status='ready' AND mode='direct'
+                 UNION SELECT t.id FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+                   WHERE t.status='review' AND (a.status IN ('parked','stopped')
+                     OR (a.status='lost' AND a.native_work='confirmed_absent'))
                  UNION SELECT t.id FROM tasks t WHERE {TASK_MANAGER_ELIGIBLE} AND t.plan_ready=0
                    AND {TASK_MANAGER_AUTO}
                  UNION SELECT t.id FROM tasks t JOIN task_analysis_subjects s ON s.task_id=t.id
@@ -4652,13 +4712,10 @@ impl Store {
                 });
             }
             if kind == TaskFactKind::Done {
-                if request.no_change {
-                    return Err(Error::new(
-                        ErrorCode::Unsupported,
-                        "no_change is unsupported before Stage 4 because it requires review",
-                    ));
-                }
                 let task = task_summary(tx, &scope.task)?;
+                if request.no_change && task.kind != core::api::TaskKind::Change {
+                    return Err(Error::invalid_field("no_change", "a change Task"));
+                }
                 if task.kind == core::api::TaskKind::Report
                     && request
                         .text
@@ -6004,4 +6061,377 @@ fn blocker_owner_action(reason: ClaimBlockerReason) -> Option<String> {
         ClaimBlockerReason::Budget => Some("Review the Task budget.".into()),
         _ => None,
     }
+}
+
+impl Store {
+    /// Return the current plan's child outcomes and the exact prior review
+    /// findings as input to the next manager Attempt.
+    pub fn task_manager_plan_context(&self, scope: &CommandScope) -> Result<Value> {
+        self.ensure_committed_reads()?;
+        let (children, rejected): (String, Option<String>) = db!(self.connection.query_row(
+            "SELECT (SELECT json_group_array(json_object(
+                     'task_id', c.id, 'rev', c.rev, 'status', c.status,
+                     'criteria', json_extract(member.value,'$.criteria')))
+                 FROM json_each(t.children) member
+                 JOIN tasks c ON c.id=json_extract(member.value,'$.task_id') AND c.parent=t.id),
+               (SELECT json_extract(e.data,'$.verdict.request') FROM events e
+                 WHERE e.kind='task.verdict_recorded'
+                   AND json_extract(e.data,'$.scope.task')=t.id
+                   AND json_extract(e.data,'$.scope.rev')=t.rev
+                   AND json_extract(e.data,'$.verdict.request.kind')='review'
+                   AND json_extract(e.data,'$.verdict.request.verdict')='reject'
+                 ORDER BY e.seq DESC LIMIT 1)
+             FROM tasks t JOIN task_attempts a ON a.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND t.rev=?2 AND t.gen=?3 AND t.held_reason='children'
+               AND a.task_id=t.id AND a.gen=t.gen AND a.authorized_rev=t.rev
+               AND a.attempt_id=?4 AND a.role='manager' AND a.status='starting'",
+            params![scope.task, scope.rev, scope.r#gen, scope.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ));
+        let decode = |raw: &str| {
+            serde_json::from_str::<Value>(raw).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored manager plan evidence is invalid",
+                )
+            })
+        };
+        Ok(json!({
+            "children": decode(&children)?,
+            "rejected_review": rejected.as_deref().map(decode).transpose()?,
+        }))
+    }
+
+    /// Snapshot the aggregate result and reserve the reviewer in the same write.
+    pub fn admit_task_aggregate_reviewer(
+        &mut self,
+        candidate: &super::tasks::TaskAggregateReview,
+        choices: &[TaskAnalysisRoute],
+        attempt_id: &str,
+        start_op_id: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let Some((current, result)) =
+                super::tasks::task_aggregate_review_on(tx, &candidate.task_id)?
+            else {
+                return Ok(Vec::new());
+            };
+            if current.rev != candidate.rev
+                || current.r#gen != candidate.r#gen
+                || current.author_attempt_id != candidate.author_attempt_id
+                || current.author_route != candidate.author_route
+            {
+                return Ok(Vec::new());
+            }
+            let state = load_task_execution_state_on(tx, &current.task_id)?;
+            if state.current_attempt.as_ref().is_some_and(|attempt| {
+                !matches!(attempt.status, AttemptStatus::Stopped | AttemptStatus::Lost)
+                    || attempt.status == AttemptStatus::Lost
+                        && attempt.native_work != NativeWorkEvidence::ConfirmedAbsent
+            }) {
+                return Ok(Vec::new());
+            }
+            let (wall, reserved, usd, unresolved) = budget_balance(tx, &current.task_id)?;
+            if state.attempts_left <= 0 || wall <= reserved || unresolved
+                || usd.is_some_and(|left| left <= 0.0)
+            {
+                return hold_task_budget_tx(tx, &current.task_id, start_op_id, now);
+            }
+            let (workflow_rev, workflow) = super::tasks::budget_workflow(tx)?;
+            let scope = CommandScope {
+                op_id: start_op_id.to_owned(),
+                task: current.task_id.clone(),
+                rev: current.rev,
+                r#gen: current.r#gen,
+                attempt_id: attempt_id.to_owned(),
+            };
+            scope.validate()?;
+            if scope.attempt_id == current.author_attempt_id {
+                return Err(Error::new(ErrorCode::NotAllowed, "The plan author cannot review its report"));
+            }
+            let routes = definitions::routes(tx)?;
+            let mut selected = None;
+            for choice in choices {
+                if workflow.review.independence == "require"
+                    && choice.independence == core::RouteIndependence::SameModel
+                {
+                    continue;
+                }
+                let Some(route) = routes.definition.as_ref().and_then(|definition| {
+                    definition.route.iter().find(|route| route.id == choice.binding.route_id)
+                }) else {
+                    continue;
+                };
+                let independence = core::RouteIndependence::compare(
+                    &current.author_route.model, current.author_family.as_deref(),
+                    &route.model, &route.family,
+                );
+                if choice.independence == independence
+                    && role_route_admission_blocker_on(
+                        tx, &current.project_id, &choice.binding, &choice.qualification,
+                        usd.is_some(), Some(&scope),
+                    )?.is_none()
+                {
+                    selected = Some(choice);
+                    break;
+                }
+            }
+            let Some(choice) = selected else {
+                super::coordination::sync_owner_wait_tx(
+                    tx,
+                    &format!("task:{}", current.task_id),
+                    Some(&core::api::OwnerWait {
+                        reason: "The aggregate report is waiting for an eligible reviewer.".into(),
+                        next_step: "Retry admission when route qualification or capacity changes.".into(),
+                        next_at_ms: None,
+                        owner_action: None,
+                    }),
+                    now,
+                )?;
+                return Ok(Vec::new());
+            };
+            let ordinal: i64 = db!(tx.query_row(
+                "SELECT COALESCE(MAX(n),0)+1 FROM task_attempts WHERE task_id=?1 AND role='reviewer'",
+                [&scope.task],
+                |row| row.get(0),
+            ));
+            let attempt = TaskAttempt {
+                id: scope.attempt_id.clone(),
+                task: scope.task.clone(),
+                role: AttemptRole::Reviewer,
+                n: ordinal,
+                r#gen: scope.r#gen,
+                authorized_rev: scope.rev,
+                budget_charge: BudgetCharge::Reserved,
+                route_binding: choice.binding.clone(),
+                deadline_ms: now.saturating_add(
+                    i64::try_from(workflow.limits.review_ttl_min)
+                        .unwrap_or(i64::MAX).saturating_mul(60_000),
+                ),
+                status: AttemptStatus::Starting,
+                native_work: NativeWorkEvidence::NotObserved,
+                independence: Some(choice.independence),
+            };
+            let review = reduce_task_execution(&state, &TaskExecutionEvent::AggregateChildrenDone)?;
+            super::tasks::store_task_aggregate_report_tx(tx, &current, &result)?;
+            super::tasks::pin_task_workflow_tx(tx, &scope.task, workflow_rev)?;
+            let mut events = admit_auxiliary_attempt_tx(
+                tx, &review.state, attempt, start_op_id, &choice.qualification, now,
+            )?;
+            let core::api::TaskResult::Report { payload_digest, .. } = &result else {
+                return Err(Error::new(ErrorCode::SourceIntegrity, "Aggregate review requires a frozen report"));
+            };
+            analysis::record_review_assignment_tx(tx, &scope, &core::api::TaskVerdictSubject::Report {
+                task_id: scope.task.clone(), rev: scope.rev, r#gen: scope.r#gen,
+                payload_digest: payload_digest.clone(),
+            }, now)?;
+            if choice.independence == core::RouteIndependence::SameModel {
+                super::coordination::sync_owner_wait_tx(
+                    tx,
+                    &format!("task-review-route:{}", scope.task),
+                    Some(&core::api::OwnerWait {
+                        reason: "The same model is reviewing the report in a fresh session.".into(),
+                        next_step: "Wait for the aggregate review verdict.".into(),
+                        next_at_ms: None,
+                        owner_action: None,
+                    }),
+                    now,
+                )?;
+            }
+            events.push(insert_daemon_event(
+                tx, now, "task.aggregate_review_admitted", "task", None, None,
+                json!({"task_id":scope.task,"scope":scope,"independence":choice.independence,"result":result}),
+            )?);
+            Ok(events)
+        })
+    }
+
+    pub fn apply_drained_task_plan(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
+        use eliot_core::api::TaskPlanStatus;
+
+        self.ensure_task_control_durable()?;
+        if pending_task_plan_on(&self.connection, task_id)?.is_none() {
+            return Ok(Vec::new());
+        }
+        self.task_write(|tx| {
+            let Some((parent, mut admission)) = pending_task_plan_on(tx, task_id)? else {
+                return Ok(Vec::new());
+            };
+            let request = &admission.request;
+            let mut events = Vec::new();
+            if parent.rev != request.rev
+                || parent.r#gen != request.r#gen
+                || matches!(parent.status, TaskStatus::Done | TaskStatus::Cancelled)
+            {
+                admission.receipt.status = TaskPlanStatus::Superseded;
+                admission.receipt.reason = Some("The Task revision or lifecycle changed.".into());
+            } else {
+                if parent.status != TaskStatus::Held
+                    || parent.held_reason.as_deref() != Some("children")
+                    || !task_plan_manager_drained_on(tx, request)?
+                {
+                    return Ok(Vec::new());
+                }
+                match require_task_manager_authority(tx, task_id, &request.attempt_id) {
+                    Err(error) if error.code == ErrorCode::NotAllowed => {
+                        admission.receipt.status = TaskPlanStatus::Superseded;
+                        admission.receipt.reason = Some(*error.message);
+                    }
+                    Err(error) => return Err(error),
+                    Ok(()) => {
+                        db!(tx.execute_batch("SAVEPOINT task_plan_apply"));
+                        match super::tasks::commit_task_plan_tx(
+                            tx,
+                            &parent,
+                            request,
+                            now,
+                            validate_task_plan_children,
+                            |tx, child| cancel_quiescent_plan_child_tx(tx, child, &request.id, now),
+                        ) {
+                            Ok((revision, child_ids, applied_events)) => {
+                                db!(tx.execute_batch("RELEASE task_plan_apply"));
+                                admission.receipt.status = TaskPlanStatus::AppliedRevision;
+                                admission.receipt.rev = Some(revision);
+                                admission.receipt.child_ids = child_ids;
+                                events = applied_events;
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::Conflict
+                                        | ErrorCode::Invalid
+                                        | ErrorCode::ScopeConflict
+                                        | ErrorCode::StaleRevision
+                                        | ErrorCode::TransitionNotAllowed
+                                ) =>
+                            {
+                                db!(tx.execute_batch(
+                                    "ROLLBACK TO task_plan_apply; RELEASE task_plan_apply"
+                                ));
+                                admission.receipt.status = TaskPlanStatus::Rejected;
+                                admission.receipt.reason = Some(*error.message);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+            events.push(super::tasks::settle_task_plan_admission_tx(
+                tx,
+                &parent,
+                &request.id,
+                &admission,
+                &admission.receipt,
+                now,
+            )?);
+            Ok(events)
+        })
+    }
+}
+
+fn pending_task_plan_on(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Option<(core::api::TaskSummary, TaskPlanAdmission)>> {
+    let pending: Option<(String, Option<String>)> = db!(conn
+        .query_row(
+            "SELECT t.plan_pending_id,a.receipt FROM tasks t
+             LEFT JOIN task_admissions a ON a.id=t.plan_pending_id AND a.task_id=t.id
+               AND a.method='task.plan'
+             WHERE t.id=?1 AND t.plan_pending_id IS NOT NULL",
+            [task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional());
+    let Some((id, raw)) = pending else {
+        return Ok(None);
+    };
+    let raw = raw.ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Pending Task plan has no admission",
+        )
+    })?;
+    let admission: TaskPlanAdmission = serde_json::from_str(&raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Stored Task plan admission is invalid",
+        )
+    })?;
+    let parent = super::tasks::task_summary(conn, task_id)?;
+    if admission.request.id != id
+        || admission.request.task_id != task_id
+        || admission.receipt.plan_pending_id != id
+        || admission.receipt.status != core::api::TaskPlanStatus::AcceptedPending
+        || parent.mode != TaskMode::Aggregate
+    {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Pending Task plan fence changed",
+        ));
+    }
+    Ok(Some((parent, admission)))
+}
+
+fn task_plan_manager_drained_on(
+    conn: &Connection,
+    request: &core::api::TaskPlanRequest,
+) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM task_runtime_intents stop
+            JOIN task_attempts a ON a.task_id=stop.task_id AND a.gen=stop.gen
+               AND a.attempt_id=stop.attempt_id
+            JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen
+               AND c.attempt_id=a.attempt_id
+            WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
+              AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
+              AND stop.state='confirmed_absent' AND a.role='manager'
+              AND a.authorized_rev=stop.rev AND a.status='stopped' AND a.budget_charge<>'reserved'
+              AND a.native_work IN ('observed','confirmed_absent')
+              AND (a.native_work='confirmed_absent' OR EXISTS (
+                SELECT 1 FROM task_runtime_intents settled
+                WHERE settled.task_id=stop.task_id AND settled.attempt_id=stop.attempt_id
+                  AND settled.gen=stop.gen AND settled.kind IN ('start','resume')
+                  AND settled.budget_terminal_seq IS NOT NULL
+              ))
+              AND c.stop_proof_json IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM task_runtime_intents turn
+                WHERE turn.task_id=stop.task_id AND turn.attempt_id=stop.attempt_id
+                  AND turn.gen=stop.gen AND turn.kind IN ('start','resume')
+                  AND (turn.state IN ('sending','unknown')
+                       OR turn.budget_wall_ms IS NOT NULL OR turn.budget_unknown_usd<>0)
+              )
+        )",
+        params![
+            request.id,
+            request.task_id,
+            request.rev,
+            request.r#gen,
+            request.attempt_id
+        ],
+        |row| row.get(0),
+    )))
+}
+
+fn cancel_quiescent_plan_child_tx(
+    tx: &Transaction<'_>,
+    child: &str,
+    plan_id: &str,
+    now: i64,
+) -> Result<Vec<Event>> {
+    let state = load_task_execution_state_on(tx, child)?;
+    if matches!(state.status, TaskStatus::Done | TaskStatus::Cancelled) {
+        return Ok(Vec::new());
+    }
+    let transition = reduce_task_execution(
+        &state,
+        &TaskExecutionEvent::Cancel {
+            expected_rev: state.rev,
+            stop_op_id: plan_id.to_owned(),
+        },
+    )?;
+    persist_task_execution_transition_tx(tx, &transition, None, now)
 }
