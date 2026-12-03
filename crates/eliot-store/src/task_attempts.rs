@@ -2028,7 +2028,7 @@ mod runtime {
             &mut self,
             scope: &CommandScope,
             turn_op_id: &str,
-            text: &str,
+            text: Result<String>,
             now: i64,
         ) -> Result<Option<core::TaskAttemptInitialSendParams>> {
             scope.validate()?;
@@ -2112,7 +2112,7 @@ mod runtime {
                     params![scope.op_id, wall, config.config_revision]
                 ));
                 corrections::pick_task_corrections_tx(tx, scope, turn_op_id, core::TaskAttemptInitialSendParams {
-                    scope: scope.clone(), text: text.to_owned(), next_turn_op_id: None,
+                    scope: scope.clone(), text: text?, next_turn_op_id: None,
                     previous_turn_id: None, budget_ms: limit, config, corrections: None, correction_texts: Vec::new(),
                 }).map(Some)
             })
