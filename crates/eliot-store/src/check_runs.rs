@@ -720,6 +720,55 @@ fn required_task_checks(conn: &Connection, rev: i64) -> Result<Vec<(String, Proj
     }).collect()
 }
 
+pub(crate) fn publication_check_receipts_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    workflow_rev: i64,
+    ids: &[String],
+) -> Result<Vec<(String, String)>> {
+    let refuse = || {
+        Error::new(
+            ErrorCode::StaleSubject,
+            "Publication requires every exact frozen CheckRun to pass",
+        )
+    };
+    let required = required_task_checks(conn, workflow_rev)?;
+    if required.len() != ids.len() {
+        return Err(refuse());
+    }
+    let mut receipts = Vec::with_capacity(required.len());
+    for (check, command) in required {
+        // The writer derives the run ID from this exact result admission and
+        // check name, then binds the command and environment into subject_key.
+        let id = format!("{}-{check}", scope.op_id);
+        if !ids.contains(&id) {
+            return Err(refuse());
+        }
+        let key: Option<String> = db!(conn
+            .query_row(
+                "SELECT subject_key FROM check_runs WHERE id=?1 AND task_id=?2
+               AND rev=?3 AND gen=?4 AND attempt_id=?5 AND check_id=?6
+               AND command=?7 AND status='passed' AND exit_code=0",
+                params![
+                    id,
+                    scope.task,
+                    scope.rev,
+                    scope.r#gen,
+                    scope.attempt_id,
+                    check,
+                    encode_json(&command)?
+                ],
+                |row| row.get(0),
+            )
+            .optional());
+        let key = key
+            .filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(refuse)?;
+        receipts.push((id, key));
+    }
+    Ok(receipts)
+}
+
 fn insert_check_run(
     tx: &Transaction<'_>,
     scope: &CommandScope,

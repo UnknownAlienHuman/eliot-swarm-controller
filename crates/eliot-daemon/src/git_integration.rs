@@ -12,8 +12,8 @@ use crate::{
     },
     workspace_git::WorkspaceGit,
 };
-pub(crate) use custody::{IntegrationLease, reconcile};
-use custody::{Scratch, boot_id};
+use custody::Scratch;
+pub(crate) use custody::{IntegrationLease, boot_id, reconcile, sender_closed};
 use eliot_core::ErrorCode;
 use eliot_core::{
     CommandState, Error, Result, SecretPolicy,

@@ -33,6 +33,7 @@ mod instructions;
 pub(crate) mod launch_queue;
 mod launch_refusal;
 mod launch_result;
+mod task_publication;
 mod task_records;
 pub(crate) use launch_result::RULE_WORKTREE_GUARD_ARG;
 mod loss_recovery;

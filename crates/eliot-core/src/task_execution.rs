@@ -422,6 +422,10 @@ pub struct TaskExecutionState {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionEvent {
     Claim(ClaimFacts),
+    IntegrationStarted,
+    IntegrationSettled {
+        outcome: IntegrationTaskOutcome,
+    },
     AssignRole {
         attempt: TaskAttempt,
         start_op_id: String,
@@ -562,6 +566,16 @@ pub enum TaskExecutionEvent {
         evidence: RecoveryEvidence,
         stop_op_id: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntegrationTaskOutcome {
+    Published,
+    LeaseLost,
+    Unknown,
+    Unexpected,
+    NotSent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -773,6 +787,9 @@ lifecycle_rules! {
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
         CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
+        INTEGRATION_START: [Queued] "queue_turn" ["unconditional"] => Some(TaskStatus::Integrating);
+        INTEGRATION_UNKNOWN: [Integrating] "step_unknown" ["unconditional"] => Some(TaskStatus::Held), "integration_unknown";
+        INTEGRATION_UNEXPECTED: [Integrating] "step_unexpected" ["unconditional"] => Some(TaskStatus::Held), "integration_unexpected";
         FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
         FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
         FALSE_DONE_BUDGET: [Running] "continue_false_done" ["budget"] => Some(TaskStatus::Held), "budget";
@@ -857,6 +874,45 @@ pub fn reduce_task_execution(
     let mut intents = Vec::new();
     let mut facts = Vec::new();
     match event {
+        TaskExecutionEvent::IntegrationStarted => {
+            INTEGRATION_START.apply_task(&mut state)?;
+        }
+        TaskExecutionEvent::IntegrationSettled { outcome } => {
+            let reconciling = state.status == TaskStatus::Held
+                && state.held_reason.as_deref() == Some("integration_unknown");
+            if !reconciling && state.status != TaskStatus::Integrating {
+                return Err(invalid_transition(
+                    "Task has no publication step to reconcile",
+                ));
+            }
+            match (outcome, reconciling) {
+                (IntegrationTaskOutcome::Published, _) => {
+                    state.status = TaskStatus::Done;
+                    state.held_reason = None;
+                }
+                (IntegrationTaskOutcome::LeaseLost, false)
+                | (IntegrationTaskOutcome::NotSent, true) => {
+                    state.status = TaskStatus::Queued;
+                    state.held_reason = None;
+                }
+                (IntegrationTaskOutcome::Unknown, false) => {
+                    INTEGRATION_UNKNOWN.apply_task(&mut state)?
+                }
+                (IntegrationTaskOutcome::Unexpected, false) => {
+                    INTEGRATION_UNEXPECTED.apply_task(&mut state)?
+                }
+                (IntegrationTaskOutcome::Unexpected, true) => {
+                    state.held_reason = Some("integration_unexpected".to_owned());
+                }
+                (IntegrationTaskOutcome::Unknown, true)
+                | (IntegrationTaskOutcome::NotSent, false) => {}
+                (IntegrationTaskOutcome::LeaseLost, true) => {
+                    return Err(invalid_transition(
+                        "A confirmed lease rejection must belong to the active send",
+                    ));
+                }
+            }
+        }
         TaskExecutionEvent::ResultSubmitted {
             scope,
             result,
