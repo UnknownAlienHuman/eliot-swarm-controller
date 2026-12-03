@@ -420,7 +420,7 @@ pub(crate) async fn attach(
     Ok(stream)
 }
 
-pub async fn run_detached_codex_runtime<F, R>(run: R) -> Result<()>
+pub async fn run_detached_runtime<F, R>(run: R) -> Result<()>
 where
     F: std::future::Future<Output = Result<()>>,
     R: FnOnce(
