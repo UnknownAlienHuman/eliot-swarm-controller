@@ -2240,7 +2240,9 @@ pub(super) fn task_aggregate_review_on(
 
 fn task_result_scope(result: &TaskResult) -> (&str, i64, i64) {
     match result {
-        TaskResult::Change { scope, .. } => (&scope.task, scope.rev, scope.r#gen),
+        TaskResult::Change { scope, .. } | TaskResult::NoChange { scope, .. } => {
+            (&scope.task, scope.rev, scope.r#gen)
+        }
         TaskResult::Report { scope, .. } => (scope.task(), scope.rev(), scope.r#gen()),
     }
 }
