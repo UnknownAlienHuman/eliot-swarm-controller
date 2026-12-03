@@ -8,7 +8,7 @@
 
 **Выход.** Вызов разрешённого метода от principal remote_manager; Event для каждой принятой удалённой мутации; стандартный MCP result/error.
 
-**Статус проверки.** JWT/Grant путь и реальный Access/cloudflared tunnel не запускались; Managed OAuth поддержка внешних клиентов не квалифицирована.
+**Статус проверки.** JWT/Grant путь и реальный Access/cloudflared tunnel не запускались; Managed OAuth поддержка внешних клиентов не квалифицирована. The Grant and remote-only authority below are the Stage 11 target. The current origin verifier and tunnel supervisor provide starting points for qualification.
 
 Remote MCP выключен в локальном профиле одной машины. Это необязательный удалённый вход, независимый от security_mode локального проекта: его включение требует конкретной конфигурации Access, tunnel и Grant. Он не нужен для локальных Task, проверок или публикации.
 
@@ -27,7 +27,7 @@ Remote MCP выключен в локальном профиле одной ма
 2. JWKS кэшируется с ограниченным положительным TTL; время жизни учитывает HTTP cache metadata и настроенный максимальный срок. Запросы refresh объединяются; неизвестный `kid` вызывает не больше одного refresh за настроенный интервал на issuer, после чего неизвестный ключ отклоняется. Ошибка получения ключа без действующего кэшированного ключа даёт 503. Невалидный токен, не тот `aud`/`iss`, пустой `sub`, истёкший или ещё не действующий токен дают 401/unsupported principal.
 3. Сервер читает текущий Grant на каждый вызов, проверяет subject/session binding и область Grant. Другой sub или issuer в существующей MCP session — 401. Нет действующего Grant, Grant истёк или область метода/проекта не совпала — 403 без раскрытия лишних сведений.
 4. Перед вызовом проверяются registry method, principals, remote flag, project scope и expiry. Project Task берётся из Store, а не из метки клиента; task.list фильтруется по разрешённым проектам до выдачи результата. Наличие метода в Grant не позволяет выбрать чужой task id. Недоступный метод не вызывается и не меняет Store.
-5. Мутация получает клиентский id до эффекта; Store фиксирует результат и Event в одной транзакции. Повтор с тем же id возвращает сохранённый результат, изменённый запрос с тем же id получает id_conflict.
+5. Мутация получает клиентский id до эффекта; Store фиксирует результат и Event в одной транзакции. Повтор с тем же id возвращает сохранённый результат, изменённый запрос с тем же id получает id_conflict. The Store rechecks the effective Grant revision, expiry and resolved project scope at mutation admission, in the same transaction that admits the action.
 
 ## Инварианты
 
@@ -41,7 +41,7 @@ Remote MCP выключен в локальном профиле одной ма
 
 ## Пределы и отказы
 
-- cloudflared для Access-защищённого ingress закрепляется не ниже 2026.11.0; URL normalization включается явно до начала работы. В 2026.11.0 нормализация расширена на semicolon-delimited path parameters. Новые версии планировали включать её по умолчанию с 2027-02-08; до этого срока default выключен, поэтому явная настройка обязательна.
+- Qualify the current supported stable cloudflared release and record its exact version in the ingress evidence. Explicitly enable tunnel ingress URL normalization on every replica. Recheck the setting against the current vendor documentation before qualification.
 - TTL JWKS ограничивается сверху конфигурацией. Событие неизвестного `kid` не запускает сетевой запрос на каждый входящий request: один refresh выполняется совместно, остальные запросы ждут его или получают отказ; частота refresh на issuer ограничена конфигурацией. Конечные стартовые значения заданы в config.md; владелец может их переопределить, не отключая ограниченность.
 - Размер MCP HTTP body, лимиты числа проектов/методов в Grant и частота запросов задаются конфигурацией сервера/Access; открытый безлимитный body или неограниченное число активных сессий не допускаются.
 - JWKS недоступен и нет проверяемого кэшированного ключа: 503; токен невалиден: 401; смена identity в сессии: 401; Grant отсутствует, просрочен или scope mismatch: 403; неизвестный либо не remote-метод: отказ до handler.
@@ -51,14 +51,14 @@ Remote MCP выключен в локальном профиле одной ма
 ## Внешние факты и неопределённость
 
 - Проверка JWT и `kid` использует официальный Access certs endpoint и проверяет issuer/audience/сроки по документу Cloudflare [Validate JWTs](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/validating-json/). Токен service token имеет пустой `sub`; поэтому такой токен не может быть ключом human RemoteIdentity ([Application token](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/)). Эти сведения сверены 2026-12-01; поведение приложения не запускалось.
-- Cloudflare пишет, что `cloudflared` начиная с 2026.11.0 нормализует semicolon-параметры пути при сопоставлении ingress; по состоянию на 2026-12-01 нормализация выключена по умолчанию, а включение для новых релизов планировалось с 2027-02-08. Настройка и правила маршрутизации должны быть сверены с [официальным changelog](https://developers.cloudflare.com/changelog/post/2026-11-12-cloudflared-matrix-path-parameters/) при квалификации версии; это не заменяет тесты путей.
+- Tunnel URL normalization applies to ingress matching. The origin still receives the original path and independently verifies the identity on every accepted request. [Cloudflare Tunnel changelog](https://developers.cloudflare.com/changelog/post/2026-11-12-cloudflared-matrix-path-parameters/)
 - Совместимость конкретного MCP клиента, Access и cloudflared не подтверждена.
 
 ## Приёмка
 
 - На машине владельца подтверждены loopback bind, Access JWT verification, JWKS refresh, Grant revocation, session identity binding и отсутствие доступа к методам без remote=true.
 - Настоящие клиенты проходят login, вызов разрешённого метода и отказ запрещённого метода; claude.ai и Muse допускаются в список только после отдельного запуска.
-- Варианты пути, включая encoded separators, dot segments и semicolon parameters, не обходят Access ingress rule при закреплённой версии cloudflared и явной URL normalization.
+- Verify that alternate path forms, including encoded separators, dot segments and semicolon parameters, pass the same Access and origin checks as the protected endpoint or are rejected. Use the qualified cloudflared release with ingress normalization explicitly enabled.
 - Повтор после потерянного ответа возвращает сохранённый результат; в Store нет второго Event/побочного эффекта.
 - Конечные defaults и owner overrides body, request-rate, Grant/session limits из config.md отклоняют превышение до метода; новый пользователь не обязан выдумывать эти значения для первого запуска.
 
