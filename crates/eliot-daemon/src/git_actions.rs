@@ -1060,7 +1060,7 @@ pub(crate) async fn preview_conflicting_paths(
             "invalid Git merge preview commits",
         ));
     }
-    let view = private_view_path(data_root, &Ulid::new().to_string())?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
     create_private_environment_root(&view)?;
     let result = async {
         populate_private_object_view(&view, common, head.len() == 64)?;
@@ -1153,7 +1153,7 @@ pub(crate) async fn prove_remote_cleanup_ancestry(
     let common = common.to_str().ok_or_else(unavailable)?;
     let repo = repository_binding(checkout, common).await?;
     let git = GitProbe::new()?;
-    let view = private_view_path(data_root, &Ulid::new().to_string())?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
     create_private_environment_root(&view)?;
     let mut quiescent = true;
     let result = async {
@@ -1765,7 +1765,7 @@ async fn advertise_ref(
     helper: Option<&FrozenSetupFile>,
     deadline: Instant,
 ) -> Result<String> {
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let root = private_view_path(data_root, &id)?;
     create_private_environment_root(&root)?;
     let environment = create_transport_environment(&root)?;
@@ -2834,7 +2834,7 @@ pub(crate) async fn run_cleanup_transport(
         )
         .await?,
     )?;
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let view = private_view_path(data_root, &id)?;
     create_private_environment_root(&view)?;
     let environment = create_transport_environment(&view)?;

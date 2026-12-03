@@ -1085,8 +1085,8 @@ fn reserve_switch_tx(
         from: request.from.clone(),
         from_generation: request.from_generation,
         state: CommandState::Accepted,
-        launch_command: Ulid::new().to_string(),
-        handoff_command: Ulid::new().to_string(),
+        launch_command: Ulid::generate().to_string(),
+        handoff_command: Ulid::generate().to_string(),
         launch_state: None,
         created: None,
         handoff: None,
@@ -1204,7 +1204,7 @@ pub(super) fn reserve_provider_switch_tx(
         return Ok(());
     }
     let request = SwitchRequest {
-        id: Ulid::new().to_string(),
+        id: Ulid::generate().to_string(),
         from: agent.id.clone(),
         from_generation: agent.generation,
         task_command: task.to_owned(),
@@ -1721,7 +1721,7 @@ impl Store {
                     ));
                 }
             }
-            let source_stop_command = Ulid::new().to_string();
+            let source_stop_command = Ulid::generate().to_string();
             let mut stop = SubmitCommand::new(&source_stop_command, "stop");
             stop.target = Some(source.id.clone());
             stop.expected_generation = Some(source.generation);
@@ -2570,7 +2570,7 @@ impl Store {
                                     .to_owned(),
                             );
                         } else {
-                            let mut stop = SubmitCommand::new(Ulid::new().to_string(), "stop");
+                            let mut stop = SubmitCommand::new(Ulid::generate().to_string(), "stop");
                             stop.target = Some(destination.id);
                             stop.expected_generation = Some(destination.generation);
                             stop.args = json!({"force": true});

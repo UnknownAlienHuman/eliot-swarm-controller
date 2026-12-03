@@ -514,7 +514,7 @@ async fn raw_client_call_measured(
         .get("remote_call")
         .and_then(|remote| remote.get("call_id"))
         .cloned()
-        .unwrap_or_else(|| Value::String(Ulid::new().to_string()));
+        .unwrap_or_else(|| Value::String(Ulid::generate().to_string()));
     envelope.insert("_auth".to_owned(), auth);
     envelope.insert("_payload".to_owned(), params.clone());
     if timings.is_some() {

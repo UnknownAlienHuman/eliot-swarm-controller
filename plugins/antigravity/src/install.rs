@@ -71,7 +71,7 @@ fn verify_cli_image(program: &Path, deadline: Instant) -> Option<()> {
                 | object::pe::IMAGE_SCN_MEM_READ
                 | object::pe::IMAGE_SCN_MEM_WRITE;
             matches!(section.flags(), SectionFlags::Coff { characteristics }
-                if characteristics & !object::pe::IMAGE_SCN_ALIGN_32BYTES == expected)
+                if characteristics.without(object::pe::IMAGE_SCN_ALIGN_32BYTES) == expected)
                 && section.address() != 0
                 && section.size() != 0
         }),

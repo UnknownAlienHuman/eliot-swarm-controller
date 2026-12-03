@@ -2,8 +2,228 @@
 //! Plain words only: no internal terms (generation, harness, observe-only),
 //! and an unknown outcome reads "couldn't be confirmed", never success.
 
+use std::time::Duration;
+
+use jiff::civil::{DateTime, date};
+
 use crate::Error;
 use crate::context::{ReviewWorktreeState, TrustedReviewLabels};
+
+const SECONDS_PER_YEAR: u64 = 31_557_600;
+const SECONDS_PER_MONTH: u64 = 2_630_016;
+const SECONDS_PER_DAY: u64 = 86_400;
+
+/// Parse the duration syntax accepted by saved Swarm definitions and CLI input.
+/// Months and years are fixed elapsed lengths. Fractions must be exactly
+/// representable at the precision of the unit.
+pub fn parse_elapsed_duration(value: &str) -> Option<Duration> {
+    if value == "0" {
+        return Some(Duration::ZERO);
+    }
+    let mut remaining = value.trim_start();
+    let mut elapsed = Duration::ZERO;
+    loop {
+        let unit_start = remaining.find(|c: char| c.is_ascii_alphabetic() || c == 'µ')?;
+        let (number, unit_and_rest) = remaining.split_at(unit_start);
+        let unit_end = unit_and_rest
+            .find(|c: char| !c.is_ascii_alphabetic() && c != 'µ')
+            .unwrap_or(unit_and_rest.len());
+        let (unit, rest) = unit_and_rest.split_at(unit_end);
+        elapsed = add_elapsed_component(elapsed, number, unit)?;
+        remaining = rest.trim_start();
+        if remaining.is_empty() {
+            return Some(elapsed);
+        }
+    }
+}
+
+fn add_elapsed_component(elapsed: Duration, number: &str, unit: &str) -> Option<Duration> {
+    let (integer, fraction) = number
+        .split_once('.')
+        .map_or((number, None), |(integer, fraction)| {
+            (integer, Some(fraction))
+        });
+    let (integer, _) = duration_digits(integer)?;
+    let (seconds, nanos) = match unit {
+        "ns" | "nsec" | "nanos" => (0, 1),
+        "us" | "µs" | "usec" => (0, 1_000),
+        "ms" | "msec" | "millis" => (0, 1_000_000),
+        "s" | "sec" | "secs" | "second" | "seconds" => (1, 0),
+        "m" | "min" | "mins" | "minute" | "minutes" => (60, 0),
+        "h" | "hr" | "hrs" | "hour" | "hours" => (3_600, 0),
+        "d" | "day" | "days" => (SECONDS_PER_DAY, 0),
+        "w" | "wk" | "wks" | "week" | "weeks" => (7 * SECONDS_PER_DAY, 0),
+        "M" | "month" | "months" => (SECONDS_PER_MONTH, 0),
+        "y" | "yr" | "yrs" | "year" | "years" => (SECONDS_PER_YEAR, 0),
+        _ => return None,
+    };
+    let whole = add_elapsed_parts(
+        elapsed,
+        integer.checked_mul(seconds)?,
+        integer.checked_mul(nanos)?,
+    )?;
+    let Some(fraction) = fraction else {
+        return Some(whole);
+    };
+    let (digits, places) = duration_digits(fraction)?;
+    let divisor = 10_u64.checked_pow(places)?;
+    let (scale, fractional_nanos) = match (seconds, nanos) {
+        (0, 1) => return None, // Fractional nanoseconds are invalid.
+        (0, nanos) => (nanos, true),
+        (1 | 60, _) => (seconds * 1_000_000_000, true),
+        (seconds, _) => (seconds, false),
+    };
+    let scaled = digits.checked_mul(scale)?;
+    if !scaled.is_multiple_of(divisor) {
+        return None;
+    }
+    let fraction = scaled / divisor;
+    if fractional_nanos {
+        add_elapsed_parts(whole, 0, fraction)
+    } else {
+        whole.checked_add(Duration::from_secs(fraction))
+    }
+}
+
+fn add_elapsed_parts(elapsed: Duration, seconds: u64, nanos: u64) -> Option<Duration> {
+    // The input grammar bounds each nanosecond sum before carrying seconds.
+    let nanos = nanos.checked_add(elapsed.subsec_nanos().into())?;
+    Duration::from_secs(elapsed.as_secs().checked_add(seconds)?)
+        .checked_add(Duration::from_nanos(nanos))
+}
+
+fn duration_digits(value: &str) -> Option<(u64, u32)> {
+    let mut number = 0_u64;
+    let mut places = 0_u32;
+    for digit in value.chars().filter(|c| !c.is_whitespace()) {
+        number = number
+            .checked_mul(10)?
+            .checked_add(digit.to_digit(10)?.into())?;
+        places += 1;
+    }
+    (places > 0).then_some((number, places))
+}
+
+/// Format an elapsed millisecond count using the CLI's compact age notation.
+pub fn elapsed_milliseconds_words(ms: u64) -> String {
+    let mut seconds = ms / 1_000;
+    let mut parts = Vec::new();
+    for (scale, short, plural) in [
+        (SECONDS_PER_YEAR, "year", "years"),
+        (SECONDS_PER_MONTH, "month", "months"),
+        (SECONDS_PER_DAY, "day", "days"),
+        (3_600, "h", "h"),
+        (60, "m", "m"),
+        (1, "s", "s"),
+    ] {
+        let count = seconds / scale;
+        seconds %= scale;
+        if count > 0 {
+            let unit = if count == 1 { short } else { plural };
+            parts.push(format!("{count}{unit}"));
+        }
+    }
+    if !ms.is_multiple_of(1_000) {
+        parts.push(format!("{}ms", ms % 1_000));
+    }
+    if parts.is_empty() {
+        return "0s".to_owned();
+    }
+    parts.join(" ")
+}
+
+/// Parse RFC 3339 into epoch nanoseconds and report a written leap second.
+/// A leap second uses its preceding second with the original fraction.
+pub fn parse_rfc3339_epoch_nanos(value: &str) -> Option<(i128, bool)> {
+    let (date_time, suffix) = value.split_at_checked(19)?;
+    let [
+        y1,
+        y2,
+        y3,
+        y4,
+        b'-',
+        m1,
+        m2,
+        b'-',
+        d1,
+        d2,
+        b'T' | b't' | b' ',
+        h1,
+        h2,
+        b':',
+        min1,
+        min2,
+        b':',
+        s1,
+        s2,
+    ] = *date_time.as_bytes()
+    else {
+        return None;
+    };
+    let pair = |a: u8, b: u8| -> Option<i8> {
+        i8::try_from(char::from(a).to_digit(10)? * 10 + char::from(b).to_digit(10)?).ok()
+    };
+    let year = i16::from(pair(y1, y2)?) * 100 + i16::from(pair(y3, y4)?);
+    let second = pair(s1, s2)?;
+    let (nanosecond, zone) = if let Some(fraction) = suffix.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        let precision = digits.min(9);
+        let nanos =
+            fraction.get(..precision)?.parse::<i32>().ok()? * 10_i32.pow(9 - precision as u32);
+        (nanos, &fraction[digits..])
+    } else {
+        (0, suffix)
+    };
+    let offset_seconds = match zone {
+        "Z" | "z" => 0,
+        _ => {
+            let (sign, digits) = if let Some(digits) = zone.strip_prefix('+') {
+                (1, digits)
+            } else {
+                (
+                    -1,
+                    zone.strip_prefix('-').or_else(|| zone.strip_prefix('−'))?,
+                )
+            };
+            let [h1, h2, b':', m1, m2] = *digits.as_bytes() else {
+                return None;
+            };
+            let (hours, minutes) = (i32::from(pair(h1, h2)?), i32::from(pair(m1, m2)?));
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            sign * (hours * 3_600 + minutes * 60)
+        }
+    };
+    let clock_second = if second == 60 { 59 } else { second };
+    let civil = DateTime::new(
+        year,
+        pair(m1, m2)?,
+        pair(d1, d2)?,
+        pair(h1, h2)?,
+        pair(min1, min2)?,
+        clock_second,
+        nanosecond,
+    )
+    .ok()?;
+    // Calculate from the civil epoch to support offsets at both ends of the
+    // four-digit year range.
+    let nanos = civil
+        .duration_since(date(1970, 1, 1).at(0, 0, 0, 0))
+        .as_nanos();
+    Some((
+        nanos - i128::from(offset_seconds) * 1_000_000_000,
+        second == 60,
+    ))
+}
+
+/// Unix milliseconds, rounded down, using the native timestamp convention for
+/// leap seconds.
+pub fn parse_rfc3339_timestamp_ms(value: &str) -> Option<i64> {
+    let (nanos, leap_second) = parse_rfc3339_epoch_nanos(value)?;
+    let millis = i64::try_from(nanos.div_euclid(1_000_000)).ok()?;
+    millis.checked_add(if leap_second { 1_000 } else { 0 })
+}
 
 pub fn reason_words(code: &str) -> String {
     let words = match code {

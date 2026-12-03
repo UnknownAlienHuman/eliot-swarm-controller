@@ -67,11 +67,11 @@ pub(crate) async fn up(
             artifact_root
                 .as_ref()
                 .expect("checked is_some")
-                .join(format!("swarm-stand-{}", ulid::Ulid::new()))
+                .join(format!("swarm-stand-{}", ulid::Ulid::generate()))
         }
         None => stand_base(true)
             .map_err(Failure::for_read)?
-            .join(format!("swarm-stand-{}", ulid::Ulid::new())),
+            .join(format!("swarm-stand-{}", ulid::Ulid::generate())),
     };
     let root =
         std::path::absolute(root).map_err(|error| io_failure("resolve stand path", error))?;
@@ -183,7 +183,7 @@ pub(crate) async fn up(
         marker: StandMarker {
             format: 2,
             root: root.clone(),
-            token: format!("{}{}", ulid::Ulid::new(), ulid::Ulid::new()),
+            token: format!("{}{}", ulid::Ulid::generate(), ulid::Ulid::generate()),
             created_at: Some(created_at),
             expires_at: Some(expires_at),
         },
@@ -220,7 +220,7 @@ pub(crate) async fn up(
             .is_some_and(|art_root| root.starts_with(&art_root))
     {
         let request = ArtifactRegisterRequest {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             path: root.to_string_lossy().into_owned(),
             kind: ArtifactKind::DataDir,
             purpose: SWARM_STAND_ARTIFACT_PURPOSE.to_owned(),

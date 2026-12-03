@@ -84,7 +84,7 @@ pub(super) fn sync_owner_wait_tx(
     if let Some(wait) = wait {
         let body = encode_json(wait)?;
         let digest = canonical::digest_serializable(wait)?;
-        let delivery = format!("{}/owner", ulid::Ulid::new());
+        let delivery = format!("{}/owner", ulid::Ulid::generate());
         db!(tx.execute(
             "INSERT INTO messages(delivery_id,sender,recipient,recipient_generation,
                                   thread,mode,text,content_digest,admitted_at,wake)
@@ -1856,7 +1856,7 @@ impl Store {
         let Some((text, thread)) = body else {
             return Ok(None);
         };
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         let definition = MailDefinitionArgs {
             to: vec![to.id.clone()],
             text,

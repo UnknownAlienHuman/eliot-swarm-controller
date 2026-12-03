@@ -918,7 +918,8 @@ impl Store {
                 } else {
                     "probe budget exhausted"
                 };
-                let mut request = core::SubmitCommand::new(ulid::Ulid::new().to_string(), "notify");
+                let mut request =
+                    core::SubmitCommand::new(ulid::Ulid::generate().to_string(), "notify");
                 let message = policy.redact_text(&format!(
                     "Provider {kind} hold for {} needs attention ({reason}).",
                     core::bound_chars(&scope, 256),

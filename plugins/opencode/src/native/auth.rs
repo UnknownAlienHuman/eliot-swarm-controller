@@ -191,7 +191,11 @@ pub async fn transfer_selected_integration(
             }
         }
     }
-    let password = format!("eliot-{}-{}", ulid::Ulid::new(), ulid::Ulid::new());
+    let password = format!(
+        "eliot-{}-{}",
+        ulid::Ulid::generate(),
+        ulid::Ulid::generate()
+    );
     let mut command = canonical_command(transfer);
     command
         .args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])

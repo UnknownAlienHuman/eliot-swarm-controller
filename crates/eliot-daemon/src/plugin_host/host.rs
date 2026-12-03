@@ -983,7 +983,7 @@ impl PluginHost {
         // Per-spawn crash nonce, written as the plugin's first stdin line
         // (never argv or environment): only reports carrying it and the owned
         // PID count as plugin crashes.
-        let crash_nonce = format!("{}{}", Ulid::new(), Ulid::new());
+        let crash_nonce = format!("{}{}", Ulid::generate(), Ulid::generate());
         let spawned = self.spawn_plugin(&agent, &instance_dir).await;
         let mut child = match spawned {
             Ok(child) => {
@@ -1973,7 +1973,7 @@ impl PluginHost {
         }
         let artifact = ArtifactView {
             reconciliation: None,
-            id: Ulid::new().to_string(),
+            id: Ulid::generate().to_string(),
             agent: agent.id.clone(),
             generation: agent.generation,
             project: agent.project.clone(),
@@ -2143,7 +2143,12 @@ impl PluginHost {
             }
             self.plugin_instance_root()?;
         }
-        let instance_dir = parent.join(format!("{}-g{}-{}", key.id, key.generation, Ulid::new()));
+        let instance_dir = parent.join(format!(
+            "{}-g{}-{}",
+            key.id,
+            key.generation,
+            Ulid::generate()
+        ));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -2183,7 +2188,7 @@ impl PluginHost {
                 format!("restrict plugin instance directory: {error}"),
             ));
         }
-        let credential = format!("{}{}", Ulid::new(), Ulid::new());
+        let credential = format!("{}{}", Ulid::generate(), Ulid::generate());
         Ok((instance_dir, credential))
     }
 

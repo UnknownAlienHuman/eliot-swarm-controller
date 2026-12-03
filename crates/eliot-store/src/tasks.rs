@@ -1002,7 +1002,7 @@ pub(super) fn commit_task_plan_tx(
                 criteria,
                 ..
             } => {
-                let child_id = ulid::Ulid::new().to_string();
+                let child_id = ulid::Ulid::generate().to_string();
                 events.push(insert_task_plan_child_tx(
                     tx, parent, &child_id, definition, now,
                 )?);
@@ -2323,7 +2323,7 @@ pub(super) fn refresh_budget_gate_tx(
     };
     let mut events = Vec::new();
     if old != proposed {
-        proposed.id = ulid::Ulid::new().to_string();
+        proposed.id = ulid::Ulid::generate().to_string();
         events.push(write_budget_gate_tx(tx, task_id, &proposed, now)?);
     }
     Ok(Some((proposed, workflow, events)))
@@ -2335,7 +2335,7 @@ pub(super) fn open_budget_gate_tx(
     now: i64,
 ) -> Result<Event> {
     let task_id = &state.task_id;
-    let (gate, _) = propose_budget_gate(tx, task_id, ulid::Ulid::new().to_string())?;
+    let (gate, _) = propose_budget_gate(tx, task_id, ulid::Ulid::generate().to_string())?;
     db!(tx.execute(
         "UPDATE tasks SET prev_status=?2,held_reason_before=?3 WHERE id=?1",
         params![task_id, enum_text(state.status)?, state.held_reason]
@@ -3094,7 +3094,7 @@ pub(super) fn settle_deferred_integration_controls_tx(
                 )
             })?;
         let parent = task_summary(tx, task)?;
-        let child_id = ulid::Ulid::new().to_string();
+        let child_id = ulid::Ulid::generate().to_string();
         insert_task_plan_child_tx(tx, &parent, &child_id, &request.definition, now)?;
         let (attempts, wall_ms, usd): (i64, i64, Option<f64>) = db!(tx.query_row(
             "SELECT attempts_left,wall_left_ms,usd_left FROM tasks WHERE id=?1",
@@ -3386,7 +3386,7 @@ pub(super) fn record_report_gate_tx(
     workflow_rev: i64,
 ) -> Result<()> {
     let gate = json!({
-        "id": ulid::Ulid::new().to_string(),
+        "id": ulid::Ulid::generate().to_string(),
         "kind": "accept_review",
         "to": "done",
         "rev": scope.rev,

@@ -496,7 +496,7 @@ pub(crate) fn spawn(
     host: PeerClient,
     config: EventConfig,
 ) -> EventHandle {
-    let hook_callback_id = ulid::Ulid::new().to_string();
+    let hook_callback_id = ulid::Ulid::generate().to_string();
     let processor_callback_id = hook_callback_id.clone();
     let actor = EventActor::spawn_with_actor(
         CONTROL_QUEUE,
@@ -2578,7 +2578,7 @@ impl EventProcessor {
             return self.write_hook_pass(&native, request_id, deadline).await;
         }
         let control_actor = self.control_actor.clone();
-        let consumer_id = ulid::Ulid::new().to_string();
+        let consumer_id = ulid::Ulid::generate().to_string();
         // Bounded progress diagnostics from the native hook input only. The
         // matched invocation id is already proven above; the name, operation
         // and path are optional and stay absent when the hook omits them.

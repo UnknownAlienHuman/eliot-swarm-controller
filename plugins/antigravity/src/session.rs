@@ -800,7 +800,7 @@ impl Session {
         let manual_compaction_requested = text.split_whitespace().next() == Some("/compact");
         let combined = with_claimed_context(text, &params.context, "Antigravity")
             .map_err(send_preparation_error)?;
-        let turn = format!("agy-{}", ulid::Ulid::new());
+        let turn = format!("agy-{}", ulid::Ulid::generate());
         let deadline = Instant::now() + SEND_TIMEOUT;
         let prepared = self
             .client

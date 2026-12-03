@@ -1720,7 +1720,7 @@ impl EventProcessor {
         }
         self.commit_event(
             "quota.observed",
-            ulid::Ulid::new().to_string(),
+            ulid::Ulid::generate().to_string(),
             json!({"observation": observation}),
         )
         .await?;

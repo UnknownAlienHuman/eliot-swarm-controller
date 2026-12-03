@@ -163,7 +163,7 @@ impl Router {
                     )?;
                 }
                 Ok(work_truth::TaskExportOutcome::Conflict(reason)) => {
-                    let id = ulid::Ulid::new().to_string();
+                    let id = ulid::Ulid::generate().to_string();
                     self.inner.store.lock().await.block_task_export(
                         &pending.task_id,
                         pending.rev,
@@ -240,8 +240,16 @@ fn journal_entries(
 ) -> String {
     let mut text = String::new();
     for turn in turns {
-        let at = chrono::DateTime::from_timestamp_millis(turn.completed_at)
-            .map_or_else(|| turn.completed_at.to_string(), |at| at.to_rfc3339());
+        let at = jiff::civil::date(1970, 1, 1)
+            .at(0, 0, 0, 0)
+            .checked_add(jiff::SignedDuration::from_millis(turn.completed_at))
+            .map_or_else(
+                |_| turn.completed_at.to_string(),
+                |at| {
+                    let precision = if at.subsec_nanosecond() == 0 { 0 } else { 3 };
+                    format!("{at:.precision$}+00:00")
+                },
+            );
         let report = turn.final_text.as_deref().map_or_else(
             || "(no final report)".to_owned(),
             |report| {

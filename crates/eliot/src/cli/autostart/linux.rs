@@ -361,7 +361,7 @@ fn write_unit_atomically(path: &Path, contents: &str) -> Result<(), Failure> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| Failure::new(1, "systemd unit filename is invalid"))?;
-    let temporary = path.with_file_name(format!(".{file_name}.tmp-{}", ulid::Ulid::new()));
+    let temporary = path.with_file_name(format!(".{file_name}.tmp-{}", ulid::Ulid::generate()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true).mode(0o600);
     let mut file = options

@@ -313,17 +313,38 @@ pub fn work_detail_lines(work: &WorkSummaryView, now_ms: i64) -> Vec<String> {
     lines
 }
 
+/// Convert an epoch-millisecond instant to the system-local time zone.
+pub(crate) fn local_zoned(ms: i64) -> Option<jiff::ZonedDateTime> {
+    jiff::Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|timestamp| timestamp.to_zoned_datetime(jiff::tz::TimeZone::system()))
+}
+
+/// The start of the local day, preserving the earliest fold and rejecting gaps.
+pub(crate) fn today_start_ms() -> i64 {
+    let now = jiff::ZonedDateTime::now();
+    let midnight = now.date().at(0, 0, 0, 0);
+    let resolution = now.time_zone().to_ambiguous_timestamp(midnight);
+    if matches!(resolution.offset(), jiff::tz::AmbiguousOffset::Gap { .. }) {
+        return 0;
+    }
+    resolution
+        .earlier()
+        .map(|start| start.as_millisecond())
+        .unwrap_or(0)
+}
+
 /// A local time of day, with the date when it is not today.
 pub(crate) fn clock(at_ms: i64) -> String {
-    let Some(at) = chrono::DateTime::from_timestamp_millis(at_ms) else {
+    let Some(at) = local_zoned(at_ms) else {
         return "time unknown".to_owned();
     };
-    let at = at.with_timezone(&chrono::Local);
-    if at.date_naive() == chrono::Local::now().date_naive() {
-        at.format("%H:%M").to_string()
+    let format = if at.date() == jiff::ZonedDateTime::now().date() {
+        "%H:%M"
     } else {
-        at.format("%b %-d, %H:%M").to_string()
-    }
+        "%b %-d, %H:%M"
+    };
+    at.strftime(format).to_string()
 }
 
 /// An attention reason code in words.
@@ -2175,8 +2196,8 @@ pub const STALE_AFTER_MS: i64 = 5 * PERIOD_MS as i64;
 
 /// "Last read <local date and time>" for a cached read.
 pub fn last_read_label(at_ms: i64) -> Option<String> {
-    let at = chrono::DateTime::from_timestamp_millis(at_ms)?.with_timezone(&chrono::Local);
-    Some(format!("Last read {}", at.format("%b %-d, %H:%M:%S")))
+    let at = local_zoned(at_ms)?;
+    Some(format!("Last read {}", at.strftime("%b %-d, %H:%M:%S")))
 }
 
 /// The read-age line under a cached panel. It appears only when the data

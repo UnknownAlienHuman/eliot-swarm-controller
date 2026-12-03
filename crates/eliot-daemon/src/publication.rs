@@ -73,7 +73,7 @@ impl TemporaryGitIndex {
                 "private Git publication data root cannot be resolved",
             )
         })?;
-        let directory = data_root.join(format!("{prefix}-{}", ulid::Ulid::new()));
+        let directory = data_root.join(format!("{prefix}-{}", ulid::Ulid::generate()));
         #[cfg(unix)]
         let create = {
             use std::os::unix::fs::DirBuilderExt;

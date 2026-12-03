@@ -425,9 +425,9 @@ impl Store {
                 "UPDATE child_cleanup SET plan_id = ?1, apply_id = ?2, notice_id = ?3
                  WHERE child = ?4 AND child_generation = ?5 AND plan_id IS NULL",
                 params![
-                    ulid::Ulid::new().to_string(),
-                    ulid::Ulid::new().to_string(),
-                    ulid::Ulid::new().to_string(),
+                    ulid::Ulid::generate().to_string(),
+                    ulid::Ulid::generate().to_string(),
+                    ulid::Ulid::generate().to_string(),
                     child_num,
                     generation
                 ],

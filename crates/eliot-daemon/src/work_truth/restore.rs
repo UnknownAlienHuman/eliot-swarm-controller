@@ -511,7 +511,7 @@ fn apply_disk_file(root: &Path, file: &RestoredFile) -> Result<()> {
     let parent = target.parent().ok_or_else(unknown)?;
     std::fs::create_dir_all(parent).map_err(|_| unknown())?;
     validate_restore_target(root, &file.snapshot.path)?;
-    let temporary = parent.join(format!(".eliot-restore-{}.tmp", ulid::Ulid::new()));
+    let temporary = parent.join(format!(".eliot-restore-{}.tmp", ulid::Ulid::generate()));
     if file.snapshot.mode.as_deref() == Some("120000") {
         let link = std::str::from_utf8(bytes).map_err(|_| unknown())?;
         #[cfg(windows)]
