@@ -315,13 +315,8 @@ async fn run_inner(cli: Cli) -> ExitCode {
                             | CliCommand::Store(_)
                             | CliCommand::Watch(_)
                     );
-                    let operation = Box::pin(cli::dispatch(
-                        command,
-                        data_dir,
-                        json_output,
-                        id,
-                        doctor_acl_report,
-                    ));
+                    let operation =
+                        cli::dispatch(command, data_dir, json_output, id, doctor_acl_report);
                     if interruptible {
                         tokio::select! {
                             biased;
