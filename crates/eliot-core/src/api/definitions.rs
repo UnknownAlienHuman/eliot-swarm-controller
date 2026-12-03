@@ -749,6 +749,8 @@ impl LegacyAccountMapping {
 pub struct WorkflowDefinition {
     #[serde(default)]
     pub checks: BTreeMap<String, CheckDefinition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_ci: BTreeMap<String, BTreeMap<String, ExternalCiCheck>>,
     #[serde(default)]
     pub review: ReviewDefinition,
     #[serde(default)]
@@ -785,6 +787,31 @@ impl WorkflowDefinition {
         for (name, check) in &self.checks {
             require_id(name, "check id")?;
             check.validate()?;
+        }
+        let mut external_ci_requirements = 0usize;
+        if self.external_ci.len() > MAX_DEFINITION_ENTRIES {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "workflow has too many external CI projects",
+            ));
+        }
+        for (project, checks) in &self.external_ci {
+            require_id(project, "external CI project id")?;
+            external_ci_requirements = external_ci_requirements
+                .checked_add(checks.len())
+                .ok_or_else(|| {
+                    Error::new(ErrorCode::Invalid, "too many external CI requirements")
+                })?;
+            if external_ci_requirements > MAX_DEFINITION_ENTRIES {
+                return Err(Error::new(
+                    ErrorCode::Invalid,
+                    "workflow has too many external CI requirements",
+                ));
+            }
+            for (check_id, check) in checks {
+                require_id(check_id, "external CI check id")?;
+                check.validate()?;
+            }
         }
         self.review.validate()?;
         self.plan.validate()?;
@@ -830,6 +857,46 @@ impl CheckDefinition {
         }
         if let Some(resource) = &self.exclusive {
             require_id(resource, "check exclusive resource")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalCiKind {
+    CheckRun,
+    CommitStatus,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalCiCheck {
+    pub kind: ExternalCiKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_id: Option<u64>,
+}
+
+impl ExternalCiCheck {
+    fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 255
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "external CI check name must be nonblank, bounded, and contain no controls",
+            ));
+        }
+        if self
+            .producer_id
+            .is_some_and(|producer| producer == 0 || producer > i64::MAX as u64)
+        {
+            return Err(Error::new(
+                ErrorCode::Invalid,
+                "external CI producer id must be positive and fit in i64",
+            ));
         }
         Ok(())
     }

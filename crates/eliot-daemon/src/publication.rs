@@ -1601,6 +1601,25 @@ pub(crate) async fn task_pr_repository(
     policy: &Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
 ) -> Result<u64> {
+    task_github_repository(
+        gh,
+        endpoint,
+        workspace,
+        policy,
+        TASK_PR_TIMEOUT,
+        cancellation,
+    )
+    .await
+}
+
+pub(crate) async fn task_github_repository(
+    gh: &ProjectGitHubCliView,
+    endpoint: &str,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    timeout: Duration,
+    cancellation: watch::Receiver<bool>,
+) -> Result<u64> {
     verify_github_integration(gh, endpoint)?;
     let path = format!("repos/{}", gh.repository);
     let args = [
@@ -1619,16 +1638,232 @@ pub(crate) async fn task_pr_repository(
         Vec::new(),
         workspace,
         policy,
-        TASK_PR_TIMEOUT,
+        timeout,
         cancellation,
     )
     .await?;
-    value.get("id").and_then(Value::as_u64).ok_or_else(|| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "GitHub repository id is invalid",
+    value
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id != 0)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "GitHub repository id is invalid",
+            )
+        })
+}
+
+/// Read the configured external CI evidence for one immutable outgoing OID.
+///
+/// The forge response is deliberately reduced to the Store's observation
+/// shape.  No remote URL, raw response, or unrecognised provider literal is
+/// retained.  A malformed or incomplete probe is unreadable for every
+/// requirement of that kind; an empty, complete result is missing.
+pub(crate) async fn read_task_external_ci(
+    gh: &ProjectGitHubCliView,
+    oid: &str,
+    requirements: &BTreeMap<String, eliot_core::api::ExternalCiCheck>,
+    workspace: &str,
+    policy: &Arc<SecretPolicy>,
+    timeout: Duration,
+    cancellation: watch::Receiver<bool>,
+) -> BTreeMap<String, eliot_store::ExternalCiObservation> {
+    use eliot_core::api::ExternalCiKind::{CheckRun, CommitStatus};
+    use eliot_store::ExternalCiObservation;
+
+    if !is_git_oid(oid)
+        || timeout.is_zero()
+        || gh.validate().is_err()
+        || validate_github_paths(gh).is_err()
+    {
+        return requirements
+            .keys()
+            .map(|key| (key.clone(), ExternalCiObservation::unreadable()))
+            .collect();
+    }
+    let fetch = |kind, cancellation| async move {
+        if !requirements.values().any(|check| check.kind == kind) {
+            return None;
+        }
+        let route = match kind {
+            CheckRun => "check-runs",
+            CommitStatus => "statuses",
+        };
+        let path = format!("repos/{}/commits/{oid}/{route}", gh.repository);
+        let mut args = vec![
+            "api",
+            "--hostname",
+            &gh.host,
+            "--method",
+            "GET",
+            "-H",
+            TASK_PR_API_VERSION,
+            "--paginate",
+            "--slurp",
+            "-f",
+            "per_page=100",
+            &path,
+        ];
+        if kind == CheckRun {
+            args.extend(["-f", "filter=latest"]);
+        }
+        task_gh_json(
+            gh,
+            &args,
+            Vec::new(),
+            workspace,
+            policy,
+            timeout,
+            cancellation,
         )
-    })
+        .await
+        .ok()
+    };
+    let (check_runs, statuses) = tokio::join!(
+        fetch(CheckRun, cancellation.clone()),
+        fetch(CommitStatus, cancellation)
+    );
+    let check_runs = check_runs.as_ref().and_then(github_check_rows);
+    let statuses = statuses.as_ref().and_then(github_status_rows);
+
+    requirements
+        .iter()
+        .map(|(key, check)| {
+            let observation = match check.kind {
+                CheckRun => check_runs
+                    .as_deref()
+                    .and_then(|rows| observe_check_run(rows, oid, check)),
+                CommitStatus => statuses
+                    .as_deref()
+                    .and_then(|rows| observe_commit_status(rows, check)),
+            }
+            .unwrap_or_else(ExternalCiObservation::unreadable);
+            (key.clone(), observation)
+        })
+        .collect()
+}
+
+fn github_check_rows(value: &Value) -> Option<Vec<&Value>> {
+    let pages = value.as_array()?.as_slice();
+    let expected = usize::try_from(pages.first()?.get("total_count")?.as_u64()?).ok()?;
+    let mut rows = Vec::new();
+    for page in pages {
+        if page.get("total_count")?.as_u64()? != expected as u64 {
+            return None;
+        }
+        rows.extend(page.get("check_runs")?.as_array()?);
+    }
+    (rows.len() == expected).then_some(rows)
+}
+
+fn github_status_rows(value: &Value) -> Option<Vec<&Value>> {
+    let pages = value.as_array()?;
+    if pages.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    for page in pages {
+        rows.extend(page.as_array()?);
+    }
+    Some(rows)
+}
+
+fn observe_check_run(
+    rows: &[&Value],
+    oid: &str,
+    check: &eliot_core::api::ExternalCiCheck,
+) -> Option<eliot_store::ExternalCiObservation> {
+    use eliot_store::ExternalCiState::*;
+    let mut selected = None;
+    let mut wrong_producer = None;
+    for row in rows.iter().copied() {
+        if row.get("head_sha")?.as_str()? != oid {
+            return None;
+        }
+        if row.get("name")?.as_str()? != check.name {
+            continue;
+        }
+        let id = native_ci_id(row.get("id"))?;
+        let producer = native_ci_id(row.get("app").and_then(|app| app.get("id")));
+        if check
+            .producer_id
+            .is_some_and(|expected| producer != Some(expected))
+        {
+            wrong_producer = Some(ci_observation(WrongProducer, Some(id), producer, None));
+            continue;
+        }
+        if selected.replace((row, id, producer)).is_some() {
+            return None;
+        }
+    }
+    let Some((row, id, producer)) = selected else {
+        return wrong_producer.or_else(|| Some(ci_observation(Missing, None, None, None)));
+    };
+    let (state, result) = match row.get("status")?.as_str()? {
+        "completed" => match row.get("conclusion")?.as_str()? {
+            "success" => (Passed, "success"),
+            code @ ("failure" | "neutral" | "cancelled" | "skipped" | "timed_out"
+            | "action_required" | "startup_failure" | "stale") => (Failed, code),
+            _ => return None,
+        },
+        status @ ("queued" | "in_progress" | "requested" | "waiting" | "pending") => {
+            (Pending, status)
+        }
+        _ => return None,
+    };
+    Some(ci_observation(state, Some(id), producer, Some(result)))
+}
+
+fn observe_commit_status(
+    rows: &[&Value],
+    check: &eliot_core::api::ExternalCiCheck,
+) -> Option<eliot_store::ExternalCiObservation> {
+    use eliot_store::ExternalCiState::*;
+    // GitHub returns the newest status first for a case-insensitive context.
+    for row in rows {
+        if !row
+            .get("context")?
+            .as_str()?
+            .eq_ignore_ascii_case(&check.name)
+        {
+            continue;
+        }
+        let id = native_ci_id(row.get("id"))?;
+        let producer = native_ci_id(row.get("creator").and_then(|creator| creator.get("id")));
+        if check
+            .producer_id
+            .is_some_and(|expected| producer != Some(expected))
+        {
+            return Some(ci_observation(WrongProducer, Some(id), producer, None));
+        }
+        let (state, result) = match row.get("state")?.as_str()? {
+            "success" => (Passed, "success"),
+            "pending" => (Pending, "pending"),
+            code @ ("failure" | "error") => (Failed, code),
+            _ => return None,
+        };
+        return Some(ci_observation(state, Some(id), producer, Some(result)));
+    }
+    Some(ci_observation(Missing, None, None, None))
+}
+
+fn native_ci_id(value: Option<&Value>) -> Option<u64> {
+    value.and_then(Value::as_u64).filter(|id| *id > 0)
+}
+
+fn ci_observation(
+    state: eliot_store::ExternalCiState,
+    native_id: Option<u64>,
+    producer_id: Option<u64>,
+    result: Option<&str>,
+) -> eliot_store::ExternalCiObservation {
+    eliot_store::ExternalCiObservation {
+        state,
+        native_id,
+        producer_id,
+        result: result.map(str::to_owned),
+    }
 }
 
 pub(crate) async fn read_task_pr(
