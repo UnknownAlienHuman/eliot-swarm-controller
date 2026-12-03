@@ -101,6 +101,8 @@ enum Record {
     Source {
         batch: Batch,
         digest: [u8; 32],
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        producer_owned: bool,
     },
     Ack {
         source_frame: u64,
@@ -155,6 +157,7 @@ struct PendingSource {
     digest: [u8; 32],
     batch: Batch,
     bytes: u64,
+    producer_owned: bool,
 }
 
 impl Journal {
@@ -249,8 +252,49 @@ impl Journal {
     /// Retain batch bytes before crossing the Store commit boundary. The
     /// digest binds the exact transport request even when Store redacts data.
     pub async fn source(&self, batch: Batch, digest: [u8; 32]) -> Result<u64> {
-        self.access(move |state| state.append(Record::Source { batch, digest }))
-            .await
+        self.access(move |state| {
+            state.append(Record::Source {
+                batch,
+                digest,
+                producer_owned: false,
+            })
+        })
+        .await
+    }
+
+    pub async fn retain_agent_source(&self, batch: SourceBatch, digest: [u8; 32]) -> Result<u64> {
+        self.access(move |state| {
+            state.append(Record::Source {
+                batch: Batch::Agent {
+                    batch,
+                    refused: Vec::new(),
+                },
+                digest,
+                producer_owned: true,
+            })
+        })
+        .await
+    }
+
+    pub async fn proves_agent_source(&self, frame: u64, digest: [u8; 32]) -> Result<bool> {
+        self.access(move |state| {
+            Ok(state.pending.get(&frame).is_some_and(|pending| {
+                pending.producer_owned
+                    && pending.digest == digest
+                    && matches!(pending.batch, Batch::Agent { .. })
+            }))
+        })
+        .await
+    }
+
+    pub async fn is_producer_source(&self, frame: u64) -> Result<bool> {
+        self.access(move |state| {
+            Ok(state
+                .pending
+                .get(&frame)
+                .is_some_and(|pending| pending.producer_owned))
+        })
+        .await
     }
 
     /// Record which batch the Store committed before advancing local progress.
@@ -571,7 +615,11 @@ impl State {
                 self.commands.insert(key, command);
                 Ok(())
             }
-            Record::Source { batch, digest } if batch.scope() == self.binding.scope => {
+            Record::Source {
+                batch,
+                digest,
+                producer_owned,
+            } if batch.scope() == self.binding.scope => {
                 if self.pending_bytes + bytes > PENDING_LIMIT {
                     return Err(integrity(
                         "Runtime journal has more unsettled source data than its budget",
@@ -583,6 +631,7 @@ impl State {
                         digest,
                         batch,
                         bytes,
+                        producer_owned,
                     },
                 );
                 self.pending_bytes += bytes;

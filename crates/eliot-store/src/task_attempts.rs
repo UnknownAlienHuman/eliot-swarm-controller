@@ -1416,6 +1416,9 @@ mod runtime {
                     return Ok(events);
                 }
                 if work == TaskIntentWork::RecoverStart || (work == TaskIntentWork::Readback && kind == "stop") {
+                    if super::super::coordination::owner_wait_delivery_on(tx, &task_custody_wait_thread(scope))?.is_some() {
+                        return Ok(events);
+                    }
                     super::super::coordination::sync_owner_wait_tx(
                         tx,
                         &task_custody_wait_thread(scope),
@@ -1496,6 +1499,37 @@ mod runtime {
             after,
             limit,
         )
+        }
+
+        /// Force shutdown also visits retained starts with a separate Stop
+        /// intent. Their recorded custody still owns the process family.
+        pub fn task_runtime_shutdown_intents(
+            &self,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<Vec<CommandScope>> {
+            self.ensure_committed_reads()?;
+            if limit == 0 || limit > MAX_PAGE_ENTRIES {
+                return Err(Error::invalid_field(
+                    "limit",
+                    "Task runtime shutdown page size",
+                ));
+            }
+            read_intent_scopes(
+                &self.connection,
+                "SELECT i.scope_json FROM task_runtime_intents i
+                 JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+                 WHERE i.kind='start' AND i.state IN ('sending','unknown','applied')
+                   AND c.process_identity_json IS NOT NULL AND c.stop_proof_json IS NULL
+                   AND i.op_id=(SELECT newest.op_id FROM task_runtime_intents newest
+                     WHERE newest.task_id=i.task_id AND newest.gen=i.gen AND newest.attempt_id=i.attempt_id
+                       AND newest.kind='start' AND newest.state IN ('sending','unknown','applied')
+                     ORDER BY newest.created_at DESC,newest.op_id DESC LIMIT 1)
+                   AND (?1 IS NULL OR i.op_id>?1)
+                 ORDER BY i.op_id LIMIT ?2",
+                after,
+                limit,
+            )
         }
 
         /// Atomically validate the frozen qualification and make the one initial
@@ -2425,6 +2459,90 @@ mod runtime {
             }
             load_task_runtime_intent_on(tx, &scope)?.ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task readback was not persisted"))
         })
+        }
+
+        /// Settle the existing readback intent against the live Runtime.
+        /// The host verifies the attachment before passing its original
+        /// start, exact process birth and retained native session.
+        pub fn settle_task_start_adoption(
+            &mut self,
+            start: &CommandScope,
+            readback: &CommandScope,
+            identity: &ProcessIdentity,
+            session: &eliot_core::TaskNativeSession,
+            now: i64,
+        ) -> Result<Change<bool>> {
+            start.validate()?;
+            readback.validate()?;
+            validate_process_identity(identity)?;
+            self.task_write(|tx| {
+                let refused = || Change {
+                    value: false,
+                    events: Vec::new(),
+                };
+                let Some(intent) = load_task_runtime_intent_on(tx, start)? else {
+                    return Ok(refused());
+                };
+                let Some(probe) = load_task_runtime_intent_on(tx, readback)? else {
+                    return Ok(refused());
+                };
+                if probe.intent_kind != TaskIntentKind::Readback
+                    || !matches!(
+                        probe.dispatch_state,
+                        TaskDispatchState::Sending | TaskDispatchState::Unknown
+                    )
+                    || readback.execution_scope() != start.execution_scope()
+                    || readback.rev != start.rev
+                    || intent.intent_kind != TaskIntentKind::Start
+                    || !matches!(
+                        intent.dispatch_state,
+                        TaskDispatchState::Applied
+                            | TaskDispatchState::Sending
+                            | TaskDispatchState::Unknown
+                    )
+                    || intent.process_identity.as_ref() != Some(identity)
+                    || intent
+                        .native_scope
+                        .as_deref()
+                        .is_some_and(|retained| retained != session.native_scope)
+                    || intent
+                        .native_ref
+                        .as_deref()
+                        .is_some_and(|retained| retained != session.native_ref)
+                {
+                    return Ok(refused());
+                }
+                let state = load_task_execution_state_on(tx, &start.task)?;
+                if !state.current_attempt.as_ref().is_some_and(|attempt| {
+                    scope_matches_attempt(start, attempt)
+                        && (attempt.status == AttemptStatus::Stopping
+                            || (attempt.status == AttemptStatus::Running
+                                && intent.dispatch_state == TaskDispatchState::Applied
+                                && intent.native_ref.is_some()
+                                && intent.native_scope.is_some())
+                            || (attempt.status == AttemptStatus::Starting
+                                && now >= attempt.deadline_ms))
+                }) {
+                    return Ok(refused());
+                }
+                tx.execute(
+                    "UPDATE task_runtime_intents SET state='applied',updated_at=?2 WHERE op_id=?1",
+                    params![readback.op_id, now],
+                )
+                .map_err(sql_error)?;
+                Ok(Change {
+                    value: true,
+                    events: vec![insert_daemon_event(
+                        tx,
+                        now,
+                        "task.runtime_adopted",
+                        "task",
+                        None,
+                        None,
+                        json!({"start":start,"readback_op_id":readback.op_id,"process":identity}),
+                    )?],
+                })
+            })
         }
 
         pub fn settle_task_start_recovery(

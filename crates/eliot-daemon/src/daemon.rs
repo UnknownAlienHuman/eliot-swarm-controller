@@ -589,14 +589,12 @@ async fn initialize_runtime(
         );
         router.set_previous_crash(Some(previous));
     }
-    router.recover_agent_runtime_sources().await?;
-    let recovered = {
+    let recovered = router.recover_agent_runtime_sources().await?;
+    {
         let mut store = store.lock().await;
-        let events = store.recover_on_restart(now_ms())?;
         store.inference_recover()?;
-        bus.publish(&events);
-        events
-    };
+    }
+    bus.publish(&recovered);
     router.note_events(&recovered);
     router.recover_checkpoint_restores().await?;
     router.reconcile_git_integrations(None).await?;
@@ -1613,6 +1611,15 @@ async fn shutdown_supervision(
     }
     if router.is_force_requested() {
         router.force_owned_processes().await;
+        #[cfg(windows)]
+        if let Err(error) = router.force_detached_tasks().await {
+            logging::record(
+                &policy,
+                "daemon.detached_task_inventory_failed",
+                &[],
+                Some(&error),
+            );
+        }
     } else if router.is_restart_requested() {
         router.stop_for_restart().await;
     }

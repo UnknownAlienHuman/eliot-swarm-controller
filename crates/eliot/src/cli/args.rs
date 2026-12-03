@@ -1679,6 +1679,8 @@ pub(crate) struct PluginArgs {
     /// stdin line before any RPC.
     #[arg(long, hide = true)]
     pub(crate) crash_nonce_stdin: bool,
+    #[arg(long, hide = true, global = true)]
+    pub(crate) detached_runtime: bool,
     #[command(subcommand)]
     pub(crate) command: PluginCommand,
 }
