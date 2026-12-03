@@ -6,7 +6,9 @@ use eliot_core::api::{
     TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskKind, TaskListRequest,
     TaskListResponse, TaskMutationResponse, TaskResult,
 };
-use eliot_store::{TaskCheckOutcome, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission};
+use eliot_store::{
+    TaskCheckOutcome, TaskCheckStep, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+};
 
 impl Router {
     pub(super) async fn task_budget_get(
@@ -237,21 +239,10 @@ impl Router {
                 self.secret_policy_snapshot().redact_text(&finding),
             ));
         }
-        let command = project.policy.and_then(|policy| policy.check);
-        if command.as_ref().is_some_and(|check| {
-            self.secret_policy_snapshot()
-                .contains_value(&json!(check.argv))
-        }) {
-            return Err(Error::new(
-                ErrorCode::SecretInConfig,
-                "The Task check command contains a known credential",
-            ));
-        }
         Ok(TaskDoneObservation::Change {
             base: input.base_oid,
             tree: workspace.tree,
             commit: workspace.commit,
-            command,
         })
     }
 
@@ -261,13 +252,16 @@ impl Router {
         work: TaskCheckWork,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        let outcome = match work.run.as_ref() {
-            None => TaskCheckOutcome::Passed,
-            Some(run) if run.running => TaskCheckOutcome::Error(
-                "The daemon lost the outcome of this check. The command was not run again."
-                    .to_owned(),
-            ),
-            Some(run) => {
+        let completed = match &work.step {
+            TaskCheckStep::Empty | TaskCheckStep::Missing(_) => None,
+            TaskCheckStep::Run(run) if run.running => Some((
+                run,
+                TaskCheckOutcome::Error(
+                    "The daemon lost the outcome of this check. The command was not run again."
+                        .to_owned(),
+                ),
+            )),
+            TaskCheckStep::Run(run) => {
                 if !self
                     .inner
                     .store
@@ -277,17 +271,18 @@ impl Router {
                 {
                     return Ok(());
                 }
-                match self
+                let outcome = match self
                     .run_task_check(&work.result, &run.command, shutdown)
                     .await
                 {
                     Ok(outcome) => outcome,
                     Err(error) => TaskCheckOutcome::Error(self.safe_task_check_error(&error)),
-                }
+                };
+                Some((run, outcome))
             }
         };
         let mut store = self.inner.store.lock().await;
-        let events = store.settle_task_check(task_id, work.run.as_ref(), outcome, now_ms())?;
+        let events = store.settle_task_check(task_id, completed, now_ms())?;
         self.publish_locked(&events);
         Ok(())
     }
@@ -299,6 +294,13 @@ impl Router {
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TaskCheckOutcome> {
         use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index};
+        let policy = self.secret_policy_snapshot();
+        if policy.contains_value(&json!(command.argv)) {
+            return Err(Error::new(
+                ErrorCode::SecretInConfig,
+                "The Task check command contains a known credential",
+            ));
+        }
         let TaskResult::Change {
             scope,
             base,
@@ -332,7 +334,7 @@ impl Router {
             &command.argv,
             &input.worktree_path,
             command.fixed_deadline_ms(),
-            self.secret_policy_snapshot(),
+            policy,
             shutdown,
             CheckEnvironment {
                 task_base: Some(base),
