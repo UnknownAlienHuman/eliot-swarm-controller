@@ -75,7 +75,7 @@ impl Router {
     async fn maintain_harness_upgrades(&self) -> Result<()> {
         let mut after = None;
         loop {
-            let (page, more) = self
+            let (page, truncated) = self
                 .inner
                 .store
                 .lock()
@@ -84,6 +84,7 @@ impl Router {
             let Some(last) = page.last() else {
                 return Ok(());
             };
+            let exhausted = page.len() < CLEANUP_CANDIDATE_PAGE && !truncated;
             after = Some(last.id.clone());
             for agent in page {
                 if self.inner.mode.load(Ordering::SeqCst) != MODE_OPEN {
@@ -98,7 +99,7 @@ impl Router {
                     );
                 }
             }
-            if !more {
+            if exhausted {
                 return Ok(());
             }
         }
@@ -135,7 +136,8 @@ impl Router {
             let mut request = SubmitCommand::new(resume_id, "resume");
             request.target = Some(agent.id.clone());
             request.expected_generation = Some(agent.generation);
-            let admission = store.submit("swarm:harness_upgrade", request, now_ms())?;
+            let admission =
+                store.submit(eliot_store::HARNESS_UPGRADE_PRINCIPAL, request, now_ms())?;
             self.publish_locked(&admission.events);
             Some(admission)
         } else {

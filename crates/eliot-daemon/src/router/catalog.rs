@@ -271,7 +271,7 @@ impl Router {
             router.route_qualification_target(&selected, deadline)
         })
         .await??;
-        if target.executable.as_ref().is_none_or(|executable| {
+        if target.executable.as_ref().is_some_and(|executable| {
             agent.profile_snapshot["cmd"].as_str() == Some(executable.path.as_str())
                 && agent.profile_snapshot["cmd_version"].is_null()
         }) {

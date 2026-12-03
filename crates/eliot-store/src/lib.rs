@@ -327,6 +327,7 @@ mod coordination;
 pub use coordination::MAX_VAR_WRITE_GROUP;
 mod digests;
 mod dispatch;
+pub use dispatch::HARNESS_UPGRADE_PRINCIPAL;
 mod event_coverage;
 mod fleet;
 mod git;

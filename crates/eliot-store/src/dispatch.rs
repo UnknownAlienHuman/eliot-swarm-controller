@@ -4,7 +4,7 @@ use eliot_core::{is_attachment_verb, is_request_reply_verb};
 
 mod targetless;
 
-pub(super) const HARNESS_UPGRADE_PRINCIPAL: &str = "swarm:harness_upgrade";
+pub const HARNESS_UPGRADE_PRINCIPAL: &str = "swarm:harness_upgrade";
 
 pub(super) fn harness_upgrade_idle_on(
     connection: &Connection,
