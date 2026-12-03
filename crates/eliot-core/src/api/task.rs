@@ -987,7 +987,7 @@ pub enum TaskResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         check_run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        secret_scan: Option<SecretScanKey>,
+        secret_scan: Option<Box<SecretScanKey>>,
     },
     NoChange {
         scope: crate::CommandScope,
