@@ -25,6 +25,7 @@ const CLEANUP_BACKFILL_LIMIT: usize = 1_024;
 const CLEANUP_BACKFILL_BUDGET: Duration = Duration::from_secs(8);
 const CLEANUP_ABSENCE_OBSERVATION_BUDGET: Duration = Duration::from_secs(25);
 const CLEANUP_PLAN_MAX_PREFLIGHT: Duration = Duration::from_secs(15);
+const PREFLIGHT_UNMEASURED: &str = "preflight_unmeasured";
 const MAX_REPORTED_CLEANUP_OBSERVATIONS: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -150,9 +151,12 @@ impl AutomaticCleanupState {
 struct AutomaticCleanupProgress {
     summary: eliot_core::api::AutomaticCleanupSweep,
     owner_decision_worktrees: usize,
+    owner_decisions: Vec<(String, i64, String)>,
 }
+const MAX_SWEEP_OWNER_DECISIONS: usize = 256;
 const SWARM_PLUGIN_INSTANCE_PURPOSE: &str = "Swarm plugin instance directory";
 const SWARM_ARTIFACT_ROOT_PURPOSE: &str = "Swarm artifact root";
+const EARLY_RECLAIM: &str = "merged_into_remote_default";
 
 fn is_stand_artifact(artifact: &ArtifactView) -> bool {
     artifact.kind == ArtifactKind::DataDir && artifact.purpose == SWARM_STAND_ARTIFACT_PURPOSE
@@ -447,35 +451,38 @@ impl Router {
         Ok(sweep)
     }
 
-    fn owner_decision_worktree_page_count(
+    fn owner_decision_worktree_page(
         plan: &CleanupPlan,
         applied: Option<&CleanupApplyResponse>,
-    ) -> usize {
+    ) -> Vec<(String, i64, String)> {
         plan.items
             .iter()
-            .filter(|item| {
+            .filter_map(|item| {
                 if item.artifact.kind != ArtifactKind::Worktree {
-                    return false;
+                    return None;
                 }
-                if item.verdict != "safe" {
-                    return Self::owner_decision_reason(&item.reason);
-                }
-                applied
-                    .and_then(|response| {
-                        response
-                            .items
-                            .iter()
-                            .find(|outcome| outcome.artifact_id == item.artifact.id)
-                    })
-                    .is_some_and(|outcome| {
-                        outcome.outcome == "skipped"
-                            && outcome
-                                .reason
-                                .as_deref()
-                                .is_some_and(Self::owner_decision_reason)
-                    })
+                let reason = if item.verdict != "safe" {
+                    item.reason.as_str()
+                } else {
+                    applied
+                        .and_then(|response| {
+                            response.items.iter().find(|outcome| {
+                                outcome.artifact_id == item.artifact.id
+                                    && outcome.outcome == "skipped"
+                            })
+                        })?
+                        .reason
+                        .as_deref()?
+                };
+                Self::owner_decision_reason(reason).then(|| {
+                    (
+                        item.artifact.agent.clone(),
+                        item.artifact.generation,
+                        reason.to_owned(),
+                    )
+                })
             })
-            .count()
+            .collect()
     }
 
     fn owner_decision_reason(reason: &str) -> bool {
@@ -487,27 +494,20 @@ impl Router {
         page: AutomaticCleanupSweep,
         first_page: bool,
         complete: bool,
-        owner_decision_worktrees: usize,
-    ) -> Option<AutomaticCleanupSweep> {
+        owner_decisions: Vec<(String, i64, String)>,
+    ) -> Option<AutomaticCleanupProgress> {
         let mut state = self.inner.automatic_cleanup.lock_recover();
+        let new_sweep = || AutomaticCleanupProgress {
+            summary: AutomaticCleanupSweep {
+                plan_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         if first_page {
-            state.active_sweep = Some(AutomaticCleanupProgress {
-                summary: AutomaticCleanupSweep {
-                    plan_only: true,
-                    ..Default::default()
-                },
-                owner_decision_worktrees: 0,
-            });
+            state.active_sweep = Some(new_sweep());
         }
-        let progress = state
-            .active_sweep
-            .get_or_insert_with(|| AutomaticCleanupProgress {
-                summary: AutomaticCleanupSweep {
-                    plan_only: true,
-                    ..Default::default()
-                },
-                owner_decision_worktrees: 0,
-            });
+        let progress = state.active_sweep.get_or_insert_with(new_sweep);
         progress.summary.finished_at = page.finished_at;
         progress.summary.enabled = page.enabled;
         progress.summary.plan_only &= page.plan_only;
@@ -526,15 +526,15 @@ impl Router {
         }
         progress.owner_decision_worktrees = progress
             .owner_decision_worktrees
-            .saturating_add(owner_decision_worktrees);
+            .saturating_add(owner_decisions.len());
+        let remaining = MAX_SWEEP_OWNER_DECISIONS - progress.owner_decisions.len();
+        progress
+            .owner_decisions
+            .extend(owner_decisions.into_iter().take(remaining));
         if !complete {
             return None;
         }
-        let summary = progress.summary.clone();
-        state.owner_decision_worktrees = progress.owner_decision_worktrees;
-        state.active_sweep = None;
-        state.last_sweep = Some(summary.clone());
-        Some(summary)
+        state.active_sweep.take()
     }
 
     async fn notify_automatic_cleanup_sweep(&self, sweep: &AutomaticCleanupSweep) -> Result<()> {
@@ -547,7 +547,7 @@ impl Router {
             "{} worktrees/artifacts planned for removal. Would remove {}, removed {}, kept {}, unknown {}. {enablement}",
             sweep.planned, sweep.would_remove, sweep.removed, sweep.kept, sweep.unknown
         );
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         let mut progress = self.progress_receiver();
         let request = json!({
             "id": id,
@@ -673,7 +673,7 @@ impl Router {
             .await
             .record_created_artifact(ArtifactView {
                 reconciliation: None,
-                id: ulid::Ulid::new().to_string(),
+                id: ulid::Ulid::generate().to_string(),
                 agent: agent.id,
                 generation: agent.generation,
                 project: String::new(),
@@ -718,7 +718,7 @@ impl Router {
         let directory = parent.create_directory(&format!("{}-{}", agent.id, agent.generation))?;
         let root = ArtifactView {
             reconciliation: None,
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             agent: agent.id.clone(),
             generation: agent.generation,
             project: agent.project.clone(),
@@ -824,7 +824,7 @@ impl Router {
                 {
                     known.push(ArtifactView {
                         reconciliation: None,
-                        id: ulid::Ulid::new().to_string(),
+                        id: ulid::Ulid::generate().to_string(),
                         agent: agent.id.clone(),
                         generation: agent.generation,
                         project: agent.project.clone(),
@@ -871,7 +871,7 @@ impl Router {
             {
                 known.push(ArtifactView {
                     reconciliation: None,
-                    id: ulid::Ulid::new().to_string(),
+                    id: ulid::Ulid::generate().to_string(),
                     agent: agent.id.clone(),
                     generation: agent.generation,
                     project: agent.project.clone(),
@@ -937,7 +937,7 @@ impl Router {
                 continue;
             }
             let mut fresh = row.clone();
-            fresh.id = ulid::Ulid::new().to_string();
+            fresh.id = ulid::Ulid::generate().to_string();
             fresh.identity = tip;
             known.push(fresh);
         }
@@ -1024,7 +1024,7 @@ impl Router {
         };
         known.push(ArtifactView {
             reconciliation: None,
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             agent: agent.id.clone(),
             generation: agent.generation,
             project: agent.project.clone(),
@@ -1049,7 +1049,7 @@ impl Router {
         if oid.code == 0 {
             known.push(ArtifactView {
                 reconciliation: None,
-                id: ulid::Ulid::new().to_string(),
+                id: ulid::Ulid::generate().to_string(),
                 agent: agent.id.clone(),
                 generation: agent.generation,
                 project: agent.project.clone(),
@@ -1430,7 +1430,9 @@ impl Router {
             }));
         }
         let cutoff = now.saturating_sub(retention_ms);
-        if ended_at.is_some_and(|ended_at| artifact.created_at >= cutoff || ended_at >= cutoff) {
+        let too_young =
+            ended_at.is_some_and(|ended_at| artifact.created_at >= cutoff || ended_at >= cutoff);
+        if too_young && artifact.kind != ArtifactKind::Worktree {
             return Ok(Some(ErrorCode::RetentionAge));
         }
         if artifact.state == "ownership_root" {
@@ -1459,7 +1461,7 @@ impl Router {
             .automatic_cleanup_path_is_managed(&agent, artifact, allow_fenced_root)
             .await
         {
-            Ok(true) => Ok(None),
+            Ok(true) => Ok(too_young.then_some(ErrorCode::RetentionAge)),
             Ok(false) => Ok(Some(ErrorCode::OutsideManagedRoot)),
             Err(error) => Ok(Some(error.code)),
         }
@@ -1604,7 +1606,7 @@ impl Router {
                 request_binding: None,
             });
         let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::new().to_string(),
+            plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
             inventory_issues: Vec::new(),
@@ -1774,14 +1776,22 @@ impl Router {
         let manual_listing = !auto_cleanup && !bulk;
         let mut middle = Vec::new();
         if manual_listing {
-            let waves = artifacts_total.div_ceil(CLEANUP_BACKFILL_BATCH).max(1) as u32;
-            let per_item = (call_deadline.saturating_duration_since(Instant::now()) / waves)
-                .min(CLEANUP_PLAN_MAX_PREFLIGHT);
-            middle = futures_util::stream::iter(artifacts)
-                .map(|artifact| self.classify_manual_cleanup(artifact, principal, per_item))
-                .buffered(CLEANUP_BACKFILL_BATCH)
-                .try_collect()
-                .await?;
+            let mut artifacts = artifacts.into_iter();
+            while !artifacts.as_slice().is_empty() {
+                let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+                if deadline > call_deadline {
+                    break;
+                }
+                // Leave the unstarted suffix to the continuation. Every
+                // started wave gets the same budget regardless of page size.
+                let wave: Vec<_> =
+                    futures_util::stream::iter(artifacts.by_ref().take(CLEANUP_BACKFILL_BATCH))
+                        .map(|artifact| self.classify_manual_cleanup(artifact, principal, deadline))
+                        .buffered(CLEANUP_BACKFILL_BATCH)
+                        .try_collect()
+                        .await?;
+                middle.extend(wave);
+            }
         } else {
             for artifact in artifacts {
                 let mut candidate = CleanupCandidate {
@@ -1863,14 +1873,16 @@ impl Router {
                         &mut candidate,
                         auto_cleanup,
                         !matches!(principal, Principal::Owner),
-                        !auto_cleanup,
                         true,
+                        retention_reason.is_some(),
+                        Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
                     )
                     .await;
                     if bulk && cleanup_operation_failed(&candidate.reason) {
                         candidate.verdict = "failed".to_owned();
                     }
                     if candidate.verdict == "safe"
+                        && candidate.reason != EARLY_RECLAIM
                         && let Some(reason) = retention_reason
                     {
                         candidate.verdict = "keep".to_owned();
@@ -2025,7 +2037,7 @@ impl Router {
         &self,
         artifact: ArtifactView,
         principal: &Principal,
-        budget: Duration,
+        deadline: Instant,
     ) -> Result<CleanupCandidate> {
         let mut candidate = CleanupCandidate {
             artifact,
@@ -2037,19 +2049,32 @@ impl Router {
             candidate.reason.clone_from(&candidate.artifact.state);
             return Ok(candidate);
         }
-        if !self.cleanup_plan_agent_gate(&mut candidate, false).await? {
+        let Ok(eligible) = timeout_at(
+            deadline,
+            self.cleanup_plan_agent_gate(&mut candidate, false),
+        )
+        .await
+        else {
+            candidate.verdict = "unmeasured".to_owned();
+            candidate.reason = PREFLIGHT_UNMEASURED.to_owned();
+            return Ok(candidate);
+        };
+        if !eligible? {
             return Ok(candidate);
         }
         let classify = async {
-            self.require_cleanup_ownership(&candidate.artifact).await?;
+            if candidate.artifact.kind != ArtifactKind::Worktree {
+                self.require_cleanup_ownership(&candidate.artifact).await?;
+            }
             match candidate.artifact.kind {
                 ArtifactKind::Worktree => {
                     self.classify_worktree(
                         &mut candidate,
                         false,
                         !matches!(principal, Principal::Owner),
-                        true,
                         false,
+                        false,
+                        deadline,
                     )
                     .await;
                 }
@@ -2058,7 +2083,7 @@ impl Router {
                         Error::new(ErrorCode::SourceIntegrity, "branch Git binding absent")
                     })?;
                     candidate.artifact.identity = self
-                        .cleanup_branch_tip(&candidate.artifact, git, Instant::now() + budget)
+                        .cleanup_branch_tip(&candidate.artifact, git, deadline)
                         .await?;
                     candidate.verdict = "safe".to_owned();
                     candidate.reason = "local_branch_retirement".to_owned();
@@ -2086,10 +2111,13 @@ impl Router {
             }
             Ok(())
         };
-        match timeout(budget, classify).await {
+        match timeout_at(deadline, classify).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => cleanup_plan_refusal(&mut candidate, false, error),
-            Err(_) => candidate.reason = ErrorCode::InventoryTimeout.as_str().to_owned(),
+            Err(_) => {
+                candidate.verdict = "unmeasured".to_owned();
+                candidate.reason = PREFLIGHT_UNMEASURED.to_owned();
+            }
         }
         Ok(candidate)
     }
@@ -2201,8 +2229,9 @@ impl Router {
         candidate: &mut CleanupCandidate,
         automatic: bool,
         manager: bool,
-        observe_missing: bool,
         measure: bool,
+        early_reclaim: bool,
+        deadline: Instant,
     ) {
         let require_merged = automatic || manager;
         if candidate.artifact.state != "registered" {
@@ -2210,7 +2239,7 @@ impl Router {
             return;
         }
         let preflight = self
-            .worktree_cleanup_preflight(&candidate.artifact, automatic, observe_missing)
+            .worktree_cleanup_preflight(&candidate.artifact, automatic, !automatic, deadline)
             .await;
         match preflight {
             Ok(None) => {
@@ -2221,7 +2250,7 @@ impl Router {
             Ok(Some(tip)) => {
                 if require_merged
                     && let Err(error) = self
-                        .automatic_cleanup_worktree_merged(&candidate.artifact, &tip)
+                        .automatic_cleanup_worktree_merged(&candidate.artifact, &tip, early_reclaim)
                         .await
                 {
                     candidate.reason = error.code.as_str().to_owned();
@@ -2234,10 +2263,21 @@ impl Router {
                     git.planned_tip = Some(tip);
                 }
                 candidate.verdict = "safe".to_owned();
-                candidate.reason = "clean_worktree".to_owned();
+                candidate.reason = if early_reclaim {
+                    EARLY_RECLAIM
+                } else {
+                    "clean_worktree"
+                }
+                .to_owned();
             }
             Err(error) => {
-                candidate.reason = if require_merged
+                candidate.reason = if !measure
+                    && error.code == ErrorCode::Unavailable
+                    && Instant::now() >= deadline
+                {
+                    candidate.verdict = "unmeasured".to_owned();
+                    PREFLIGHT_UNMEASURED.to_owned()
+                } else if require_merged
                     && error.code == ErrorCode::NotAllowed
                     && error.message.as_ref()
                         == "untracked or ignored file lies outside allowed scratch"
@@ -2271,21 +2311,37 @@ impl Router {
         &self,
         artifact: &ArtifactView,
         expected_tip: &str,
+        early_reclaim: bool,
     ) -> Result<()> {
-        let preparation = self
-            .inner
-            .store
-            .lock()
-            .await
-            .workspace_removal_eligibility(&artifact.agent, now_ms())?;
+        let preparation = {
+            let store = self.inner.store.lock().await;
+            if early_reclaim
+                && !store.get_agent(&artifact.agent)?.is_some_and(|agent| {
+                    agent.generation == artifact.generation && agent.state == AgentState::Stopped
+                })
+            {
+                return Err(Error::new(
+                    ErrorCode::RetentionAge,
+                    "early reclaim requires a stopped Agent generation",
+                ));
+            }
+            store.workspace_removal_eligibility(&artifact.agent, now_ms())?
+        };
         check_worktree_artifact(artifact, &preparation)?;
-        crate::workspace_git::WorkspaceGit::new()?
-            .require_automatic_removal_merge(
+        let git = crate::workspace_git::WorkspaceGit::new()?;
+        let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
+        if early_reclaim {
+            git.require_early_reclaim_merge(
+                &self.inner.data_root,
                 &preparation,
                 expected_tip,
-                Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+                deadline,
             )
             .await
+        } else {
+            git.require_automatic_removal_merge(&preparation, expected_tip, deadline)
+                .await
+        }
     }
 
     async fn worktree_cleanup_preflight(
@@ -2293,6 +2349,7 @@ impl Router {
         artifact: &ArtifactView,
         automatic: bool,
         observe_missing: bool,
+        deadline: Instant,
     ) -> Result<Option<String>> {
         self.require_cleanup_ownership(artifact).await?;
         if !cfg!(windows) {
@@ -2331,13 +2388,7 @@ impl Router {
         let preflight = self
             .inner
             .workspaces
-            .removal_candidates(
-                &git,
-                &preparation,
-                &removal_profile,
-                None,
-                Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
-            )
+            .removal_candidates(&git, &preparation, &removal_profile, None, deadline)
             .await?;
         Ok(Some(preflight.tip))
     }
@@ -2411,7 +2462,7 @@ impl Router {
             .await
             .cleanup_terminal_cargo_targets(&agent)?;
         let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::new().to_string(),
+            plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
             truncated: inventory_issue.is_some(),
@@ -2434,7 +2485,7 @@ impl Router {
             // `cleanup.automatic` event. Rotate the plan ID so readers
             // keyed by `plan_id` do not collapse the truncated notice and
             // the outcome event into one entry.
-            plan.plan_id = ulid::Ulid::new().to_string();
+            plan.plan_id = ulid::Ulid::generate().to_string();
         }
         let deadline = Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT;
         for artifact in inventory {
@@ -2521,7 +2572,8 @@ impl Router {
             {
                 continue;
             }
-            let mut request = SubmitCommand::new(ulid::Ulid::new().to_string(), "worktree.remove");
+            let mut request =
+                SubmitCommand::new(ulid::Ulid::generate().to_string(), "worktree.remove");
             request.target = Some(workspace.agent);
             request.expected_generation = Some(workspace.target_generation);
             request.args = json!({"observe_missing": true});
@@ -2595,20 +2647,29 @@ impl Router {
                 plan_only,
             )
             .await?;
-        let owner_decision_worktrees =
-            Self::owner_decision_worktree_page_count(&plan, applied.as_ref());
+        let owner_decisions = Self::owner_decision_worktree_page(&plan, applied.as_ref());
         *after = plan.continuation.clone();
         if let Some(sweep) = self.accumulate_automatic_cleanup_page(
             page,
             first_page,
             plan.continuation.is_none(),
-            owner_decision_worktrees,
+            owner_decisions,
         ) {
-            self.notify_automatic_cleanup_sweep(&sweep).await?;
-            self.inner
-                .automatic_cleanup
-                .lock_recover()
-                .first_sweep_complete = true;
+            {
+                let mut store = self.inner.store.lock().await;
+                if let Some(event) = store.record_cleanup_sweep_decisions(
+                    sweep.owner_decision_worktrees,
+                    &sweep.owner_decisions,
+                    sweep.summary.finished_at,
+                )? {
+                    self.publish_locked(&[event]);
+                }
+                let mut state = self.inner.automatic_cleanup.lock_recover();
+                state.owner_decision_worktrees = sweep.owner_decision_worktrees;
+                state.last_sweep = Some(sweep.summary.clone());
+                state.first_sweep_complete = true;
+            }
+            self.notify_automatic_cleanup_sweep(&sweep.summary).await?;
         }
         Ok(())
     }
@@ -2627,7 +2688,7 @@ impl Router {
             return Ok(None);
         }
         let request = json!({
-            "id": ulid::Ulid::new().to_string(),
+            "id": ulid::Ulid::generate().to_string(),
             "plan_id": plan.plan_id,
             "artifacts": selected,
         });
@@ -2642,7 +2703,9 @@ impl Router {
         })
     }
 
-    async fn automatic_cleanup_effect_gate(&self, artifact: &ArtifactView) -> Result<()> {
+    async fn automatic_cleanup_effect_gate(&self, item: &CleanupCandidate) -> Result<()> {
+        let artifact = &item.artifact;
+        let early_reclaim = artifact.kind == ArtifactKind::Worktree && item.reason == EARLY_RECLAIM;
         let config = crate::config::load_automation_config(&self.inner.data_root)?;
         if config.auto_cleanup != Some(true) {
             return Err(Error::new(
@@ -2665,10 +2728,12 @@ impl Router {
         if let Some(reason) = self
             .automatic_cleanup_keep_reason(artifact, age, now_ms(), true)
             .await?
+            && !(early_reclaim && reason == ErrorCode::RetentionAge)
         {
             return Err(Error::new(reason, "automatic cleanup eligibility changed"));
         }
-        if artifact.kind == ArtifactKind::Worktree {
+        // Early reclaim rechecks the remote under the Workspace removal gate.
+        if artifact.kind == ArtifactKind::Worktree && !early_reclaim {
             let expected_tip = artifact
                 .git
                 .as_ref()
@@ -2679,7 +2744,7 @@ impl Router {
                         "automatic worktree plan has no tip",
                     )
                 })?;
-            self.automatic_cleanup_worktree_merged(artifact, expected_tip)
+            self.automatic_cleanup_worktree_merged(artifact, expected_tip, false)
                 .await?;
         }
         Ok(())
@@ -2993,7 +3058,7 @@ impl Router {
                     CleanupApplyMode::ChildCompletion(job) => {
                         self.child_completion_effect_gate(job, &item.artifact).await
                     }
-                    _ => self.automatic_cleanup_effect_gate(&item.artifact).await,
+                    _ => self.automatic_cleanup_effect_gate(item).await,
                 };
                 match gate {
                     Ok(()) => self.cleanup_remove(name, item, request, true).await,
@@ -3025,7 +3090,7 @@ impl Router {
                     artifact_id: item.artifact.id.clone(),
                     detail: (matches!(
                         item.artifact.kind,
-                        ArtifactKind::Branch | ArtifactKind::NativeSession
+                        ArtifactKind::Branch | ArtifactKind::NativeSession | ArtifactKind::Worktree
                     ) || matches!(mode, CleanupApplyMode::ChildCompletion(_)))
                     .then(|| {
                         let secrets: Vec<_> =
@@ -3538,7 +3603,11 @@ impl Router {
                         )
                     })?;
                 if automatic {
-                    json!({"expected_tip": tip, "cleanup_mode": "automatic"})
+                    json!({"expected_tip": tip, "cleanup_mode": if item.reason == EARLY_RECLAIM {
+                        "automatic_early"
+                    } else {
+                        "automatic"
+                    }})
                 } else {
                     json!({"expected_tip": tip})
                 }
@@ -4280,7 +4349,7 @@ fn native_session_artifact(agent: &Agent) -> Option<ArtifactView> {
 pub(super) fn native_session_custody(agent: &Agent, scope: &str, reference: &str) -> ArtifactView {
     ArtifactView {
         reconciliation: None,
-        id: ulid::Ulid::new().to_string(),
+        id: ulid::Ulid::generate().to_string(),
         agent: agent.id.clone(),
         generation: agent.generation,
         project: agent.project.clone(),
@@ -4352,8 +4421,15 @@ impl Router {
             return candidate;
         }
         if candidate.artifact.kind == ArtifactKind::Worktree {
-            self.classify_worktree(&mut candidate, false, false, true, true)
-                .await;
+            self.classify_worktree(
+                &mut candidate,
+                false,
+                false,
+                true,
+                false,
+                Instant::now() + CLEANUP_PLAN_MAX_PREFLIGHT,
+            )
+            .await;
             return candidate;
         }
         let gate = self
@@ -4433,7 +4509,7 @@ impl Router {
             Err(_) => return,
         };
         let mut plan = CleanupPlan {
-            plan_id: ulid::Ulid::new().to_string(),
+            plan_id: ulid::Ulid::generate().to_string(),
             created_at: now_ms(),
             items: Vec::new(),
             inventory_issues: Vec::new(),
@@ -4463,7 +4539,7 @@ impl Router {
             return;
         }
         let apply = CleanupApplyRequest {
-            id: ulid::Ulid::new().to_string(),
+            id: ulid::Ulid::generate().to_string(),
             plan_id: plan.plan_id.clone(),
             delete_remote: false,
             artifacts: None,

@@ -3139,7 +3139,7 @@ impl EventProcessor {
                 }
                 self.commit_event(
                     "quota.observed",
-                    ulid::Ulid::new().to_string(),
+                    ulid::Ulid::generate().to_string(),
                     json!({"observation":observation}),
                 )
                 .await?;
@@ -4872,7 +4872,7 @@ impl EventProcessor {
         site: &'static str,
         native_tag: &str,
     ) -> Result<()> {
-        let native_id = format!("muse-unclassified:{}", ulid::Ulid::new());
+        let native_id = format!("muse-unclassified:{}", ulid::Ulid::generate());
         self.commit_event(
             UNCLASSIFIED_NATIVE_EVENT,
             native_id,

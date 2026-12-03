@@ -235,7 +235,10 @@ impl WorkspaceManager {
     ) -> Result<WorkspacePreparationInput> {
         let project_slug = eliot_core::project_slug(project_slug);
         let task_slug = eliot_core::task_slug(task_slug);
-        let pending = format!("pending-{}", Ulid::new().to_string().to_ascii_lowercase());
+        let pending = format!(
+            "pending-{}",
+            Ulid::generate().to_string().to_ascii_lowercase()
+        );
         let (branch, generated_branch) = match explicit_branch {
             Some(branch) => (branch.to_owned(), Some(branch.to_owned())),
             None => (format!("{project_slug}/{pending}"), None),
@@ -1076,6 +1079,12 @@ impl WorkspaceManager {
         let mut files = Vec::with_capacity(candidates.len());
         let mut seen = HashSet::new();
         for candidate in candidates {
+            if Instant::now() >= deadline {
+                return Err(problem(
+                    ErrorCode::Unavailable,
+                    "scratch path verification deadline elapsed",
+                ));
+            }
             let file = self.checked_scratch_file(preparation, &scratch, &candidate)?;
             if !seen.insert(file.clone()) {
                 return Err(problem(
@@ -1332,8 +1341,10 @@ impl WorkspaceManager {
         } else {
             profile
         };
-        let automatic =
-            command.args.get("cleanup_mode").and_then(Value::as_str) == Some("automatic");
+        let automatic = matches!(
+            command.args["cleanup_mode"].as_str(),
+            Some("automatic" | "automatic_early")
+        );
         let verified_tip = if automatic {
             let Some(tip) = expected_tip else {
                 return removal_refused(
@@ -1401,7 +1412,7 @@ impl WorkspaceManager {
         (missing_mutator, expected_tip): (Option<Command>, &str),
         deadline: Instant,
     ) -> WorkspaceRemovalOutcome {
-        let gate = slot.gate.clone().lock_owned().await;
+        let mut gate = slot.gate.clone().lock_owned().await;
         if self.require_removing(preparation, command).await.is_err() {
             return removal_unknown("workspace_removal_marker_changed");
         }
@@ -1410,7 +1421,9 @@ impl WorkspaceManager {
         }
         let manager_removing_present = command.principal.starts_with("agent:")
             && command.args.get("observe_missing").and_then(Value::as_bool) != Some(true);
-        let automatic = command.args["cleanup_mode"].as_str() == Some("automatic");
+        let cleanup_mode = command.args["cleanup_mode"].as_str();
+        let early_reclaim = cleanup_mode == Some("automatic_early");
+        let automatic = matches!(cleanup_mode, Some("automatic" | "automatic_early"));
         if automatic && missing_mutator.is_some() {
             return removal_refused(
                 "worktree_missing",
@@ -1418,7 +1431,19 @@ impl WorkspaceManager {
                 "git_prepare",
             );
         }
-        if (automatic || manager_removing_present)
+        if early_reclaim {
+            if let Err(error) = git
+                .require_early_reclaim_merge(
+                    &self.inner.data_root,
+                    preparation,
+                    expected_tip,
+                    deadline,
+                )
+                .await
+            {
+                return removal_preflight_error(&error, "merge_proof");
+            }
+        } else if (automatic || manager_removing_present)
             && let Err(error) = git
                 .require_automatic_removal_merge(preparation, expected_tip, deadline)
                 .await
@@ -1443,7 +1468,9 @@ impl WorkspaceManager {
         };
         if automatic {
             match crate::config::load_automation_config(&self.inner.data_root) {
-                Ok(config) if config.auto_cleanup != Some(false) => {}
+                Ok(config)
+                    if config.auto_cleanup == Some(true)
+                        || (!early_reclaim && config.auto_cleanup.is_none()) => {}
                 Ok(_) => {
                     return removal_refused(
                         "owner_hold",
@@ -1475,6 +1502,59 @@ impl WorkspaceManager {
                 return removal_unknown("workspace_removal_may_have_begun");
             }
             Ok(WorkspaceGitReservation::Reserved) => {}
+        }
+        if early_reclaim {
+            match git
+                .early_reclaim_archive_matches(preparation, expected_tip, deadline)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    let archive = match git
+                        .prepare_early_reclaim_archive(preparation, expected_tip, deadline)
+                        .await
+                    {
+                        Ok(archive) => archive,
+                        Err(error) => return removal_preflight_error(&error, "archive_ref"),
+                    };
+                    let result = self
+                        .run_owned(
+                            slot,
+                            archive,
+                            deadline,
+                            gate,
+                            WorkspaceProcessContext::new(
+                                preparation,
+                                &command.id,
+                                "workspace_archive",
+                                None,
+                            ),
+                        )
+                        .await;
+                    if !result.quiescent {
+                        return removal_unknown(result.code);
+                    }
+                    gate = slot.gate.clone().lock_owned().await;
+                    if self.require_removing(preparation, command).await.is_err() {
+                        return removal_unknown("workspace_removal_marker_changed");
+                    }
+                    match git
+                        .early_reclaim_archive_matches(preparation, expected_tip, deadline)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return removal_refused(
+                                "archive_ref_unwritten",
+                                "the worktree archive ref was not written",
+                                "archive_ref",
+                            );
+                        }
+                        Err(error) => return removal_preflight_error(&error, "archive_ref"),
+                    }
+                }
+                Err(error) => return removal_preflight_error(&error, "archive_ref"),
+            }
         }
         let result = self
             .run_owned(
@@ -2006,7 +2086,7 @@ impl WorkspaceManager {
                     let Ok(Some(agent)) = store.get_agent(&preparation.agent) else {
                         continue;
                     };
-                    let id = Ulid::new().to_string();
+                    let id = Ulid::generate().to_string();
                     let request = SubmitCommand {
                         id: id.clone(),
                         target: Some(agent.id),

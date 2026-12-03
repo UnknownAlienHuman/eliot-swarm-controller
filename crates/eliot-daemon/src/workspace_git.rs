@@ -1094,6 +1094,17 @@ impl WorkspaceGit {
         }
         self.require_tracked_clean(&subject, deadline).await?;
         let root = &subject.target.root;
+        if scratch.is_empty() {
+            if self.has_extra_files(root, deadline).await? {
+                return Err(problem(
+                    ErrorCode::NotAllowed,
+                    "untracked or ignored file lies outside allowed scratch",
+                ));
+            }
+            self.confirm_subject(preparation, &subject, deadline)
+                .await?;
+            return Ok((subject.head, Vec::new()));
+        }
         let mut allowed = BTreeSet::new();
         for prefix in scratch {
             if Instant::now() >= deadline {
@@ -1265,6 +1276,111 @@ impl WorkspaceGit {
             ));
         }
         self.prepare_remove_checked(preparation, verified_tip, deadline)
+            .await
+    }
+
+    pub(crate) async fn require_early_reclaim_merge(
+        &self,
+        data_root: &Path,
+        preparation: &WorkspacePreparation,
+        expected_tip: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let subject = self.subject(preparation, deadline).await?;
+        if subject.head != expected_tip {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "worktree tip moved before remote merge proof",
+            ));
+        }
+        containment::prove_default_remote_ancestry(
+            &self.git,
+            data_root,
+            &preparation.repo_path,
+            &subject.source.common_dir,
+            expected_tip,
+            deadline,
+        )
+        .await?;
+        self.confirm_subject(preparation, &subject, deadline).await
+    }
+
+    pub(crate) async fn early_reclaim_archive_matches(
+        &self,
+        preparation: &WorkspacePreparation,
+        expected_tip: &str,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let source = self.source(preparation, deadline).await?;
+        let archive_ref = format!("refs/eliot/archive/{}", preparation.requested_branch);
+        let output = self
+            .git
+            .workspace_command_bound(
+                &source.root,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)%00%(objectname)%00%(symref)",
+                    &archive_ref,
+                ],
+                GitBinding {
+                    git_dir: &source.git_dir,
+                    common_dir: &source.common_dir,
+                },
+                deadline,
+            )
+            .await?;
+        if output.code != 0 {
+            return Err(problem(
+                ErrorCode::BranchReadFailed,
+                "worktree archive ref is unreadable",
+            ));
+        }
+        for line in output.stdout.split(|byte| *byte == b'\n') {
+            let mut fields = line
+                .strip_suffix(b"\r")
+                .unwrap_or(line)
+                .split(|byte| *byte == 0);
+            if fields.next() == Some(archive_ref.as_bytes()) {
+                if fields.next() == Some(expected_tip.as_bytes()) && fields.next() == Some(b"") {
+                    return Ok(true);
+                }
+                return Err(problem(
+                    ErrorCode::ArchiveCollision,
+                    "worktree archive ref already identifies different work",
+                ));
+            }
+        }
+        Ok(false)
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "Workspace Git prepares the fenced archive ref write."
+    )]
+    pub(crate) async fn prepare_early_reclaim_archive(
+        &self,
+        preparation: &WorkspacePreparation,
+        expected_tip: &str,
+        deadline: Instant,
+    ) -> Result<Command> {
+        let source = self.source(preparation, deadline).await?;
+        let archive_ref = format!("refs/eliot/archive/{}", preparation.requested_branch);
+        self.git
+            .prepare_workspace_command(
+                &source.root,
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    &archive_ref,
+                    expected_tip,
+                    &"0".repeat(expected_tip.len()),
+                ],
+                GitBinding {
+                    git_dir: &source.git_dir,
+                    common_dir: &source.common_dir,
+                },
+                deadline,
+            )
             .await
     }
 
@@ -1835,22 +1951,30 @@ impl WorkspaceGit {
 
     async fn require_clean(&self, subject: &Subject, deadline: Instant) -> Result<()> {
         self.require_tracked_clean(subject, deadline).await?;
-        let root = &subject.target.root;
-        if !self
-            .scratch_listing(root, UNTRACKED_ARGS, deadline)
-            .await?
-            .is_empty()
-            || !self
-                .scratch_listing(root, IGNORED_ARGS, deadline)
-                .await?
-                .is_empty()
-        {
+        if self.has_extra_files(&subject.target.root, deadline).await? {
             return Err(problem(
                 ErrorCode::Dirty,
                 "workspace contains untracked or ignored files after scratch cleanup",
             ));
         }
         Ok(())
+    }
+
+    async fn has_extra_files(&self, root: &Path, deadline: Instant) -> Result<bool> {
+        for args in [UNTRACKED_ARGS, IGNORED_ARGS] {
+            // Only presence matters. An ignored build directory does not need
+            // a path record for every file to keep the checkout.
+            let mut args = args.to_vec();
+            args.extend(["--directory", "--no-empty-directory"]);
+            let output = self.git.workspace_command(root, &args, deadline).await?;
+            if output.code != 0 {
+                return Err(problem(ErrorCode::Unavailable, "Git path listing failed"));
+            }
+            if !output.stdout.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn confirm_subject(

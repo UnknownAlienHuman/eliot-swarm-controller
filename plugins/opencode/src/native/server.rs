@@ -636,7 +636,11 @@ impl OwnedServer {
             .port();
         drop(port_timing);
         let spawn_timing = super::startup::Step::new("serve_spawn");
-        let password = format!("eliot-{}-{}", ulid::Ulid::new(), ulid::Ulid::new());
+        let password = format!(
+            "eliot-{}-{}",
+            ulid::Ulid::generate(),
+            ulid::Ulid::generate()
+        );
         // The capture policy covers the host secrets plus the generated
         // password before any pipe is read: a compromised server must not
         // leak its own credential through the retained tails.
@@ -891,7 +895,11 @@ impl OwnedServer {
                 )
             })?
             .port();
-        let password = format!("eliot-{}-{}", ulid::Ulid::new(), ulid::Ulid::new());
+        let password = format!(
+            "eliot-{}-{}",
+            ulid::Ulid::generate(),
+            ulid::Ulid::generate()
+        );
         let mut capture = secrets.to_vec();
         capture.push(password.clone());
         let capture = SecretPolicy::new(capture);

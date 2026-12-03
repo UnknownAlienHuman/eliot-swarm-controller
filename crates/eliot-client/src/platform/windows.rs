@@ -627,7 +627,7 @@ impl AppDataFolder {
             Ok(local) => local.join("Packages"),
             Err(error) => return Redirection::Indeterminate(error.message.to_string()),
         };
-        let name = format!(".eliot-redirect-probe-{}", ulid::Ulid::new());
+        let name = format!(".eliot-redirect-probe-{}", ulid::Ulid::generate());
         let _probe = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)

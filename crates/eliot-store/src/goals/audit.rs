@@ -681,7 +681,7 @@ impl Store {
                         row.state.audit_history.remove(0);
                     }
                 }
-                cycle.stop_command = Some(ulid::Ulid::new().to_string());
+                cycle.stop_command = Some(ulid::Ulid::generate().to_string());
                 cycle.phase = "audit_complete".into();
                 cycle.blocked_reason = None;
             } else {

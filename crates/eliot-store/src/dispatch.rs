@@ -173,7 +173,7 @@ fn dispatch_launch_tx(
             workspace::launch_snapshot_with_native_store(agent, expected, binding, id)
         })
         .transpose()?;
-    let token = format!("{}{}", Ulid::new(), Ulid::new());
+    let token = format!("{}{}", Ulid::generate(), Ulid::generate());
     let changed = db!(tx.execute(
         "UPDATE agents SET generation = 1, state = 'starting', token = ?1,
                                  updated_at = ?2,
@@ -374,7 +374,7 @@ fn dispatch_resume_tx(
         params![now, agent_num, agent.generation],
     ));
     stale_generation_requests(tx, agent_num, agent.generation)?;
-    let token = format!("{}{}", Ulid::new(), Ulid::new());
+    let token = format!("{}{}", Ulid::generate(), Ulid::generate());
     let changed = db!(tx.execute(
         "UPDATE agents
          SET generation = ?1, state = 'starting', active_turn = NULL,
@@ -1247,7 +1247,7 @@ impl Store {
             {
                 return Ok(None);
             }
-            let mut request = SubmitCommand::new(Ulid::new().to_string(), "stop");
+            let mut request = SubmitCommand::new(Ulid::generate().to_string(), "stop");
             request.target = Some(agent.id.clone());
             request.expected_generation = Some(generation);
             request
@@ -1354,7 +1354,7 @@ impl Store {
                     "stop interrupt no longer targets the captured turn",
                 ));
             }
-            let mut request = SubmitCommand::new(Ulid::new().to_string(), "interrupt");
+            let mut request = SubmitCommand::new(Ulid::generate().to_string(), "interrupt");
             request.target = Some(agent.id.clone());
             request.expected_generation = Some(generation);
             request.expected_turn_id = current_turn;

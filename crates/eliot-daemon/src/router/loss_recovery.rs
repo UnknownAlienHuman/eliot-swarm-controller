@@ -16,7 +16,7 @@ impl Router {
         {
             return Ok(());
         }
-        let mut request = SubmitCommand::new(ulid::Ulid::new().to_string(), "resume");
+        let mut request = SubmitCommand::new(ulid::Ulid::generate().to_string(), "resume");
         request.target = Some(agent.to_owned());
         request.expected_generation = Some(generation);
         let prepared = self.prepare_submission(request, &Principal::Owner).await;

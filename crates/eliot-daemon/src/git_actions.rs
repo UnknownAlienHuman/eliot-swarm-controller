@@ -1074,28 +1074,11 @@ pub(crate) async fn preview_conflicting_paths(
             "invalid Git merge preview commits",
         ));
     }
-    let objects = git_path_argument(&shared_object_directory(common)?)?;
-    if objects.contains(['\n', '\r']) {
-        return Err(Error::new(
-            ErrorCode::Invalid,
-            "invalid Git object directory",
-        ));
-    }
-    let view = private_view_path(data_root, &Ulid::new().to_string())?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
     create_private_environment_root(&view)?;
     let result = async {
-        for directory in ["refs", "objects", "objects/info"] {
-            create_private_directory_new(&view.join(directory))?;
-        }
-        write_private_file_new(&view.join("HEAD"), b"ref: refs/heads/preview\n")?;
+        populate_private_object_view(&view, common, head.len() == 64)?;
         write_private_file_new(&view.join(".eliot-empty-global"), b"")?;
-        let config = if head.len() == 64 {
-            "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
-        } else {
-            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
-        };
-        write_private_file_new(&view.join("config"), config.as_bytes())?;
-        write_private_file_new(&view.join("objects/info/alternates"), format!("{objects}\n").as_bytes())?;
         let output = git.preview_merge(&view, upstream, head, deadline).await?;
         if output.code == 0 {
             return Ok(Vec::new());
@@ -1105,21 +1088,141 @@ pub(crate) async fn preview_conflicting_paths(
             return Err(invalid());
         }
         let mut records = output.stdout.split(|byte| *byte == 0);
-        records.next().and_then(|tree| std::str::from_utf8(tree).ok())
-            .filter(|tree| is_git_oid(tree)).ok_or_else(invalid)?;
+        records
+            .next()
+            .and_then(|tree| std::str::from_utf8(tree).ok())
+            .filter(|tree| is_git_oid(tree))
+            .ok_or_else(invalid)?;
         let mut paths = Vec::new();
         for record in records {
             if record.is_empty() {
-                if paths.is_empty() { return Err(invalid()); }
+                if paths.is_empty() {
+                    return Err(invalid());
+                }
                 paths.sort_unstable();
                 paths.dedup();
                 return Ok(paths);
             }
-            paths.push(std::str::from_utf8(record).map_err(|_| invalid())?.to_owned());
+            paths.push(
+                std::str::from_utf8(record)
+                    .map_err(|_| invalid())?
+                    .to_owned(),
+            );
         }
         Err(invalid())
-    }.await;
+    }
+    .await;
     cleanup_after_settlement(data_root, &view);
+    result
+}
+
+fn populate_private_object_view(view: &Path, common: &Path, sha256: bool) -> Result<()> {
+    let objects = git_path_argument(&shared_object_directory(common)?)?;
+    if objects.contains(['\n', '\r']) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "invalid Git object directory",
+        ));
+    }
+    for directory in ["refs", "objects", "objects/info"] {
+        create_private_directory_new(&view.join(directory))?;
+    }
+    write_private_file_new(&view.join("HEAD"), b"ref: refs/heads/preview\n")?;
+    let config = if sha256 {
+        "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
+    } else {
+        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+    };
+    write_private_file_new(&view.join("config"), config.as_bytes())?;
+    write_private_file_new(
+        &view.join("objects/info/alternates"),
+        format!("{objects}\n").as_bytes(),
+    )
+}
+
+/// Fetch missing ancestry into a private object view. Only that view receives
+/// objects and refs. The source ref must still match the observed remote HEAD.
+pub(crate) async fn prove_remote_cleanup_ancestry(
+    data_root: &Path,
+    checkout: &str,
+    common: &Path,
+    endpoint: &str,
+    (branch, advertised): (&str, &str),
+    tip: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let unavailable = || {
+        Error::new(
+            ErrorCode::MergeProofUnavailable,
+            "remote merge proof is unavailable",
+        )
+    };
+    if !valid_cleanup_branch(branch)
+        || !is_git_oid(advertised)
+        || !is_git_oid(tip)
+        || tip.len() != advertised.len()
+    {
+        return Err(unavailable());
+    }
+    let common = common.to_str().ok_or_else(unavailable)?;
+    let repo = repository_binding(checkout, common).await?;
+    let git = GitProbe::new()?;
+    let view = private_view_path(data_root, &Ulid::generate().to_string())?;
+    create_private_environment_root(&view)?;
+    let mut quiescent = true;
+    let result = async {
+        populate_private_object_view(&view, &repo.common_dir, tip.len() == 64)?;
+        let ancestry = ["merge-base", "--is-ancestor", tip, advertised];
+        let mut proof = git.workspace_command(&view, &ancestry, deadline).await?;
+        if !matches!(proof.code, 0 | 1) {
+            let environment = create_transport_environment(&view)?;
+            let process = git_process_context(
+                &git,
+                &repo,
+                &environment,
+                None,
+                endpoint_protocol(endpoint)?,
+                None,
+            )
+            .await?;
+            let args = [
+                OsString::from("fetch"),
+                OsString::from("--no-tags"),
+                OsString::from("--no-write-fetch-head"),
+                OsString::from(native_endpoint_argument(endpoint)?),
+                OsString::from(format!("refs/heads/{branch}:refs/heads/preview")),
+            ];
+            quiescent = false;
+            let fetched = run_owned_git(&process, &view, &args, &[], deadline, None).await?;
+            quiescent = fetched.quiescent;
+            if !quiescent || fetched.interrupted || fetched.exit_code != Some(0) {
+                return Err(unavailable());
+            }
+            let fetched_tip = git
+                .workspace_command(
+                    &view,
+                    &["rev-parse", "--verify", "refs/heads/preview"],
+                    deadline,
+                )
+                .await?;
+            if fetched_tip.code != 0 || one_line(&fetched_tip.stdout)? != advertised {
+                return Err(unavailable());
+            }
+            proof = git.workspace_command(&view, &ancestry, deadline).await?;
+        }
+        match proof.code {
+            0 => Ok(()),
+            1 => Err(Error::new(
+                ErrorCode::Unmerged,
+                "worktree tip is outside the remote default branch",
+            )),
+            _ => Err(unavailable()),
+        }
+    }
+    .await;
+    if quiescent {
+        cleanup_after_settlement(data_root, &view);
+    }
     result
 }
 
@@ -1676,7 +1779,7 @@ async fn advertise_ref(
     helper: Option<&FrozenSetupFile>,
     deadline: Instant,
 ) -> Result<String> {
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let root = private_view_path(data_root, &id)?;
     create_private_environment_root(&root)?;
     let environment = create_transport_environment(&root)?;
@@ -2749,7 +2852,7 @@ pub(crate) async fn run_cleanup_transport(
         )
         .await?,
     )?;
-    let id = Ulid::new().to_string();
+    let id = Ulid::generate().to_string();
     let view = private_view_path(data_root, &id)?;
     create_private_environment_root(&view)?;
     let environment = create_transport_environment(&view)?;

@@ -1652,7 +1652,7 @@ impl Router {
             .await;
             return None;
         }
-        let id = ulid::Ulid::new().to_string();
+        let id = ulid::Ulid::generate().to_string();
         let args = if candidate.interrupted {
             match self
                 .continuation_brief(
@@ -1977,7 +1977,7 @@ impl Router {
         } else {
             None
         };
-        let mut deny = SubmitCommand::new(ulid::Ulid::new().to_string(), "deny");
+        let mut deny = SubmitCommand::new(ulid::Ulid::generate().to_string(), "deny");
         deny.target = Some(agent.clone());
         deny.expected_generation = Some(generation);
         deny.expected_turn_id = Some(turn_id.clone());
@@ -1990,7 +1990,7 @@ impl Router {
         self.submit(&json!(deny), &Principal::Owner, "command.submit")
             .await?;
 
-        let mut inject = SubmitCommand::new(ulid::Ulid::new().to_string(), "inject");
+        let mut inject = SubmitCommand::new(ulid::Ulid::generate().to_string(), "inject");
         inject.target = Some(agent.clone());
         inject.expected_generation = Some(generation);
         inject.expected_turn_id = Some(turn_id);

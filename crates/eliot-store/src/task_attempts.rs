@@ -217,7 +217,7 @@ impl Store {
         self.task_write(|tx| {
             let state = load_task_execution_state_on(tx, task_id)?;
             if state.held_reason.as_deref() != Some("budget") {
-                return hold_task_budget_tx(tx, task_id, &ulid::Ulid::new().to_string(), now);
+                return hold_task_budget_tx(tx, task_id, &ulid::Ulid::generate().to_string(), now);
             }
             let Some((gate, workflow, mut events)) = refresh_budget_gate_tx(tx, task_id, now)?
             else {
@@ -1162,7 +1162,7 @@ mod runtime {
                         let deadline = created_at.saturating_add(REVISION_BOUNDARY_WAIT_MS);
                         boundary_deadline = Some(deadline);
                         if now >= deadline {
-                            let stop_op_id = Ulid::new().to_string();
+                            let stop_op_id = Ulid::generate().to_string();
                             let mut recovery = reduce_task_execution(&current, &TaskExecutionEvent::Recover {
                                 scope: scope.clone(), now_ms: now, evidence: RecoveryEvidence::Found, stop_op_id,
                             })?;
@@ -1885,7 +1885,7 @@ mod runtime {
                     && state.current_attempt.as_ref().is_some_and(|attempt| attempt.id == scope.attempt_id)
                 {
                     let replacement = CommandScope {
-                        op_id: Ulid::new().to_string(),
+                        op_id: Ulid::generate().to_string(),
                         rev: intent.attempt.authorized_rev,
                         ..scope.clone()
                     };
@@ -2698,7 +2698,7 @@ mod runtime {
             .map_err(sql_error)?;
         if !retained {
             let scope = CommandScope {
-                op_id: Ulid::new().to_string(),
+                op_id: Ulid::generate().to_string(),
                 rev: state.rev,
                 ..start.clone()
             };
@@ -4007,7 +4007,7 @@ fn edit_task_execution_tx(
                         |row| row.get(0),
                     )
                     .optional());
-                let op_id = || Ulid::new().to_string();
+                let op_id = || Ulid::generate().to_string();
                 Ok::<_, Error>(match (attempt.status, latest.as_deref()) {
                     (AttemptStatus::Starting, Some("planned")) => {
                         TaskEditRuntime::ReplacePlanned { op_id: op_id() }
@@ -4439,7 +4439,7 @@ pub(super) fn enter_task_provider_hold_tx(
         &state,
         &TaskExecutionEvent::ProviderHold {
             scope: scope.clone(),
-            stop_op_id: Ulid::new().to_string(),
+            stop_op_id: Ulid::generate().to_string(),
         },
     )?;
     let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
@@ -4493,7 +4493,7 @@ pub(super) fn continue_task_provider_tx(
         return Ok(Vec::new());
     }
     let scope = CommandScope {
-        op_id: Ulid::new().to_string(),
+        op_id: Ulid::generate().to_string(),
         task: task.to_owned(),
         r#gen: attempt.r#gen,
         rev: state.rev,

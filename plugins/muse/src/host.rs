@@ -3200,7 +3200,7 @@ pub(crate) fn muse_scope(muse_home: &str) -> String {
 /// variant bits on fresh ULID bytes yields a valid UUIDv7 without a new
 /// dependency; the randomness comes from the ULID generator.
 pub(crate) fn new_command_id() -> String {
-    let mut bytes = ulid::Ulid::new().0.to_be_bytes();
+    let mut bytes = ulid::Ulid::generate().0.to_be_bytes();
     bytes[6] = (bytes[6] & 0x0F) | 0x70;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();

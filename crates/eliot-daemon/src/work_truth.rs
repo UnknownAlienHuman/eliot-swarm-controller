@@ -934,7 +934,7 @@ async fn write_checkpoint(
         request.agent,
         request.generation,
         request.label,
-        ulid::Ulid::new()
+        ulid::Ulid::generate()
     );
     Ok((reference, oid))
 }

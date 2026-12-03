@@ -502,7 +502,7 @@ fn write_tunnel_config(
         yaml_scalar(&config.access_audience_tag),
     );
 
-    let path = data_root.join(format!(".cloud-mcp-{}.yml", ulid::Ulid::new()));
+    let path = data_root.join(format!(".cloud-mcp-{}.yml", ulid::Ulid::generate()));
     let mut file = create_private_file(&path).map_err(|_| {
         Error::new(
             ErrorCode::CloudMcpConfig,
