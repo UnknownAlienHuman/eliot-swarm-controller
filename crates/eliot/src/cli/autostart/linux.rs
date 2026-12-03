@@ -326,7 +326,7 @@ fn unit_contents(
     let command = systemd_command(executable, data_dir, "--foreground")?;
     let interval = DAEMON_RESTART_LIMIT.interval.as_secs();
     let burst = DAEMON_RESTART_LIMIT.burst;
-    let delay = DAEMON_RESTART_LIMIT.retry_delay().as_secs();
+    let delay = systemd_restart_delay().as_secs();
     Ok(format!(
         "{marker}\n\
 [Unit]\n\
@@ -598,11 +598,17 @@ fn report_result(result: &Value, json_output: bool) {
 
 fn restart_policy() -> Value {
     json!({
-        "delay_seconds": DAEMON_RESTART_LIMIT.retry_delay().as_secs(),
+        "delay_seconds": systemd_restart_delay().as_secs(),
         "start_limit_interval_seconds": DAEMON_RESTART_LIMIT.interval.as_secs(),
         "start_limit_burst": DAEMON_RESTART_LIMIT.burst,
         "mode": "on-failure",
     })
+}
+
+fn systemd_restart_delay() -> Duration {
+    // systemd checks the next scheduled start. Leave time for that check and
+    // for daemon execution inside the same window as the allowed starts.
+    DAEMON_RESTART_LIMIT.interval / (DAEMON_RESTART_LIMIT.burst + 1)
 }
 
 fn data_dir_failure(error: eliot_core::Error) -> Failure {
