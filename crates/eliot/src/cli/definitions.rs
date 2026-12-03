@@ -27,17 +27,21 @@ pub(crate) async fn run_routes(
                 crate::cli::support::call_typed(data_dir.as_ref(), "routes.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid routes response"))?,
-                json_output,
-            );
+            if json_output {
+                print_value(
+                    &serde_json::to_value(&response)
+                        .map_err(|_| Failure::new(4, "invalid routes response"))?,
+                    json_output,
+                );
+            } else {
+                super::render::multiline(&routes_toml_text(&response)?, false);
+            }
         }
         RoutesCommand::Definition(DefinitionsCommand::Edit { file, expected_rev }) => {
             let definition = RoutesDefinition::from_toml(&read_toml(&file)?)
                 .map_err(|error| Failure::new(2, error.to_string()))?;
             let request = RoutesEditRequest {
-                id: retained_id(id)?,
+                id: mutation_id(id)?,
                 expected_rev,
                 definition,
             };
@@ -98,17 +102,21 @@ pub(crate) async fn run_workflow(
                 crate::cli::support::call_typed(data_dir.as_ref(), "workflow.get", &request)
                     .await
                     .map_err(Failure::for_read)?;
-            print_value(
-                &serde_json::to_value(response)
-                    .map_err(|_| Failure::new(4, "invalid workflow response"))?,
-                json_output,
-            );
+            if json_output {
+                print_value(
+                    &serde_json::to_value(&response)
+                        .map_err(|_| Failure::new(4, "invalid workflow response"))?,
+                    json_output,
+                );
+            } else {
+                super::render::multiline(&workflow_toml_text(&response)?, false);
+            }
         }
         DefinitionsCommand::Edit { file, expected_rev } => {
             let definition = WorkflowDefinition::from_toml(&read_toml(&file)?)
                 .map_err(|error| Failure::new(2, error.to_string()))?;
             let request = WorkflowEditRequest {
-                id: retained_id(id)?,
+                id: mutation_id(id)?,
                 expected_rev,
                 definition,
             };
@@ -126,9 +134,28 @@ pub(crate) async fn run_workflow(
     Ok(0)
 }
 
-fn retained_id(id: Option<String>) -> Result<String, Failure> {
-    let id = id.ok_or_else(|| Failure::new(2, "definition edit requires --id for replay"))?;
-    mutation_id(Some(id))
+fn routes_toml_text(response: &RoutesGetResponse) -> Result<String, Failure> {
+    let mut text = format!("# --expected-rev {}\n", response.routes_rev);
+    if let Some(definition) = &response.definition {
+        text.push_str(
+            &definition
+                .to_toml()
+                .map_err(|_| Failure::new(4, "invalid routes response"))?,
+        );
+    }
+    Ok(text)
+}
+
+fn workflow_toml_text(response: &WorkflowGetResponse) -> Result<String, Failure> {
+    let mut text = format!("# --expected-rev {}\n", response.workflow_rev);
+    if let Some(definition) = &response.definition {
+        text.push_str(
+            &definition
+                .to_toml()
+                .map_err(|_| Failure::new(4, "invalid workflow response"))?,
+        );
+    }
+    Ok(text)
 }
 
 fn read_toml(path: &Path) -> Result<String, Failure> {
