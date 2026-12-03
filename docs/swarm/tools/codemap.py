@@ -3,7 +3,7 @@
 Запуск из корня репозитория: python3 -I docs/swarm/tools/codemap.py
 Без аргументов проверяет закрытые этапы и текущий открытый этап (наименьший незакрытый).
 --stage N печатает судьбу и edits этапа N и проверяет его как preview.
---open-stage N проверяет следующий незакрытый этап N перед его открытием.
+--open-stage N audits the earliest unfinished stage or an explicitly opened parallel stage.
 При неверном аргументе — usage, код 2.
 
 Код 1, если (подробно в README, раздел про codemap):
@@ -655,12 +655,9 @@ def check_edits(where, edits, errors):
                         errors.append(f"{where}: edits.symbols {symbol!r} должен быть Rust-символом или путём имён")
 
 
-def done_stages(path):
-    """Этап закрыт, если у него есть пункты и все отмечены [x].
-
-    Пункты относятся к последнему заголовку этапа; заголовок '## ...' не из списка этапов прерывает этап.
-    """
-    stages, cur = {}, None
+def backlog_stages(path):
+    """Read completion checkboxes and explicit permission for parallel stage work."""
+    stages, parallel, cur = {}, set(), None
     for line in path.read_text(encoding="utf-8").splitlines():
         m = STAGE_RE.match(line)
         if m:
@@ -670,10 +667,13 @@ def done_stages(path):
         if SECTION_RE.match(line):
             cur = None
             continue
+        if line == "Open alongside earlier stages." and cur is not None:
+            parallel.add(cur)
         m = BOX_RE.match(line)
         if m and cur is not None:
             stages[cur].append(m.group(1) in "xX")
-    return {s for s, marks in stages.items() if marks and all(marks)}
+    done = {s for s, marks in stages.items() if marks and all(marks)}
+    return done, {stage for stage in parallel if stages[stage]} - done
 
 
 def edit_covers(edit, source, ref):
@@ -733,13 +733,12 @@ def main():
             owned[rel] = e
     errors += [f"файл не покрыт манифестом: {r}" for r in uncovered]
 
-    done = done_stages(docs / "backlog.md")
+    done, parallel = backlog_stages(docs / "backlog.md")
     next_open = next((stage for stage in range(13) if stage not in done), None)
-    if mode == "open-stage" and n != next_open:
+    open_stages = parallel | ({next_open} if next_open is not None else set())
+    if mode == "open-stage" and n not in open_stages:
         errors.append(f"--open-stage {n}: следующий незакрытый этап — {next_open if next_open is not None else 'нет'}")
-    checked_stages = set(done)
-    if next_open is not None:
-        checked_stages.add(next_open)
+    checked_stages = done | open_stages
     if mode in ("stage", "open-stage") and n is not None:
         checked_stages.add(n)
     for rel, e in owned.items():
@@ -781,7 +780,7 @@ def main():
     print(f"записей {len(entries)}, файлов .rs {len(files)}; по файлам: "
           + ", ".join(f"{k} {by_fate[k]}" for k in sorted(by_fate))
           + f"; записей src = inferred: {inferred}; закрытые этапы: {sorted(done) or 'нет'}; "
-          + f"открытый этап: {next_open if next_open is not None else 'нет'}; проверяются: {sorted(checked_stages)}")
+          + f"open stages: {sorted(open_stages)}; проверяются: {sorted(checked_stages)}")
     for m in errors:
         print("ОШИБКА:", m)
     if mode in ("stage", "open-stage") and n is not None:

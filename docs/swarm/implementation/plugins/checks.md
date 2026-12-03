@@ -25,12 +25,12 @@ artifact = "subject.commit"
 - Stage 3 Task verification freezes one CheckRun per check in the Task's accepted workflow revision. It runs direct commands for the `merge` and `accept_review` gates with double quotes for argument grouping and the workflow check deadline. A missing accepted revision, missing CheckRun, or unsupported gate, shell syntax or exclusive resource leaves verification blocked. Every required CheckRun must pass before a change can enter the integration queue.
 - Исполнение всегда привязано к неизменному `subject.commit`: для change это Candidate.commit, для no_change — зафиксированный base_oid из Task.result. Объяснение/evidence no_change сохраняется неизменяемым вместе с его digest и намерением проверки. CheckRun.subject_key — значение этих полей, а не ссылка на ReviewSubject. После обязательных проверок controller строит ReviewSubject с конкретными итоговыми CheckRun refs и назначает независимое review. Инфраструктурный повтор получает собственный `check_run_id` на том же subject_key и не меняет исходное объяснение. Candidate и merge для no_change не создаются.
 - Если workflow не задаёт ни одной обязательной check-команды, в evidence явно сохраняется этот пустой набор и его revision; синтетический passed CheckRun не создаётся. Такой change/no_change обязательно проходит review. Если команда задана, её отсутствие, пропуск или нулевой набор ожидаемых тестов остаются ошибкой, а не «пустым набором» workflow.
-- Интегратор вычисляет required checks из изменённых путей и правил workflow; список от агента может быть дополнительным входом, но не уменьшает обязательный набор.
+- Task verification and rebuild derive the required set from the accepted workflow revision. The current selector enumerates its checks and refuses unsupported commands. A new selector needs an accepted workflow contract before it can change that set.
 - Каждая проверка запускается отдельным check runner процессом над неизменным snapshot `subject.commit` (для no_change — frozen base_oid). В локальном режиме процесс работает под текущим пользователем владельца; сборка и тесты могут запускать код кандидата с правами этого пользователя.
 - CheckRun действителен только для ключа {base, tree, workflow_revision, command_revision, environment}. Новый candidate/revision/gen делает старый результат superseded.
 - The runner hashes the same allowlisted environment snapshot it gives the local process. The Store
   records that binding before execution. Secret scans and project checks use separate CheckRun kinds.
-- CheckRun с source = ci относится к внешнему CI и candidate_oid; он не подменяет локальный обязательный CheckRun.
+- A CI CheckRun binds the repository, exact prepared outgoing OID, required check or status identity, accepted workflow revision and configured producer. The check writer records the evidence for the current subject. Local checks remain independently required.
 
 ## Инварианты и пределы
 
@@ -53,7 +53,7 @@ artifact = "subject.commit"
 
 ## Приёмка
 
-- Required checks выводятся из изменений Candidate и workflow, а не из заявлений агента; пропущенная обязательная проверка даёт MISSING/UNKNOWN error.
+- The accepted workflow supplies the required checks. A missing or unknown required run keeps the Gate closed.
 - Один runner-процесс выполняет команду на immutable `subject.commit` с отдельными временными ресурсами; внешняя настройка не влияет на workflow branch candidate. Его результат связан с существующими `check_run_id` и `subject_key`; поздний ответ не меняет CheckRun, Task или Gate чужой ревизии. Для локального профиля показаны явно собранный env без ambient daemon/forge/Attempt credentials, права текущего владельца и доступная ему сеть.
 - Новая ревизия/gen supersedes выполняющуюся проверку, а её поздний ответ не открывает gate.
 - Если выбран hardened-профиль, сетевой периметр квалифицирован отдельно на каждой поддерживаемой ОС; check output bounded и отсутствие/обрезка нужных доказательств остаётся ошибкой. Локальный профиль не заявляет сетевую изоляцию.
@@ -62,4 +62,4 @@ artifact = "subject.commit"
 
 **Этап.** [Этап 5: публикация и проверки](../../backlog.md#этап-5-публикация-и-проверки).
 
-**Донор:** сверить замороженную интеграцию, общий process runner, подготовку scratch worktree, git-write guard и resource isolation перед переносом: crates/eliot-daemon/src/{git_integration.rs,router/project_checks.rs,scripts/process.rs}; crates/eliot-store/src/lib.rs:5169. Эти вызовы — источники для извлечения, не обязательные целевые имена модулей.
+**Донор:** The [required workflow set](../../../../crates/eliot-store/src/check_runs.rs#L719), [local publication receipts](../../../../crates/eliot-store/src/check_runs.rs#L756) and [rebuild enqueue](../../../../crates/eliot-store/src/check_runs.rs#L805) already share one Store module. [Task verification](../../../../crates/eliot-daemon/src/router/task_records.rs#L535) and [integration rebuild](../../../../crates/eliot-daemon/src/router/task_publication.rs#L438) call the same [process entry point](../../../../crates/eliot-daemon/src/router/project_checks.rs#L1698). The [legacy worker and recovery](../../../../crates/eliot-daemon/src/router/project_checks.rs#L414) keep their [retained obligations](../../../../crates/eliot-store/src/launch_result.rs#L61). The [local integration callers](../../../../crates/eliot-daemon/src/git_integration.rs#L877) also use that process runner.
