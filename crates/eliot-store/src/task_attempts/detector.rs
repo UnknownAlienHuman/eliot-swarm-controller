@@ -55,7 +55,7 @@ impl Store {
     pub fn begin_task_detector_steer(
         &mut self,
         steer: &TaskDetectorSteer,
-        text: &str,
+        text: Result<String>,
         now: i64,
     ) -> Result<Option<core::TaskAttemptInitialSendParams>> {
         self.ensure_task_control_durable()?;
@@ -121,7 +121,7 @@ impl Store {
                 &steer.op_id,
                 core::TaskAttemptInitialSendParams {
                     scope: steer.scope.clone(),
-                    text: text.to_owned(),
+                    text: text?,
                     next_turn_op_id: Some(steer.op_id.clone()),
                     previous_turn_id: Some(steer.previous_turn_id.clone()),
                     budget_ms: wall

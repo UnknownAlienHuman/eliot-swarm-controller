@@ -501,14 +501,16 @@ impl Router {
 
     async fn dispatch_task_detector_steer(&self, steer: &TaskDetectorSteer) -> Result<()> {
         let (outcome, turn_id) = if steer.state == TaskDispatchState::Planned {
-            let input = self
-                .inner
-                .store
-                .lock()
-                .await
-                .begin_task_detector_steer(steer,
+            let input = {
+                let mut store = self.inner.store.lock().await;
+                let text = self.inner.plugin_host.prepare_task_input_context(
+                    &store,
+                    &steer.scope,
                     "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
-                    now_ms())?;
+                );
+                // Store can still supersede a stale steer if no context was renderable.
+                store.begin_task_detector_steer(steer, text, now_ms())?
+            };
             let Some(input) = input else {
                 return Ok(());
             };
@@ -1368,7 +1370,12 @@ impl Router {
         let input = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
-            store.begin_task_initial_turn(scope, &turn_op_id, TASK_INITIAL_INPUT, now_ms())?
+            let text = self.inner.plugin_host.prepare_task_input_context(
+                &store,
+                scope,
+                TASK_INITIAL_INPUT,
+            );
+            store.begin_task_initial_turn(scope, &turn_op_id, text, now_ms())?
         };
         let Some(input) = input else {
             return Ok(());
