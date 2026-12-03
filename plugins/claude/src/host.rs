@@ -986,7 +986,7 @@ impl ClaudePlugin {
                 .map_err(|_| {
                     Error::new(
                         ErrorCode::Unsupported,
-                        "Claude shell credential protection settings could not be read back; retry the qualified route",
+                        "Claude shell credential protection settings could not be read back. Retry the qualified route.",
                     )
                 })
                 .and_then(|settings| crate::native::check_shell_credential_settings(&readback, &settings));
@@ -1185,6 +1185,17 @@ impl ClaudePlugin {
                 ));
             }
         };
+        if plan.require_shell_credential_protection
+            && let Err(error) =
+                crate::native::probe_shell_credentials(Instant::now() + RPC_TIMEOUT).await
+        {
+            let error = eliot_plugin::session::classify_start_failure(
+                error,
+                "claude",
+                "shell_credential_protection",
+            );
+            return Ok(self.retain_proven_no_effect_start(&params, error));
+        }
         let session = match launch_session(&plan, &params, peer).await {
             Ok(session) => session,
             Err(failure) => {
@@ -2139,14 +2150,6 @@ async fn launch_session(
     params: &AgentStartParams,
     peer: &PeerClient,
 ) -> std::result::Result<AgentSession, PhaseFailure> {
-    if plan.require_shell_credential_protection {
-        crate::native::probe_shell_credentials(Instant::now() + RPC_TIMEOUT)
-            .await
-            .map_err(|error| PhaseFailure {
-                phase: StartPhase::Spawn,
-                error: Box::new(error),
-            })?;
-    }
     // Read the selected CLI's authentication before starting a native session.
     crate::native::require_auth(&plan.program, &plan.workspace, &plan.environment)
         .await

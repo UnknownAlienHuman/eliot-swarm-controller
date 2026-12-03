@@ -133,6 +133,6 @@ pub(crate) fn check_shell_credential_settings(initialize: &Value, readback: &Val
     }
     Err(Error::new(
         ErrorCode::Unsupported,
-        "Claude effective shell credential protection does not match the required settings; correct the managed override and retry",
+        "Claude effective shell credential protection does not match the required settings. Correct the managed override and retry.",
     ))
 }
