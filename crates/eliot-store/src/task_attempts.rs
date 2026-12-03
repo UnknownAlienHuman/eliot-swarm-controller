@@ -12,12 +12,15 @@ use super::*;
 mod admission_gate;
 mod analysis;
 pub(crate) use analysis::accepted_code_review_on;
+mod corrections;
 mod detector;
 mod infra;
 mod owner_control;
 mod turn_control;
 pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
+pub use corrections::TaskCorrectionReadback;
+pub(super) use corrections::settle_task_input_corrections;
 pub(super) use detector::record_task_turn_observation_tx;
 pub use detector::{TaskDetectorSteer, TaskTurnCapture};
 use eliot_core::{
@@ -214,27 +217,47 @@ pub(super) fn settle_task_budget_receipt_tx(
     if event.kind != "turn.completed" {
         return Ok(None);
     }
-    let reservation: Option<(i64, Option<f64>, String)> = db!(tx
+    settle_task_budget_values_tx(tx, scope, event.seq, &event.data, None, now)
+}
+
+struct ParkedWallEstimate {
+    start_at_ms: i64,
+    exit_observed_at_ms: i64,
+}
+
+fn settle_task_budget_values_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    receipt_seq: i64,
+    data: &Value,
+    estimate: Option<ParkedWallEstimate>,
+    now: i64,
+) -> Result<Option<Event>> {
+    let reservation: Option<(i64, Option<f64>, String, Option<i64>)> = db!(tx
         .query_row(
-            "SELECT i.budget_wall_ms,t.usd_left,a.route_binding_json
+            "SELECT i.budget_wall_ms,t.usd_left,a.route_binding_json,i.budget_terminal_seq
          FROM task_runtime_intents i JOIN task_attempts a ON a.attempt_id=i.attempt_id
          JOIN tasks t ON t.id=i.task_id
          WHERE i.op_id=?1 AND i.scope_json=?2 AND i.budget_wall_ms IS NOT NULL
-           AND i.budget_terminal_seq IS NULL",
-            params![scope.op_id, encode_json(scope)?],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+           AND (i.budget_terminal_seq IS NULL OR (?3 AND i.budget_terminal_seq=?4))",
+            params![
+                scope.op_id,
+                encode_json(scope)?,
+                estimate.is_some(),
+                receipt_seq
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional());
-    let Some((reserved, usd_left, route)) = reservation else {
+    let Some((reserved, usd_left, route, prior_receipt)) = reservation else {
         return Ok(None);
     };
-    let elapsed = event
-        .data
-        .get("active_elapsed_ms")
-        .and_then(Value::as_i64)
-        .filter(|elapsed| *elapsed >= 0);
-    let usage = event
-        .data
+    let elapsed = measured_task_elapsed(data);
+    let estimated_wall = estimate
+        .as_ref()
+        .map(|estimate| (estimate.exit_observed_at_ms - estimate.start_at_ms).min(reserved));
+    let wall_charge = elapsed.or(estimated_wall);
+    let usage = data
         .get("usage")
         .and_then(|usage| serde_json::from_value::<core::TurnUsage>(usage.clone()).ok());
     let route: AcceptedRouteBinding = serde_json::from_str(&route).map_err(|_| {
@@ -244,24 +267,121 @@ pub(super) fn settle_task_budget_receipt_tx(
         )
     })?;
     let cost = task_turn_cost(tx, &route, usage.as_ref())?;
-    let unresolved = elapsed.is_none() || (usd_left.is_some() && cost.is_none());
+    let unresolved = wall_charge.is_none() || (usd_left.is_some() && cost.is_none());
+    // A terminal receipt without elapsed may already have settled USD.
+    let cost_charge = if prior_receipt.is_none() { cost } else { None };
     db!(tx.execute(
         "UPDATE task_runtime_intents SET budget_wall_ms=?2,budget_terminal_seq=?3,budget_unknown_usd=?4
          WHERE op_id=?1",
-        params![scope.op_id,elapsed.is_none().then_some(reserved),event.seq,unresolved],
+        params![scope.op_id,wall_charge.is_none().then_some(reserved),receipt_seq,unresolved],
     ));
-    super::tasks::debit_task_turn_tx(tx, &scope.task, elapsed, cost)?;
-    insert_daemon_event(
+    super::tasks::debit_task_turn_tx(tx, &scope.task, wall_charge, cost_charge)?;
+    let mut charge = json!({"task_id":scope.task,"scope":scope,"receipt_seq":receipt_seq,
+        "active_elapsed_ms":elapsed,"usd":cost_charge,"reservation_unresolved":unresolved});
+    if let (Some(estimate), Some(charged_ms)) = (estimate, estimated_wall) {
+        charge["wall_estimate"] = json!({
+            "reason": "missing_terminal_elapsed",
+            "start_at_ms": estimate.start_at_ms,
+            "exit_observed_at_ms": estimate.exit_observed_at_ms,
+            "original_reservation_ms": reserved,
+            "charged_ms": charged_ms,
+        });
+    }
+    insert_daemon_event(tx, now, "task.budget_charged", "task", None, None, charge).map(Some)
+}
+
+fn measured_task_elapsed(data: &Value) -> Option<i64> {
+    data["active_elapsed_ms"]
+        .as_i64()
+        .filter(|elapsed| *elapsed >= 0)
+}
+
+struct ParkedExecutorBudgetReceipt {
+    scope: CommandScope,
+    seq: i64,
+    data: Value,
+    estimate: Option<ParkedWallEstimate>,
+}
+
+fn parked_executor_budget_receipt_on(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Option<ParkedExecutorBudgetReceipt>> {
+    let row: Option<(String, i64, String, i64, Option<i64>)> = db!(conn.query_row(
+        // The immutable dispatch intent is the retained start bound for an estimate.
+        "SELECT i.scope_json,e.seq,e.data,i.created_at,
+                CASE WHEN json_type(c.stop_proof_json,'$.observed_at_ms')='integer'
+                     THEN json_extract(c.stop_proof_json,'$.observed_at_ms') END
+         FROM task_attempts a
+         JOIN task_attempt_custody c ON c.task_id=a.task_id AND c.gen=a.gen AND c.attempt_id=a.attempt_id
+         JOIN task_runtime_intents i ON i.task_id=a.task_id AND i.gen=a.gen AND i.attempt_id=a.attempt_id
+         JOIN events e ON e.task_id=i.task_id AND e.task_gen=i.gen AND e.attempt_id=i.attempt_id
+         WHERE a.task_id=?1 AND a.role='executor' AND a.status='parked'
+           AND c.stop_proof_json IS NOT NULL AND c.turn_start_state='applied'
+           AND i.budget_wall_ms IS NOT NULL AND e.kind='turn.completed'
+           AND e.task_rev=i.rev AND json_extract(e.data,'$.scope.op_id')=i.op_id
+           AND json_extract(e.data,'$.turn_id')=c.turn_id
+           AND json_extract(e.data,'$.outcome') IN ('success','failure','interrupted')
+           AND ((e.source='runtime' AND i.budget_terminal_seq IS NULL
+                 AND json_type(e.data,'$.active_elapsed_ms')='integer'
+                 AND json_extract(e.data,'$.active_elapsed_ms')>=0)
+               OR (e.source IN ('runtime','native_readback') AND i.budget_wall_ms>0
+                   AND (i.budget_terminal_seq IS NULL OR i.budget_terminal_seq=e.seq)
+                   AND COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='null'
+                   AND json_extract(c.stop_proof_json,'$.kind')='process_exited'
+                   AND json_type(c.stop_proof_json,'$.observed_at_ms')='integer'
+                   AND i.created_at>0 AND json_extract(c.stop_proof_json,'$.observed_at_ms')>i.created_at))
+           AND e.runtime_id=(SELECT start.op_id FROM task_runtime_intents start
+               WHERE start.task_id=i.task_id AND start.gen=i.gen AND start.attempt_id=i.attempt_id
+                 AND start.kind='start' ORDER BY start.created_at DESC,start.rev DESC,start.op_id DESC LIMIT 1)
+         ORDER BY COALESCE(json_type(e.data,'$.active_elapsed_ms'),'null')='integer' DESC,e.seq DESC LIMIT 1",
+        [task_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+    ).optional());
+    row.map(|(scope, seq, data, start_at_ms, exit_observed_at_ms)| {
+        let scope: CommandScope = runtime::decode_runtime_json(&scope)?;
+        let data = decode_json(&data)?;
+        if serde_json::from_value::<CommandScope>(data["scope"].clone())
+            .ok()
+            .as_ref()
+            != Some(&scope)
+        {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Parked executor elapsed receipt changed its scope",
+            ));
+        }
+        let estimate = exit_observed_at_ms
+            .filter(|_| measured_task_elapsed(&data).is_none())
+            .map(|exit_observed_at_ms| ParkedWallEstimate {
+                start_at_ms,
+                exit_observed_at_ms,
+            });
+        Ok(ParkedExecutorBudgetReceipt {
+            scope,
+            seq,
+            data,
+            estimate,
+        })
+    })
+    .transpose()
+}
+
+fn settle_parked_executor_budget_tx(
+    tx: &Transaction<'_>,
+    task_id: &str,
+    now: i64,
+) -> Result<Option<Event>> {
+    let Some(receipt) = parked_executor_budget_receipt_on(tx, task_id)? else {
+        return Ok(None);
+    };
+    settle_task_budget_values_tx(
         tx,
+        &receipt.scope,
+        receipt.seq,
+        &receipt.data,
+        receipt.estimate,
         now,
-        "task.budget_charged",
-        "task",
-        None,
-        None,
-        json!({"task_id":scope.task,"scope":scope,"receipt_seq":event.seq,
-            "active_elapsed_ms":elapsed,"usd":cost,"reservation_unresolved":unresolved}),
     )
-    .map(Some)
 }
 
 fn task_turn_cost(
@@ -290,29 +410,47 @@ fn task_turn_cost(
     Ok((cost.is_finite() && cost >= 0.0).then_some(cost))
 }
 
-impl Store {
-    pub fn advance_task_budget(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
-        self.ensure_task_control_durable()?;
-        let budget_work: bool = db!(self.connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND (held_reason='budget'
+fn task_budget_work_on(conn: &Connection, task_id: &str) -> Result<bool> {
+    Ok(db!(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks t WHERE id=?1 AND (held_reason='budget'
               OR ((status IN ('running','review') OR held_reason IN ('analysis','children')) AND
                 (wall_left_ms=0 OR usd_left<=0 OR EXISTS(SELECT 1 FROM task_runtime_intents i
                     WHERE i.task_id=t.id AND i.budget_unknown_usd=1)))))",
-            [task_id],
-            |row| row.get(0),
-        ));
-        if !budget_work {
+        [task_id],
+        |row| row.get(0),
+    )))
+}
+
+impl Store {
+    pub fn advance_task_budget(&mut self, task_id: &str, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        if !task_budget_work_on(&self.connection, task_id)?
+            && parked_executor_budget_receipt_on(&self.connection, task_id)?.is_none()
+        {
             return Ok(Vec::new());
         }
         self.task_write(|tx| {
+            let mut events: Vec<_> = settle_parked_executor_budget_tx(tx, task_id, now)?
+                .into_iter()
+                .collect();
+            if !task_budget_work_on(tx, task_id)? {
+                return Ok(events);
+            }
             let state = load_task_execution_state_on(tx, task_id)?;
             if state.held_reason.as_deref() != Some("budget") {
-                return hold_task_budget_tx(tx, task_id, &ulid::Ulid::generate().to_string(), now);
+                events.extend(hold_task_budget_tx(
+                    tx,
+                    task_id,
+                    &ulid::Ulid::generate().to_string(),
+                    now,
+                )?);
+                return Ok(events);
             }
-            let Some((gate, workflow, mut events)) = refresh_budget_gate_tx(tx, task_id, now)?
+            let Some((gate, workflow, gate_events)) = refresh_budget_gate_tx(tx, task_id, now)?
             else {
-                return Ok(Vec::new());
+                return Ok(events);
             };
+            events.extend(gate_events);
             let view = read_task_budget(tx, task_id)?;
             if workflow.gate.budget_extend == "auto"
                 && !gate.hard()
@@ -1890,8 +2028,9 @@ mod runtime {
             &mut self,
             scope: &CommandScope,
             turn_op_id: &str,
+            text: &str,
             now: i64,
-        ) -> Result<Option<(u64, eliot_core::TaskSendConfig)>> {
+        ) -> Result<Option<core::TaskAttemptInitialSendParams>> {
             scope.validate()?;
             require_nonempty(turn_op_id, "Task turn operation ID")?;
             self.task_write(|tx| {
@@ -1972,7 +2111,10 @@ mod runtime {
                     "UPDATE task_runtime_intents SET budget_wall_ms=?2,turn_config_revision=?3 WHERE op_id=?1",
                     params![scope.op_id, wall, config.config_revision]
                 ));
-                Ok(Some((limit, config)))
+                corrections::pick_task_corrections_tx(tx, scope, turn_op_id, core::TaskAttemptInitialSendParams {
+                    scope: scope.clone(), text: text.to_owned(), next_turn_op_id: None,
+                    previous_turn_id: None, budget_ms: limit, config, corrections: None, correction_texts: Vec::new(),
+                }).map(Some)
             })
         }
 
@@ -2398,6 +2540,7 @@ mod runtime {
                 params![scope.op_id, now],
             ).map_err(sql_error)?;
             retire_unknown_task_starts(tx, scope, now)?;
+            events.extend(settle_parked_executor_budget_tx(tx, &scope.task, now)?);
             super::super::coordination::sync_owner_wait_tx(tx, &task_custody_wait_thread(scope), None, now)?;
             if stop_reason.as_deref() == Some("analysis_verdict") {
                 events.extend(super::analysis::resolve_analysis_stop_tx(tx,scope,now)?);
@@ -3187,7 +3330,7 @@ mod runtime {
         Ok(())
     }
 
-    fn require_native_key(value: &str, field: &str) -> Result<()> {
+    pub(super) fn require_native_key(value: &str, field: &str) -> Result<()> {
         require_nonempty(value, field)?;
         if value.len() > 4096 || value.chars().any(char::is_control) {
             return Err(Error::invalid_field(field, "native identity"));
@@ -4041,6 +4184,8 @@ pub(super) struct TaskOwnerWaitRow {
 struct TaskIntentReason {
     reason: Option<String>,
     wait: Option<TaskIntentWait>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    corrections: Vec<corrections::CorrectionDelivery>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4067,7 +4212,10 @@ impl TaskIntentReason {
                     "Stored Task intent wait is invalid",
                 )
             }),
-            reason => Ok(Self { reason, wait: None }),
+            reason => Ok(Self {
+                reason,
+                ..Self::default()
+            }),
         }
     }
 }
@@ -4380,6 +4528,7 @@ pub(crate) fn persist_task_execution_transition_tx(
     infra::observe_local_transition_tx(tx, transition, now)?;
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    corrections::supersede_revoked_corrections_tx(tx, &transition.state.task_id)?;
     if transition
         .state
         .current_attempt
@@ -5033,7 +5182,12 @@ fn supersede_unsent_task_commands(
             now
         ],
     ));
-    Ok(())
+    let owner = core::ExecutionScope::TaskAttempt {
+        task_id: attempt.task.clone(),
+        r#gen: attempt.r#gen,
+        attempt_id: attempt.id.clone(),
+    };
+    corrections::supersede_stored_corrections_tx(tx, &owner, Some(attempt.authorized_rev))
 }
 
 fn supersede_paused_task_commands_tx(
@@ -5047,7 +5201,12 @@ fn supersede_paused_task_commands_tx(
            AND kind IN ('start','revision_changed') AND state='planned'",
         params![attempt.task, attempt.r#gen, attempt.id, now],
     ));
-    Ok(())
+    let owner = core::ExecutionScope::TaskAttempt {
+        task_id: attempt.task.clone(),
+        r#gen: attempt.r#gen,
+        attempt_id: attempt.id.clone(),
+    };
+    corrections::supersede_stored_corrections_tx(tx, &owner, None)
 }
 
 /// Require a scope to name the currently authorized, live Task Attempt.

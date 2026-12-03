@@ -501,21 +501,27 @@ impl Router {
 
     async fn dispatch_task_detector_steer(&self, steer: &TaskDetectorSteer) -> Result<()> {
         let (outcome, turn_id) = if steer.state == TaskDispatchState::Planned {
-            let budget = self
+            let input = self
                 .inner
                 .store
                 .lock()
                 .await
-                .begin_task_detector_steer(steer, now_ms())?;
-            let Some(turn_config) = budget else {
+                .begin_task_detector_steer(steer,
+                    "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
+                    now_ms())?;
+            let Some(input) = input else {
                 return Ok(());
             };
-            match self.inner.plugin_host.send_task_detector_steer(
-                &steer.scope, &steer.op_id, &steer.previous_turn_id, turn_config,
-                "Swarm observed 15 finished turns with unchanged work and check evidence. Reassess your approach and take a concrete next step toward the Task criteria.",
-            ).await {
+            match self
+                .inner
+                .plugin_host
+                .send_task_input(&steer.op_id, &input)
+                .await
+            {
                 Ok(turn_id) => (TaskDispatchState::Applied, Some(turn_id)),
-                Err(error) if error.code == ErrorCode::NativeNotDispatched => (TaskDispatchState::Refused, None),
+                Err(error) if error.code == ErrorCode::NativeNotDispatched => {
+                    (TaskDispatchState::Refused, None)
+                }
                 Err(_) => (TaskDispatchState::Unknown, None),
             }
         } else {
@@ -1359,18 +1365,18 @@ impl Router {
 
     async fn send_task_revision_initial_turn(&self, scope: &CommandScope) -> Result<()> {
         let turn_op_id = format!("task-turn-{}", scope.op_id);
-        let turn_config = {
+        let input = {
             let mut store = self.inner.store.lock().await;
             store.ensure_task_control_durable()?;
-            store.begin_task_initial_turn(scope, &turn_op_id, now_ms())?
+            store.begin_task_initial_turn(scope, &turn_op_id, TASK_INITIAL_INPUT, now_ms())?
         };
-        let Some(turn_config) = turn_config else {
+        let Some(input) = input else {
             return Ok(());
         };
         let turn_id = match self
             .inner
             .plugin_host
-            .send_task_revision_turn(scope, &turn_op_id, TASK_INITIAL_INPUT, turn_config)
+            .send_task_input(&turn_op_id, &input)
             .await
         {
             Ok(turn_id) => turn_id,

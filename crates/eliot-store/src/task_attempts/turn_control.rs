@@ -15,6 +15,8 @@ pub struct TaskTurnAdmission {
     pub receipt: TaskTurnControlReceipt,
     interrupt: bool,
     dispatch_digest: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    correction_text: Option<String>,
 }
 
 impl TaskTurnAdmission {
@@ -42,7 +44,10 @@ impl TaskTurnAdmission {
         if data["code"] != "task_turn_control_receipt"
             || receipt.scope != self.receipt.scope
             || receipt.turn_id != self.receipt.turn_id
-            || receipt.state == TaskTurnControlState::Unknown
+            || matches!(
+                receipt.state,
+                TaskTurnControlState::Unknown | TaskTurnControlState::Queued
+            )
             || receipt.terminal_outcome.is_some()
         {
             return Err(invalid_receipt());
@@ -116,11 +121,15 @@ impl Store {
                 events: Vec::new(),
             });
         }
-        self.task_write(|tx| admission.commit_with(tx, |tx, _| {
+        self.task_write(|tx| admission.commit_with(tx, |tx, payload| {
             require_current_task_scope_on(tx, &scope)?;
             let runtime = task_source_runtime_on(tx, &scope)?.ok_or_else(no_live_turn)?;
-            let (turn_id, identity): (String, String) = db!(tx.query_row(
-                "SELECT c.turn_id,c.process_identity_json
+            let (turn_id, identity, finished): (String, String, bool) = db!(tx.query_row(
+                "SELECT c.turn_id,c.process_identity_json,
+                   EXISTS(SELECT 1 FROM events e WHERE e.runtime_id=?4
+                      AND e.task_id=c.task_id AND e.task_gen=c.gen AND e.attempt_id=c.attempt_id
+                      AND e.source='runtime' AND e.kind='turn.completed'
+                      AND json_extract(e.data,'$.turn_id')=c.turn_id)
                  FROM task_attempt_custody c JOIN task_attempts a ON a.attempt_id=c.attempt_id
                  WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3
                    AND a.status='running' AND c.turn_start_state='applied'
@@ -129,14 +138,23 @@ impl Store {
                       AND s.state IN ('sending','unknown'))
                    AND NOT EXISTS(SELECT 1 FROM task_runtime_intents r WHERE r.attempt_id=c.attempt_id
                       AND r.kind='revision_changed' AND r.state IN ('planned','sending','unknown'))
-                   AND NOT EXISTS(SELECT 1 FROM events e WHERE e.runtime_id=?4
-                      AND e.task_id=c.task_id AND e.task_gen=c.gen AND e.attempt_id=c.attempt_id
-                      AND e.source='runtime' AND e.kind='turn.completed'
-                      AND json_extract(e.data,'$.turn_id')=c.turn_id)",
+                ",
                 params![scope.task, scope.r#gen, scope.attempt_id, runtime.op_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()).ok_or_else(no_live_turn)?;
             let interrupt = matches!(action, TaskTurnAction::Interrupt);
+            if finished && interrupt {
+                return Err(no_live_turn());
+            }
+            let correction_text = match &action {
+                TaskTurnAction::Steer { text } => Some(text.clone()),
+                TaskTurnAction::Interrupt => None,
+            };
+            if finished {
+                let digest = core::canonical_json_sha256(payload)
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Task correction Envelope digest failed"))?;
+                super::corrections::queue_correction_tx(tx, &runtime, &scope, digest)?;
+            }
             let command = TaskTurnCommand { scope, runtime_id: runtime.op_id.clone(), turn_id, action };
             command.validate()?;
             let dispatch_digest = core::canonical_json_sha256(&admission_response(&command)?)
@@ -147,15 +165,17 @@ impl Store {
                 receipt: TaskTurnControlReceipt {
                     scope: command.scope,
                     turn_id: command.turn_id,
-                    state: TaskTurnControlState::Unknown,
+                    state: if finished { TaskTurnControlState::Queued } else { TaskTurnControlState::Unknown },
                     terminal_outcome: None,
                 },
                 interrupt,
                 dispatch_digest,
+                correction_text: None,
             };
+            let retained = TaskTurnAdmission { correction_text, ..response.clone() };
             Ok(TaskAdmissionOutcome {
                 task_id: response.receipt.scope.task.clone(),
-                receipt: admission_response(&response)?,
+                receipt: admission_response(&retained)?,
                 response,
                 event_kind: "task.turn_control_admitted",
                 events: Vec::new(),
@@ -179,6 +199,22 @@ impl Store {
         pending: Option<TaskTurnControlReceipt>,
     ) -> Result<TaskTurnControlReceipt> {
         self.ensure_committed_reads()?;
+        if let Some((state, turn_id)) =
+            super::corrections::correction_result_on(&self.connection, admission)?
+        {
+            if state == TaskTurnControlState::Unknown
+                && let Some(pending) =
+                    pending.filter(|receipt| receipt.state == TaskTurnControlState::Applied)
+            {
+                return Ok(pending);
+            }
+            let mut receipt = admission.receipt.clone();
+            receipt.state = state;
+            if let Some(turn_id) = turn_id {
+                receipt.turn_id = turn_id;
+            }
+            return Ok(receipt);
+        }
         let source =
             self.restore_task_source_fact(&admission.runtime, &admission.receipt.native_id())?;
         let mut receipt = match source {
@@ -243,15 +279,16 @@ fn turn_admission_on(
 }
 
 pub(crate) fn validate_turn_control_fact(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     runtime: &CommandScope,
     source: &CommandScope,
     event: &NativeEvent,
+    current: bool,
 ) -> Result<()> {
     let receipt: TaskTurnControlReceipt =
         serde_json::from_value(event.data["receipt"].clone()).map_err(|_| invalid_receipt())?;
     let admission =
-        turn_admission_on(conn, &source.task, &receipt.scope.op_id)?.ok_or_else(invalid_receipt)?;
+        turn_admission_on(tx, &source.task, &receipt.scope.op_id)?.ok_or_else(invalid_receipt)?;
     if &admission.runtime != runtime
         || receipt.scope.rev != source.rev
         || event.native_id != receipt.native_id()
@@ -259,7 +296,45 @@ pub(crate) fn validate_turn_control_fact(
         return Err(invalid_receipt());
     }
     admission.decode_source_receipt(&event.data)?;
+    if current
+        && receipt.state == TaskTurnControlState::Unsupported
+        && admission.correction_text.is_some()
+    {
+        let digest: Vec<u8> = db!(tx.query_row(
+            "SELECT digest FROM task_admissions WHERE id=?1",
+            [&receipt.scope.op_id],
+            |row| row.get(0)
+        ));
+        super::corrections::queue_correction_tx(
+            tx,
+            runtime,
+            &receipt.scope,
+            digest.try_into().map_err(|_| invalid_receipt())?,
+        )?;
+    }
     Ok(())
+}
+
+pub(super) fn retained_correction_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    binding: &core::TaskCorrectionBinding,
+) -> Result<(String, i64)> {
+    let (receipt, digest, at): (String, Vec<u8>, i64) = db!(conn.query_row(
+        "SELECT receipt,digest,created_at FROM task_admissions WHERE id=?1 AND task_id=?2
+           AND principal='owner' AND method='task.steer'",
+        params![binding.envelope_id, scope.task],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ));
+    let admission: TaskTurnAdmission = decode(&receipt)?;
+    if digest != binding.envelope_digest
+        || admission.receipt.scope.execution_scope() != scope.execution_scope()
+        || admission.receipt.scope.rev != scope.rev
+        || admission.receipt.scope.op_id != binding.envelope_id
+    {
+        return Err(invalid_receipt());
+    }
+    Ok((admission.correction_text.ok_or_else(invalid_receipt)?, at))
 }
 
 fn invalid_receipt() -> Error {

@@ -1,0 +1,410 @@
+//! Task correction Deliveries in the existing Runtime outbox.
+
+use super::*;
+use eliot_core::{TaskAttemptInitialSendParams, TaskCorrectionBinding, TaskInputCorrections};
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct CorrectionDelivery {
+    envelope: TaskCorrectionBinding,
+    rev: i64,
+    state: DeliveryState,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum DeliveryState {
+    Stored,
+    Superseded,
+    Sending { input: InputFence },
+    Applied { input: InputFence, turn_id: String },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct InputFence {
+    runtime: CommandScope,
+    scope: CommandScope,
+    operation_id: String,
+    digest: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputReceipt {
+    code: String,
+    input: TaskInputCorrections,
+    turn_id: String,
+}
+
+impl InputReceipt {
+    fn decode(event: &core::NativeEvent) -> Result<Self> {
+        let receipt: Self =
+            serde_json::from_value(event.data.clone()).map_err(|_| invalid_receipt())?;
+        if event.kind != "turn.notice"
+            || receipt.code != "task_correction_receipt"
+            || receipt.input.native_id() != event.native_id
+            || receipt.input.deliveries.is_empty()
+        {
+            return Err(invalid_receipt());
+        }
+        super::runtime::require_native_key(&receipt.turn_id, "turn_id")?;
+        Ok(receipt)
+    }
+}
+
+pub struct TaskCorrectionReadback {
+    input: InputFence,
+    deliveries: Vec<TaskCorrectionBinding>,
+}
+
+impl TaskCorrectionReadback {
+    pub fn runtime(&self) -> &CommandScope {
+        &self.input.runtime
+    }
+
+    pub fn read_batch(&self, batch: &core::TaskSourceBatch) -> Result<Option<String>> {
+        let native_id = format!("task-input:{}", self.input.operation_id);
+        let Some(event) = batch
+            .events
+            .iter()
+            .find(|event| event.native_id == native_id)
+        else {
+            return Ok(None);
+        };
+        let mut receipt = InputReceipt::decode(event)?;
+        receipt
+            .input
+            .deliveries
+            .sort_unstable_by(|a, b| a.envelope_id.cmp(&b.envelope_id));
+        if batch.scope != self.input.scope || receipt.input.deliveries != self.deliveries {
+            return Err(invalid_receipt());
+        }
+        Ok(Some(receipt.turn_id))
+    }
+}
+
+fn invalid_receipt() -> Error {
+    Error::new(
+        ErrorCode::SourceIntegrity,
+        "Task correction receipt does not match its frozen input",
+    )
+}
+
+fn outboxes_on(
+    conn: &Connection,
+    owner: &core::ExecutionScope,
+) -> Result<Vec<(String, TaskIntentReason)>> {
+    let core::ExecutionScope::TaskAttempt {
+        task_id,
+        r#gen,
+        attempt_id,
+    } = owner
+    else {
+        return Err(invalid_receipt());
+    };
+    let mut rows = db!(conn.prepare(
+        "SELECT op_id,reason FROM task_runtime_intents
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
+           AND CASE WHEN json_valid(reason) THEN json_type(reason,'$.corrections')='array' ELSE 0 END"
+    ));
+    let rows = db!(rows.query_map(params![task_id, r#gen, attempt_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }));
+    rows.map(|row| {
+        let (id, reason) = row.map_err(sql_error)?;
+        Ok((id, TaskIntentReason::read(Some(reason))?))
+    })
+    .collect()
+}
+
+pub(super) fn queue_correction_tx(
+    tx: &Transaction<'_>,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+    envelope_digest: [u8; 32],
+) -> Result<()> {
+    let raw: Option<String> = db!(tx.query_row(
+        "SELECT reason FROM task_runtime_intents WHERE op_id=?1 AND scope_json=?2 AND kind='start'",
+        params![runtime.op_id, encode_json(runtime)?],
+        |row| row.get(0),
+    ));
+    if runtime.execution_scope() != scope.execution_scope() {
+        return Err(invalid_receipt());
+    }
+    let mut reason = TaskIntentReason::read(raw)?;
+    if !reason
+        .corrections
+        .iter()
+        .any(|entry| entry.envelope.envelope_id == scope.op_id)
+    {
+        reason.corrections.push(CorrectionDelivery {
+            envelope: TaskCorrectionBinding {
+                envelope_id: scope.op_id.clone(),
+                envelope_digest,
+            },
+            rev: scope.rev,
+            state: DeliveryState::Stored,
+        });
+        write_task_intent_reason_tx(tx, &runtime.op_id, &reason)?;
+    }
+    Ok(())
+}
+
+pub(super) fn pick_task_corrections_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    operation_id: &str,
+    mut request: TaskAttemptInitialSendParams,
+) -> Result<TaskAttemptInitialSendParams> {
+    let mut outboxes = outboxes_on(tx, &scope.execution_scope())?;
+    let mut pending = Vec::new();
+    for (row, (_, reason)) in outboxes.iter().enumerate() {
+        for (index, delivery) in reason.corrections.iter().enumerate() {
+            if delivery.rev == scope.rev && matches!(delivery.state, DeliveryState::Stored) {
+                let (text, admitted_at) =
+                    super::turn_control::retained_correction_on(tx, scope, &delivery.envelope)?;
+                pending.push((
+                    admitted_at,
+                    delivery.envelope.envelope_id.clone(),
+                    row,
+                    index,
+                    text,
+                ));
+            }
+        }
+    }
+    if pending.is_empty() {
+        return Ok(request);
+    }
+    pending.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    let runtime = task_source_runtime_on(tx, scope)?.ok_or_else(invalid_receipt)?;
+    let mut selected = Vec::new();
+    let mut changed = std::collections::BTreeSet::new();
+    let mut bindings = Vec::new();
+    let mut bytes = 0;
+    for (_, _, row, index, text) in pending.into_iter().take(32) {
+        bytes += text.len();
+        if bytes > core::limits::MAX_TEXT_BYTES {
+            break;
+        }
+        let delivery = &outboxes[row].1.corrections[index];
+        bindings.push(delivery.envelope.clone());
+        request.correction_texts.push(text);
+        selected.push((row, index));
+        changed.insert(row);
+    }
+    request.corrections = Some(TaskInputCorrections {
+        operation_id: operation_id.to_owned(),
+        deliveries: bindings,
+    });
+    request.validate()?;
+    let digest = core::canonical_json_sha256(
+        &serde_json::to_value(&request).map_err(|_| invalid_receipt())?,
+    )
+    .map_err(|_| invalid_receipt())?;
+    let input = InputFence {
+        runtime,
+        scope: scope.clone(),
+        operation_id: operation_id.to_owned(),
+        digest,
+    };
+    for (row, index) in selected {
+        outboxes[row].1.corrections[index].state = DeliveryState::Sending {
+            input: input.clone(),
+        };
+    }
+    for row in changed {
+        let (id, reason) = &outboxes[row];
+        write_task_intent_reason_tx(tx, id, reason)?;
+    }
+    Ok(request)
+}
+
+pub(crate) fn settle_task_input_corrections(
+    tx: &Transaction<'_>,
+    runtime: &CommandScope,
+    scope: &CommandScope,
+    event: &core::NativeEvent,
+) -> Result<()> {
+    let receipt = InputReceipt::decode(event)?;
+    let mut count = 0;
+    for (id, mut reason) in outboxes_on(tx, &scope.execution_scope())? {
+        let mut changed = false;
+        for delivery in &mut reason.corrections {
+            let (input, applied) = match &delivery.state {
+                DeliveryState::Sending { input } => (input, None),
+                DeliveryState::Applied { input, turn_id } => (input, Some(turn_id)),
+                _ => continue,
+            };
+            if input.runtime != *runtime
+                || input.scope != *scope
+                || input.operation_id != receipt.input.operation_id
+            {
+                continue;
+            }
+            if !receipt.input.deliveries.contains(&delivery.envelope)
+                || applied.is_some_and(|turn| *turn != receipt.turn_id)
+            {
+                return Err(invalid_receipt());
+            }
+            count += 1;
+            if applied.is_none() {
+                delivery.state = DeliveryState::Applied {
+                    input: input.clone(),
+                    turn_id: receipt.turn_id.clone(),
+                };
+                changed = true;
+            }
+        }
+        if changed {
+            write_task_intent_reason_tx(tx, &id, &reason)?;
+        }
+    }
+    if count != receipt.input.deliveries.len() {
+        return Err(invalid_receipt());
+    }
+    Ok(())
+}
+
+pub(super) fn correction_result_on(
+    conn: &Connection,
+    admission: &super::TaskTurnAdmission,
+) -> Result<Option<(core::api::TaskTurnControlState, Option<String>)>> {
+    use eliot_core::api::TaskTurnControlState;
+    let scope = &admission.receipt.scope;
+    let reason: Option<String> = db!(conn
+        .query_row(
+            "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+            [&admission.runtime.op_id],
+            |row| row.get(0),
+        )
+        .optional())
+    .flatten();
+    let delivery = TaskIntentReason::read(reason)?
+        .corrections
+        .into_iter()
+        .find(|delivery| delivery.envelope.envelope_id == scope.op_id && delivery.rev == scope.rev);
+    Ok(delivery.map(|delivery| match delivery.state {
+        DeliveryState::Stored => (TaskTurnControlState::Queued, None),
+        DeliveryState::Sending { .. } => (TaskTurnControlState::Unknown, None),
+        DeliveryState::Applied { turn_id, .. } => (TaskTurnControlState::Applied, Some(turn_id)),
+        DeliveryState::Superseded => (TaskTurnControlState::Refused, None),
+    }))
+}
+
+pub(super) fn supersede_stored_corrections_tx(
+    tx: &Transaction<'_>,
+    owner: &core::ExecutionScope,
+    before_rev: Option<i64>,
+) -> Result<()> {
+    for (id, mut reason) in outboxes_on(tx, owner)? {
+        let mut changed = false;
+        for delivery in &mut reason.corrections {
+            if matches!(delivery.state, DeliveryState::Stored)
+                && before_rev.is_none_or(|rev| delivery.rev < rev)
+            {
+                delivery.state = DeliveryState::Superseded;
+                changed = true;
+            }
+        }
+        if changed {
+            write_task_intent_reason_tx(tx, &id, &reason)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn supersede_revoked_corrections_tx(tx: &Transaction<'_>, task: &str) -> Result<()> {
+    let owners = {
+        let mut statement = db!(tx.prepare(
+            "SELECT DISTINCT i.gen,i.attempt_id FROM task_runtime_intents i
+             JOIN tasks t ON t.id=i.task_id WHERE i.task_id=?1 AND i.kind='start'
+               AND (t.status IN ('done','cancelled') OR t.current_attempt_id IS NOT i.attempt_id OR t.gen<>i.gen)
+               AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(i.reason)
+                       THEN json_extract(i.reason,'$.corrections') END) d
+                   WHERE json_extract(d.value,'$.state.state')='stored')"
+        ));
+        db!(statement.query_map([task], |row| Ok((row.get(0)?, row.get(1)?))))
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()
+            .map_err(sql_error)?
+    };
+    for (generation, attempt_id) in owners {
+        supersede_stored_corrections_tx(
+            tx,
+            &core::ExecutionScope::TaskAttempt {
+                task_id: task.to_owned(),
+                r#gen: generation,
+                attempt_id,
+            },
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn task_correction_readback(
+        &self,
+        admission: &super::TaskTurnAdmission,
+    ) -> Result<Option<TaskCorrectionReadback>> {
+        self.ensure_committed_reads()?;
+        let scope = &admission.receipt.scope;
+        let outboxes = outboxes_on(&self.connection, &scope.execution_scope())?;
+        let Some(input) = outboxes
+            .iter()
+            .flat_map(|(_, reason)| &reason.corrections)
+            .find_map(|entry| match &entry.state {
+                DeliveryState::Sending { input }
+                    if entry.envelope.envelope_id == scope.op_id && entry.rev == scope.rev =>
+                {
+                    Some(input.clone())
+                }
+                _ => None,
+            })
+        else {
+            return Ok(None);
+        };
+        let mut deliveries: Vec<_> = outboxes
+            .into_iter()
+            .flat_map(|(_, reason)| reason.corrections)
+            .filter_map(|entry| match entry.state {
+                DeliveryState::Sending { input: bound }
+                | DeliveryState::Applied { input: bound, .. }
+                    if bound == input =>
+                {
+                    Some(entry.envelope)
+                }
+                _ => None,
+            })
+            .collect();
+        deliveries.sort_unstable_by(|a, b| a.envelope_id.cmp(&b.envelope_id));
+        Ok(Some(TaskCorrectionReadback { input, deliveries }))
+    }
+
+    pub fn prove_task_correction_dispatch(
+        &self,
+        runtime: &CommandScope,
+        operation: &str,
+        rev: i64,
+        digest: &[u8; 32],
+        terminal: bool,
+    ) -> Result<Option<bool>> {
+        self.ensure_committed_reads()?;
+        let mut found = None;
+        for (_, reason) in outboxes_on(&self.connection, &runtime.execution_scope())? {
+            for entry in reason.corrections {
+                let (input, settled) = match entry.state {
+                    DeliveryState::Sending { input } => (input, false),
+                    DeliveryState::Applied { input, .. } => (input, true),
+                    _ => continue,
+                };
+                if input.operation_id == operation && input.runtime == *runtime {
+                    if input.scope.rev != rev || &input.digest != digest || terminal && !settled {
+                        return Ok(Some(false));
+                    }
+                    found = Some(true);
+                }
+            }
+        }
+        Ok(found)
+    }
+}
