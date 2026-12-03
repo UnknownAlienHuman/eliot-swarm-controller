@@ -101,6 +101,7 @@ pub fn declaration() -> HarnessCapabilities {
             TaskRouteCapability::ResumeSessionById,
         ],
         stream_failure_closes_input: true,
+        agent_runtime_deadlines: true,
         legacy_pre_write_refusals: &[LegacyPreWriteRefusal::SendSourceGate {
             location: SEND_SOURCE_GATE_LOCATION,
             origin_evidence: SEND_SOURCE_GATE_EVIDENCE,

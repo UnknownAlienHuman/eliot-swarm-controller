@@ -17,19 +17,22 @@
 **Статус.** Runtime adoption and platform stop evidence are Stage 6 targets. Current boot recovery reads committed Task intents before dispatch and uses the retained custody proof and same-session resume path. The Windows daemon runs as a per-user scheduled task. [Measured status](../STATUS.md).
 
 Донор: `crates/eliot-daemon/src/router/goals.rs`, `automation.rs` (событийное пробуждение), `platform/`, `startup.rs`, `workspaces.rs` (платформенные операции); границы переноса — [code-map.toml](../code-map.toml). Stage 6 source anchors at the opening base are `crates/eliot-daemon/src/router/command/task_execution.rs:80`, `crates/eliot-daemon/src/router/command/task_execution.rs:514`, `crates/eliot/src/cli/autostart/windows.rs:96`.
+The native Linux installation enables the optional user unit at [autostart/linux.rs:65](../../../crates/eliot/src/cli/autostart/linux.rs#L65) and writes the daemon-only foreground command and retry policy at [autostart/linux.rs:290](../../../crates/eliot/src/cli/autostart/linux.rs#L290). The daemon takes the exclusive data-directory lock at [daemon.rs:236](../../../crates/eliot-daemon/src/daemon.rs#L236).
 
 ## Дерево супервизии
 
 | Участник | Что наблюдает | При отказе |
 | --- | --- | --- |
-| Служба ОС | Процесс демона | Перезапуск с лимитом, затем независимое уведомление |
+| OS service or container supervisor | Процесс демона | Перезапуск с лимитом, затем независимое уведомление |
 | Демон | Writer, контроллеры, API | Отказ writer закрывает dispatch и завершает демон; прочие акторы перезапускаются независимо |
 | Harness supervisor | Actor и Runtime каждого immutable ExecutionScope | Переподключение либо подтверждение смерти и resume |
 | Интегратор на репозиторий | Очередь и check runner | Сверка незавершённого шага; чужие репозитории продолжают |
 | Runtime вне дерева демона | Харнесс, его процессы и дедлайны | Контракт A: смерть runtime прерывает исполнение, работа остаётся в Task и Git |
 | Forge process | Короткий forge/Git вызов | Изолированная Git-конфигурация и явно выбранная auth; ответ или unknown по записанному шагу |
 
-Служба ОС запускает демон в среде пользователя: systemd user на Linux, задача Task Scheduler на Windows. В локальном профиле Runtime и forge process запускаются отдельными процессами под той же учётной записью; отдельная ОС-учётка не требуется и не заявляется как граница. При настроенном App token он остаётся в forge process и не передаётся агенту, но отдельный процесс того же пользователя не защищён от произвольного hostile same-user кода. Hardened deployment может выделить forge process отдельную ОС-учётку. macOS не допускается до платформенной квалификации этапа 6.
+Windows uses a per-user Task Scheduler task. On the supported Linux image, Docker runs `swarm daemon --foreground` under its PID 1 helper today. Docker's restart policy restarts the container as a whole. Stage 6 item 6 adopts the same Runtime after a daemon-only replacement inside a still-running container, using the supervisor and shared readback in [runtime.md](runtime.md#граница-отказа). The optional native Linux installer still enables one foreground daemon unit under the user's systemd manager with its default group-wide teardown. [docker/Dockerfile:84](../../../docker/Dockerfile#L84), [docker/README.md:9](../../../docker/README.md#L9), [docker/README.md:25](../../../docker/README.md#L25), [systemd.kill](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=).
+
+В локальном профиле Runtime и forge process запускаются отдельными процессами под той же учётной записью; отдельная ОС-учётка не требуется и не заявляется как граница. При настроенном App token он остаётся в forge process и не передаётся агенту, но отдельный процесс того же пользователя не защищён от произвольного hostile same-user кода. Hardened deployment может выделить forge process отдельную ОС-учётку. macOS не допускается до платформенной квалификации этапа 6.
 
 Стартовые пределы: агент — не больше 3 падений за скользящие 10 минут; systemd — 4 запуска за 4 минуты с паузой 60 секунд; Windows — 3 перезапуска через минуту. Это политика, не измеренный оптимум. Исчерпание лимита агента даёт Stop restart_limit, Hold cooldown и разбор, а не бесконечный локальный retry. Исчерпание лимита демона вызывает `swarm notify` вне демона.
 
@@ -104,4 +107,4 @@ graph TD
 
 ## Приёмка
 
-Сценарии [1–3, 6–7, 12, 16, 22–24](scenarios.md): демон переживает отдельный отказ actor; рестарт не заменяет живые Attempt; поздний запуск не пишет в чужое место; независимый репозиторий продолжает при проблеме одного интегратора. Перезапуск службы и Windows custody проверяются на реальных ОС, не по компиляции.
+Сценарии [1–3, 6–7, 12, 16, 22–24](scenarios.md): демон переживает отдельный отказ actor; рестарт не заменяет живые Attempt; поздний запуск не пишет в чужое место; независимый репозиторий продолжает при проблеме одного интегратора. Qualify scheduled-task restart and Runtime custody on Windows. In the supported Linux image qualify daemon-only replacement and recovery after container restart.
