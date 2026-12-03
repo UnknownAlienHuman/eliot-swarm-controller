@@ -185,72 +185,34 @@ pub(crate) fn spawn_detached(
     Ok((child, identity))
 }
 
+use super::super::runtime_protocol::{Bootstrap, Hello, read_record};
 use eliot_plugin::{Peer, PeerClient, RpcRequest, peer::journal::Binding};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, timeout_at};
 
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_BOOTSTRAP_BYTES: usize = 16 * 1024;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Bootstrap {
-    pub binding: Binding,
-    pub job_name: String,
-    pub boot_id: String,
-    data_scope: String,
-    proof_key: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Hello {
+pub(crate) fn new_bootstrap(
     binding: Binding,
-    process: ProcessIdentity,
+    job_name: String,
+    data_scope: String,
+    owner_token: &str,
+) -> Result<Bootstrap> {
+    Bootstrap::new(
+        binding,
+        job_name,
+        data_scope,
+        owner_token,
+        boot_id()?.clone(),
+    )
 }
 
 impl Bootstrap {
-    pub(crate) fn new(
-        binding: Binding,
-        job_name: String,
-        data_scope: String,
-        owner_token: &str,
-    ) -> Result<Self> {
-        let material = serde_json::to_vec(&(
-            "runtime attach v1",
-            &binding,
-            &job_name,
-            &data_scope,
-            owner_token,
-        ))
-        .map_err(|_| Error::new(ErrorCode::Internal, "encode Runtime attachment binding"))?;
-        Ok(Self {
-            binding,
-            job_name,
-            boot_id: boot_id()?.clone(),
-            data_scope,
-            proof_key: eliot_core::task_revision_digest(&material),
-        })
-    }
-
-    pub(crate) fn source_credential(&self) -> String {
-        eliot_core::task_revision_digest(format!("runtime source v1:{}", self.proof_key).as_bytes())
-    }
-
     fn pipe_name(&self) -> Result<String> {
-        let material = serde_json::to_vec(&(&self.job_name, &self.binding, &self.data_scope))
-            .map_err(|_| Error::new(ErrorCode::Internal, "encode Runtime pipe binding"))?;
         Ok(format!(
             r"\\.\pipe\swarm-runtime-{}",
-            eliot_core::task_revision_digest(&material)
+            self.endpoint_digest()?
         ))
-    }
-
-    pub(crate) async fn send(&self, input: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-        write_record(input, self).await
     }
 
     pub(crate) async fn attach(
@@ -299,14 +261,7 @@ impl Bootstrap {
         }
         let pipe = &mut stream;
         timeout_at(started + ATTACH_TIMEOUT, async move {
-            write_record(pipe, &self.proof_key).await?;
-            let hello: Hello = read_record(pipe).await?;
-            if hello.binding != self.binding || &hello.process != identity {
-                return Err(Error::new(
-                    ErrorCode::ScopeMismatch,
-                    "Runtime pipe did not prove the original start, boot and process birth",
-                ));
-            }
+            self.authenticate(pipe, identity).await?;
             if process.try_wait()?.is_some() {
                 return Err(Error::new(
                     ErrorCode::ProcessGone,
@@ -344,19 +299,12 @@ where
     let server = super::create_pipe_server(&endpoint, true)?;
     let job = super::Job::new_named_kill_on_close(&bootstrap.job_name)?;
     let hello = Hello {
-        binding: bootstrap.binding,
+        binding: bootstrap.binding.clone(),
         process,
     };
     let (request, receive) = mpsc::channel(16);
     let (connection, watch) = watch::channel(None);
-    let driver = serve_attachments(
-        server,
-        &endpoint,
-        &bootstrap.proof_key,
-        &hello,
-        &request,
-        &connection,
-    );
+    let driver = serve_attachments(server, &endpoint, &bootstrap, &hello, &request, &connection);
     let adapter = eliot_plugin::native_transport::with_runtime_spawner(
         Box::new(move |command| {
             crate::platform::custody::spawn_windows_job_child(command, &job, true, |_| Ok(()))
@@ -545,7 +493,7 @@ fn query_boot_id() -> Result<String> {
 async fn serve_attachments(
     mut server: NamedPipeServer,
     endpoint: &str,
-    proof_key: &str,
+    bootstrap: &Bootstrap,
     hello: &Hello,
     requests: &mpsc::Sender<(RpcRequest, PeerClient)>,
     connection: &watch::Sender<Option<PeerClient>>,
@@ -568,16 +516,7 @@ async fn serve_attachments(
                 .await
                 .map_err(|error| io_error("accept Runtime attachment", error))?;
         }
-        let handshake = async {
-            let proof: String = read_record(&mut server).await?;
-            if proof != proof_key {
-                return Err(Error::new(
-                    ErrorCode::NotAllowed,
-                    "Runtime attachment authentication failed",
-                ));
-            }
-            write_record(&mut server, hello).await
-        };
+        let handshake = async { bootstrap.serve_handshake(&mut server, hello).await };
         if matches!(
             tokio::time::timeout(ATTACH_TIMEOUT, handshake).await,
             Ok(Ok(()))
@@ -595,52 +534,6 @@ async fn serve_attachments(
                 .map_err(|error| io_error("reject Runtime attachment", error))?;
         }
     }
-}
-
-async fn write_record(
-    stream: &mut (impl AsyncWrite + Unpin),
-    value: &impl Serialize,
-) -> Result<()> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(|_| Error::new(ErrorCode::Internal, "encode Runtime attachment frame"))?;
-    if bytes.len() > MAX_BOOTSTRAP_BYTES {
-        return Err(Error::new(
-            ErrorCode::InvalidFrame,
-            "oversized Runtime attachment frame",
-        ));
-    }
-    stream
-        .write_u32(bytes.len() as u32)
-        .await
-        .map_err(|error| io_error("write Runtime attachment size", error))?;
-    stream
-        .write_all(&bytes)
-        .await
-        .map_err(|error| io_error("write Runtime attachment frame", error))?;
-    stream
-        .flush()
-        .await
-        .map_err(|error| io_error("flush Runtime attachment frame", error))
-}
-
-async fn read_record<T: DeserializeOwned>(stream: &mut (impl AsyncRead + Unpin)) -> Result<T> {
-    let size = stream
-        .read_u32()
-        .await
-        .map_err(|error| io_error("read Runtime attachment size", error))? as usize;
-    if size > MAX_BOOTSTRAP_BYTES {
-        return Err(Error::new(
-            ErrorCode::InvalidFrame,
-            "oversized Runtime attachment frame",
-        ));
-    }
-    let mut bytes = vec![0; size];
-    stream
-        .read_exact(&mut bytes)
-        .await
-        .map_err(|error| io_error("read Runtime attachment frame", error))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| Error::new(ErrorCode::InvalidFrame, "invalid Runtime attachment frame"))
 }
 
 pub(crate) fn pipe_server_pid(

@@ -1929,6 +1929,33 @@ why = "перечисление имён NTFS для регенерируемы�
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-daemon/src/platform/runtime_protocol.rs"
+fate = "keep"
+stage = 6
+target = "runtime.md"
+take = "Shared authenticated Runtime attachment records."
+why = "Windows and Linux verify the same retained start and execution scope."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/platform/unix/runtime.rs"
+fate = "keep"
+stage = 6
+target = "runtime.md"
+take = "Container Runtime process identity and Unix attachment."
+why = "Binds process birth and attachment to the supervised Linux PID namespace."
+src = "checked"
+
+[[entry]]
+path = "crates/eliot-daemon/src/platform/unix/supervisor.rs"
+fate = "keep"
+stage = 6
+target = "runtime.md"
+take = "Unprivileged Docker process supervision and committed update handoff."
+why = "Keeps daemon and Runtime lifetimes separate inside the supported image."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-daemon/src/platform/unix.rs"
 fate = "keep"
 stage = 0
@@ -4522,6 +4549,15 @@ why = "The Task owner records the same control receipt for live calls and recove
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/task_attempts/turn_control.rs"
+fate = "keep"
+stage = 7
+target = "runtime.md"
+take = "Bind live Task controls to the current Attempt, Runtime and native turn at admission."
+why = "The original control receipt is read through the existing Task admission and Runtime evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/schema.rs"
 fate = "rewrite"
 stage = 7
@@ -4830,7 +4866,7 @@ target = "runtime.md"
 take = "Keep bounded daemon restarts and group-wide service teardown. Launch Runtime in a separately owned user unit."
 why = "The current generated user unit runs the daemon. A separate Runtime unit lets systemd retain family custody across daemon restart."
 src = "checked"
-edits = [{ stage = 6, what = "Preserve group-wide teardown and the restart budget on the daemon user unit. Qualify Runtime in an independent user service. Report confirmed restart exhaustion outside the daemon.", refs = ["crates/eliot/src/cli/autostart/linux.rs:34", "crates/eliot/src/cli/autostart/linux.rs:290", "crates/eliot/src/cli/autostart/linux.rs:388", "crates/eliot/src/cli/autostart/linux.rs:518"] }]
+edits = [{ stage = 6, what = "Preserve group-wide teardown and the restart budget on the native daemon user unit. Report confirmed restart exhaustion outside the daemon.", refs = ["crates/eliot/src/cli/autostart/linux.rs:34", "crates/eliot/src/cli/autostart/linux.rs:290", "crates/eliot/src/cli/autostart/linux.rs:388", "crates/eliot/src/cli/autostart/linux.rs:518"] }]
 
 [[entry]]
 path = "crates/eliot/src/cli/autostart/windows.rs"

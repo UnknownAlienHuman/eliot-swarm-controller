@@ -19,7 +19,7 @@ pub async fn run_codex() -> eliot_core::Result<()> {
     host::run().await
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub async fn run_attached_codex(
     binding: eliot_plugin::peer::journal::Binding,
     requests: tokio::sync::mpsc::Receiver<(eliot_plugin::RpcRequest, eliot_plugin::PeerClient)>,

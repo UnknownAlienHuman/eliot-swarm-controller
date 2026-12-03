@@ -141,7 +141,7 @@ impl Router {
                         if let Some(task) = task_event_key(&event) {
                             deferred.remove(task);
                             queue.push(task.to_owned());
-                            if matches!(event.kind.as_str(), "task.done" | "task.cancelled")
+                            if terminal_task_event(&event)
                                 && let Some(parent) = self.inner.store.lock().await
                                     .task_aggregate_parent_for_child(task)?
                             {
@@ -612,7 +612,7 @@ impl Router {
     }
 
     async fn reconcile_task_start(&self, intent: &TaskRuntimeIntent) -> Result<()> {
-        self.reconcile_task_start_with_adoption(intent, cfg!(windows))
+        self.reconcile_task_start_with_adoption(intent, cfg!(any(windows, target_os = "linux")))
             .await
     }
 
@@ -663,7 +663,7 @@ impl Router {
         intent: &TaskRuntimeIntent,
         adopt: bool,
     ) -> Result<()> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = adopt;
         let mut readback_scope = None;
         let mut readback_error = None;
@@ -674,7 +674,7 @@ impl Router {
                 store.plan_task_start_readback(&intent.scope, &operation_id(), now_ms())?
             };
             readback_scope = Some(readback.scope.clone());
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             if adopt {
                 match self
                     .inner
@@ -1957,11 +1957,10 @@ fn task_event_key(event: &Event) -> Option<&str> {
 fn shared_task_wake(event: &Event) -> bool {
     event.kind.starts_with("provider.hold_")
         || event.kind.starts_with("capacity.")
+        || terminal_task_event(event)
         || matches!(
             event.kind.as_str(),
-            "task.cancelled"
-                | "task.done"
-                | "task.route_qualified"
+            "task.route_qualified"
                 | "task.launch_failed"
                 | "task.stop_confirmed"
                 | "task.custody_reaped"
@@ -1970,6 +1969,14 @@ fn shared_task_wake(event: &Event) -> bool {
                 | "command.refused"
                 | "command.failed"
         )
+}
+
+fn terminal_task_event(event: &Event) -> bool {
+    matches!(
+        event.kind.as_str(),
+        "task.done" | "task.cancelled" | "task.step_merged" | "task.integration_cancel_applied"
+    ) || (event.kind.starts_with("task.")
+        && matches!(event.data["status"].as_str(), Some("done" | "cancelled")))
 }
 
 async fn next_task_wake(

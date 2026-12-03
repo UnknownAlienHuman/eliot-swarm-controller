@@ -15,6 +15,7 @@ pub(crate) use analysis::accepted_code_review_on;
 mod detector;
 mod infra;
 mod owner_control;
+mod turn_control;
 pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
 pub(super) use detector::record_task_turn_observation_tx;
@@ -35,6 +36,8 @@ use eliot_core::{
 };
 pub use infra::TaskInfraProbe;
 use serde::{Deserialize, Serialize};
+pub use turn_control::TaskTurnAdmission;
+pub(super) use turn_control::validate_turn_control_fact;
 
 impl Store {
     pub fn task_configure_effort(

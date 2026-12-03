@@ -401,7 +401,7 @@ pub(crate) async fn run_launch(
     let no_policy = validate_no_policy(no_policy)?;
     let goal = parse_goal_json(goal_json)?;
     let deadline = wait_deadline(timeout_seconds)?;
-    let args = json!(eliot_core::api::LaunchCommandArgs {
+    let mut args = json!(eliot_core::api::LaunchCommandArgs {
         workspace,
         chat: chat.then_some(true),
         profile,
@@ -422,6 +422,9 @@ pub(crate) async fn run_launch(
         owner_override: owner_override.then_some(true),
         ..Default::default()
     });
+    if !queue && !chat && args.get("parent").is_none() {
+        args["task_intake"] = json!(true);
+    }
     if queue {
         let request = eliot_core::api::LaunchQueueRequest {
             id: mutation_id(id)?,
@@ -441,6 +444,17 @@ pub(crate) async fn run_launch(
     }
     let params = submit_request(id, None, "launch", args)?;
     let submitted = submit_command_at(&data_dir, &params, Some(deadline)).await?;
+    if let Some(receipt) = submitted
+        .outcome
+        .as_ref()
+        .and_then(|value| value.get("task"))
+    {
+        let task: eliot_core::api::TaskMutationResponse =
+            serde_json::from_value(receipt.clone())
+                .map_err(|_| Failure::new(4, "managed launch returned an invalid Task receipt"))?;
+        print_value(&json!(task), json_output);
+        return Ok(0);
+    }
     let submit_exit = response_exit_code(submitted.state);
     if matches!(submit_exit, 1 | 3 | 4) {
         print_value(&submit_value(&submitted)?, json_output);

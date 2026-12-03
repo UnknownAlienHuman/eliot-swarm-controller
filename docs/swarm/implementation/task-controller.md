@@ -58,6 +58,14 @@ retirement uses verified Attempt exit. Legacy Agents drain through their existin
 completion rules and custody. A compatibility blocker is visible to the Owner.
 The durable fence prevents a switched folder from reverting to Agent intake.
 
+An Owner's direct CLI or Fluent launch with a managed Git Goal admits a Task in
+its registered Project. The required workflow check must match the Goal check.
+The launch ID binds the request and the Task receipt, so replay reads the
+same Task even after a policy edit. Task claims own continuation, required
+CheckRuns and review or analysis. Publication settles the change and Workspace
+custody governs retirement. Fluent opens the Task detail by the admitted Task
+ID. An incompatible Goal reports the reason at admission.
+
 ### Запуск Task
 
 1. Прочитать профиль и Git без нативных эффектов; эти данные — предварительные, условия перепроверяются транзакционно.
