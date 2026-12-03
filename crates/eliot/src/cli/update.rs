@@ -1276,7 +1276,7 @@ async fn read_update_stop(
     wait_unknown: bool,
 ) -> Result<bool, Failure> {
     let query = CommandGetRequest::new(&candidate.stop_id);
-    let command = WaitClient::Caller(path)
+    let command = WaitClient::UpdateOwner(path)
         .command_readback(&query, deadline, |command| {
             validate_update_stop(candidate, &command)?;
             Ok((command.state.is_terminal()
