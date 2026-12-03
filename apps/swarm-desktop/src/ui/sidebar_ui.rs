@@ -507,7 +507,7 @@ fn projects_label(input: &SidebarInput, context: &mut ViewContext<Sidebar>) -> K
 }
 
 /// A project's (or the Chats bucket's) rows: its queued launches, its
-/// tasks with their workers, "No tasks yet" and Show older.
+/// Agent conversations with their workers, an empty state and Show older.
 fn place_rows(
     place: &PlaceEntry,
     input: &SidebarInput,
@@ -520,9 +520,9 @@ fn place_rows(
             format!("empty:{}", section.key),
             nested_note(
                 if section.older > 0 {
-                    "No recent tasks"
+                    "No recent conversations"
                 } else {
-                    "No tasks yet"
+                    "No conversations yet"
                 },
                 1,
                 None,

@@ -114,7 +114,8 @@ pub use presentation::{
 };
 pub use remote_call::{RemoteCallContext, RemoteIdentity, RemoteManagerGrant};
 pub use restart::{
-    CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, format_restart_interrupted_turn_note_body,
+    CONTINUE_FROM_STOP_ARG, RESTART_PRINCIPAL, UPDATE_STOP_PREPARATION_ARG, UPDATE_STOP_RESUME_ARG,
+    format_restart_interrupted_turn_note_body,
 };
 pub use routing::{
     AcceptedRouteBinding, CapacityScope, MAX_AUTOMATIC_PROVIDER_PROBES,

@@ -4,10 +4,11 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskCreateRequest, TaskEditRequest, TaskGateDecisionRequest, TaskGateGetRequest,
-    TaskGateGetResponse, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest, TaskKind,
-    TaskListRequest, TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse,
-    TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
+    TaskControlResponse, TaskCreateRequest, TaskEditRequest, TaskGateDecisionRequest,
+    TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
+    TaskInfraFixedRequest, TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest,
+    TaskManagerStartResponse, TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
+    TaskResumeRequest, TaskStatus, TaskStopRequest,
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
@@ -189,6 +190,38 @@ impl Router {
         task_reply(change.value)
     }
 
+    pub(super) async fn task_stop(
+        &self,
+        params: RpcParams<'_, TaskStopRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskControlResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        // Like cancellation, an explicit pause must reach the Store behind
+        // any earlier pending record and wake the scoped Stop dispatcher.
+        let change = store.stop_task(&principal_name(principal), &request, &policy, now_ms())?;
+        let durability = self.flush_task_controls(&mut store);
+        self.publish_locked(&change.events);
+        durability?;
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_resume(
+        &self,
+        params: RpcParams<'_, TaskResumeRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskControlResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
+        let change = store.resume_task(&principal_name(principal), &request, &policy, now_ms())?;
+        self.flush_task_controls(&mut store)?;
+        self.publish_locked(&change.events);
+        task_reply(change.value)
+    }
+
     pub(super) async fn task_infra_fixed(
         &self,
         params: RpcParams<'_, TaskInfraFixedRequest>,
@@ -247,7 +280,13 @@ impl Router {
         params: RpcParams<'_, TaskListRequest>,
     ) -> Result<RpcReply<TaskListResponse>> {
         let request = params.decode()?;
-        let page = self.inner.store.lock().await.list_tasks(&request)?;
+        let policy = self.secret_policy_snapshot();
+        let page = self
+            .inner
+            .store
+            .lock()
+            .await
+            .list_tasks(&request, &policy)?;
         task_reply(page)
     }
 
@@ -270,7 +309,8 @@ impl Router {
     ) -> Result<RpcReply<TaskGetResponse>> {
         let request = params.decode()?;
         request.validate()?;
-        let (task, definition, attempt, claim_blocker, result) = {
+        let policy = self.secret_policy_snapshot();
+        let (mut task, definition, attempt, claim_blocker, result, detail) = {
             let store = self.inner.store.lock().await;
             let (task, definition) = store.task_definition(&request.task_id)?;
             let (attempt, claim_blocker) = store.task_execution_projection(&request.task_id)?;
@@ -279,17 +319,45 @@ impl Router {
             } else {
                 None
             };
-            (task, definition, attempt, claim_blocker, result)
+            let detail = if request.section == "detail" {
+                let mut stop = store.task_current_stop(&request.task_id)?;
+                if let Some(reason) = stop.as_mut().and_then(|stop| stop.reason.as_mut()) {
+                    *reason = policy.redact_bounded(reason, 4096);
+                }
+                let gate = if matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled) {
+                    None
+                } else {
+                    store
+                        .task_gate(&TaskGateGetRequest {
+                            task_id: request.task_id.clone(),
+                            workspace_id: None,
+                        })?
+                        .gate
+                };
+                Some(eliot_core::api::TaskDetailState {
+                    stop,
+                    budget: store.task_budget(&request.task_id)?,
+                    gate,
+                    wait: store.task_current_wait(&request.task_id, now_ms())?,
+                })
+            } else {
+                None
+            };
+            (task, definition, attempt, claim_blocker, result, detail)
         };
-        let response = crate::work_truth::task_record_reads::read_task_definition_section(
+        if detail.is_some() {
+            task.set_title(&definition.goal, &policy);
+        }
+        let mut response = crate::work_truth::task_record_reads::read_task_definition_section(
             task,
             &definition,
             attempt,
             claim_blocker,
             result.as_ref(),
             &request,
-            &self.secret_policy_snapshot(),
+            &policy,
         )?;
+        response.detail = detail;
         task_reply(response)
     }
 

@@ -18,3 +18,12 @@ mod route;
 pub async fn run_codex() -> eliot_core::Result<()> {
     host::run().await
 }
+
+#[cfg(windows)]
+pub async fn run_attached_codex(
+    binding: eliot_plugin::peer::journal::Binding,
+    requests: tokio::sync::mpsc::Receiver<(eliot_plugin::RpcRequest, eliot_plugin::PeerClient)>,
+    attachment: tokio::sync::watch::Receiver<Option<eliot_plugin::PeerClient>>,
+) -> eliot_core::Result<()> {
+    host::run_attached(Some(binding), requests, attachment, None).await
+}

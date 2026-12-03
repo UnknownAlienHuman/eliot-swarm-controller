@@ -4,9 +4,10 @@ use super::{
 };
 use eliot_core::api::{
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskCreateRequest, TaskDefinition, TaskEditRequest, TaskGateDecisionRequest,
-    TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest, TaskGetResponse,
-    TaskInfraFixedRequest, TaskListRequest, TaskListResponse, TaskMutationResponse,
+    TaskControlResponse, TaskCreateRequest, TaskDefinition, TaskEditRequest,
+    TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest,
+    TaskGetResponse, TaskInfraFixedRequest, TaskListRequest, TaskListResponse,
+    TaskMutationResponse, TaskResumeRequest, TaskStopRequest,
 };
 use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
 use std::path::PathBuf;
@@ -246,6 +247,42 @@ async fn run_command(
                 TaskMutationResponse
             )
         }
+        TaskCommand::Stop {
+            task_id,
+            expected_rev,
+            reason,
+        } => {
+            let request = TaskStopRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+                reason,
+            };
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.stop",
+                request,
+                TaskControlResponse
+            )
+        }
+        TaskCommand::Resume {
+            task_id,
+            expected_rev,
+        } => {
+            let request = TaskResumeRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+            };
+            mutate_and_print!(
+                &data_dir,
+                json_output,
+                "task.resume",
+                request,
+                TaskControlResponse
+            )
+        }
         TaskCommand::InfraFixed {
             task_id,
             expected_rev,
@@ -330,7 +367,11 @@ async fn run_command(
             )
         }
         TaskCommand::List { limit, after } => {
-            let request = TaskListRequest { limit, after };
+            let request = TaskListRequest {
+                limit,
+                after,
+                project_id: None,
+            };
             read_and_print!(
                 &data_dir,
                 json_output,

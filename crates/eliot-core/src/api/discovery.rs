@@ -425,6 +425,12 @@ macro_rules! swarm_methods {
             TaskCancel: "task.cancel", $crate::api::TaskCancelRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_cancel(request, principal),
                 "Cancel a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"No longer needed"};
+            TaskStop: "task.stop", $crate::api::TaskStopRequest => $crate::api::TaskControlResponse,
+                true, [Owner], false, 30, direct task_stop(request, principal),
+                "Pause a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1,"reason":"Owner pause"};
+            TaskResume: "task.resume", $crate::api::TaskResumeRequest => $crate::api::TaskControlResponse,
+                true, [Owner], false, 30, direct task_resume(request, principal),
+                "Remove the owner pause from a Task at its expected revision. Retain the mutation ID for exact replay.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
             TaskInfraFixed: "task.infra_fixed", $crate::api::TaskInfraFixedRequest => $crate::api::TaskMutationResponse,
                 true, [Owner], false, 30, direct task_infra_fixed(request, principal),
                 "Confirm that the recorded infrastructure hold was repaired at the expected Task revision.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
@@ -1015,6 +1021,8 @@ checked_requests! {
     super::TaskCreateRequest => super::TaskMutationResponse, TaskCreate;
     super::TaskEditRequest => super::TaskMutationResponse, TaskEdit;
     super::TaskCancelRequest => super::TaskMutationResponse, TaskCancel;
+    super::TaskStopRequest => super::TaskControlResponse, TaskStop;
+    super::TaskResumeRequest => super::TaskControlResponse, TaskResume;
     super::TaskInfraFixedRequest => super::TaskMutationResponse, TaskInfraFixed;
     super::TaskBudgetApproveRequest => super::TaskMutationResponse, TaskBudgetApprove;
     super::TaskGateGetRequest => super::TaskGateGetResponse, TaskGateGet;

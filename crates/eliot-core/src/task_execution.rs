@@ -593,6 +593,16 @@ pub enum TaskExecutionEvent {
         expected_rev: i64,
         stop_op_id: String,
     },
+    OwnerStop {
+        expected_rev: i64,
+        stop_op_id: String,
+    },
+    OwnerResume {
+        expected_rev: i64,
+        target: TaskStatus,
+        held_reason: Option<String>,
+        resume: Option<(CommandScope, TaskCheckContinuation)>,
+    },
     StopConfirmed {
         scope: CommandScope,
         native_work: NativeWorkEvidence,
@@ -891,6 +901,14 @@ lifecycle_rules! {
         FALSE_DONE_BUDGET: [Running] "continue_false_done" ["budget"] => Some(TaskStatus::Held), "budget";
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
         CANCEL_HELD: [Held] "cancel" ["outside_integration"] => Some(TaskStatus::Cancelled);
+        OWNER_STOP_ACTIVE: [Ready,Claimed,Running,Checking,Review,Queued] "owner_stop" ["direct_pause"] => Some(TaskStatus::Held), "blocked:owner_stop";
+        OWNER_STOP_HELD: [Held] "owner_stop" ["pause_over_hold"] => None, "blocked:owner_stop";
+        OWNER_RESUME_HELD: [Held] "owner_resume" ["restore_hold"] => None;
+        OWNER_RESUME_READY: [Held] "owner_resume" ["return_ready"] => Some(TaskStatus::Ready);
+        OWNER_RESUME_RUNNING: [Held] "owner_resume" ["return_running"] => Some(TaskStatus::Running);
+        OWNER_RESUME_CHECKING: [Held] "owner_resume" ["return_checking"] => Some(TaskStatus::Checking);
+        OWNER_RESUME_REVIEW: [Held] "owner_resume" ["return_review"] => Some(TaskStatus::Review);
+        OWNER_RESUME_QUEUED: [Held] "owner_resume" ["return_queued"] => Some(TaskStatus::Queued);
         BUDGET_HOLD: [Ready,Claimed,Running,Checking,Review,Queued] "budget_exhausted" ["paid_work"] => Some(TaskStatus::Held), "budget";
         BUDGET_HOLD_ANALYSIS: [Held] "budget_exhausted" ["analysis"] => None, "budget";
         BUDGET_HOLD_CHILDREN: [Held] "budget_exhausted" ["children"] => None, "budget";
@@ -912,10 +930,12 @@ lifecycle_rules! {
         ATTEMPT_EXIT: [Stopping] "stop_confirmed" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_RETRY: [Stopping,Lost] "stop_confirmed" ["same_attempt_retry"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PARK: [Stopping,Lost] "park_confirmed" ["provider_and_spent"] => Some(AttemptStatus::Parked);
+        ATTEMPT_OWNER_PARK: [Stopping,Lost] "park_confirmed" ["owner_pause_and_spent"] => Some(AttemptStatus::Parked);
         ATTEMPT_PROVIDER_RESUME: [Parked] "provider_continue" ["same_spent_attempt"] => Some(AttemptStatus::Starting);
         ATTEMPT_PROVIDER_PROBE_ABSENT: [Starting] "provider_probe_refused" ["probe_effect_absent"] => Some(AttemptStatus::Parked);
         ATTEMPT_CANCEL_PARKED: [Parked] "cancel" ["parked_custody_is_closed"] => Some(AttemptStatus::Stopped);
         ATTEMPT_INFRA_RELEASE_PARK: [Parked] "infra_fixed" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
+        ATTEMPT_OWNER_RELEASE_PARK: [Parked] "owner_resume" ["parked_fresh_claim"] => Some(AttemptStatus::Stopped);
         ATTEMPT_GONE: [Lost] "confirmed_gone" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_TIMEOUT: [Stopping] "stop_timeout" ["unconditional"] => Some(AttemptStatus::Lost);
         ATTEMPT_RESUME_GONE: [Starting,Running] "start_readback_absent" ["running_task"] => Some(AttemptStatus::Lost);
@@ -2103,20 +2123,21 @@ pub fn reduce_task_execution(
             }
             if state.status == TaskStatus::Integrating
                 || (CANCEL_HELD.applies(state.status)
-                    && state.held_reason.as_deref().is_some_and(|reason| {
-                        // Owner-stop overlays can conceal an integration hold. Stage 2
-                        // has no overlay evidence with which to authorize cancellation.
-                        reason.starts_with("integration_")
-                            || matches!(reason, "owner_stop" | "blocked:owner_stop")
-                    }))
+                    && state
+                        .held_reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with("integration_")))
             {
                 return Err(Error::new(
                     ErrorCode::TransitionNotAllowed,
-                    "Cancellation during integration is not supported until integration exists",
+                    "Cancellation during integration requires pending control settlement",
                 ));
             }
-            let provider_parked = state.status == TaskStatus::Held
-                && state.held_reason.as_deref() == Some("provider");
+            let closed_park = state.status == TaskStatus::Held
+                && matches!(
+                    state.held_reason.as_deref(),
+                    Some("provider" | "blocked:owner_stop")
+                );
             if CANCEL_HELD.applies(state.status) {
                 CANCEL_HELD.apply_task(&mut state)?;
             } else {
@@ -2124,7 +2145,7 @@ pub fn reduce_task_execution(
             }
             state.pending_cancel = false;
             if let Some(attempt) = state.current_attempt.as_mut() {
-                if provider_parked && ATTEMPT_CANCEL_PARKED.applies(attempt.status) {
+                if closed_park && ATTEMPT_CANCEL_PARKED.applies(attempt.status) {
                     ATTEMPT_CANCEL_PARKED.apply(&mut attempt.status)?;
                 } else if ATTEMPT_STOP.applies(attempt.status) {
                     ATTEMPT_STOP.apply(&mut attempt.status)?;
@@ -2139,6 +2160,75 @@ pub fn reduce_task_execution(
                 task_id: state.task_id.clone(),
             });
         }
+        TaskExecutionEvent::OwnerStop {
+            expected_rev,
+            stop_op_id,
+        } => {
+            if *expected_rev != state.rev {
+                return Err(invalid_transition("Task revision changed before pause"));
+            }
+            if state.held_reason.as_deref() != Some("blocked:owner_stop") {
+                let rule = if state.status == TaskStatus::Held {
+                    OWNER_STOP_HELD
+                } else {
+                    OWNER_STOP_ACTIVE
+                };
+                rule.apply_task(&mut state)?;
+                if let Some(attempt) = state.current_attempt.as_mut().filter(|attempt| {
+                    matches!(
+                        attempt.status,
+                        AttemptStatus::Starting | AttemptStatus::Running
+                    ) || (attempt.status == AttemptStatus::Lost
+                        && attempt.native_work != NativeWorkEvidence::ConfirmedAbsent)
+                }) {
+                    ATTEMPT_STOP.apply(&mut attempt.status)?;
+                    intents.push(TaskExecutionIntent::Stop {
+                        scope: stop_scope(attempt, stop_op_id.clone())?,
+                        reason: "owner_stop".to_owned(),
+                    });
+                }
+            }
+        }
+        TaskExecutionEvent::OwnerResume {
+            expected_rev,
+            target,
+            held_reason,
+            resume,
+        } => {
+            if *expected_rev != state.rev
+                || state.held_reason.as_deref() != Some("blocked:owner_stop")
+            {
+                return Err(invalid_transition(
+                    "Task has no Owner pause at this revision",
+                ));
+            }
+            let rule = match (target, held_reason, resume) {
+                (TaskStatus::Held, Some(reason), None) if reason != "blocked:owner_stop" => {
+                    OWNER_RESUME_HELD
+                }
+                (TaskStatus::Ready, None, None) => OWNER_RESUME_READY,
+                (TaskStatus::Running, None, Some((scope, continuation)))
+                    if !continuation.wait_for_budget =>
+                {
+                    intents.push(check_continuation(&mut state, scope, continuation)?);
+                    OWNER_RESUME_RUNNING
+                }
+                (TaskStatus::Checking, None, None) => OWNER_RESUME_CHECKING,
+                (TaskStatus::Review, None, None) => OWNER_RESUME_REVIEW,
+                (TaskStatus::Queued, None, None) => OWNER_RESUME_QUEUED,
+                _ => return Err(invalid_transition("Invalid Task stage after Owner resume")),
+            };
+            rule.apply_task(&mut state)?;
+            state.held_reason.clone_from(held_reason);
+            if state.status == TaskStatus::Ready
+                && let Some(attempt) = state
+                    .current_attempt
+                    .as_mut()
+                    .filter(|a| a.status == AttemptStatus::Parked)
+            {
+                ATTEMPT_OWNER_RELEASE_PARK.apply(&mut attempt.status)?;
+            }
+        }
         TaskExecutionEvent::StopConfirmed {
             scope,
             native_work,
@@ -2146,10 +2236,12 @@ pub fn reduce_task_execution(
             retry_start_op_id,
         } => {
             let retry = retry_start_op_id.is_some();
+            let owner_pause = state.status == TaskStatus::Held
+                && state.held_reason.as_deref() == Some("blocked:owner_stop");
             let parked_hold = state.status == TaskStatus::Held
                 && matches!(
                     state.held_reason.as_deref(),
-                    Some("provider" | "analysis" | "budget")
+                    Some("provider" | "analysis" | "budget" | "blocked:owner_stop")
                 );
             let current = validate_current_attempt(&state, scope)?;
             let deadline_ms = current.deadline_ms;
@@ -2209,7 +2301,11 @@ pub fn reduce_task_execution(
                     && attempt.role == AttemptRole::Executor
                     && attempt.budget_charge == BudgetCharge::Spent
                 {
-                    ATTEMPT_PROVIDER_PARK
+                    if owner_pause {
+                        ATTEMPT_OWNER_PARK
+                    } else {
+                        ATTEMPT_PROVIDER_PARK
+                    }
                 } else if ATTEMPT_GONE.applies(attempt.status) {
                     ATTEMPT_GONE
                 } else {
