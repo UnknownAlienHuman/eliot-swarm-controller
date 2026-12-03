@@ -6442,6 +6442,15 @@ edits = [
 ]
 
 [[entry]]
+path = "apps/swarm-desktop/src/ui/task_ui.rs"
+fate = "keep"
+stage = 7
+src = "checked"
+target = "cli-mcp.md"
+take = "Open and refresh the exact Task through the committed detail read."
+why = "Read the committed Task in one Fluent detail route shared by the Project and Owner Inbox."
+
+[[entry]]
 path = "crates/eliot-store/src/task_integration/merge_gate.rs"
 fate = "keep"
 stage = 7

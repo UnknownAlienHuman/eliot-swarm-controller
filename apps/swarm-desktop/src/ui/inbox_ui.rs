@@ -1093,6 +1093,13 @@ impl DesktopApp {
             || (item.kind == OwnerInboxKind::HarnessAuth
                 && inbox.auth_signing.contains(&auth_task));
         let agent = subject_agent(&item.subject);
+        let task_id = item.choices.iter().find_map(|choice| {
+            if choice.method == "task.get" {
+                choice.args["task_id"].as_str()
+            } else {
+                None
+            }
+        });
         let mut subject = match agent {
             Some(agent) => self.agent_title(agent),
             None => item.subject.clone(),
@@ -1152,6 +1159,7 @@ impl DesktopApp {
         let others: Vec<&str> = item
             .choices
             .iter()
+            .filter(|choice| task_id.is_none() || choice.method != "task.get")
             .map(|choice| choice.choice.as_str())
             .filter(|choice| Some(*choice) != recommended)
             .collect();
@@ -1277,10 +1285,20 @@ impl DesktopApp {
         } else {
             0
         };
-        let title: View = match agent {
+        let title: View = match (task_id, agent) {
+            (Some(task), _) => controls::inline_button()
+                .automation_name(format!("Open Task {task}"))
+                .on_click(context.message(Message::Shell(ShellMsg::Task(
+                    super::task_ui::TaskMsg::Open(task.to_owned()),
+                ))))
+                .content(
+                    controls::text(format!("{subject} · {kind}"), tokens::page::HEADING)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                )
+                .into(),
             // As tall as its line and starting where the reason under it
             // starts.
-            Some(agent) => controls::inline_button()
+            (None, Some(agent)) => controls::inline_button()
                 .automation_name(format!("Open {subject}"))
                 .on_click(context.message(Message::Inbox(InboxMsg::OpenAgent(agent.to_owned()))))
                 .content(
@@ -1288,7 +1306,7 @@ impl DesktopApp {
                         .text_trimming(TextTrimming::CharacterEllipsis),
                 )
                 .into(),
-            None => controls::text(format!("{subject} · {kind}"), tokens::page::HEADING)
+            (None, None) => controls::text(format!("{subject} · {kind}"), tokens::page::HEADING)
                 .text_trimming(TextTrimming::CharacterEllipsis)
                 .into(),
         };
