@@ -916,11 +916,7 @@ fn valid_client_key_env_name(value: &str) -> bool {
     let valid_syntax = value.len() <= MAX_ENV_NAME_BYTES
         && (first.is_ascii_alphabetic() || first == '_')
         && characters.all(|character| character.is_ascii_alphanumeric() || character == '_');
-    if !valid_syntax || value.to_ascii_uppercase().starts_with("ELIOT_AGENT_") {
-        return false;
-    }
-
-    true
+    valid_syntax && !value.to_ascii_uppercase().starts_with("ELIOT_AGENT_")
 }
 
 fn invalid_route(message: &str) -> Error {

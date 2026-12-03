@@ -37,7 +37,16 @@ pub struct TaskRoleAdmission<S> {
     pub executor_family: Option<String>,
 }
 
-pub type TaskAnalysisAdmission = TaskRoleAdmission<AnalysisSubject>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskAnalysisAdmission {
+    pub route: TaskRoleAdmission<AnalysisSubject>,
+    pub source_scope: CommandScope,
+    pub source_role: AttemptRole,
+    pub scan_scope: CommandScope,
+    pub workspace: core::WorkspacePreparationInput,
+    /// Tree and tip of a reviewed result, in the original executor's Workspace.
+    pub frozen_range: Option<(String, String)>,
+}
 
 struct ReviewInput {
     subject: TaskVerdictSubject,
@@ -362,63 +371,108 @@ impl Store {
         analysis_admission_on(&self.connection, &state, subject)
     }
 
-    /// Admit the first currently usable analyst route under one Store write.
-    pub fn admit_task_analyst(
-        &mut self,
+    /// Admit the first usable route after the caller reads the scan in this transaction.
+    pub(crate) fn admit_task_analyst_tx(
+        tx: &Transaction<'_>,
         subject: &AnalysisSubject,
+        (scan, scan_receipt): (&SecretScanKey, &str),
         choices: &[TaskAnalysisRoute],
         attempt_id: &str,
         start_op_id: &str,
         now: i64,
     ) -> Result<Change<bool>> {
-        self.task_write(|tx| {
-            let state = super::load_task_execution_state_on(tx, &subject.task_id)?;
-            let Some(admission) = analysis_admission_on(tx, &state, subject)? else {
-                return Ok(Change { value: false, events: Vec::new() });
-            };
-            let (wall, reserved, usd_left, unresolved) = budget_balance(tx, &subject.task_id)?;
-            if state.attempts_left <= 0 || wall <= reserved || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
-                return Ok(Change { value: false, events: Vec::new() });
-            }
-            let scope = CommandScope {
-                op_id: start_op_id.to_owned(),
-                task: subject.task_id.clone(),
-                rev: subject.rev,
-                r#gen: subject.r#gen,
-                attempt_id: attempt_id.to_owned(),
-            };
-            let Some((independence, mut events)) = admit_independent_attempt_tx(
-                tx, &state, &admission.executor, choices, &scope, AttemptRole::Analyst, now,
-            )? else {
-                return Ok(Change { value: false, events: Vec::new() });
-            };
-            let changed = db!(tx.execute(
-                "UPDATE task_analysis_subjects SET analyst_attempt_id=?1
-                 WHERE task_id=?2 AND packet_digest=?3 AND analyst_attempt_id IS NULL AND closed_at IS NULL",
-                params![attempt_id, subject.task_id, subject.packet_digest],
+        let state = load_task_execution_state_on(tx, &subject.task_id)?;
+        let Some(admission) = analysis_admission_on(tx, &state, subject)? else {
+            return Ok(Change {
+                value: false,
+                events: Vec::new(),
+            });
+        };
+        if scan.base != admission.workspace.base_oid
+            || admission
+                .frozen_range
+                .as_ref()
+                .is_some_and(|(tree, tip)| &scan.tree != tree || &scan.tip != tip)
+        {
+            return Ok(Change {
+                value: false,
+                events: Vec::new(),
+            });
+        }
+        let (wall, reserved, usd_left, unresolved) = budget_balance(tx, &subject.task_id)?;
+        if state.attempts_left <= 0
+            || wall <= reserved
+            || unresolved
+            || usd_left.is_some_and(|left| left <= 0.0)
+        {
+            return Ok(Change {
+                value: false,
+                events: Vec::new(),
+            });
+        }
+        let scope = CommandScope {
+            op_id: start_op_id.to_owned(),
+            task: subject.task_id.clone(),
+            rev: subject.rev,
+            r#gen: subject.r#gen,
+            attempt_id: attempt_id.to_owned(),
+        };
+        let Some((independence, mut events)) = admit_independent_attempt_tx(
+            tx,
+            &state,
+            &admission.route.executor,
+            choices,
+            &scope,
+            AttemptRole::Analyst,
+            now,
+        )?
+        else {
+            return Ok(Change {
+                value: false,
+                events: Vec::new(),
+            });
+        };
+        let changed = db!(tx.execute(
+            "UPDATE task_analysis_subjects SET analyst_attempt_id=?1
+             WHERE task_id=?2 AND packet_digest=?3 AND analyst_attempt_id IS NULL AND closed_at IS NULL",
+            params![attempt_id, subject.task_id, subject.packet_digest],
+        ));
+        if changed != 1 {
+            return Err(Error::new(
+                ErrorCode::Conflict,
+                "analysis subject changed during admission",
             ));
-            if changed != 1 {
-                return Err(Error::new(ErrorCode::Conflict, "analysis subject changed during admission"));
-            }
-            if independence == RouteIndependence::SameModel {
-                let wait = core::api::OwnerWait {
-                    reason:"analysis_same_model".to_owned(),
-                    next_step:"Run the analyst in a fresh session. No different model is currently available.".to_owned(),
-                    next_at_ms:None,owner_action:None,
-                };
-                super::super::coordination::sync_owner_wait_tx(tx,&format!("task-analysis-route:{}",subject.packet_digest),Some(&wait),now)?;
-            }
-            events.push(super::super::insert_daemon_event(
+        }
+        if independence == RouteIndependence::SameModel {
+            let wait = core::api::OwnerWait {
+                reason: "analysis_same_model".to_owned(),
+                next_step:
+                    "Run the analyst in a fresh session. No different model is currently available."
+                        .to_owned(),
+                next_at_ms: None,
+                owner_action: None,
+            };
+            super::super::coordination::sync_owner_wait_tx(
                 tx,
+                &format!("task-analysis-route:{}", subject.packet_digest),
+                Some(&wait),
                 now,
-                "task.analysis_admitted",
-                "task",
-                None,
-                None,
-                json!({"task_id": subject.task_id, "packet_digest": subject.packet_digest,
-                       "attempt_id": attempt_id, "independence": independence}),
-            )?);
-            Ok(Change { value: true, events })
+            )?;
+        }
+        events.push(super::super::insert_daemon_event(
+            tx,
+            now,
+            "task.analysis_admitted",
+            "task",
+            None,
+            None,
+            json!({"task_id": subject.task_id, "packet_digest": subject.packet_digest,
+                   "attempt_id": attempt_id, "independence": independence,
+                   "secret_scan_receipt": scan_receipt}),
+        )?);
+        Ok(Change {
+            value: true,
+            events,
         })
     }
 }
@@ -449,15 +503,15 @@ fn analysis_admission_on(
     if prior.status == AttemptStatus::Stopped && !stop_proved_on(conn, prior)? {
         return Ok(None);
     }
-    let author: Option<(String, i64)> = db!(conn.query_row(
-        "SELECT a.attempt_id,a.gen FROM task_analysis_subjects s JOIN task_attempts a
+    let author: Option<(String, i64, bool)> = db!(conn.query_row(
+        "SELECT a.attempt_id,a.gen,a.role='manager' FROM task_analysis_subjects s JOIN task_attempts a
              ON a.attempt_id=s.executor_attempt_id AND a.task_id=s.task_id
          WHERE s.task_id=?1 AND s.packet_digest=?2 AND s.rev=?3 AND s.gen=?4
            AND s.analyst_attempt_id IS NULL AND s.closed_at IS NULL AND a.role IN ('executor','manager')",
         params![subject.task_id,subject.packet_digest,subject.rev,subject.r#gen],
-        |row| Ok((row.get(0)?,row.get(1)?)),
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).optional());
-    let Some((attempt_id, author_gen)) = author else {
+    let Some((attempt_id, author_gen, manager)) = author else {
         return Ok(None);
     };
     if prior.role != AttemptRole::Reviewer && prior.id != attempt_id {
@@ -472,11 +526,48 @@ fn analysis_admission_on(
     };
     let executor = review_author_route(conn, &author)?;
     let executor_family = analysis_author_family_on(conn, &executor)?;
-    Ok(Some(TaskRoleAdmission {
-        subject: subject.clone(),
-        project_id: task_summary(conn, &subject.task_id)?.project_id,
-        executor,
-        executor_family,
+    let workspace = super::super::check_runs::task_scope_workspace_on(conn, &author)?;
+    let frozen_range = if prior.role == AttemptRole::Reviewer {
+        match super::super::tasks::task_result_on(conn, &subject.task_id)? {
+            Some(TaskResult::Change {
+                base, tree, commit, ..
+            }) if base == workspace.base_oid => Some((tree, commit)),
+            Some(TaskResult::NoChange { base_oid, tree, .. }) if base_oid == workspace.base_oid => {
+                Some((tree, base_oid))
+            }
+            Some(TaskResult::Report { .. }) => None,
+            _ => {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Reviewed result does not match the analysis Workspace",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    Ok(Some(TaskAnalysisAdmission {
+        route: TaskRoleAdmission {
+            subject: subject.clone(),
+            project_id: task_summary(conn, &subject.task_id)?.project_id,
+            executor,
+            executor_family,
+        },
+        source_scope: author,
+        source_role: if manager {
+            AttemptRole::Manager
+        } else {
+            AttemptRole::Executor
+        },
+        scan_scope: CommandScope {
+            op_id: prior.id.clone(),
+            task: subject.task_id.clone(),
+            rev: subject.rev,
+            r#gen: prior.r#gen,
+            attempt_id: prior.id.clone(),
+        },
+        workspace,
+        frozen_range,
     }))
 }
 

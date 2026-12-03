@@ -205,7 +205,7 @@ local owner credential automatically; no owner token argument is needed.
 
 ## Build and check
 
-See AGENTS.md ## Work loop for scoped static checks (pinned Rust 1.99.1 with
+See AGENTS.md ## Work loop for scoped static checks (pinned Rust 1.100.1 with
 rustfmt and Clippy).
 
 The v1 implementation remains archived on `archive/v1-final`; do not restore its runtime.

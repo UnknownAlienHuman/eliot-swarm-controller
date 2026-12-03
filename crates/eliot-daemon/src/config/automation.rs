@@ -187,6 +187,18 @@ pub(crate) fn load_automation_config(data_root: &Path) -> core::Result<Automatio
     read_automation_config(data_root).map(|(config, _)| config)
 }
 
+pub(crate) fn load_folder_compatibility_config(
+    data_root: &Path,
+) -> core::Result<(AutomationConfig, Vec<super::ProjectRegistrationConfig>)> {
+    let Some((config, source)) = read_config(data_root)? else {
+        return Ok((AutomationConfig::default(), Vec::new()));
+    };
+    let projects = super::project_registrations_in(&config, &source)?;
+    let credentials = configured_route_credential_env_names(&config.proxies);
+    let automation = config.automation.validate(&source, &credentials)?;
+    Ok((automation, projects))
+}
+
 pub(crate) fn load_automation_config_snapshot(
     data_root: &Path,
 ) -> core::Result<(Option<String>, AutomationConfig)> {

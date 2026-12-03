@@ -93,10 +93,14 @@ impl Router {
         request.validate()?;
         let policy = self.secret_policy_snapshot();
         let mut store = self.inner.store.lock().await;
-        self.flush_task_controls(&mut store)?;
+        // Owner cancellation must still reach Store when an earlier journal
+        // record is pending. Store sequences the new obligation after it.
         let change = store.cancel_task(&principal_name(principal), &request, &policy, now_ms())?;
-        self.flush_task_controls(&mut store)?;
+        let durability = self.flush_task_controls(&mut store);
+        // Wake the existing Stop dispatcher even if the RPC must return an
+        // unknown admission outcome.
         self.publish_locked(&change.events);
+        durability?;
         task_reply(change.value)
     }
 
@@ -288,7 +292,12 @@ impl Router {
         let workspace = self
             .inner
             .workspaces
-            .inspect_task_workspace_result(scope, &input, submission.request.no_change)
+            .inspect_task_workspace_result(
+                scope,
+                eliot_core::AttemptRole::Executor,
+                &input,
+                submission.request.no_change,
+            )
             .await?;
         if submission.request.no_change && workspace.commit != input.base_oid {
             return Ok(TaskDoneObservation::Unavailable(
@@ -339,15 +348,14 @@ impl Router {
                 ..
             } => {
                 let input = self.inner.store.lock().await.task_result_workspace(scope)?;
+                if input.base_oid != *base {
+                    return Err(Error::new(
+                        ErrorCode::IdentityChanged,
+                        "Task scan Workspace base changed",
+                    ));
+                }
                 let Some(scan) = self
-                    .ensure_task_secret_scan(
-                        scope,
-                        &input.worktree_path,
-                        base,
-                        tree,
-                        commit,
-                        shutdown.clone(),
-                    )
+                    .ensure_task_secret_scan(scope, &input, tree, commit, shutdown.clone())
                     .await?
                 else {
                     return Ok(());
@@ -374,17 +382,17 @@ impl Router {
             TaskCheckStep::Run(run) => {
                 let mut environment = LocalProcessEnvironment::capture()?;
                 environment.set(TASK_BASE_ENV, base);
-                let reused = self.inner.store.lock().await.begin_task_check(
+                let began = self.inner.store.lock().await.begin_task_check(
                     task_id,
                     run,
                     &environment.digest(),
                     now_ms(),
                 )?;
-                let Some(reused) = reused else {
+                if !began {
                     return Ok(());
-                };
+                }
                 let outcome = match self
-                    .run_task_check(&work.result, &run.command, &environment, reused, shutdown)
+                    .run_task_check(&work.result, &run.command, &environment, shutdown)
                     .await
                 {
                     Ok(outcome) => outcome,
@@ -402,14 +410,22 @@ impl Router {
     pub(super) async fn ensure_task_secret_scan(
         &self,
         scope: &eliot_core::CommandScope,
-        workspace: &str,
-        base: &str,
+        input: &eliot_core::WorkspacePreparationInput,
         tree: &str,
         tip: &str,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<SecretScanKey>> {
-        let prepared = match crate::git_integration::prepare_secret_scan(workspace, base, tree, tip)
-            .await
+        // Serialize receipt lookup and scanner execution in the repository's
+        // existing check lane so simultaneous Tasks can reuse the receipt.
+        let scan_lock = self.workspace_check_lock(&input.repo_common_dir);
+        let _scan = scan_lock.lock().await;
+        let prepared = match crate::git_integration::prepare_secret_scan(
+            &input.worktree_path,
+            &input.base_oid,
+            tree,
+            tip,
+        )
+        .await
         {
             Ok(prepared) => prepared,
             Err(_) => {
@@ -454,7 +470,6 @@ impl Router {
         result: &TaskResult,
         command: &eliot_core::api::ProjectPolicyCheck,
         environment: &LocalProcessEnvironment,
-        reused: bool,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<TaskCheckOutcome> {
         use super::project_checks::{CheckEnvironment, CheckOutcome, run_argv_with_index_evidence};
@@ -491,7 +506,12 @@ impl Router {
             let actual = self
                 .inner
                 .workspaces
-                .inspect_task_workspace_result(scope, &input, true)
+                .inspect_task_workspace_result(
+                    scope,
+                    eliot_core::AttemptRole::Executor,
+                    &input,
+                    true,
+                )
                 .await?;
             if &actual.commit != commit || &actual.tree != tree || &input.base_oid != base {
                 return Err(Error::new(
@@ -502,11 +522,6 @@ impl Router {
             Ok(())
         };
         verify().await?;
-        if reused {
-            return Ok(TaskCheckOutcome::Passed {
-                output_digest: None,
-            });
-        }
         let (outcome, output_digest) = run_argv_with_index_evidence(
             &command.argv,
             &input.worktree_path,

@@ -1355,7 +1355,7 @@ pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "infra:secret_scan",
             "The Task stays held until its frozen range can be scanned.",
             Some(
-                "Install Gitleaks on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
+                "Install Betterleaks v2 on the daemon's PATH if missing, or repair the installation and frozen base configuration.",
             ),
         ),
         "blocked:secret_scan" => (

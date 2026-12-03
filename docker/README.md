@@ -1,16 +1,18 @@
 # Linux via Docker
 
-The supported Linux distribution is this **linux/amd64 Debian bookworm image**.
+The supported Linux distribution is this **linux/amd64 Debian trixie image**.
 Build from the repository root (Docker Desktop must use its Linux engine):
 
 ```sh
-docker build --platform linux/amd64 -f docker/Dockerfile -t eliot:linux .
+docker build --build-arg ELIOT_GIT_SHA=$(git rev-parse HEAD) --platform linux/amd64 -f docker/Dockerfile -t eliot:linux .
 docker volume create eliot-data
 docker run -d --init --name eliot --mount source=eliot-data,target=/data eliot:linux
 docker exec eliot swarm status
 ```
 
-The Rust 1.99.1 build stage compiles locked all-targets `eliot`, `eliot-daemon` and
+The build argument carries the commit SHA because `.git` is outside the Docker build context, so the image would otherwise report `git-unknown`.
+
+The Rust 1.100.1 build stage compiles locked all-targets `eliot`, `eliot-daemon` and
 `eliot-plugin-opencode` as UID/GID 10001. The runtime
 contains the debug branch binary without debug symbols, Git and native CLIs, with no Rust toolchain. All
 processes run as UID/GID 10001. Docker initializes an empty named data volume from
@@ -26,17 +28,18 @@ Use `docker stop eliot` to keep the container stopped.
 
 ## Frozen dependencies
 
-Resolved from official sources on 2026-11-16; Dockerfile pins the amd64 manifests:
+Resolved from official sources on 2026-12-03. The Dockerfile pins the amd64 manifests and release assets from the sources below.
 
 | Component | Version / digest |
 | --- | --- |
-| Official Rust bookworm | 1.99.1; `sha256:4715c3ad743951a3cea90e8b432f2a17e0ef5f3f3c3abf75108879e783b396f0` |
-| Official Debian bookworm-slim | `sha256:c67e92c8099ba22853ab4cfda7cfb494d253d6012ca82dee98ba8976772af018` |
-| Codex CLI | 0.172.0; [official versioned installer](https://learn.chatgpt.com/docs/codex/cli) |
-| Claude Code | 2.1.325; [official versioned installer](https://code.claude.com/docs/en/setup#install-a-specific-version) |
-| OpenCode | 2.2.7; [official v2 installer](https://opencode.ai/v2/install) |
-| Muse | 1.4.0-R4161.1; [official Linux release manifest](https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.0-R4161.1&file=manifest.json), SHA-256 checked |
-| Antigravity | 1.5.9; [official Linux installer manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json), frozen URL and SHA-512 checked |
+| Official Rust trixie | 1.100.1; `sha256:93e5c1d19bd4c5af43700bb09111ce7de1f34e1658ce9a6ecb31c1e3054532c0` |
+| Official Debian trixie-slim | `sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d` |
+| Codex CLI | 0.173.0; [official versioned installer](https://learn.chatgpt.com/docs/codex/cli) |
+| Claude Code | 2.1.335; [official versioned installer](https://code.claude.com/docs/en/setup#install-a-specific-version) |
+| OpenCode | 2.4.4; [official v2 installer](https://opencode.ai/v2/install) |
+| Muse | 1.4.25-R9361.1; [official Linux release manifest](https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.25-R9361.1&file=manifest.json), SHA-256 checked |
+| Antigravity | 1.5.23; [official Linux installer manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json), frozen URL and SHA-512 checked |
+| Betterleaks | v2.0.0-rc.16 (2026-11-27); [official Linux release](https://github.com/betterleaks/betterleaks/releases/tag/v2.0.0-rc.16), archive and `checksums.txt` pinned by SHA-256 |
 
 Muse and Antigravity both publish Linux builds. Their native payloads are installed
 directly using the vendor manifests, avoiding their moving launcher selection.

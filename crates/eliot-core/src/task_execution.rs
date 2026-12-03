@@ -768,8 +768,8 @@ lifecycle_rules! {
         CHECK_RED_RESUME: [Checking] "checks_red" ["resumable"] => Some(TaskStatus::Running);
         CHECK_RED_READY: [Checking] "checks_red" ["no_session"] => Some(TaskStatus::Ready);
         CHECK_RED_ANALYSIS: [Checking] "checks_red" ["analysis"] => Some(TaskStatus::Held), "analysis";
-        CHECK_RED_NO_SESSION_BUDGET: [Checking] "checks_red" ["no_session_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_RED_ANALYSIS_BUDGET: [Checking] "checks_red" ["analysis_budget"] => Some(TaskStatus::Held), "budget";
+        CHECK_RED_CONTINUATION_BUDGET: [Checking] "checks_red" ["continuation_budget"] => Some(TaskStatus::Held), "budget";
         CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
         CHECK_SECRET_FOUND: [Checking, Held] "secret_scan_finding" ["secret_found"] => Some(TaskStatus::Held), "blocked:secret_scan";
         CHECK_SECRET_UNAVAILABLE: [Checking, Held] "secret_scan_unavailable" ["scanner_unavailable"] => Some(TaskStatus::Held), "infra:secret_scan";
@@ -915,13 +915,13 @@ pub fn reduce_task_execution(
         } => {
             validate_current_attempt(&state, scope)?;
             let rule = match outcome {
-                TaskCheckTransition::GreenQueue | TaskCheckTransition::GreenReview => {
+                TaskCheckTransition::GreenQueue => {
                     state.false_done = 0;
-                    if *outcome == TaskCheckTransition::GreenQueue {
-                        CHECK_GREEN_QUEUE
-                    } else {
-                        CHECK_GREEN_REVIEW
-                    }
+                    CHECK_GREEN_QUEUE
+                }
+                TaskCheckTransition::GreenReview => {
+                    state.false_done = 0;
+                    CHECK_GREEN_REVIEW
                 }
                 TaskCheckTransition::Error => CHECK_ERROR,
                 TaskCheckTransition::SecretFound => CHECK_SECRET_FOUND,
@@ -939,7 +939,7 @@ pub fn reduce_task_execution(
                     } else if state.attempts_left > 0 {
                         CHECK_RED_READY
                     } else {
-                        CHECK_RED_NO_SESSION_BUDGET
+                        CHECK_RED_CONTINUATION_BUDGET
                     }
                 }
             };

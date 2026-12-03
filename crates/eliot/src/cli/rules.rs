@@ -608,6 +608,9 @@ pub(crate) async fn run_timer(
             print_value_or_human(&value, json_output, || print_timer_summary(&timer));
             Ok(0)
         }
+        TimerCommand::ValidateFolders => {
+            super::reads::run_folder_compatibility(data_dir, json_output).await
+        }
         TimerCommand::Run(TimerRunArgs {
             rule,
             project,

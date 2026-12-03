@@ -26,6 +26,7 @@ pub struct UpdateStartSubject {
 #[derive(JsonSchema, Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UpdateHealthRequest {
+    ReadinessV1,
     Inventory,
     Boot,
     AdapterProbe { subject: UpdateStartSubject },
@@ -103,6 +104,11 @@ impl UpdateStartEvidence {
 #[derive(JsonSchema, Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum UpdateHealthResponse {
+    /// The stable daemon readiness projection used after update publication.
+    ReadinessV1 {
+        admission: String,
+        store_write_faulted: bool,
+    },
     Inventory {
         live: Vec<UpdateStartSubject>,
         samples: Vec<UpdateStartSubject>,
