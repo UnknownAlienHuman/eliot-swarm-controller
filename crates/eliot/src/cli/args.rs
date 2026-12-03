@@ -1045,6 +1045,37 @@ pub(crate) enum TaskCommand {
         #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
         expected_rev: i64,
     },
+    /// Deliver text to the current Task Attempt turn. Requires --id.
+    Steer {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        #[arg(value_name = "TEXT")]
+        text: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long = "gen", value_parser = clap::value_parser!(i64).range(0..))]
+        generation: i64,
+        #[arg(long)]
+        attempt_id: String,
+    },
+    /// Interrupt the current Task Attempt turn. Requires --id.
+    Interrupt {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long = "gen", value_parser = clap::value_parser!(i64).range(0..))]
+        generation: i64,
+        #[arg(long)]
+        attempt_id: String,
+    },
+    /// Read a retained Task turn-control operation.
+    TurnControl {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        #[arg(value_name = "OP_ID")]
+        op_id: String,
+    },
     /// Retry an infrastructure-held Task after repairing the cause. Requires --id.
     InfraFixed {
         #[arg(long)]

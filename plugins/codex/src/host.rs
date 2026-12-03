@@ -25,6 +25,9 @@ use crate::{
 use eliot_core::ErrorCode;
 use eliot_core::TaskSourceBatch;
 use eliot_core::api::native_profile::{CollaborationMode, SandboxPermissions};
+use eliot_core::api::{
+    TaskTurnAction, TaskTurnCommand, TaskTurnControlReceipt, TaskTurnControlState,
+};
 use eliot_core::{
     CommandScope, CompactionFailure, CompactionFailureStage, ContextOutcome, Error, InjectArgs,
     InjectPoint, McpPolicy, NativeStoreBinding, Result, RuntimeDeadlines, SecretPolicy,
@@ -117,6 +120,7 @@ struct TaskSession {
     completed_turn: watch::Receiver<Option<String>>,
     deadline_dispatch_closed: watch::Receiver<bool>,
     event_actor: JoinHandle<Result<()>>,
+    fact_sink: std::sync::Arc<TaskFactSink>,
 }
 
 impl TaskSession {
@@ -202,9 +206,9 @@ struct TaskFactRuntime {
     deadline_dispatch_closed: watch::Sender<bool>,
 }
 
-struct TaskFactSink<'a> {
-    runtime: &'a TaskFactRuntime,
-    sink: eliot_plugin::CommitSink,
+struct TaskFactSink {
+    runtime: std::sync::Arc<TaskFactRuntime>,
+    sink: std::sync::Arc<eliot_plugin::CommitSink>,
     credential: String,
     retained: watch::Sender<bool>,
 }
@@ -823,19 +827,11 @@ async fn retire_agent_runtime(session: &mut AgentSession) -> Result<()> {
 async fn serve_task_facts(
     frames: mpsc::Receiver<NativeFrame>,
     native: NativeClient,
-    peer: PeerClient,
-    credential: String,
     thread_id: String,
     turns: watch::Receiver<TaskEventTurn>,
-    runtime: TaskFactRuntime,
+    source: std::sync::Arc<TaskFactSink>,
 ) -> Result<()> {
-    let (retained, available) = watch::channel(false);
-    let source = TaskFactSink {
-        runtime: &runtime,
-        sink: eliot_plugin::CommitSink::new(peer, credential.clone()),
-        credential,
-        retained,
-    };
+    let available = source.retained.subscribe();
     let observe = async {
         let result = observe_task_facts(frames, native, thread_id, turns, &source).await;
         source.retained.send_replace(true);
@@ -849,7 +845,7 @@ async fn observe_task_facts(
     native: NativeClient,
     thread_id: String,
     mut turns: watch::Receiver<TaskEventTurn>,
-    source: &TaskFactSink<'_>,
+    source: &TaskFactSink,
 ) -> Result<()> {
     let mut daemon = source.runtime.daemon_peer.clone();
     let mut lost_at = None;
@@ -1346,7 +1342,7 @@ async fn record_agent_deadline_intent(
 }
 
 async fn retain_task_notification(
-    source: &TaskFactSink<'_>,
+    source: &TaskFactSink,
     scope: &CommandScope,
     binding: (&str, &str),
     fact_state: &mut events::TaskFactState,
@@ -1367,7 +1363,7 @@ async fn retain_task_notification(
     Ok(())
 }
 
-impl TaskFactSink<'_> {
+impl TaskFactSink {
     async fn retain_deadline(
         &self,
         scope: &CommandScope,
@@ -1919,6 +1915,7 @@ impl CodexPlugin {
             "task.initial_send" => self.task_initial_send(&request.params).await,
             "task.check_effort" => self.task_check_effort(&request.params).await,
             "task.initial_readback" => self.task_detector_readback(&request.params),
+            "task.turn_control" => self.task_turn_control(&request.params).await,
             "agent.start.continue" => Box::pin(self.continue_start(&request.params)).await,
             "agent.command" => self.command(&request.params).await,
             "agent.snapshot" => self.snapshot(&request.params).await,
@@ -2705,14 +2702,9 @@ impl CodexPlugin {
         let (event_turn, turns) = watch::channel(TaskEventTurn::Idle);
         let (commit_boundary, completed_turn) = watch::channel(None);
         let (close_deadline_dispatch, deadline_dispatch_closed) = watch::channel(false);
-        let event_actor = tokio::spawn(serve_task_facts(
-            frames,
-            client.clone(),
-            peer.clone(),
-            initialized.credential.clone(),
-            native_ref.clone(),
-            turns,
-            TaskFactRuntime {
+        let (retained, _available) = watch::channel(false);
+        let fact_sink = std::sync::Arc::new(TaskFactSink {
+            runtime: std::sync::Arc::new(TaskFactRuntime {
                 scope: params.scope.clone(),
                 limits: params.deadlines,
                 daemon_peer: self.daemon_peer.clone().ok_or_else(|| {
@@ -2721,11 +2713,24 @@ impl CodexPlugin {
                         "Task daemon connection monitor is missing",
                     )
                 })?,
-                journal,
+                journal: journal.clone(),
                 secrets: SecretPolicy::new(secrets.iter()),
                 completed_turn: commit_boundary,
                 deadline_dispatch_closed: close_deadline_dispatch,
-            },
+            }),
+            sink: std::sync::Arc::new(eliot_plugin::CommitSink::new(
+                peer.clone(),
+                initialized.credential.clone(),
+            )),
+            credential: initialized.credential.clone(),
+            retained,
+        });
+        let event_actor = tokio::spawn(serve_task_facts(
+            frames,
+            client.clone(),
+            native_ref.clone(),
+            turns,
+            fact_sink.clone(),
         ));
         Ok(TaskSession {
             start_scope: params.scope.clone(),
@@ -2746,6 +2751,7 @@ impl CodexPlugin {
             completed_turn,
             deadline_dispatch_closed,
             event_actor,
+            fact_sink,
         })
     }
 
@@ -3043,6 +3049,133 @@ impl CodexPlugin {
                 "Task detector steer was dispatched without a native turn receipt",
             ))
         }
+    }
+
+    async fn task_turn_control(&self, raw: &Value) -> Result<Value> {
+        let command: TaskTurnCommand = decode(raw, "Codex Task turn control params are invalid")?;
+        command.validate()?;
+        let session = self.task_session.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorCode::BadState,
+                "Codex TaskAttempt session has not started",
+            )
+        })?;
+        validate_task_owner_scope(&session.start_scope, &command.scope)?;
+        if command.runtime_id != session.start_scope.op_id {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Codex Task turn control names a different Runtime",
+            ));
+        }
+        if session.authorized_scope.rev != command.scope.rev {
+            return Err(Error::new(
+                ErrorCode::StaleRevision,
+                "Codex Task turn control scope is not the authorized revision",
+            ));
+        }
+
+        let active = matches!(
+            &*session.event_turn.borrow(),
+            TaskEventTurn::Bound { scope, turn_id, .. }
+                if scope.rev == command.scope.rev && turn_id == &command.turn_id
+        ) && session.completed_turn.borrow().as_ref() != Some(&command.turn_id);
+        let contains_secret = matches!(&command.action, TaskTurnAction::Steer { text }
+            if session.fact_sink.runtime.secrets.contains_native_secret(text));
+        let state =
+            if active && !contains_secret && session.require_deadline_turn_authority().is_ok() {
+                let (method, params) = match &command.action {
+                    TaskTurnAction::Steer { text } => (
+                        "turn/steer",
+                        serde_json::to_value(NativeTurnSteerParams {
+                            expected_turn_id: command.turn_id.clone(),
+                            input: vec![NativeUserInput::Text(NativeTextUserInput::text(
+                                text.clone(),
+                            ))],
+                            thread_id: session.native_ref.clone(),
+                        }),
+                    ),
+                    TaskTurnAction::Interrupt => (
+                        "turn/interrupt",
+                        serde_json::to_value(NativeTurnInterruptParams {
+                            thread_id: session.native_ref.clone(),
+                            turn_id: command.turn_id.clone(),
+                        }),
+                    ),
+                };
+                let params = params.map_err(|_| {
+                    Error::new(
+                        ErrorCode::Internal,
+                        "Codex Task turn control could not be encoded",
+                    )
+                })?;
+                match session
+                    .client
+                    .call(method, params, Instant::now() + RPC_TIMEOUT)
+                    .await
+                {
+                    Ok(value) => {
+                        let confirmed = match command.action {
+                            TaskTurnAction::Steer { .. } => {
+                                serde_json::from_value::<NativeTurnSteerResponse>(value)
+                                    .is_ok_and(|reply| reply.turn_id == command.turn_id)
+                            }
+                            TaskTurnAction::Interrupt => value == json!({}),
+                        };
+                        if confirmed {
+                            TaskTurnControlState::Applied
+                        } else {
+                            TaskTurnControlState::Unknown
+                        }
+                    }
+                    Err(error)
+                        if error.code == ErrorCode::Unsupported
+                            || error.failure_where.as_deref()
+                                == Some("plugin.codex.native.response.method_not_found") =>
+                    {
+                        TaskTurnControlState::Unsupported
+                    }
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            ErrorCode::NativeNotDispatched
+                                | ErrorCode::NativeRejected
+                                | ErrorCode::FrameTooLarge
+                                | ErrorCode::Busy
+                        ) =>
+                    {
+                        TaskTurnControlState::Refused
+                    }
+                    Err(_) => TaskTurnControlState::Unknown,
+                }
+            } else {
+                TaskTurnControlState::Refused
+            };
+        let receipt = TaskTurnControlReceipt {
+            scope: command.scope,
+            turn_id: command.turn_id,
+            state,
+            terminal_outcome: None,
+        };
+        if state != TaskTurnControlState::Unknown {
+            session
+                .fact_sink
+                .retain(
+                    &session.authorized_scope,
+                    eliot_core::NativeEvent {
+                        kind: "turn.notice".to_owned(),
+                        native_id: receipt.native_id(),
+                        data: receipt.source_data()?,
+                        ts: None,
+                    },
+                )
+                .await?;
+        }
+        serde_json::to_value(receipt).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex Task turn receipt could not be encoded",
+            )
+        })
     }
 
     async fn task_check_effort(&self, raw: &Value) -> Result<Value> {
