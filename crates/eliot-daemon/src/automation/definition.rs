@@ -6,8 +6,8 @@ use eliot_core::{
         AssignmentGoal, CatchUp, CommandSubmitRequest, EmitDefinitionArgs,
         FolderDefinitionCompatibility, GitFetchDefinitionArgs, GitIntegrateDefinitionArgs,
         GitPublishDefinitionArgs, GitPublishTrigger, MAX_MAIL_TEXT_BYTES, MAX_RULE_FILE_BYTES,
-        MailDefinitionArgs, NotifyDefinitionArgs, ProjectCheckPassed, RuleLimit, RuleLimitScope,
-        RunDefinitionArgs, TimerSchedule, VarDefinitionArgs,
+        MailDefinitionArgs, NotifyDefinitionArgs, ProjectCheckPassed, ProjectPolicyCheck,
+        RuleLimit, RuleLimitScope, RunDefinitionArgs, TimerSchedule, VarDefinitionArgs,
     },
     canonical_json_sha256,
     limits::{MAX_EVENT_BYTES, MAX_TEXT_BYTES},
@@ -287,11 +287,17 @@ struct AssignmentActionDefinition {
     goal: Option<eliot_core::api::AssignmentGoal>,
 }
 
+pub(crate) struct FolderTaskChecks {
+    pub(crate) revision: i64,
+    pub(crate) required: Vec<(String, ProjectPolicyCheck)>,
+}
+
 /// Classify the configured legacy contract for the later admission switch.
 pub(super) fn folder_compatibility(
     rules: &[RuleDefinition],
     config: &AutomationConfig,
     projects: &[ProjectRegistrationConfig],
+    workflow: &Result<FolderTaskChecks, Error>,
 ) -> Vec<FolderDefinitionCompatibility> {
     rules
         .iter()
@@ -312,10 +318,13 @@ pub(super) fn folder_compatibility(
             if launch.goal.is_some() {
                 result.blockers.push("An inline launch Goal override has no folder Task mapping.".into());
             }
+            if !Path::new(&assignment.folder).is_absolute() {
+                result.blockers.push("The brief folder must be an absolute path.".into());
+            }
             if let Some(goal) = &assignment.goal {
-                match goal_check_mapping(goal, &launch.workspace, projects) {
-                    Ok(project) => result.mappings.push(format!(
-                        "Goal check argv → project {project} policy.check with a frozen CheckRun; task.checks_green or task.checks_red must carry that CheckRun ID."
+                match goal_check_mapping(goal, &launch.workspace, projects, workflow) {
+                    Ok((check, revision)) => result.mappings.push(format!(
+                        "Goal check argv → required workflow check {check} (revision {revision}) with a frozen CheckRun and committed check outcome.",
                     )),
                     Err(reason) => result.blockers.push(reason.into()),
                 }
@@ -334,8 +343,9 @@ pub(super) fn folder_compatibility(
 fn goal_check_mapping<'a>(
     goal: &AssignmentGoal,
     workspace: &str,
-    projects: &'a [ProjectRegistrationConfig],
-) -> Result<&'a str, &'static str> {
+    projects: &[ProjectRegistrationConfig],
+    workflow: &'a Result<FolderTaskChecks, Error>,
+) -> Result<(&'a str, i64), &'a str> {
     if goal.validate().is_err() {
         return Err("The folder Goal check or its bounds are invalid.");
     }
@@ -354,27 +364,32 @@ fn goal_check_mapping<'a>(
     let mut matching = projects
         .iter()
         .filter(|project| canonical_key(Path::new(&project.path)).as_ref() == Some(&workspace));
-    let project = match (matching.next(), matching.next()) {
-        (Some(project), None) => project,
-        _ => return Err("The Goal workspace must match exactly one configured project checkout."),
-    };
-    let check = project
-        .policy
-        .as_ref()
-        .and_then(|policy| policy.check.as_ref())
-        .ok_or("The folder's project has no policy.check to produce a committed CheckRun.")?;
-    if goal.check != check.argv {
-        return Err("The Goal check argv differs from the project's policy.check argv.");
+    if matching.next().is_none() || matching.next().is_some() {
+        return Err("The Goal workspace must match exactly one configured project checkout.");
     }
+    let workflow = workflow.as_ref().map_err(|error| error.message.as_str())?;
+    let mut matching = workflow
+        .required
+        .iter()
+        .filter(|(_, check)| check.argv == goal.check);
+    let (name, check) = match (matching.next(), matching.next()) {
+        (Some((name, check)), None) => (name, check),
+        (None, _) => {
+            return Err(
+                "No required check in the accepted Task workflow matches the Goal check argv.",
+            );
+        }
+        _ => return Err("More than one required Task workflow check matches the Goal check argv."),
+    };
     if goal
         .check_timeout_ms
         .is_some_and(|timeout| timeout != check.fixed_deadline_ms())
     {
         return Err(
-            "The explicit Goal check timeout differs from the Task project check deadline.",
+            "The explicit Goal check timeout differs from the accepted Task workflow deadline.",
         );
     }
-    Ok(&project.id)
+    Ok((name, workflow.revision))
 }
 
 fn map_folder_retirement(

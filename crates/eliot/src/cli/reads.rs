@@ -700,18 +700,23 @@ pub(crate) async fn run_folder_compatibility(
     } else {
         print_folder_compatibility(&folders);
     }
-    let blocked = match folders {
-        eliot_core::api::FolderCompatibility::Available { definitions } => {
-            definitions.iter().any(|folder| !folder.blockers.is_empty())
+    match folders {
+        eliot_core::api::FolderCompatibility::Available { definitions }
+            if definitions.iter().all(|folder| folder.blockers.is_empty()) =>
+        {
+            Ok(0)
         }
-        eliot_core::api::FolderCompatibility::Unavailable { .. } => true,
-    };
-    Ok(u8::from(blocked))
+        _ => Err(Failure::new(
+            1,
+            "Folder compatibility blocks the Task switch",
+        )),
+    }
 }
 
 fn print_folder_compatibility(report: &eliot_core::api::FolderCompatibility) {
     use eliot_core::api::FolderCompatibility;
-    outln!("\nFolder Task switch compatibility");
+    outln!();
+    outln!("Folder Task switch compatibility");
     match report {
         FolderCompatibility::Available { definitions } if definitions.is_empty() => {
             outln!("  No folder definitions configured.");

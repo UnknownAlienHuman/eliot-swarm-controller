@@ -5685,6 +5685,11 @@ impl Router {
             profile_native_child_usage,
             profile_native_child_usage_truncated,
         ) = store.doctor_usage_summaries()?;
+        let workflow = store.current_workflow_policy().and_then(|policy| {
+            let revision = policy.workflow_rev;
+            let required = store.required_task_checks_for_workflow(revision)?;
+            Ok(crate::automation::FolderTaskChecks { revision, required })
+        });
         drop(store);
         let data_root = self.inner.data_root.clone();
         let secret_policy = self.secret_policy_snapshot();
@@ -5723,11 +5728,10 @@ impl Router {
                 }
                 Err(_) => ProjectCheckConfiguration::Unavailable,
             };
-            let folders =
-                crate::automation::folder_compatibility(&data_root).unwrap_or_else(|error| {
-                    eliot_core::api::FolderCompatibility::Unavailable {
-                        reason: error.sanitized(&secret_policy).message,
-                    }
+            let workflow = workflow.map_err(|error| error.sanitized(&secret_policy));
+            let folders = crate::automation::folder_compatibility(&data_root, &workflow)
+                .unwrap_or_else(|error| eliot_core::api::FolderCompatibility::Unavailable {
+                    reason: *error.sanitized(&secret_policy).message,
                 });
             (owner_rules, project_checks, folders)
         })

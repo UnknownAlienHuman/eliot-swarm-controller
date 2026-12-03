@@ -1,6 +1,6 @@
 //! Bounded global-rule snapshots and coalesced filesystem wake hints.
 
-use super::definition::{self, RuleDefinition};
+use super::definition::{self, FolderTaskChecks, RuleDefinition};
 use crate::config::AutomationConfig;
 use eliot_core::ErrorCode;
 use eliot_core::api::FolderCompatibility;
@@ -77,7 +77,10 @@ fn load_with_file_override_unlocked(
     with_assignments(snapshot, &config)
 }
 
-pub(crate) fn folder_compatibility(data_root: &Path) -> Result<FolderCompatibility> {
+pub(crate) fn folder_compatibility(
+    data_root: &Path,
+    workflow: &Result<FolderTaskChecks>,
+) -> Result<FolderCompatibility> {
     let (snapshot, config, projects) = {
         let _guard = rule_file_guard();
         let (config, projects) = crate::config::load_folder_compatibility_config(data_root)?;
@@ -85,7 +88,12 @@ pub(crate) fn folder_compatibility(data_root: &Path) -> Result<FolderCompatibili
         (with_assignments(files, &config)?, config, projects)
     };
     Ok(FolderCompatibility::Available {
-        definitions: definition::folder_compatibility(&snapshot.definitions, &config, &projects),
+        definitions: definition::folder_compatibility(
+            &snapshot.definitions,
+            &config,
+            &projects,
+            workflow,
+        ),
     })
 }
 
