@@ -254,12 +254,54 @@ pub struct RoutesDefinition {
     pub probe: Option<ProbeDefinition>,
 }
 
+/// Encode one accepted definition as TOML from the same serde schema that
+/// `from_toml` reads, so there is no second schema. TOML has no null value,
+/// so null fields are omitted; `from_toml` reads the output back unchanged.
+fn definition_to_toml(definition: &impl Serialize) -> Result<String> {
+    let mut value = serde_json::to_value(definition)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "definition could not be encoded"))?;
+    strip_json_nulls(&mut value);
+    let document = toml::Value::try_from(value).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "definition could not be encoded as TOML",
+        )
+    })?;
+    toml::to_string(&document).map_err(|_| {
+        Error::new(
+            ErrorCode::Invalid,
+            "definition could not be encoded as TOML",
+        )
+    })
+}
+
+fn strip_json_nulls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            fields.retain(|_, field| !field.is_null());
+            for field in fields.values_mut() {
+                strip_json_nulls(field);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                strip_json_nulls(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl RoutesDefinition {
     pub fn from_toml(source: &str) -> Result<Self> {
         let definition: Self = toml::from_str(source)
             .map_err(|_| Error::new(ErrorCode::Invalid, "routes.toml is invalid"))?;
         definition.validate()?;
         Ok(definition)
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        definition_to_toml(self)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -670,6 +712,10 @@ impl WorkflowDefinition {
             .map_err(|_| Error::new(ErrorCode::Invalid, "workflow.toml is invalid"))?;
         definition.validate()?;
         Ok(definition)
+    }
+
+    pub fn to_toml(&self) -> Result<String> {
+        definition_to_toml(self)
     }
 
     pub fn validate(&self) -> Result<()> {
