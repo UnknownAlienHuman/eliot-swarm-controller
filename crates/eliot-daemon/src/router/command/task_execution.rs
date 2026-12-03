@@ -283,6 +283,10 @@ impl Router {
             self.publish_locked(&events);
             let events = store.replan_after_child_cancellation(task_id, now_ms())?;
             self.publish_locked(&events);
+            // Receipts can wake the controller before the dispatch worker
+            // returns. Settle recorded custody even when its slot is busy.
+            let events = store.advance_task_infra_retry(task_id, now_ms())?;
+            self.publish_locked(&events);
         }
         self.expire_task_claim(task_id).await?;
         self.claim_ready_task(task_id).await?;
