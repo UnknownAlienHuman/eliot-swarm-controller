@@ -354,6 +354,18 @@ async fn run_owned(
     removed: Vec<crate::platform::ForeignDataDirAce>,
     agent_mcp_url: Option<String>,
 ) -> Result<()> {
+    crate::update_backup::resume_store_replacement(
+        data_dir,
+        daemon_lock,
+        crate::build_identity::current().executable_sha256.as_deref(),
+    )
+    .map_err(|error| {
+        Error::new(
+            error.code,
+            format!("{}. Dispatch is closed. Preserve the Store restore marker, backup and parked sidecars.", error.message),
+        )
+        .with_where("update.rollback.store_replacement")
+    })?;
     let runtime = initialize_runtime(data_dir, policy, daemon_config, agent_mcp_url).await?;
     runtime
         .router
