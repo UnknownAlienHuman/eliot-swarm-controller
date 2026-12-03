@@ -123,6 +123,7 @@ fn main() -> ExitCode {
                 "git_sha": option_env!("ELIOT_BUILD_GIT_SHA").filter(|sha| !sha.is_empty()),
                 "store_schema": eliot_daemon::operator::STORE_SCHEMA_VERSION,
                 "backup_update": true,
+                "update_readiness_v1": true,
             }),
             true,
         );
