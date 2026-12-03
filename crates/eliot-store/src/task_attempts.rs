@@ -551,9 +551,13 @@ mod runtime {
           WHERE (?3 IS NULL OR i.task_id=?3)
           AND i.task_id NOT IN (SELECT value FROM json_each(?2)) AND (
             i.state='planned' AND (i.kind='stop' OR
-              (i.kind='start' AND a.status='starting' AND t.status IN ('claimed','running')))
+              (i.kind='start' AND a.status='starting' AND t.current_attempt_id=a.attempt_id AND (
+                 (a.role='executor' AND t.status IN ('claimed','running'))
+                 OR (a.role='analyst' AND t.status='held' AND t.held_reason='analysis')
+                 OR (a.role='manager' AND t.status='held' AND t.held_reason='children')
+                 OR (a.role='reviewer' AND t.status='review'))))
             OR (i.kind='stop' AND i.state IN ('sending','unknown') AND
-                (i.op_id GLOB 'result-park-*' OR
+                (i.op_id GLOB 'result-park-*' OR i.op_id GLOB 'detector-park-*' OR i.op_id GLOB 'verdict-stop-*' OR
                  CASE WHEN json_valid(i.reason) THEN json_extract(i.reason,'$.reason')
                       ELSE i.reason END = 'revision_boundary_timeout'))
             OR (
@@ -1238,7 +1242,8 @@ mod runtime {
                AND a.status IN ('starting','running','stopping','lost')
                AND NOT EXISTS (SELECT 1 FROM task_runtime_intents park
                  WHERE park.attempt_id=i.attempt_id AND park.kind='stop'
-                   AND park.op_id GLOB 'result-park-*' AND park.state IN ('planned','sending','unknown'))
+                   AND (park.op_id GLOB 'result-park-*' OR park.op_id GLOB 'detector-park-*'
+                     OR park.op_id GLOB 'verdict-stop-*') AND park.state IN ('planned','sending','unknown'))
                AND i.op_id=(SELECT newest.op_id FROM task_runtime_intents newest
                  WHERE newest.task_id=i.task_id AND newest.gen=i.gen
                    AND newest.attempt_id=i.attempt_id AND newest.kind='start'
@@ -2059,7 +2064,8 @@ mod runtime {
                         "UPDATE task_runtime_intents SET state='sending',updated_at=?2
                  WHERE op_id=?1 AND task_id=?3 AND rev=?4 AND gen=?5 AND attempt_id=?6
                    AND kind='stop' AND scope_json=?7
-                   AND (state='planned' OR (op_id GLOB 'result-park-*' AND state IN ('sending','unknown')))",
+                   AND (state='planned' OR (state IN ('sending','unknown') AND
+                       (op_id GLOB 'result-park-*' OR op_id GLOB 'detector-park-*' OR op_id GLOB 'verdict-stop-*')))",
                         params![
                             scope.op_id,
                             now,

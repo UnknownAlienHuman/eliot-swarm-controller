@@ -201,12 +201,12 @@ impl Store {
             if event_kind == "task.false_done" && transition.state.false_done >= 2 {
                 events.extend(enter_task_analysis_tx(tx,scope,&fact,now)?);
             }
+            events.push(fact);
             if transition.state.status == TaskStatus::Done {
                 events.push(insert_daemon_event(tx, now, "task.done", "task", None, None, json!({
                     "scope":scope,"submission_seq":submission.seq,"kind":"report",
                 }))?);
             }
-            events.push(fact);
             events.sort_unstable_by_key(|event| event.seq);
             Ok(events)
         })
