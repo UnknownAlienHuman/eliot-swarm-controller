@@ -4,9 +4,9 @@ use eliot_core::ErrorCode;
 use eliot_core::api::{
     BindingGetRequest, BindingGetResponse, BindingListRequest, BindingListResponse, SecretScanKey,
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
-    TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskKind, TaskListRequest,
-    TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse, TaskMutationResponse,
-    TaskPlanRequest, TaskPlanResponse, TaskResult,
+    TaskCreateRequest, TaskEditRequest, TaskGetRequest, TaskGetResponse, TaskInfraFixedRequest,
+    TaskKind, TaskListRequest, TaskListResponse, TaskManagerStartRequest, TaskManagerStartResponse,
+    TaskMutationResponse, TaskPlanRequest, TaskPlanResponse, TaskResult,
 };
 use eliot_store::{
     SecretScanOutcome, SecretScanWork, TaskCheckStep, TaskCheckWork, TaskDoneObservation,
@@ -158,6 +158,22 @@ impl Router {
         // unknown admission outcome.
         self.publish_locked(&change.events);
         durability?;
+        task_reply(change.value)
+    }
+
+    pub(super) async fn task_infra_fixed(
+        &self,
+        params: RpcParams<'_, TaskInfraFixedRequest>,
+        principal: &Principal,
+    ) -> Result<RpcReply<TaskMutationResponse>> {
+        let request = params.decode()?;
+        let policy = self.secret_policy_snapshot();
+        let mut store = self.inner.store.lock().await;
+        self.flush_task_controls(&mut store)?;
+        let change =
+            store.mark_task_infra_fixed(&principal_name(principal), &request, &policy, now_ms())?;
+        self.flush_task_controls(&mut store)?;
+        self.publish_locked(&change.events);
         task_reply(change.value)
     }
 

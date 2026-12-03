@@ -207,7 +207,7 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | task.cancel | owner; expected_rev, reason | Принятый cancel либо pending cancel во время уже отправленного эффекта; done-публикация не откатывается |
 | task.stop | owner; expected_rev, reason | Owner-пауза или pending owner_stop; сохраняет исходную причину hold |
 | task.resume | owner; expected_rev | Снимает только owner_stop, затем перепроверяет исходный hold/этап; не обещает немедленный запуск |
-| task.unblock | owner либо зарегистрированная проверка инфраструктуры; expected_rev, reason, evidence | `infra_fixed`, `hold_lifted` или снятие соответствующего blocked; произвольное «разрешить всё» запрещено |
+| task.infra_fixed | Owner; `id`, `task_id`, `expected_rev`. CLI `swarm task infra-fixed --task-id <TASK_ID> --expected-rev <REV> --id <ULID>`. | Confirm repair of the current `held(infra)` cause. The Store rechecks custody and returns the retained response on exact replay. The controller can also clear a recorded base-fetch hold after the approved origin probe succeeds. |
 | task.verdict | назначенный reviewer или analyst; kind=review/analysis, exact subject, verdict, note/evidence | Сохранённый Verdict и переход либо Gate analysis_verdict/accept_review; executor не подтверждает свою работу |
 | config.edit / routes.edit / workflow.edit | owner; expected_rev, проверенное целое определение | Новая ревизия и export_pending; старое определение остаётся при отказе |
 | routes.get | Owner, no arguments | Accepted routes definition and `routes_rev`. Revision is 0 before first acceptance. |

@@ -144,14 +144,6 @@ impl WorkspaceManager {
                 saved.handoff,
             )
         } else {
-            let branch = scope.workspace_branch(role);
-            let path = self.inner.data_root.join("worktrees").join(&branch);
-            let path = path.to_str().ok_or_else(|| {
-                problem(
-                    ErrorCode::Invalid,
-                    "managed Task workspace path is not UTF-8",
-                )
-            })?;
             let predecessor = self
                 .inner
                 .store
@@ -166,45 +158,21 @@ impl WorkspaceManager {
             } else {
                 None
             };
-            let frozen = git
-                .freeze(
-                    &registration.checkout,
-                    &branch,
+            let frozen = self
+                .freeze_task_workspace(
+                    &git,
+                    scope,
+                    role,
+                    registration,
                     handoff.as_ref().map(|handoff| handoff.tip.as_str()),
-                    None,
-                    path,
-                    false,
                 )
                 .await?;
-            if eliot_core::workspace_path_key(&frozen.repo_common_dir)
-                != eliot_core::workspace_path_key(&registration.repo_common_dir)
-            {
-                return Err(problem(
-                    ErrorCode::IdentityChanged,
-                    "Task repository registration changed",
-                ));
-            }
             let base_oid = if handoff.is_some() {
                 frozen.base_oid
-            } else if task_publication::origin_endpoint(registration).is_some() {
-                task_publication::fetch_workspace_base(
-                    &self.inner.data_root,
-                    registration,
-                    &frozen.base_oid,
-                    shutdown,
-                )
-                .await
-                .map_err(|error| error.with_where(task_publication::WORKSPACE_BASE_FAILURE))?
             } else {
                 let (task, _) = self.inner.store.lock().await.task_definition(&scope.task)?;
-                if task.kind == eliot_core::api::TaskKind::Change {
-                    return Err(problem(
-                        ErrorCode::Unavailable,
-                        "Configure an approved origin publication endpoint for the change Task",
-                    )
-                    .with_where(task_publication::WORKSPACE_BASE_FAILURE));
-                }
-                frozen.base_oid
+                self.fetch_task_base(registration, frozen.base_oid, task.kind, shutdown)
+                    .await?
             };
             crate::automation::verify_project_registration(&self.inner.data_root, registration)
                 .await?;
@@ -272,6 +240,84 @@ impl WorkspaceManager {
             .await
             .map_err(|_| problem(ErrorCode::Internal, "Task definition copy did not complete"))??;
         Ok((path, handoff))
+    }
+
+    pub(crate) async fn probe_task_workspace_base(
+        &self,
+        scope: &CommandScope,
+        registration: &ProjectRegistrationView,
+        kind: eliot_core::api::TaskKind,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let git = WorkspaceGit::new()?;
+        let frozen = self
+            .freeze_task_workspace(
+                &git,
+                scope,
+                eliot_core::AttemptRole::Executor,
+                registration,
+                None,
+            )
+            .await?;
+        self.fetch_task_base(registration, frozen.base_oid, kind, shutdown)
+            .await?;
+        crate::automation::verify_project_registration(&self.inner.data_root, registration).await
+    }
+
+    async fn freeze_task_workspace(
+        &self,
+        git: &WorkspaceGit,
+        scope: &CommandScope,
+        role: eliot_core::AttemptRole,
+        registration: &ProjectRegistrationView,
+        base_ref: Option<&str>,
+    ) -> Result<crate::workspace_git::FrozenWorkspaceGit> {
+        let branch = scope.workspace_branch(role);
+        let path = self.inner.data_root.join("worktrees").join(&branch);
+        let path = path.to_str().ok_or_else(|| {
+            problem(
+                ErrorCode::Invalid,
+                "managed Task workspace path is not UTF-8",
+            )
+        })?;
+        let frozen = git
+            .freeze(&registration.checkout, &branch, base_ref, None, path, false)
+            .await?;
+        if eliot_core::workspace_path_key(&frozen.repo_common_dir)
+            != eliot_core::workspace_path_key(&registration.repo_common_dir)
+        {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Task repository registration changed",
+            ));
+        }
+        Ok(frozen)
+    }
+
+    async fn fetch_task_base(
+        &self,
+        registration: &ProjectRegistrationView,
+        local_oid: String,
+        kind: eliot_core::api::TaskKind,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<String> {
+        let result = if task_publication::origin_endpoint(registration).is_some() {
+            task_publication::fetch_workspace_base(
+                &self.inner.data_root,
+                registration,
+                &local_oid,
+                shutdown,
+            )
+            .await
+        } else if kind == eliot_core::api::TaskKind::Change {
+            Err(problem(
+                ErrorCode::Unavailable,
+                "Configure an approved origin publication endpoint for the change Task",
+            ))
+        } else {
+            Ok(local_oid)
+        };
+        result.map_err(|error| error.with_where(task_publication::WORKSPACE_BASE_FAILURE))
     }
 
     async fn read_task_workspace_handoff(

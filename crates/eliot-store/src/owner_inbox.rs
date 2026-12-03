@@ -447,7 +447,10 @@ fn project_held_tasks(
             })?
         } else {
             let mut wait = super::tasks::task_owner_wait_on(db, &task, &reason)?;
-            wait.next_at_ms = row.get(5).map_err(sql_error)?;
+            wait.next_at_ms = row
+                .get::<_, Option<i64>>(5)
+                .map_err(sql_error)?
+                .or(wait.next_at_ms);
             wait
         };
         if row.get::<_, bool>(6).map_err(sql_error)? {

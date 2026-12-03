@@ -186,6 +186,40 @@ pub struct TaskCancelRequest {
     pub reason: String,
 }
 
+/// Owner confirmation that the recorded Task infrastructure failure was repaired.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInfraFixedRequest {
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+}
+
+impl TaskInfraFixedRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.id)?;
+        validate_ulid(&self.task_id)?;
+        if self.expected_rev < 1 {
+            return Err(Error::invalid_field(
+                "expected_rev",
+                "positive Task revision",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
+        if reply.id != self.id
+            || reply.task_id != self.task_id
+            || reply.rev != self.expected_rev
+            || validate_ulid(&reply.budget_root_id).is_err()
+        {
+            return Err(invalid_reply());
+        }
+        Ok(())
+    }
+}
+
 pub const MAX_TASK_REASON_BYTES: usize = 4096;
 pub const MAX_TASK_GATE_ID_BYTES: usize = 256;
 
