@@ -117,6 +117,8 @@ impl CommandScope {
 pub struct TaskFactRequest {
     pub id: String,
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_change: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -153,6 +155,9 @@ impl TaskFactKind {
 impl TaskFactRequest {
     pub fn validate(&self, kind: TaskFactKind) -> Result<()> {
         crate::validate_command_id(&self.id)?;
+        if self.no_change && kind != TaskFactKind::Done {
+            return Err(Error::invalid_field("no_change", "task.done only"));
+        }
         if self
             .text
             .as_deref()
@@ -372,6 +377,8 @@ pub struct TaskExecutionState {
     pub r#gen: i64,
     pub attempts_left: i64,
     pub launch_failures: u32,
+    #[serde(default)]
+    pub false_done: u32,
     pub held_reason: Option<String>,
     pub current_attempt: Option<TaskAttempt>,
     pub pending_cancel: bool,
@@ -381,6 +388,23 @@ pub struct TaskExecutionState {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionEvent {
     Claim(ClaimFacts),
+    ResultSubmitted {
+        scope: CommandScope,
+        result: TaskResultTransition,
+        park_op_id: String,
+    },
+    ResultParked {
+        scope: CommandScope,
+    },
+    ChecksSettled {
+        scope: CommandScope,
+        outcome: TaskCheckTransition,
+        continuation: Option<TaskCheckContinuation>,
+    },
+    ContinueFalseDone {
+        scope: CommandScope,
+        continuation: Option<TaskCheckContinuation>,
+    },
     Edit {
         expected_rev: i64,
         unmet_dependency: Option<String>,
@@ -438,12 +462,48 @@ pub enum TaskExecutionEvent {
     StopTimeout {
         scope: CommandScope,
     },
+    BudgetExhausted {
+        stop_op_id: String,
+    },
+    BudgetParked {
+        scope: CommandScope,
+    },
+    BudgetExtended {
+        previous: TaskStatus,
+        previous_hold: Option<String>,
+        resume_op_id: Option<String>,
+    },
     Recover {
         scope: CommandScope,
         now_ms: i64,
         evidence: RecoveryEvidence,
         stop_op_id: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TaskResultTransition {
+    Change,
+    MissingChange,
+    Report { review: bool },
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskCheckTransition {
+    GreenQueue,
+    GreenReview,
+    Red,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCheckContinuation {
+    pub op_id: String,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
@@ -466,6 +526,7 @@ pub enum TaskEditRuntime {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskExecutionIntent {
     Start { scope: CommandScope },
+    Continue { scope: CommandScope, text: String },
     RevisionChanged { scope: CommandScope },
     Stop { scope: CommandScope, reason: String },
     Readback { scope: CommandScope },
@@ -505,6 +566,12 @@ pub enum TaskExecutionFact {
     },
     StopUnknown {
         scope: CommandScope,
+    },
+    BudgetExhausted {
+        task_id: String,
+    },
+    BudgetExtended {
+        task_id: String,
     },
 }
 
@@ -599,8 +666,32 @@ lifecycle_rules! {
         PROVIDER_CONTINUE: [Held] "hold_lifted" ["provider_parked_attempt"] => Some(TaskStatus::Running);
         CLAIM_TTL_RETRY: [Claimed] "claim_ttl" ["below_limit"] => Some(TaskStatus::Ready);
         CLAIM_TTL_LIMIT: [Claimed] "claim_ttl" ["at_limit"] => Some(TaskStatus::Held), "infra";
+        RESULT_CHANGE: [Running] "result_change" ["committed_diff"] => Some(TaskStatus::Checking);
+        RESULT_MISSING: [Running] "result_change" ["false_done_below_limit"] => None;
+        RESULT_MISSING_ANALYSIS: [Running] "result_change" ["false_done_analysis"] => Some(TaskStatus::Held), "analysis";
+        RESULT_MISSING_BUDGET: [Running] "result_change" ["false_done_budget"] => Some(TaskStatus::Held), "budget";
+        RESULT_REPORT_REVIEW: [Running] "result_report" ["review_required"] => Some(TaskStatus::Review);
+        RESULT_REPORT_DONE: [Running] "result_report" ["review_disabled"] => Some(TaskStatus::Done);
+        RESULT_UNAVAILABLE: [Running] "result_unavailable" ["unreadable_subject"] => Some(TaskStatus::Held), "infra";
+        CHECK_GREEN_QUEUE: [Checking] "checks_green" ["review_disabled"] => Some(TaskStatus::Queued);
+        CHECK_GREEN_REVIEW: [Checking] "checks_green" ["review_required"] => Some(TaskStatus::Review);
+        CHECK_RED_RESUME: [Checking] "checks_red" ["resumable"] => Some(TaskStatus::Running);
+        CHECK_RED_READY: [Checking] "checks_red" ["no_session"] => Some(TaskStatus::Ready);
+        CHECK_RED_ANALYSIS: [Checking] "checks_red" ["analysis"] => Some(TaskStatus::Held), "analysis";
+        CHECK_RED_BUDGET: [Checking] "checks_red" ["budget"] => Some(TaskStatus::Held), "budget";
+        CHECK_ERROR: [Checking] "check_outcome_unknown" ["result_unknown"] => Some(TaskStatus::Held), "infra";
+        FALSE_DONE_RESUME: [Running] "continue_false_done" ["resumable"] => None;
+        FALSE_DONE_READY: [Running] "continue_false_done" ["no_session"] => Some(TaskStatus::Ready);
+        FALSE_DONE_BUDGET: [Running] "continue_false_done" ["budget"] => Some(TaskStatus::Held), "budget";
         CANCEL: [Ready,Claimed,Running,Checking,Review,Queued] "cancel" ["unconditional"] => Some(TaskStatus::Cancelled);
         CANCEL_HELD: [Held] "cancel" ["outside_integration"] => Some(TaskStatus::Cancelled);
+        BUDGET_HOLD: [Ready,Claimed,Running,Checking,Review,Queued] "budget_exhausted" ["paid_work"] => Some(TaskStatus::Held), "budget";
+        BUDGET_HOLD_ANALYSIS: [Held] "budget_exhausted" ["analysis"] => None, "budget";
+        BUDGET_HOLD_CHILDREN: [Held] "budget_exhausted" ["children"] => None, "budget";
+        BUDGET_KEEP_HOLD: [Held] "budget_exhausted" ["other_hold"] => None;
+        BUDGET_RESTORE_ANALYSIS: [Held] "budget_extended" ["analysis"] => None, "analysis";
+        BUDGET_RESTORE_CHILDREN: [Held] "budget_extended" ["children"] => None, "children";
+        BUDGET_RESTORE_PREVIOUS: [Held] "budget_extended" ["previous"] => None;
     }
 }
 
@@ -621,6 +712,10 @@ lifecycle_rules! {
         ATTEMPT_GONE: [Lost] "confirmed_gone" ["no_retry"] => Some(AttemptStatus::Stopped);
         ATTEMPT_TIMEOUT: [Stopping] "stop_timeout" ["unconditional"] => Some(AttemptStatus::Lost);
         ATTEMPT_RESUME_GONE: [Starting,Running] "start_readback_absent" ["running_task"] => Some(AttemptStatus::Lost);
+        ATTEMPT_BUDGET_PARK: [Stopping] "park_confirmed" ["budget_drained"] => Some(AttemptStatus::Parked);
+        ATTEMPT_BUDGET_RESUME: [Parked] "resume_requested" ["budget_extended"] => Some(AttemptStatus::Starting);
+        ATTEMPT_RESULT_PARK: [Stopping,Lost] "park_confirmed" ["result_and_spent"] => Some(AttemptStatus::Parked);
+        ATTEMPT_RESULT_RESUME: [Parked] "resume_requested" ["check_continuation"] => Some(AttemptStatus::Starting);
     }
 }
 
@@ -643,9 +738,10 @@ fn transition_rows<S: Copy + Serialize>(
             from,
             event: rule.event,
             guard: rule.guard,
-            to: match rule.hold {
-                Some(reason) => serde_json::json!(format!("held({reason})")),
-                None => serde_json::json!(rule.to.unwrap_or(from)),
+            to: match (rule.hold, rule.event, rule.guard) {
+                (Some(reason), _, _) => serde_json::json!(format!("held({reason})")),
+                (None, "budget_extended", "previous") => serde_json::json!("prev"),
+                (None, _, _) => serde_json::json!(rule.to.unwrap_or(from)),
             },
         })
     })
@@ -668,6 +764,104 @@ pub fn reduce_task_execution(
     let mut intents = Vec::new();
     let mut facts = Vec::new();
     match event {
+        TaskExecutionEvent::ResultSubmitted {
+            scope,
+            result,
+            park_op_id,
+        } => {
+            let attempt = validate_current_attempt(&state, scope)?;
+            if attempt.role != AttemptRole::Executor || attempt.status != AttemptStatus::Running {
+                return Err(invalid_transition(
+                    "done requires the running executor Attempt",
+                ));
+            }
+            let rule = match result {
+                TaskResultTransition::Change => RESULT_CHANGE,
+                TaskResultTransition::Report { review: true } => RESULT_REPORT_REVIEW,
+                TaskResultTransition::Report { review: false } => RESULT_REPORT_DONE,
+                TaskResultTransition::Unavailable => RESULT_UNAVAILABLE,
+                TaskResultTransition::MissingChange => {
+                    state.false_done = state.false_done.saturating_add(1);
+                    if state.false_done < 2 {
+                        RESULT_MISSING
+                    } else if state.attempts_left > 0 {
+                        RESULT_MISSING_ANALYSIS
+                    } else {
+                        RESULT_MISSING_BUDGET
+                    }
+                }
+            };
+            rule.apply_task(&mut state)?;
+            let reason = match result {
+                TaskResultTransition::MissingChange => "false_done",
+                TaskResultTransition::Report { review: false } => "report_accepted",
+                _ => "task_result",
+            };
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            ATTEMPT_STOP.apply(&mut attempt.status)?;
+            intents.push(TaskExecutionIntent::Stop {
+                scope: stop_scope(attempt, park_op_id.clone())?,
+                reason: reason.to_owned(),
+            });
+        }
+        TaskExecutionEvent::ResultParked { scope } => {
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.budget_charge != BudgetCharge::Spent {
+                return Err(invalid_transition("result park requires a spent Attempt"));
+            }
+            ATTEMPT_RESULT_PARK.apply(&mut attempt.status)?;
+            facts.push(TaskExecutionFact::StopConfirmed {
+                scope: scope.clone(),
+            });
+        }
+        TaskExecutionEvent::ChecksSettled {
+            scope,
+            outcome,
+            continuation,
+        } => {
+            validate_current_attempt(&state, scope)?;
+            let rule = match outcome {
+                TaskCheckTransition::GreenQueue => CHECK_GREEN_QUEUE,
+                TaskCheckTransition::GreenReview => CHECK_GREEN_REVIEW,
+                TaskCheckTransition::Error => CHECK_ERROR,
+                TaskCheckTransition::Red => {
+                    state.false_done = state.false_done.saturating_add(1);
+                    if state.false_done >= 2 {
+                        if state.attempts_left > 0 {
+                            CHECK_RED_ANALYSIS
+                        } else {
+                            CHECK_RED_BUDGET
+                        }
+                    } else if continuation.is_some() {
+                        CHECK_RED_RESUME
+                    } else if state.attempts_left > 0 {
+                        CHECK_RED_READY
+                    } else {
+                        CHECK_RED_BUDGET
+                    }
+                }
+            };
+            rule.apply_task(&mut state)?;
+            if state.status == TaskStatus::Running
+                && let Some(continuation) = continuation
+            {
+                intents.push(check_continuation(&mut state, scope, continuation)?);
+            }
+        }
+        TaskExecutionEvent::ContinueFalseDone {
+            scope,
+            continuation,
+        } => {
+            validate_current_attempt(&state, scope)?;
+            if let Some(continuation) = continuation {
+                FALSE_DONE_RESUME.apply_task(&mut state)?;
+                intents.push(check_continuation(&mut state, scope, continuation)?);
+            } else if state.attempts_left > 0 {
+                FALSE_DONE_READY.apply_task(&mut state)?;
+            } else {
+                FALSE_DONE_BUDGET.apply_task(&mut state)?;
+            }
+        }
         TaskExecutionEvent::Claim(claim) => {
             if claim.task_id != state.task_id
                 || claim.expected_rev != state.rev
@@ -1235,6 +1429,81 @@ pub fn reduce_task_execution(
                 scope: scope.clone(),
             });
         }
+        TaskExecutionEvent::BudgetExhausted { stop_op_id } => {
+            let rule = match (state.status, state.held_reason.as_deref()) {
+                (TaskStatus::Held, Some("analysis")) => BUDGET_HOLD_ANALYSIS,
+                (TaskStatus::Held, Some("children")) => BUDGET_HOLD_CHILDREN,
+                (TaskStatus::Held, _) => BUDGET_KEEP_HOLD,
+                _ => BUDGET_HOLD,
+            };
+            rule.apply_task(&mut state)?;
+            if rule.guard != BUDGET_KEEP_HOLD.guard
+                && let Some(attempt) = state.current_attempt.as_mut()
+                && matches!(
+                    attempt.status,
+                    AttemptStatus::Starting | AttemptStatus::Running
+                )
+            {
+                ATTEMPT_STOP.apply(&mut attempt.status)?;
+                intents.push(TaskExecutionIntent::Stop {
+                    scope: stop_scope(attempt, stop_op_id.clone())?,
+                    reason: "budget".to_owned(),
+                });
+            }
+            facts.push(TaskExecutionFact::BudgetExhausted {
+                task_id: state.task_id.clone(),
+            });
+        }
+        TaskExecutionEvent::BudgetParked { scope } => {
+            if state.held_reason.as_deref() != Some("budget") {
+                return Err(invalid_transition(
+                    "budget park requires a current budget hold",
+                ));
+            }
+            let attempt = current_attempt_mut(&mut state, scope)?;
+            if attempt.budget_charge != BudgetCharge::Spent {
+                return Err(invalid_transition("budget park requires a spent Attempt"));
+            }
+            ATTEMPT_BUDGET_PARK.apply(&mut attempt.status)?;
+            facts.push(TaskExecutionFact::StopConfirmed {
+                scope: scope.clone(),
+            });
+        }
+        TaskExecutionEvent::BudgetExtended {
+            previous,
+            previous_hold,
+            resume_op_id,
+        } => {
+            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("budget") {
+                return Err(invalid_transition(
+                    "budget extension requires a current budget hold",
+                ));
+            }
+            match previous_hold.as_deref() {
+                Some("analysis") => BUDGET_RESTORE_ANALYSIS.apply_task(&mut state)?,
+                Some("children") => BUDGET_RESTORE_CHILDREN.apply_task(&mut state)?,
+                _ => {
+                    BUDGET_RESTORE_PREVIOUS.apply_task(&mut state)?;
+                    state.held_reason = None;
+                    state.status = match previous {
+                        TaskStatus::Running | TaskStatus::Claimed => TaskStatus::Ready,
+                        previous => *previous,
+                    };
+                    if let Some(op_id) = resume_op_id {
+                        let attempt = state.current_attempt.as_mut().ok_or_else(|| {
+                            invalid_transition("budget resume requires a parked Attempt")
+                        })?;
+                        ATTEMPT_BUDGET_RESUME.apply(&mut attempt.status)?;
+                        let scope = stop_scope(attempt, op_id.clone())?;
+                        intents.push(TaskExecutionIntent::Start { scope });
+                        state.status = TaskStatus::Running;
+                    }
+                }
+            }
+            facts.push(TaskExecutionFact::BudgetExtended {
+                task_id: state.task_id.clone(),
+            });
+        }
         TaskExecutionEvent::Recover {
             scope,
             now_ms,
@@ -1413,6 +1682,24 @@ fn stop_scope(attempt: &TaskAttempt, op_id: String) -> Result<CommandScope> {
     };
     scope.validate()?;
     Ok(scope)
+}
+
+fn check_continuation(
+    state: &mut TaskExecutionState,
+    scope: &CommandScope,
+    continuation: &TaskCheckContinuation,
+) -> Result<TaskExecutionIntent> {
+    let attempt = current_attempt_mut(state, scope)?;
+    if attempt.budget_charge != BudgetCharge::Spent {
+        return Err(invalid_transition(
+            "result continuation requires a spent Attempt",
+        ));
+    }
+    ATTEMPT_RESULT_RESUME.apply(&mut attempt.status)?;
+    Ok(TaskExecutionIntent::Continue {
+        scope: stop_scope(attempt, continuation.op_id.clone())?,
+        text: continuation.text.clone(),
+    })
 }
 
 fn invalid_transition(message: &'static str) -> Error {

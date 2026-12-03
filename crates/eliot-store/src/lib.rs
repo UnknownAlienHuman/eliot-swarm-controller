@@ -382,7 +382,11 @@ pub use switch::{
     PROVIDER_SWITCH_SETTLED, PreparedSwitchBrief, SwitchContinuation, SwitchLaunchCheckout,
     SwitchLiveCheckout, SwitchReservation, SwitchWork,
 };
+mod check_runs;
 mod swarm_usage;
+pub use check_runs::{
+    TaskCheckOutcome, TaskCheckRun, TaskCheckWork, TaskDoneObservation, TaskDoneSubmission,
+};
 pub(crate) mod task_attempts;
 mod tasks;
 pub use task_attempts::{

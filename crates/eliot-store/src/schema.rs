@@ -60,6 +60,8 @@ const TASK_RUNTIME_INTENT_KIND_VERSION: i64 = 166;
 const TASK_CONTROL_LOG_VERSION: i64 = 167;
 const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
 const TASK_PROVIDER_RECOVERY_VERSION: i64 = 169;
+const TASK_BUDGET_VERSION: i64 = 170;
+const TASK_CHECK_RUNS_VERSION: i64 = 171;
 const TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION: i64 = 172;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
@@ -3176,7 +3178,15 @@ impl Store {
                 Some(TASK_RUNTIME_SOURCE_FACTS_VERSION),
             )?;
         }
-        if current < TASK_PROVIDER_RECOVERY_VERSION {
+        let has_provider_recovery: bool = self
+            .connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=?1)",
+                [TASK_PROVIDER_RECOVERY_VERSION],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if !has_provider_recovery {
             self.migrate_sql(
                 "ALTER TABLE messages ADD COLUMN owner_wait_closed_at INTEGER;
                  CREATE UNIQUE INDEX messages_open_owner_wait ON messages(thread)
@@ -3241,6 +3251,48 @@ impl Store {
                      failed_turns INTEGER NOT NULL CHECK(failed_turns>0)
                  ) WITHOUT ROWID;",
                 Some(TASK_PROVIDER_RECOVERY_VERSION),
+            )?;
+        }
+        if current < TASK_BUDGET_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE tasks RENAME COLUMN wall_left_min TO wall_left_ms;
+                 UPDATE tasks SET wall_left_ms=MIN(wall_left_ms,153722867280912)*60000;
+                 ALTER TABLE task_runtime_intents ADD COLUMN budget_wall_ms INTEGER;
+                 ALTER TABLE task_runtime_intents ADD COLUMN budget_terminal_seq INTEGER;
+                 ALTER TABLE task_runtime_intents ADD COLUMN budget_unknown_usd INTEGER NOT NULL DEFAULT 0;",
+                Some(TASK_BUDGET_VERSION),
+            )?;
+        }
+        if current < TASK_CHECK_RUNS_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE tasks ADD COLUMN done_seq INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE tasks ADD COLUMN result TEXT CHECK (result IS NULL OR json_valid(result));
+                 CREATE INDEX events_task_done ON events(json_extract(data,'$.task_id'),seq)
+                     WHERE kind='task.done_submitted';
+                 CREATE TABLE check_runs (
+                     id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     attempt_id TEXT NOT NULL,
+                     subject_key TEXT NOT NULL,
+                     check_id TEXT NOT NULL,
+                     attempt_n INTEGER NOT NULL CHECK (attempt_n > 0),
+                     status TEXT NOT NULL CHECK (status IN
+                         ('queued','running','passed','failed','error','superseded')),
+                     command TEXT NOT NULL CHECK (json_valid(command)),
+                     exit_code INTEGER,
+                     output_digest TEXT,
+                     findings TEXT,
+                     reason TEXT,
+                     started_at INTEGER,
+                     finished_at INTEGER,
+                     UNIQUE(task_id,rev,gen,subject_key,check_id,attempt_n),
+                     FOREIGN KEY(task_id,gen,attempt_id) REFERENCES task_attempts(task_id,gen,attempt_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX check_runs_pending ON check_runs(task_id, status)
+                     WHERE status IN ('queued','running');",
+                Some(TASK_CHECK_RUNS_VERSION),
             )?;
         }
         if current < TASK_COUNTER_OBSERVATIONS_AND_ANALYSIS_VERSION {

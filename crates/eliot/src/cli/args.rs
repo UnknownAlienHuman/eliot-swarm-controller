@@ -939,6 +939,9 @@ pub(crate) struct TaskArgs {
 
 #[derive(Args)]
 pub(crate) struct TaskDoneArgs {
+    /// Declare that the task requires no code changes.
+    #[arg(long)]
+    pub(crate) no_change: bool,
     /// Optional completion text.
     #[arg(value_name = "TEXT", conflicts_with = "text_file")]
     pub(crate) text: Option<String>,
@@ -1025,6 +1028,20 @@ pub(crate) enum TaskCommand {
         expected_rev: i64,
         #[arg(long)]
         reason: String,
+    },
+    /// Read the current durable budget for one Task.
+    Budget {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+    },
+    /// Approve an open budget-extension Gate at the expected Task revision.
+    BudgetApprove {
+        #[arg(value_name = "TASK_ID")]
+        task_id: String,
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        expected_rev: i64,
+        #[arg(long)]
+        gate_id: String,
     },
     /// List durable Tasks after an opaque cursor.
     List {

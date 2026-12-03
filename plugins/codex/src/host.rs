@@ -118,6 +118,8 @@ enum TaskEventTurn {
     Bound {
         scope: CommandScope,
         turn_id: String,
+        started_at: events::TaskClock,
+        budget_ms: u64,
     },
 }
 
@@ -641,22 +643,40 @@ async fn serve_task_facts(
     // exact turn ID is unknown and release it only after binding succeeds.
     let mut pending = VecDeque::new();
     let mut pending_bytes = 0;
+    let mut fact_state = None;
+    let mut deadline = None;
+    let mut bound_scope = None;
     loop {
         let turn = turns.borrow_and_update().clone();
-        if let TaskEventTurn::Bound { scope, turn_id } = &turn {
-            while let Some((method, params)) = pending.pop_front() {
-                commit_task_notification(
+        if let TaskEventTurn::Bound {
+            scope,
+            turn_id,
+            started_at,
+            ..
+        } = &turn
+        {
+            if bound_scope.as_ref() != Some(scope) {
+                bound_scope = Some(scope.clone());
+                fact_state = Some(events::TaskFactState::new(*started_at));
+                deadline = Some(Instant::now());
+            }
+            while let Some(frame) = pending.pop_front() {
+                if commit_task_notification(
                     &sink,
                     (&journal, &secrets),
                     scope,
-                    &thread_id,
-                    turn_id,
-                    method,
-                    params,
+                    (&thread_id, turn_id),
+                    fact_state.as_mut().expect("task fact state initialized"),
+                    frame,
                 )
-                .await?;
+                .await?
+                {
+                    deadline = None;
+                }
             }
             pending_bytes = 0;
+        } else {
+            deadline = None;
         }
         let frame = tokio::select! {
             biased;
@@ -667,6 +687,26 @@ async fn serve_task_facts(
                 continue;
             }
             frame = frames.recv() => frame,
+            () = eliot_plugin::retry::wait_until(deadline), if deadline.is_some() => {
+                if let TaskEventTurn::Bound { turn_id, started_at, budget_ms, .. } = &turn {
+                    let elapsed = events::task_active_elapsed_ms(*started_at, events::task_clock_now()?)
+                        .ok_or_else(|| Error::new(ErrorCode::Unknown, "Active Task clock regressed"))?;
+                    if elapsed < *budget_ms {
+                        deadline = Some(Instant::now() + Duration::from_millis(*budget_ms - elapsed));
+                    } else {
+                        deadline = None;
+                        let encoded = serde_json::to_value(NativeTurnInterruptParams {
+                            thread_id: thread_id.clone(), turn_id: turn_id.clone(),
+                        }).map_err(|_| Error::new(ErrorCode::Internal, "Task turn interrupt could not be encoded"))?;
+                        let client = native.clone();
+                        tokio::spawn(async move {
+                            // Keep reading notifications while this one exact interrupt is in flight.
+                            let _ = client.call("turn/interrupt", encoded, Instant::now() + RPC_TIMEOUT).await;
+                        });
+                    }
+                }
+                continue;
+            }
         };
         let Some(frame) = frame else {
             return if pending.is_empty() {
@@ -726,6 +766,9 @@ async fn serve_task_facts(
                 "Task native fact stream has a gap",
             ));
         }
+        let observed_at = (method == "turn/completed")
+            .then(|| events::task_clock_now().ok())
+            .flatten();
         match turn {
             TaskEventTurn::Idle => {}
             TaskEventTurn::Pending => {
@@ -744,22 +787,25 @@ async fn serve_task_facts(
                         "Task fact source exceeded the turn binding buffer",
                     ));
                 }
-                pending.push_back((method, params));
+                pending.push_back((method, params, observed_at));
             }
             TaskEventTurn::Bound {
                 ref scope,
                 ref turn_id,
+                ..
             } => {
-                commit_task_notification(
+                if commit_task_notification(
                     &sink,
                     (&journal, &secrets),
                     scope,
-                    &thread_id,
-                    turn_id,
-                    method,
-                    params,
+                    (&thread_id, turn_id),
+                    fact_state.as_mut().expect("task fact state initialized"),
+                    (method, params, observed_at),
                 )
-                .await?;
+                .await?
+                {
+                    deadline = None;
+                }
             }
         }
     }
@@ -769,14 +815,24 @@ async fn commit_task_notification(
     sink: &eliot_plugin::CommitSink,
     publication: (&Path, &SecretPolicy),
     scope: &CommandScope,
-    thread_id: &str,
-    turn_id: &str,
-    method: String,
-    params: Value,
-) -> Result<()> {
-    let Some(mut event) = events::task_native_fact(&method, &params, thread_id, turn_id)? else {
-        return Ok(());
+    binding: (&str, &str),
+    fact_state: &mut events::TaskFactState,
+    frame: (String, Value, Option<events::TaskClock>),
+) -> Result<bool> {
+    let (thread_id, turn_id) = binding;
+    let (method, params, observed_at) = frame;
+    let Some(mut event) = events::task_native_fact(
+        fact_state,
+        &method,
+        &params,
+        thread_id,
+        turn_id,
+        observed_at,
+    )?
+    else {
+        return Ok(false);
     };
+    let terminal = event.kind == "turn.completed";
     let (journal, secrets) = publication;
     secrets.redact_values(&mut event.data);
     if secrets.contains_native_key(&event.data) || secrets.contains_native_secret(&event.native_id)
@@ -809,7 +865,7 @@ async fn commit_task_notification(
             "Task fact receipt could not be cleared",
         ));
     }
-    Ok(())
+    Ok(terminal)
 }
 
 async fn record_pending_task_fact(journal: &Path, batch: &TaskSourceBatch) -> Result<()> {
@@ -2142,44 +2198,42 @@ impl CodexPlugin {
                 "Codex TaskAttempt initial-send scope does not match its authorized revision",
             ));
         }
+        let receipt = session.last_turn.insert(TaskInitialTurn {
+            scope: params.scope.clone(),
+            input_digest,
+            turn_id: None,
+        });
+        let encoded = serde_json::to_value(NativeTurnStartParams {
+            thread_id: session.native_ref.clone(),
+            input: vec![NativeUserInput::Text(NativeTextUserInput::text(
+                params.text,
+            ))],
+            cwd: None,
+            model: Some(session.selected_model.clone()),
+            effort: session.selected_effort.clone(),
+            collaboration_mode: None,
+            sandbox_policy: None,
+            client_user_message_id: None,
+        })
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Codex TaskAttempt initial-turn params could not be encoded",
+            )
+        })?;
+        let started_at = events::task_clock_now()?;
         session
             .event_turn
             .send(TaskEventTurn::Pending)
             .map_err(|_| {
                 Error::new(
                     ErrorCode::NativeNotDispatched,
-                    "Task fact source closed before the turn",
+                    "Task fact source closed before the turn clock was bound",
                 )
             })?;
-        let receipt = session.last_turn.insert(TaskInitialTurn {
-            scope: params.scope.clone(),
-            input_digest,
-            turn_id: None,
-        });
         let turn = session
             .client
-            .call(
-                "turn/start",
-                serde_json::to_value(NativeTurnStartParams {
-                    thread_id: session.native_ref.clone(),
-                    input: vec![NativeUserInput::Text(NativeTextUserInput::text(
-                        params.text,
-                    ))],
-                    cwd: None,
-                    model: Some(session.selected_model.clone()),
-                    effort: session.selected_effort.clone(),
-                    collaboration_mode: None,
-                    sandbox_policy: None,
-                    client_user_message_id: None,
-                })
-                .map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Codex TaskAttempt initial-turn params could not be encoded",
-                    )
-                })?,
-                Instant::now() + RPC_TIMEOUT,
-            )
+            .call("turn/start", encoded, Instant::now() + RPC_TIMEOUT)
             .await?;
         let turn: NativeTurnStartResponse = serde_json::from_value(turn).map_err(|_| {
             Error::new(
@@ -2200,6 +2254,8 @@ impl CodexPlugin {
             .send(TaskEventTurn::Bound {
                 scope: params.scope,
                 turn_id: turn_id.clone(),
+                started_at,
+                budget_ms: params.budget_ms,
             })
             .map_err(|_| {
                 Error::new(
@@ -2286,6 +2342,7 @@ impl CodexPlugin {
                 "Task detector prior turn is not terminal",
             ));
         }
+        let started_at = events::task_clock_now()?;
         session
             .event_turn
             .send(TaskEventTurn::Pending)
@@ -2332,6 +2389,8 @@ impl CodexPlugin {
             .send(TaskEventTurn::Bound {
                 scope: params.scope,
                 turn_id: turn_id.clone(),
+                started_at,
+                budget_ms: params.budget_ms,
             })
             .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source closed after detector dispatch"))?;
         Ok(json!({"turn_id": turn_id}))

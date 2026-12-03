@@ -83,12 +83,13 @@ pub struct TaskAttemptInitialSendParams {
     pub next_turn_op_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_turn_id: Option<String>,
+    pub budget_ms: u64,
 }
 
 impl TaskAttemptInitialSendParams {
     pub fn validate(&self) -> crate::Result<()> {
         self.scope.validate()?;
-        if self.text.trim().is_empty() || self.text.contains('\0') {
+        if self.text.trim().is_empty() || self.text.contains('\0') || self.budget_ms == 0 {
             return Err(crate::Error::new(
                 crate::ErrorCode::Invalid,
                 "Task initial business input is invalid",
