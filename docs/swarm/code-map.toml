@@ -31,6 +31,7 @@ src = "checked"
 edits = [
   { stage = 3, what = "Keep immutable ExecutionScope and per-effect CommandScope fences. Extend the reducer and admission event surface for completion, counters, holds and auxiliary roles; a late receipt settles only its original effect.", refs = ["crates/eliot-core/src/task_execution.rs:13-101", "crates/eliot-core/src/task_execution.rs:107-159", "crates/eliot-core/src/task_execution.rs:202-263", "crates/eliot-core/src/task_execution.rs:465", "crates/eliot-core/src/task_execution.rs:1014-1064"], symbols = ["validate_current_attempt", "validate_current_attempt_owner"] },
   { stage = 3, what = "Reuse single-owner claim and stale edit/start/stop behavior while adding Task result, role and durable budget transitions.", refs = ["crates/eliot-core/src/task_execution.rs:478-550", "crates/eliot-core/src/task_execution.rs:625-736", "crates/eliot-core/src/task_execution.rs:795-897"] },
+  { stage = 4, what = "Extend the Stage 3 reducer and its scoped event admission to freeze Candidates, fence review Verdicts, and decide queue, integration and deferred-owner transitions. The Store Task owner applies the results with receipts and intents.", refs = ["crates/eliot-core/src/task_execution.rs:216", "crates/eliot-core/src/task_execution.rs:465", "crates/eliot-core/src/task_execution.rs:1040", "crates/eliot-core/src/task_execution.rs:1053", "crates/eliot-store/src/tasks.rs:866"], symbols = ["TaskExecutionEvent", "validate_current_attempt"] },
 ]
 
 [[entry]]
@@ -66,6 +67,7 @@ edits = [
   { stage = 3, what = "Run the supervised Task controller on keyed Event wakes and Store deadlines. Rebuild pending work on boot or a missing wake, using the same scoped dispatch and exact readback paths.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:53-249", "crates/eliot-daemon/src/router/command/task_execution.rs:1245-1303"], symbols = ["run_task_controller", "rebuild_task_queue", "reconcile_task", "recover_task_starts", "next_task_wake"] },
   { stage = 3, what = "Gate Task dispatch on the Store journal watermark and use the controller rebuild to retry pending owner records.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:181", "crates/eliot-daemon/src/router/command/task_execution.rs:207"], symbols = ["rebuild_task_queue", "reconcile_task"] },
   { stage = 3, what = "Drive fenced continuation and retirement from completed Task evidence, leaving unresolved effects on the old scope and preserving revision delivery and custody.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:241-353", "crates/eliot-daemon/src/router/command/task_execution.rs:563-756"], symbols = ["dispatch_task_intent", "archive_stopped_task_workspaces", "dispatch_task_revision"] },
+  { stage = 4, what = "Feed verified Task results into review and wake on committed queue and IntegrationStep outcomes. Reuse keyed boot rebuild, deadlines and scheduler-owned route qualification for cutover folder Tasks. Keep the integrator and controller coupled through Store facts. Preserve the Stage 3 control-log gate before dependent effects.", refs = ["crates/eliot-daemon/src/router/command/task_execution.rs:53", "crates/eliot-daemon/src/router/command/task_execution.rs:181", "crates/eliot-daemon/src/router/command/task_execution.rs:207", "crates/eliot-daemon/src/router/command/task_execution.rs:212", "crates/eliot-daemon/src/router/command/task_execution.rs:1195", "crates/eliot-daemon/src/router/command/task_execution.rs:1275", "crates/eliot-daemon/src/router/command/task_execution.rs:1308"], symbols = ["run_task_controller", "rebuild_task_queue", "task_route_qualification", "next_task_wake"] },
 ]
 
 [[entry]]
@@ -78,6 +80,7 @@ why = "The Workspace owner binds Git preparation to the committed Attempt and ch
 src = "checked"
 edits = [
   { stage = 3, what = "Use existing worktree and published Task card ownership for frozen check subjects and retirement. Preserve the exact process and workspace stop fence.", refs = ["crates/eliot-daemon/src/workspaces/task.rs:6", "crates/eliot-daemon/src/workspaces/task.rs:42", "crates/eliot-daemon/src/workspaces/task.rs:148", "crates/eliot-daemon/src/workspaces/task.rs:193"], symbols = ["prepare_task_workspace", "archive_task_workspace"] },
+  { stage = 4, what = "Anchor Task Candidates and integration preparation to exact Workspace identity. Leave executor workspace and retirement ownership with prepare_task_workspace and archive_task_workspace; integration uses separate custody.", refs = ["crates/eliot-daemon/src/workspaces/task.rs:6", "crates/eliot-daemon/src/workspaces/task.rs:42", "crates/eliot-daemon/src/workspaces/task.rs:148", "crates/eliot-daemon/src/workspaces/task.rs:193"], symbols = ["prepare_task_workspace", "archive_task_workspace"] },
 ]
 
 [[entry]]
@@ -93,6 +96,7 @@ edits = [
   { stage = 3, what = "Move new claim-blocker notices and held entry to the owner Envelope transaction, keyed by the committed reason transition. Keep the owner inbox wait readback and exact Workspace archive custody.", refs = ["crates/eliot-store/src/task_attempts.rs:2271", "crates/eliot-store/src/task_attempts.rs:2296", "crates/eliot-store/src/task_attempts.rs:2646", "crates/eliot-store/src/task_attempts.rs:3591-3642"], symbols = ["pending_task_workspace_archives", "owner_inbox_task_waits"] },
   { stage = 3, what = "Add durable cumulative elapsed and native usage settlement across roles, preserving stale-effect accounting without restoring business authority. Charge through the budget root and the same Attempt reservation path.", refs = ["crates/eliot-store/src/task_attempts.rs:2850-2908", "crates/eliot-store/src/task_attempts.rs:3216", "crates/eliot-store/src/task_attempts.rs:3280", "crates/eliot-store/src/task_attempts.rs:3440-3470"], symbols = ["record_task_resume", "cancel_task"] },
   { stage = 3, what = "Commit the cancellation journal obligation with the original receipt and runtime transition under the same Task writer.", refs = ["crates/eliot-store/src/task_attempts.rs:3381"], symbols = ["cancel_task"] },
+  { stage = 4, what = "Reuse Task key/deadline recovery and queue-pressure accounting from the existing Task scheduler. Feed it committed queue and merge outcomes; repository FIFO remains the projection of Tasks and IntegrationSteps.", refs = ["crates/eliot-store/src/task_attempts.rs:1814", "crates/eliot-store/src/task_attempts.rs:1843", "crates/eliot-store/src/task_attempts.rs:3610", "crates/eliot-store/src/task_attempts.rs:3614", "crates/eliot-daemon/src/router/command/task_execution.rs:181"], symbols = ["task_controller_keys", "next_task_controller_deadline"] },
 ]
 
 [[entry]]
@@ -122,7 +126,7 @@ why = "Read Task wait reasons for migrated folder briefs in the project view. Ke
 take = "Read Task wait reasons for migrated folder briefs in the project view."
 src = "checked"
 edits = [
-  { stage = 4, what = "Read Task wait reasons for migrated folder briefs in the project view. Keep pending interactive Agent launch reasons.", refs = ["apps/swarm-desktop/src/ui/project_ui.rs:325", "apps/swarm-desktop/src/ui/project_ui.rs:431"], symbols = ["project_view"] },
+  { stage = 4, what = "Read Task wait reasons for migrated folder briefs in the project view. Keep pending interactive Agent launch reasons. The chat view calls project_view.", refs = ["apps/swarm-desktop/src/ui/project_ui.rs:325", "apps/swarm-desktop/src/ui/project_ui.rs:431", "apps/swarm-desktop/src/ui/chat_ui.rs:1851"], symbols = ["project_view"] },
 ]
 
 [[entry]]
@@ -143,7 +147,7 @@ target = "config.md"
 why = "The automation settings UI writes folder source and launch settings through these helpers."
 src = "checked"
 edits = [
-  { stage = 4, what = "Translate existing folder source settings to the accepted Task ingestion definition. Preserve the old keys for identity/migration and remove writable legacy launch-only policy once its replacement is wired.", refs = ["apps/swarm-desktop/src/settings_model.rs:574", "apps/swarm-desktop/src/settings_model.rs:612", "apps/swarm-desktop/src/settings_model.rs:650", "apps/swarm-desktop/src/settings_model.rs:680"], symbols = ["assignment_keys", "assignment_busy", "put_assignment", "remove_assignment"] },
+  { stage = 4, what = "Translate existing folder source settings to the accepted Task ingestion definition. Preserve the old keys for identity/migration and remove writable legacy launch-only policy once its replacement is wired. The desktop automation settings editor calls these accessors.", refs = ["apps/swarm-desktop/src/settings_model.rs:574", "apps/swarm-desktop/src/settings_model.rs:612", "apps/swarm-desktop/src/settings_model.rs:650", "apps/swarm-desktop/src/settings_model.rs:680", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:18", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:162", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:178"], symbols = ["assignment_keys", "assignment_busy", "put_assignment", "remove_assignment"] },
 ]
 take = "Keep folder source identity and settings accessors for the automation editor."
 
@@ -182,7 +186,7 @@ take = "preserve Fluent chat.organization grouping and local project registratio
 why = "the sidebar consumes chat.organization groups as part of local chat UX; Task project grouping is a separate scope"
 src = "checked"
 edits = [
-  { stage = 4, what = "Replace folder entries under launch.queue assignments with the Task wait projection in group navigation. Keep manual Agent launch intents in that summary.", refs = ["apps/swarm-desktop/src/nav.rs:754", "apps/swarm-desktop/src/nav.rs:806"], symbols = ["nav::waits"] },
+  { stage = 4, what = "Replace folder entries under launch.queue assignments with the Task wait projection in group navigation. Keep manual Agent launch intents in that summary. The desktop sidebar uses nav::waits to build its project and group waiting rows.", refs = ["apps/swarm-desktop/src/nav.rs:754", "apps/swarm-desktop/src/nav.rs:806", "apps/swarm-desktop/src/nav.rs:884"], symbols = ["nav::waits"] },
 ]
 
 [[entry]]
@@ -334,7 +338,7 @@ why = "Issue #1290: the manual choices share launch_draft and use desktop client
 src = "checked"
 edits = [
   { stage = 1, what = "Read profile and launch effort vocabulary from the same cached daemon projection.", symbols = ["picker_rows", "load_harness_ui"] },
-  { stage = 4, what = "Preserve Agent launch, LaunchQueue settlement and same-ID recovery for all manual desktop choices through the automated folder cutover.", refs = ["apps/swarm-desktop/src/ui/launch_ui.rs:1481-1569", "apps/swarm-desktop/src/ui/launch_ui.rs:1605", "apps/swarm-desktop/src/ui/launch_ui.rs:1635", "apps/swarm-desktop/src/ui/launch_ui.rs:1739-1769", "apps/swarm-desktop/src/ui/launch_ui.rs:1859"], symbols = ["launch_draft", "request_launch", "launch_submitted", "queue_draft", "request_queue", "settle_queued_launches"] },
+  { stage = 4, what = "Preserve Agent launch, LaunchQueue settlement and same-ID recovery for all manual desktop choices through the automated folder cutover. The launch dialog submits and queues through the desktop client. Queue refresh calls settle_queued_launches.", refs = ["apps/swarm-desktop/src/ui/launch_ui.rs:1481", "apps/swarm-desktop/src/ui/launch_ui.rs:1569", "apps/swarm-desktop/src/ui/launch_ui.rs:1605", "apps/swarm-desktop/src/ui/launch_ui.rs:1635", "apps/swarm-desktop/src/ui/launch_ui.rs:1739", "apps/swarm-desktop/src/ui/launch_ui.rs:1769", "apps/swarm-desktop/src/ui/launch_ui.rs:1859"], symbols = ["launch_draft", "request_launch", "launch_submitted", "queue_draft", "request_queue", "settle_queued_launches"] },
 ]
 
 [[entry]]
@@ -382,7 +386,12 @@ target = "cli-mcp.md"
 take = "retain WinUI/Reactor shell and typed client/config_client/feed workers; preserve Fluent chat.organization/project overview, ordinary Agent/gen/turn chat and handoff/switch, while adding Task/rev/Attempt screens. Keep BoundAction, selection epoch and MutationLedger"
 why = "RPC stays off UI thread and epoch fences stale responses; ordinary noTask chat remains Agent-scoped while Task screens use Task identity"
 src = "checked"
-edits = [{ stage = 1, what = "Validate desktop placement on close with the shared Core window bounds.", symbols = ["desktop_window_in_bounds"] }, { stage = 7, what = "mod inbox_ui; (ui.rs:50) убирается: экран owner inbox уходит на этапе 7" }, { stage = 12, what = "mod automation_ui; (ui.rs:41), mod scripts_ui; (ui.rs:62) и use eliot_core::api::{script_edit} (ui.rs:33) убираются на этапе 12 вместе с файлами" }]
+edits = [
+  { stage = 1, what = "Validate desktop placement on close with the shared Core window bounds.", symbols = ["desktop_window_in_bounds"] },
+  { stage = 7, what = "mod inbox_ui; (ui.rs:50) убирается: экран owner inbox уходит на этапе 7" },
+  { stage = 12, what = "mod automation_ui; (ui.rs:41), mod scripts_ui; (ui.rs:62) и use eliot_core::api::{script_edit} (ui.rs:33) убираются на этапе 12 вместе с файлами" },
+  { stage = 4, what = "Use the folder Task wait projection at the desktop queue-load boundary while keeping load_queue_blocking for interactive Agent intents and existing refresh/replay.", refs = ["apps/swarm-desktop/src/ui.rs:585"], symbols = ["load_queue_blocking"] },
+]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/automation_ui.rs"
@@ -392,7 +401,7 @@ why = "экран автоматизации уходит со старыми т
 src = "checked"
 edits = [
   { stage = 7, what = "eliot_core::api::MAX_SWARM_WAIT_TARGETS (automation_ui.rs:1229): константа ожидания уходит с waits.rs на этапе 7" },
-  { stage = 4, what = "Show folder Task id, admission and waiting reason instead of an Agent launch command outcome. Keep non-folder timers and their retained run readback.", refs = ["apps/swarm-desktop/src/ui/automation_ui.rs:503", "apps/swarm-desktop/src/ui/automation_ui.rs:727", "apps/swarm-desktop/src/ui/automation_ui.rs:1030", "apps/swarm-desktop/src/ui/automation_ui.rs:1107", "apps/swarm-desktop/src/ui/automation_ui.rs:1199"], symbols = ["cards", "run_words", "read_timer_run", "timer_run_action", "settle_timer_run"] },
+  { stage = 4, what = "Show folder Task id, admission and waiting reason instead of an Agent launch command outcome. Keep non-folder timers and their retained run readback. The automation page calls cards and timer_run_action. The desktop config client supplies the retained run readback.", refs = ["apps/swarm-desktop/src/ui/automation_ui.rs:503", "apps/swarm-desktop/src/ui/automation_ui.rs:727", "apps/swarm-desktop/src/ui/automation_ui.rs:1030", "apps/swarm-desktop/src/ui/automation_ui.rs:1107", "apps/swarm-desktop/src/ui/automation_ui.rs:1199"], symbols = ["cards", "run_words", "read_timer_run", "timer_run_action", "settle_timer_run"] },
 ]
 
 [[entry]]
@@ -455,7 +464,7 @@ stage = 12
 why = "настройки автоматизации уходят со старыми триггерами (этап 12)"
 src = "checked"
 edits = [
-  { stage = 4, what = "Keep folder source registration and schedule controls wired to the accepted source while switching status to the Task projection. Retire controls whose only effect was starting legacy folder launches.", refs = ["apps/swarm-desktop/src/ui/settings_ui/automations.rs:16", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:120", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:177", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:184"], symbols = ["assignment_views", "save_assignment_form", "remove_assignment", "set_assignment_on"] },
+  { stage = 4, what = "Keep folder source registration and schedule controls wired to the accepted source while switching status to the Task projection. Retire controls whose only effect was starting legacy folder launches. The automation settings editor uses these handlers and the settings_model accessors.", refs = ["apps/swarm-desktop/src/ui/settings_ui/automations.rs:16", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:120", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:177", "apps/swarm-desktop/src/ui/settings_ui/automations.rs:184", "apps/swarm-desktop/src/ui/automation_ui.rs:1863"], symbols = ["assignment_views", "save_assignment_form", "remove_assignment", "set_assignment_on"] },
 ]
 
 [[entry]]
@@ -564,7 +573,7 @@ edits = [
   { stage = 1, what = "Own the shared Checked trait and request and response validators used by desktop RPC." },
   { stage = 2, what = "Keep binding.list and binding.get for retained Agent work. Register durable Task methods separately. The daemon macro dispatcher, CLI, desktop and MCP discovery share the registry and its Checked contracts and principal visibility.", refs = ["crates/eliot-core/src/api/discovery.rs:386", "crates/eliot-core/src/api/discovery.rs:828", "crates/eliot-core/src/api/discovery.rs:883", "crates/eliot-core/src/api/discovery.rs:412", "crates/eliot-core/src/api/discovery.rs:415", "crates/eliot-core/src/api/discovery.rs:620", "crates/eliot-core/src/api/discovery.rs:998", "crates/eliot-core/src/api/discovery.rs:761"], symbols = ["swarm_methods", "define_methods", "checked_requests", "is_mutation_id_method"] },
   { stage = 2, what = "Register the Owner qualification read and mutation next to routes.get and routes.edit.", symbols = ["RoutesQualification", "RouteQualify"] },
-  { stage = 4, what = "Update the registered timer.run request/response and Checked binding together for folder Task receipts. Preserve Owner-only admission and stable IDs.", refs = ["crates/eliot-core/src/api/discovery.rs:794", "crates/eliot-core/src/api/discovery.rs:795", "crates/eliot-core/src/api/discovery.rs:970"] },
+  { stage = 4, what = "Update the registered timer.run request/response and Checked binding together for folder Task receipts. Preserve Owner-only admission and stable IDs. The daemon router, generic MCP dispatch and typed CLI and desktop clients consume this registry.", refs = ["crates/eliot-core/src/api/discovery.rs:794", "crates/eliot-core/src/api/discovery.rs:795", "crates/eliot-core/src/api/discovery.rs:970"] },
   { stage = 3, what = "Register Task business, scoped manager and owner budget controls alongside Task reads. Keep Owner-inbox compatibility and establish effect fences in admission.", refs = ["crates/eliot-core/src/api/discovery.rs:403", "crates/eliot-core/src/api/discovery.rs:433", "crates/eliot-core/src/api/discovery.rs:701", "crates/eliot-core/src/api/discovery.rs:794"] },
 ]
 
@@ -650,7 +659,7 @@ take = "Use separate Task claim inputs and frozen route/workflow revisions. Keep
 why = "The daemon launch router consumes LaunchCommandArgs and freezes Agent profile selectors. Folder preparation currently generates an ordinary launch command."
 src = "checked"
 edits = [
-  { stage = 4, what = "Remove the use of Agent launch argument parsing as the folder-brief admission boundary. Retain the Agent selectors for independent launch callers.", refs = ["crates/eliot-core/src/api/launch.rs:18", "crates/eliot-core/src/api/launch.rs:124", "crates/eliot-core/src/api/launch.rs:183"], symbols = ["LaunchCommandArgs", "LaunchCommandArgs::freeze_saved_selectors", "LaunchCommandArgs::read"] },
+  { stage = 4, what = "Remove the use of Agent launch argument parsing as the folder-brief admission boundary. Retain the Agent selectors for independent launch callers. The folder preparer builds a legacy launch request, while router launch and LaunchQueue still need the Agent argument parser.", refs = ["crates/eliot-core/src/api/launch.rs:18", "crates/eliot-core/src/api/launch.rs:124", "crates/eliot-core/src/api/launch.rs:183", "crates/eliot-daemon/src/automation/assignment.rs:194", "crates/eliot-daemon/src/router/rules.rs:448"], symbols = ["LaunchCommandArgs", "LaunchCommandArgs::freeze_saved_selectors", "LaunchCommandArgs::read"] },
 ]
 
 [[entry]]
@@ -662,7 +671,7 @@ take = "Separate Task admission and readiness from interactive Agent launch inte
 why = "Store launch_queue and desktop client use LaunchQueueRequest for interactive enqueue and AssignmentWaitView for legacy timer waits."
 src = "checked"
 edits = [
-  { stage = 4, what = "Move folder wait and receipt consumers onto the Task projection. Preserve interactive queue intents and manager budget DTOs.", refs = ["crates/eliot-core/src/api/launch_queue.rs:8", "crates/eliot-core/src/api/launch_queue.rs:72", "crates/eliot-core/src/api/launch_queue.rs:103"], symbols = ["LaunchQueueRequest", "AssignmentWaitView", "LaunchQueueView"] },
+  { stage = 4, what = "Move folder wait and receipt consumers onto the Task projection. Preserve interactive queue intents and manager budget DTOs. Store launch_queue supplies these views to the desktop project and navigation wait projections.", refs = ["crates/eliot-core/src/api/launch_queue.rs:8", "crates/eliot-core/src/api/launch_queue.rs:72", "crates/eliot-core/src/api/launch_queue.rs:103"], symbols = ["LaunchQueueRequest", "AssignmentWaitView", "LaunchQueueView"] },
 ]
 
 [[entry]]
@@ -818,9 +827,12 @@ path = "crates/eliot-core/src/api/git_integrate.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "запрос и результат локального слияния ветки для кандидата интегратора"
-why = "основа интегратора; стадия по таблице кандидата и журнала"
+take = "Retain exact input and OID validation for the scoped Agent local integration command; reuse the validation patterns for Task Candidates."
+why = "The local integration DTOs are still read by command admission, automation, CLI and desktop. Task publication has its own frozen journal input."
 src = "checked"
+edits = [
+  { stage = 4, what = "Reuse pinned input validation as a donor for journaled preparation. GitIntegrateDefinitionArgs and FrozenGitIntegrate describe the existing local branch command consumed by submit_git_integrate, CLI git and the desktop pane. They do not carry a publishable Task Candidate or remote receipt.", refs = ["crates/eliot-core/src/api/git_integrate.rs:20", "crates/eliot-core/src/api/git_integrate.rs:116", "crates/eliot-core/src/api/git_integrate.rs:178", "crates/eliot-daemon/src/router.rs:2398", "crates/eliot/src/cli/git.rs:46", "apps/swarm-desktop/src/client.rs:2008"], symbols = ["GitIntegrateDefinitionArgs", "FrozenGitIntegrate", "GitIntegrateStatus"] },
+]
 
 [[entry]]
 path = "crates/eliot-core/src/api/goals.rs"
@@ -831,7 +843,7 @@ take = "цели переходят на Task; DTO целей и аудит с �
 why = "цели с аудитом — требование владельца (vision.md:51-59); оставшиеся цели на Task на этапе 7"
 src = "checked"
 edits = [
-  { stage = 4, what = "Translate the folder-specific Goal template into the admitted Task definition with source and checks. Preserve ordinary Agent Goal DTOs and retained assignment evidence.", refs = ["crates/eliot-core/src/api/goals.rs:188"], symbols = ["AssignmentGoal"] },
+  { stage = 4, what = "Translate the folder-specific Goal template into the admitted Task definition with source and checks. Preserve ordinary Agent Goal DTOs and retained assignment evidence. Folder definition parsing, settings reload and assignment preparation consume AssignmentGoal.", refs = ["crates/eliot-core/src/api/goals.rs:188", "crates/eliot-core/src/api/goals.rs:202"], symbols = ["AssignmentGoal"] },
 ]
 
 [[entry]]
@@ -938,6 +950,7 @@ why = "Durable Task requests and views use the shared registry independently of 
 src = "checked"
 edits = [
   { stage = 3, what = "Extend the existing Task definition/mutation and readback contracts for verified result and aggregate plans. Clients continue to validate replies through Checked.", refs = ["crates/eliot-core/src/api/task.rs:46", "crates/eliot-core/src/api/task.rs:72", "crates/eliot-core/src/api/task.rs:158", "crates/eliot-core/src/api/task.rs:191", "crates/eliot-core/src/api/task.rs:302", "crates/eliot-core/src/api/task.rs:410"], symbols = ["TaskDefinition", "TaskMutationResponse", "TaskSummary"] },
+  { stage = 4, what = "Project the existing queued, integrating and terminal Task statuses from the Stage 4 transitions. Keep legacy Task definition and admission identity while adding committed pending-edit and settlement readback where required by Owner callers.", refs = ["crates/eliot-core/src/api/task.rs:31", "crates/eliot-core/src/api/task.rs:46", "crates/eliot-daemon/src/router/task_records.rs:34", "crates/eliot-daemon/src/router/task_records.rs:49"], symbols = ["TaskDefinition::validate"] },
 ]
 
 [[entry]]
@@ -957,7 +970,7 @@ stage = 12
 why = "таймеры удалены; минимальные триггеры cron и on_event строятся на этапе 12"
 src = "checked"
 edits = [
-  { stage = 4, what = "Keep manual timer mutation identity and replay when a folder run returns Task admission. Wire its typed reply through METHODS and the CLI and desktop timer clients.", refs = ["crates/eliot-core/src/api/timers.rs:165"], symbols = ["TimerRunRequest"] },
+  { stage = 4, what = "Keep manual timer mutation identity and replay when a folder run returns Task admission. Wire its typed reply through METHODS and the CLI and desktop timer clients. METHODS binds this request for router::timer_run. The CLI and desktop config client submit it.", refs = ["crates/eliot-core/src/api/timers.rs:165"], symbols = ["TimerRunRequest"] },
 ]
 
 [[entry]]
@@ -1148,8 +1161,8 @@ take = "цикл правил переписать на минимальные �
 why = "таймерный цикл правил заменяется триггерами (этап 12)"
 src = "checked"
 edits = [
-  { stage = 4, what = "Replace scheduled folder-brief Agent launch preparation with the same durable Task admission used by manual timer.run. Retain other timer/rule actions and wake Task scheduling from committed facts.", refs = ["crates/eliot-daemon/src/automation.rs:2471", "crates/eliot-daemon/src/automation.rs:2555", "crates/eliot-daemon/src/automation.rs:2564"], symbols = ["reconcile_timer"] },
-  { stage = 4, what = "Switch folder completion and retirement to committed terminal Task evidence. Retain completion routing and its legacy causal check for pre-switch Agents and unrelated rules.", refs = ["crates/eliot-daemon/src/automation.rs:1680-1698", "crates/eliot-daemon/src/automation.rs:1765-1852"], symbols = ["assignment_cleanup_key", "reconcile_event_rules"] },
+  { stage = 4, what = "Replace scheduled folder-brief Agent launch preparation with the same durable Task admission used by manual timer.run. Retain other timer/rule actions and wake Task scheduling from committed facts. The due-timer worker calls reconcile_timer, which feeds the cursor and receipt to Store rule_timers.", refs = ["crates/eliot-daemon/src/automation.rs:2471", "crates/eliot-daemon/src/automation.rs:2555", "crates/eliot-daemon/src/automation.rs:2564", "crates/eliot-daemon/src/automation.rs:2700", "crates/eliot-daemon/src/router.rs:5222"], symbols = ["reconcile_timer"] },
+  { stage = 4, what = "Switch folder completion and retirement to committed terminal Task evidence. Retain completion routing and its legacy causal check for pre-switch Agents and unrelated rules. The rule worker reads committed events and uses the assignment cleanup key to gate legacy retirement.", refs = ["crates/eliot-daemon/src/automation.rs:1680", "crates/eliot-daemon/src/automation.rs:1765", "crates/eliot-daemon/src/automation.rs:1843", "crates/eliot-daemon/src/automation.rs:1849"], symbols = ["assignment_cleanup_key", "reconcile_event_rules"] },
 ]
 
 [[entry]]
@@ -1161,7 +1174,7 @@ take = "Keep stable brief acquisition and source identity. Use the existing auto
 why = "Issue #1290: the scheduled timer in automation.rs and the Owner-invoked timer.run in router/rules.rs both feed the same automated folder rule through prepare. The manual desktop launcher keeps its Agent and LaunchQueue paths."
 src = "checked"
 edits = [
-  { stage = 4, what = "Admit the same source identity and immutable brief snapshot from scheduled and Owner-invoked folder timer runs. Replace the folder-specific Agent launch mutation and use the existing Task scheduler to qualify the selected route before claim and launch.", refs = ["crates/eliot-daemon/src/automation/assignment.rs:53", "crates/eliot-daemon/src/automation/assignment.rs:83-209", "crates/eliot-daemon/src/automation/assignment.rs:271", "crates/eliot-daemon/src/automation/assignment.rs:285", "crates/eliot-daemon/src/automation/assignment.rs:320", "crates/eliot-daemon/src/automation.rs:2555-2565", "crates/eliot-daemon/src/router/rules.rs:434-475", "crates/eliot-daemon/src/router/command/task_execution.rs:951-978", "crates/eliot-daemon/src/router/command/task_execution.rs:1040-1079"], symbols = ["Observations::stable_names", "assignment::prepare", "marker_is_ready", "read_unchanged_brief", "open_brief", "task_route_qualification"] },
+  { stage = 4, what = "Admit the same source identity and immutable brief snapshot from scheduled and Owner-invoked folder timer runs. Replace the folder-specific Agent launch mutation and use the existing Task scheduler to qualify the selected route before claim and launch. The scheduled worker and Router::timer_run call assignment::prepare. Router::task_route_qualification belongs to the Task scheduler.", refs = ["crates/eliot-daemon/src/automation/assignment.rs:53", "crates/eliot-daemon/src/automation/assignment.rs:83", "crates/eliot-daemon/src/automation/assignment.rs:187", "crates/eliot-daemon/src/automation/assignment.rs:271", "crates/eliot-daemon/src/automation/assignment.rs:285", "crates/eliot-daemon/src/automation/assignment.rs:320", "crates/eliot-daemon/src/automation.rs:2555", "crates/eliot-daemon/src/router/rules.rs:441", "crates/eliot-daemon/src/router/command/task_execution.rs:1195"], symbols = ["Observations::stable_names", "assignment::prepare", "marker_is_ready", "read_unchanged_brief", "open_brief", "task_route_qualification"] },
 ]
 
 [[entry]]
@@ -1173,7 +1186,7 @@ take = "только bounded strict rule-file parse, normalized schedule/catch-u
 why = "load ограничивает 128 KiB, отвергает unknown/duplicate rules, compile делает ограниченный glob/regex matching, semantic_digest исключает TOML comments/key order; evaluator сейчас строит SubmitCommand с Agent actions и не равен Task workflow"
 src = "checked"
 edits = [
-  { stage = 4, what = "Replace generated folder launch arguments with Task source and definition input. Keep validation and request generation for ordinary launch, non-folder rules and timers.", refs = ["crates/eliot-daemon/src/automation/definition.rs:280", "crates/eliot-daemon/src/automation/definition.rs:2345", "crates/eliot-daemon/src/automation/definition.rs:1682", "crates/eliot-daemon/src/automation/definition.rs:2661"], symbols = ["AssignmentActionDefinition", "validate_launch_action"] },
+  { stage = 4, what = "Replace generated folder launch arguments with Task source and definition input. Keep validation and request generation for ordinary launch, non-folder rules and timers. Settings reload and file-defined rules feed the same timer/rule evaluator.", refs = ["crates/eliot-daemon/src/automation/definition.rs:280", "crates/eliot-daemon/src/automation/definition.rs:2345", "crates/eliot-daemon/src/automation/definition.rs:1682", "crates/eliot-daemon/src/automation/definition.rs:2661"], symbols = ["AssignmentActionDefinition", "validate_launch_action"] },
 ]
 
 [[entry]]
@@ -1194,7 +1207,7 @@ take = "Preserve the global rule snapshot, wake coalescing and schedule while ch
 why = "Settings-backed folder rules currently emit Agent launch and Goal payloads. Change the generated folder rule only and retain file-defined non-folder rules and CRUD."
 src = "checked"
 edits = [
-  { stage = 4, what = "Change the settings-backed assignment rule generated by load to feed the folder Task source while preserving schedule and stable assignment key. Leave unrelated rule definition loading and CRUD intact.", refs = ["crates/eliot-daemon/src/automation/reload.rs:54", "crates/eliot-daemon/src/automation/reload.rs:74-109", "crates/eliot-daemon/src/automation/reload.rs:111-166"], symbols = ["reload::load", "goal_toml"] },
+  { stage = 4, what = "Change the settings-backed assignment rule generated by load to feed the folder Task source while preserving schedule and stable assignment key. Leave unrelated rule definition loading and CRUD intact. Daemon startup and router settings/rule reload consume the generated RuleSnapshot.", refs = ["crates/eliot-daemon/src/automation/reload.rs:54", "crates/eliot-daemon/src/automation/reload.rs:69", "crates/eliot-daemon/src/automation/reload.rs:78", "crates/eliot-daemon/src/automation/reload.rs:93", "crates/eliot-daemon/src/automation/reload.rs:112"], symbols = ["reload::load", "goal_toml"] },
 ]
 
 [[entry]]
@@ -1293,7 +1306,7 @@ take = "удалить assignment/Goal, auto-cleanup и старый timer confi
 why = "AutomationConfig сейчас содержит backlog, cleanup, git notices, run grants и assignments; validate_run_grant держит executor env изолированным от identity/secrets, но это не Task route/workflow definition"
 src = "checked"
 edits = [
-  { stage = 4, what = "Read folder source and stable identity for Task ingestion. Move the launch-only workspace, role and concurrency decisions to the applicable Task project, route and admission policy. Preserve retirement settings for already-admitted legacy Agents.", refs = ["crates/eliot-daemon/src/config/automation.rs:67", "crates/eliot-daemon/src/config/automation.rs:125"], symbols = ["AssignmentConfig"] },
+  { stage = 4, what = "Read folder source and stable identity for Task ingestion. Move the launch-only workspace, role and concurrency decisions to the applicable Task project, route and admission policy. Preserve retirement settings for already-admitted legacy Agents. Settings reload and router config_ops read the folder assignment configuration.", refs = ["crates/eliot-daemon/src/config/automation.rs:67", "crates/eliot-daemon/src/config/automation.rs:125"], symbols = ["AssignmentConfig"] },
 ]
 
 [[entry]]
@@ -1315,7 +1328,7 @@ take = "Preserve local project registration and resolve folder source project ow
 why = "Folder source registration and project-manager authority are separate. Keep the lease, local transfer, and unrelated project rules wired."
 src = "checked"
 edits = [
-  { stage = 4, what = "Reuse registered project resolution for folder source admission. Preserve the project-manager claim path and ordinary project registration/config callers.", refs = ["crates/eliot-daemon/src/config/projects.rs:272", "crates/eliot-daemon/src/config/projects.rs:296", "crates/eliot-daemon/src/config/projects.rs:412"], symbols = ["load_project_registration_config", "project_registrations_in"] },
+  { stage = 4, what = "Reuse registered project resolution for folder source admission. Preserve the project-manager claim path and ordinary project registration/config callers. Project assignment remains a separate lease/claim caller.", refs = ["crates/eliot-daemon/src/config/projects.rs:272", "crates/eliot-daemon/src/config/projects.rs:296", "crates/eliot-daemon/src/router/project_assignment.rs:243"], symbols = ["load_project_registration_config", "project_registrations_in"] },
 ]
 
 [[entry]]
@@ -1363,7 +1376,8 @@ edits = [
   { stage = 2, what = "Start recovery from committed Task export and runtime intents, using the same Store and existing process custody. Keep legacy provider Hold attribution at boot when migrating scopes.", refs = ["crates/eliot-daemon/src/daemon.rs:412", "crates/eliot-daemon/src/daemon.rs:448"], symbols = ["initialize_runtime"] },
   { stage = 3, what = "Replace the supervised tool-failure worker with Task detector consumption of committed scoped evidence. Keep ordinary Agent attention and start the Task controller over the existing scheduler and custody path.", refs = ["crates/eliot-daemon/src/daemon.rs:785-801", "crates/eliot-daemon/src/daemon.rs:841-859"], symbols = ["run_tool_failure_attention"] },
   { stage = 3, what = "Recover and verify the owner control journal before starting workers or accepting RPCs.", refs = ["crates/eliot-daemon/src/daemon.rs:446"], symbols = ["initialize_runtime"] },
-  { stage = 4, what = "Retain the Goal driver for legacy Agent Goals while the Task controller takes new folder Task completion and continuation.", refs = ["crates/eliot-daemon/src/daemon.rs:1023-1047"] },
+  { stage = 4, what = "Retain the Goal driver for legacy Agent Goals while the Task controller takes new folder Task completion and continuation. The daemon supervises the rule worker, Goal driver and Task controller independently.", refs = ["crates/eliot-daemon/src/daemon.rs:858", "crates/eliot-daemon/src/daemon.rs:866", "crates/eliot-daemon/src/daemon.rs:1040", "crates/eliot-daemon/src/daemon.rs:1050", "crates/eliot-daemon/src/daemon.rs:1060"] },
+  { stage = 4, what = "Supervise the per-repository integrator and rebuild it from committed Step/Task records before dispatch on boot; reuse the existing startup integration-custody reconciliation, preserving legacy work until drained.", refs = ["crates/eliot-daemon/src/daemon.rs:588", "crates/eliot-daemon/src/router/command/task_execution.rs:53", "crates/eliot-daemon/src/router/command_verbs.rs:95"], symbols = ["reconcile_git_integrations"] },
   { stage = 5, what = "run_project_checks из project_checks.rs (daemon.rs:1053) переходит в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/daemon.rs:1053"], symbols = ["run_project_checks"] },
 ]
 
@@ -1407,37 +1421,47 @@ stage = 5
 target = "integrator.md"
 take = "git.fetch и push без force (git_actions.rs:869-876)"
 why = "публикация и проверки (этап 5)"
-src = "migration"
+src = "checked"
+edits = [
+  { stage = 4, what = "Expose the bounded transport used by publication::publish_commit to the journal. Keep endpoint, credential isolation and sender quiescence. Read the authoritative frozen remote ref, obtain its object graph and prove ancestry of the exact Step OID. The current branch push reads an exact ref and compares the tip; it is not Task main settlement.", refs = ["crates/eliot-daemon/src/git_actions.rs:638", "crates/eliot-daemon/src/git_actions.rs:812", "crates/eliot-daemon/src/git_actions.rs:977", "crates/eliot-daemon/src/git_actions.rs:2128", "crates/eliot-daemon/src/git_actions.rs:2153", "crates/eliot-daemon/src/publication.rs:753"], symbols = ["push_project_publish", "parse_remote_ref", "run_transport_command", "run_owned_git"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/git_integration.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "скретч-воркдерево, merge, CAS fast-forward (703-840), изоляция упавших веток; добавить squash-обход first-parent"
-why = "кандидат и журнал интегратора (этап 4)"
-src = "migration"
-edits = [{ stage = 5, what = "CheckOutcome, run_argv_with_index и CheckEnvironment из project_checks.rs (git_integration.rs:534-551, 637-641) переходят в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/git_integration.rs:538", "crates/eliot-daemon/src/git_integration.rs:545", "crates/eliot-daemon/src/git_integration.rs:549", "crates/eliot-daemon/src/git_integration.rs:555", "crates/eliot-daemon/src/git_integration.rs:641", "crates/eliot-daemon/src/git_integration.rs:642", "crates/eliot-daemon/src/git_integration.rs:645", "crates/eliot-daemon/src/git_integration.rs:1065", "crates/eliot-daemon/src/git_integration.rs:1169", "crates/eliot-daemon/src/git_integration.rs:1170", "crates/eliot-daemon/src/git_integration.rs:1212"], symbols = ["CheckOutcome", "run_argv_with_index", "CheckEnvironment"] }]
+take = "Reuse integration checkout, branch merge, isolated check, ancestry and compare-and-swap primitives."
+why = "The existing local command freezes branches and can update a local ref. Task Stage 4 requires a separate durable queue and exact remote receipt."
+src = "checked"
+edits = [
+  { stage = 5, what = "CheckOutcome, run_argv_with_index и CheckEnvironment из project_checks.rs (git_integration.rs:534-551, 637-641) переходят в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/git_integration.rs:538", "crates/eliot-daemon/src/git_integration.rs:545", "crates/eliot-daemon/src/git_integration.rs:549", "crates/eliot-daemon/src/git_integration.rs:555", "crates/eliot-daemon/src/git_integration.rs:641", "crates/eliot-daemon/src/git_integration.rs:642", "crates/eliot-daemon/src/git_integration.rs:645", "crates/eliot-daemon/src/git_integration.rs:1065", "crates/eliot-daemon/src/git_integration.rs:1169", "crates/eliot-daemon/src/git_integration.rs:1170", "crates/eliot-daemon/src/git_integration.rs:1212"], symbols = ["CheckOutcome", "run_argv_with_index", "CheckEnvironment"] },
+  { stage = 4, what = "Reuse freeze, private merge/check and ancestry/compare-and-swap mechanics for an exact Candidate in an integration Workspace. Replace migrated Task use of direct local branch execution with journaled preparation and remote publication. The Router currently calls freeze and command_verbs calls execute; legacy branch batches retain their own scoped command readback during migration.", refs = ["crates/eliot-daemon/src/git_integration.rs:37", "crates/eliot-daemon/src/git_integration.rs:323", "crates/eliot-daemon/src/git_integration.rs:462", "crates/eliot-daemon/src/git_integration.rs:531", "crates/eliot-daemon/src/git_integration.rs:681", "crates/eliot-daemon/src/git_integration.rs:707", "crates/eliot-daemon/src/git_integration.rs:845", "crates/eliot-daemon/src/git_integration.rs:1004", "crates/eliot-daemon/src/router.rs:2675", "crates/eliot-daemon/src/router/command_verbs.rs:76"], symbols = ["git_integration::freeze", "merge_branch", "run_policy_check", "branch_is_ancestor", "update_fast_forward", "git_integration::execute"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/git_integration/custody.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "crash-custody интегратора без правок"
-why = "kill -9 интегратора на каждом шаге без потерь (этап 4)"
-src = "migration"
+take = "Keep process and scratch custody, ref-before-effect recording and readback after a crash."
+why = "Existing cleanup settles a local command and its exact scratch/registration. Task publication also needs Step-level identity and authoritative remote readback."
+src = "checked"
+edits = [
+  { stage = 4, what = "Reuse IntegrationLease process arming and ref intent, plus reconcile's process-closure and scratch/link checks. Bind new integration effects to the exact Step and Workspace. Command startup and repository preparation currently invoke reconciliation through command_verbs.", refs = ["crates/eliot-daemon/src/git_integration/custody.rs:14", "crates/eliot-daemon/src/git_integration/custody.rs:74", "crates/eliot-daemon/src/git_integration/custody.rs:82", "crates/eliot-daemon/src/git_integration/custody.rs:150", "crates/eliot-daemon/src/git_integration/custody.rs:241", "crates/eliot-daemon/src/router/command_verbs.rs:107"], symbols = ["IntegrationLease", "process_closed", "git_integration::reconcile"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/git_monitor.rs"
 fate = "rewrite"
 stage = 4
 target = "integrator.md"
-take = "GitProbe-раннер оставить (вынос в git/runner.rs на этапе 4, очистка GIT_CONFIG_GLOBAL и HOME/XDG на этапе 5); checkpoint_restore_write (git_monitor.rs:1430) и откат хода удаляются на этапе 12 вместе со стеком восстановления (work_truth/restore.rs, router/checkpoint_restore.rs), чекпоинты вернутся на этапе 12"
-why = "откат хода через reset — чекпоинт этапа 12 (operations.md 'Учёт, хранение и диск'); в migration.md 'Что сохраняется' откатов нет"
+take = "Reuse GitProbe for integration reads. Retain checkpoint_restore_write for the Stage 12 checkpoint migration."
+why = "Git probes serve monitor, checkout, integration and cleanup. Checkpoint restore is a separate legacy write path."
 src = "checked"
 edits = [
   { stage = 3, what = "Reuse exact Git worktree/diff evidence for the Task result and detector. Verify the Task F definition and keep legacy project and Agent Git observation.", refs = ["crates/eliot-daemon/src/git_monitor.rs:203", "crates/eliot-daemon/src/git_monitor.rs:747", "crates/eliot-daemon/src/git_monitor.rs:2461", "crates/eliot-daemon/src/git_monitor.rs:2695"], symbols = ["dirty_worktree_digest", "work_fingerprint_from_parts"] },
+  { stage = 4, what = "Reuse the GitProbe runner for integration reads with explicit repository and deadlines. Existing worktree reads also serve monitor and patch digest. Keep checkpoint_restore_write on its existing callers until the Stage 12 checkpoint migration.", refs = ["crates/eliot-daemon/src/git_monitor.rs:123", "crates/eliot-daemon/src/git_monitor.rs:173", "crates/eliot-daemon/src/git_monitor.rs:1437", "crates/eliot-daemon/src/workspace_git.rs:71", "crates/eliot-daemon/src/git_integration.rs:108"], symbols = ["GitProbe", "checkpoint_restore_write"] },
 ]
 
 [[entry]]
@@ -1447,8 +1471,8 @@ stage = 6
 target = "daemon.md"
 take = "WIP-коммит незакоммиченной работы только после подтверждённой остановки (после gitleaks)"
 why = "смена поколения не пишет WIP поверх живого процесса (этап 6)"
-src = "migration"
-edits = [{ stage = 4, what = "use eliot_store::{MissingWork, WorkCommitRequest} (work_commit.rs:2) переходит на WorkCommitProof интегратора (этап 4)" }]
+src = "checked"
+edits = [{ stage = 4, what = "Reuse verify_work_commit's exact Git checkout and commit evidence with the migrated work-in-Git proof. Move its existing Store request types with this caller and retain ordinary Agent resolution during the migration.", refs = ["crates/eliot-daemon/src/git_monitor/work_commit.rs:3", "crates/eliot-daemon/src/git_monitor/work_commit.rs:6", "crates/eliot-daemon/src/git_monitor/work_commit.rs:21", "crates/eliot-daemon/src/router/owner_inbox.rs:293"], symbols = ["verify_work_commit"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/harness_capabilities.rs"
@@ -1468,7 +1492,10 @@ target = "daemon.md"
 take = "обновлять список модулей на каждом срезе; на этапе 1 реэкспорт start_background_daemon (lib.rs:72) и mod startup уходят вместе с переездом запуска в eliot-client"
 why = "список модулей меняется на каждом этапе"
 src = "checked"
-edits = [{ stage = 1, what = "Remove migrated client, startup, platform and discovery re-exports, including the prepared console re-export. Delegate the shared Windows session check to eliot-client.", refs = ["crates/eliot-daemon/src/lib.rs:64-90"] }]
+edits = [
+  { stage = 1, what = "Remove migrated client, startup, platform and discovery re-exports, including the prepared console re-export. Delegate the shared Windows session check to eliot-client.", refs = ["crates/eliot-daemon/src/lib.rs:64-90"] },
+  { stage = 4, what = "Wire the Task integrator to the daemon while retaining the registered modules that serve the legacy command and publication callers.", refs = ["crates/eliot-daemon/src/lib.rs:18"], symbols = ["git_integration"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/logging.rs"
@@ -1621,9 +1648,12 @@ path = "crates/eliot-daemon/src/platform/worktree_guard.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Unix-вариант стража перед удалением воркдеревьев на Linux"
-why = "на Linux удаление отказывает (cleanup.rs:2068-2072); решение по платформе"
+take = "Keep the platform worktree write guard and its recovery journal for guarded Workspace cleanup."
+why = "Deletion requires a supported guard and proven custody. The current fallback fails closed."
 src = "checked"
+edits = [
+  { stage = 4, what = "Keep the cleanup write fence and recovery hooks for Task Workspace removal. The existing cleanup worker must still refuse a platform or custody state whose guard cannot be acquired.", refs = ["crates/eliot-daemon/src/platform/worktree_guard.rs:113", "crates/eliot-daemon/src/platform/worktree_guard.rs:181", "crates/eliot-daemon/src/platform/worktree_guard.rs:230", "crates/eliot-daemon/src/platform/worktree_guard.rs:733", "crates/eliot-daemon/src/workspaces.rs:1241", "crates/eliot-daemon/src/stand_cleanup.rs:2200", "crates/eliot-daemon/src/router/cleanup.rs:2160"], symbols = ["WorktreeWriteGuard", "WorktreeWriteGuard::prepare"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/plugin_host/connection.rs"
@@ -1748,7 +1778,10 @@ stage = 5
 target = "integrator.md"
 take = "commit-tree, CAS, push без force, gh pr create; добавить проверку секретов перед add --all (405), непустое тело PR (1537), merged-статус через gh"
 why = "движок публикации не удалять (reuse-map, этап 5)"
-src = "migration"
+src = "checked"
+edits = [
+  { stage = 4, what = "Reuse checked_commit_tree, frozen registration/approval and push transport from the legacy project-rule path. Migrated Tasks publish only the checked squash OID from the journal, after separate committed send authorization. Keep the Stage 5 forge transition and legacy Agent callers distinct.", refs = ["crates/eliot-daemon/src/publication.rs:127", "crates/eliot-daemon/src/publication.rs:246", "crates/eliot-daemon/src/publication.rs:595", "crates/eliot-daemon/src/publication.rs:656", "crates/eliot-daemon/src/publication.rs:717", "crates/eliot-daemon/src/publication.rs:753", "crates/eliot-daemon/src/publication.rs:981", "crates/eliot-daemon/src/publication.rs:997", "crates/eliot-daemon/src/publication.rs:1240", "crates/eliot-daemon/src/router.rs:3068", "crates/eliot-daemon/src/router/command_verbs.rs:282"], symbols = ["publication::freeze", "publication::execute", "publish_commit", "checked_commit_tree", "verify_frozen_registration", "verify_git_approval"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/redaction.rs"
@@ -1783,8 +1816,9 @@ edits = [
   { stage = 12, what = "mod agent_retirement (router.rs:1), mod checkpoint_reads (router.rs:9), mod checkpoint_restore (router.rs:10) убираются на этапе 12; use eliot_core::{...scripts, timers} (router.rs:95), use crate::{...definition} (router.rs:86) и use eliot_store::{...rule_timers} (router.rs:127) переходят на этапе 12" },
   { stage = 3, what = "Remove repeat-failure and tool-incident module declarations, re-export and router-local counter after wiring the Task detector and owner projection.", refs = ["crates/eliot-daemon/src/router.rs:50", "crates/eliot-daemon/src/router.rs:60", "crates/eliot-daemon/src/router.rs:82", "crates/eliot-daemon/src/router.rs:279", "crates/eliot-daemon/src/router.rs:828"], symbols = ["repeat_failures", "tool_incident", "run_tool_failure_attention"] },
   { stage = 3, what = "Move applicable RPC and command observations to fenced Task evidence. Retire legacy Rule/script diagnostic producers from the old counter.", refs = ["crates/eliot-daemon/src/router.rs:935", "crates/eliot-daemon/src/router.rs:1028", "crates/eliot-daemon/src/router.rs:2017", "crates/eliot-daemon/src/router.rs:5331", "crates/eliot-daemon/src/router.rs:8128", "crates/eliot-daemon/src/router.rs:8319", "crates/eliot-daemon/src/router.rs:8320"], symbols = ["note_rpc_failure", "note_command_submission", "note_rule_refusals", "note_rule_command_admission", "note_script_failure", "note_command_rejection"] },
-  { stage = 4, what = "Remove folder-derived Agent launch authority for new briefs once both callers use Task source admission. Preserve ordinary Agent and manager authority.", refs = ["crates/eliot-daemon/src/router.rs:3618", "crates/eliot-daemon/src/router.rs:8808-8812"], symbols = ["authorize_submission_scope"] },
+  { stage = 4, what = "Remove folder-derived Agent launch authority for new briefs once both callers use Task source admission. Preserve ordinary Agent and manager authority. Launch preparation validates assignment-bearing Agent requests here. Shared submission authorization stays in use.", refs = ["crates/eliot-daemon/src/router.rs:3618", "crates/eliot-daemon/src/router.rs:8808"], symbols = ["authorize_submission_scope"] },
   { stage = 2, what = "Wire Task handlers through the registry and authenticated admission; keep fleet doctor and the non-Task Agent control boundary.", symbols = ["dispatch_rpc", "harness_doctor"] },
+  { stage = 4, what = "Use the command router's exact authorization, canonical project identity and replay checks where applicable. Task queue submission must go through current Candidate admission and cannot reuse the legacy local branch update or project-rule publish path as its proof.", refs = ["crates/eliot-daemon/src/router.rs:2398", "crates/eliot-daemon/src/router.rs:2507", "crates/eliot-daemon/src/router.rs:2672", "crates/eliot-daemon/src/router.rs:2675", "crates/eliot-daemon/src/router.rs:3009", "crates/eliot-daemon/src/router.rs:3068", "crates/eliot-daemon/src/router.rs:3307", "crates/eliot-daemon/src/router.rs:3362"], symbols = ["submit_git_integrate", "prepare_git_integrate_submission", "retained_git_integrate_submit"] },
   { stage = 5, what = "mod project_checks (router.rs:47), use run_project_checks (router.rs:81) и вызовы freeze_launch_goal (router.rs:3777) и validate_launch_inputs (router.rs:8775, 9502) уходят на этапе 5 вместе с удаляемым файлом", refs = ["crates/eliot-daemon/src/router.rs:47", "crates/eliot-daemon/src/router.rs:81", "crates/eliot-daemon/src/router.rs:3777", "crates/eliot-daemon/src/router.rs:8775", "crates/eliot-daemon/src/router.rs:9502"], symbols = ["project_checks", "run_project_checks", "freeze_launch_goal", "validate_launch_inputs"] },
 ]
 
@@ -1934,8 +1968,8 @@ take = "managed-worktree/artifact planning, ownership and quiescence preflight, 
 why = "the file is cleanup orchestration, not only the Git deletion helper. Stage 4 replaces workspace removal admission; preserve exact artifact/worktree binding, clean/merged proof, quiescence, idempotent command and unknown-effect readback. Do not delete archive/retention paths merely because they are not integration merge logic"
 src = "checked"
 edits = [
-  { stage = 4, what = "move cleanup orchestration to Integrator/Workspace contract; preserve fresh Git identity, tracked-content guard, exact expected tip, reservation and unknown settlement", refs = ["crates/eliot-daemon/src/router/cleanup.rs:2061-2113", "crates/eliot-daemon/src/router/cleanup.rs:3104-3205", "crates/eliot-daemon/src/router/cleanup.rs:3206-3351", "crates/eliot-daemon/src/router/cleanup.rs:3410-3532"], symbols = ["worktree_cleanup_preflight", "cleanup_check_git", "cleanup_remove_worktree", "pin_local_branch_tip", "delete_local_branch"] },
-  { stage = 4, what = "Retain exact assignment cleanup ownership for already-admitted Agent generations. Retire new folder Task work from its own terminal state and fenced Workspace custody.", refs = ["crates/eliot-daemon/src/router/cleanup.rs:4224-4268"], symbols = ["retire_assignment_cleanup"] },
+  { stage = 4, what = "Route Task cleanup through the IntegrationStep and Workspace owners. Preserve the existing cleanup callers' fresh Git identity, tracked-content guard, exact expected tip, reservation and unknown settlement.", refs = ["crates/eliot-daemon/src/router/cleanup.rs:2153", "crates/eliot-daemon/src/router/cleanup.rs:3208", "crates/eliot-daemon/src/router/cleanup.rs:3311", "crates/eliot-daemon/src/router/cleanup.rs:3463", "crates/eliot-daemon/src/router/cleanup.rs:3521", "crates/eliot-daemon/src/router/cleanup.rs:3556"], symbols = ["worktree_cleanup_preflight", "cleanup_check_git", "cleanup_remove_worktree", "pin_local_branch_tip", "delete_local_branch"] },
+  { stage = 4, what = "Retain exact assignment cleanup ownership for already-admitted Agent generations. Retire new folder Task work from its own terminal state and fenced Workspace custody. The command worker calls retire_assignment_cleanup for already-admitted Agent generations.", refs = ["crates/eliot-daemon/src/router/cleanup.rs:4224", "crates/eliot-daemon/src/router/command_verbs.rs:1194", "crates/eliot-daemon/src/router/command_verbs.rs:1237", "crates/eliot-daemon/src/router/command_verbs.rs:1257"], symbols = ["retire_assignment_cleanup"] },
 ]
 
 [[entry]]
@@ -1955,9 +1989,12 @@ path = "crates/eliot-daemon/src/router/cleanup/delete.rs"
 fate = "rewrite"
 stage = 4
 target = "integrator.md"
-take = "удаление воркдерева по решению интегратора и страж Linux (reuse-map: Linux отказывает)"
-why = "путь удаления переписать"
+take = "Keep exact cleanup continuation and identity checks while routing Task-owned removal through the Workspace and IntegrationStep owners."
+why = "Agent deletion calls the cleanup plan/applier and verifies its result before finalizing the Agent."
 src = "checked"
+edits = [
+  { stage = 4, what = "Route legacy Agent deletion and its exact cleanup continuation through the retained cleanup API while Task cleanup uses the Workspace and IntegrationStep outcomes. Keep the deletion guard and never infer cleanup success from a terminal Task.", refs = ["crates/eliot-daemon/src/router/cleanup/delete.rs:6", "crates/eliot-daemon/src/router/cleanup/delete.rs:262", "crates/eliot-daemon/src/router/cleanup/delete.rs:316", "crates/eliot-daemon/src/router/harness_check.rs:985", "crates/eliot-daemon/src/router/provider_resilience.rs:641"], symbols = ["agent_delete_worktree", "require_agent_delete_cleanup"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/cleanup/discovery.rs"
@@ -2011,6 +2048,7 @@ src = "checked"
 edits = [
   { stage = 2, what = "Fence Task dispatch before workspace preparation and native start. Use exact outbox identities and distinguish proven refusals from unknown effects. Keep legacy Agent command transitions.", refs = ["crates/eliot-daemon/src/router/command.rs:719", "crates/eliot-daemon/src/router/command.rs:2374", "crates/eliot-daemon/src/router/command.rs:2428", "crates/eliot-daemon/src/router/command.rs:2076"], symbols = ["prepare_start_workspace", "classify_start_result", "coordination_commit_error_state", "settle_unspawned_start"] },
   { stage = 3, what = "Replace the post-publish rejection hook with fenced Task admission/settlement evidence where applicable.", refs = ["crates/eliot-daemon/src/router/command.rs:1393"], symbols = ["note_command_rejection"] },
+  { stage = 4, what = "The legacy command worker dispatches targetless local integration separately. Give Task publication its own Step-driven dispatch and recovery while preserving authorization and readback for retained Agent commands.", refs = ["crates/eliot-daemon/src/router/command.rs:1639-1642", "crates/eliot-daemon/src/router/command_verbs.rs:45"], symbols = ["execute_git_integrate_command"] },
 ]
 
 [[entry]]
@@ -2025,7 +2063,8 @@ edits = [
   { stage = 6, what = "reuse Store-only vs native configure proof path for effort; Task configure cannot mutate pinned model; native effort setters wait safe boundary and unknown blocks next send/resume without a second setter", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:925-1124"], symbols = ["execute_configure_command", "execute_native_configure_command"] },
   { stage = 2, what = "Bind the plugin start and its receipt to the persisted Task op_id and Attempt. Keep shell run and the retained AgentGeneration start path.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:497", "crates/eliot-daemon/src/router/command_verbs.rs:31"], symbols = ["execute_start_command", "execute_run_command"] },
   { stage = 3, what = "New Task retirement follows terminal evidence and Workspace custody.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:1194", "crates/eliot-daemon/src/router/command_verbs.rs:1237", "crates/eliot-daemon/src/router/command_verbs.rs:1257"], symbols = ["retire_assignment_cleanup"] },
-  { stage = 4, what = "Keep legacy assignment cleanup callbacks for retained Agent generations.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:1194", "crates/eliot-daemon/src/router/command_verbs.rs:1237", "crates/eliot-daemon/src/router/command_verbs.rs:1257"], symbols = ["retire_assignment_cleanup"] },
+  { stage = 4, what = "Keep legacy assignment cleanup callbacks for retained Agent generations. The stop and runtime failure paths still call Router::retire_assignment_cleanup for legacy Agents.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:1194", "crates/eliot-daemon/src/router/command_verbs.rs:1237", "crates/eliot-daemon/src/router/command_verbs.rs:1257"], symbols = ["retire_assignment_cleanup"] },
+  { stage = 4, what = "Separate the Task journal dispatch and recovery from execute_git_integrate_command and the legacy publication worker. Carry forward the boot and per-repository custody reconciliation used by the daemon and router.", refs = ["crates/eliot-daemon/src/router/command_verbs.rs:45", "crates/eliot-daemon/src/router/command_verbs.rs:76", "crates/eliot-daemon/src/router/command_verbs.rs:95", "crates/eliot-daemon/src/router/command_verbs.rs:107", "crates/eliot-daemon/src/router/command_verbs.rs:282", "crates/eliot-daemon/src/daemon.rs:588", "crates/eliot-daemon/src/router.rs:2672"], symbols = ["execute_git_integrate_command", "reconcile_git_integrations"] },
 ]
 
 [[entry]]
@@ -2037,7 +2076,7 @@ take = "экранные RPC профилей и правил переписат
 why = "экраны Fluent на этапе 7"
 src = "checked"
 edits = [
-  { stage = 4, what = "Switch the folder source pause to Task ingestion without pausing unrelated timers or interrupting already-admitted work. Keep the last accepted policy when a settings read fails.", refs = ["crates/eliot-daemon/src/router/config_ops.rs:95", "crates/eliot-daemon/src/router/config_ops.rs:108", "crates/eliot-daemon/src/router/config_ops.rs:210-235", "crates/eliot-daemon/src/router/config_ops.rs:307-345"], symbols = ["apply_assignment_pauses_locked", "refresh_assignment_pauses"] },
+  { stage = 4, what = "Switch the folder source pause to Task ingestion without pausing unrelated timers or interrupting already-admitted work. Keep the last accepted policy when a settings read fails. Settings updates and assignment pause refresh call the Store pause writer.", refs = ["crates/eliot-daemon/src/router/config_ops.rs:95", "crates/eliot-daemon/src/router/config_ops.rs:108", "crates/eliot-daemon/src/router/config_ops.rs:210", "crates/eliot-daemon/src/automation.rs:193"], symbols = ["apply_assignment_pauses_locked", "refresh_assignment_pauses"] },
 ]
 
 [[entry]]
@@ -2136,6 +2175,7 @@ edits = [
   { stage = 3, what = "Remove Goal-specific counter resets and failure notes when the Task detector replaces legacy repeat attention; retain procedural legacy Goal outcomes through drain.", refs = ["crates/eliot-daemon/src/router/goals.rs:365", "crates/eliot-daemon/src/router/goals.rs:529", "crates/eliot-daemon/src/router/goals.rs:573", "crates/eliot-daemon/src/router/goals.rs:1210", "crates/eliot-daemon/src/router/goals.rs:1283", "crates/eliot-daemon/src/router/goals.rs:1290", "crates/eliot-daemon/src/router/goals.rs:1303"], symbols = ["reset_goal_repeat_failures", "note_goal_failure"] },
   { stage = 3, what = "Extract verified result, independent check, retry and continuation semantics for Tasks from the Goal round and driver. Keep Goal reconciliation and audits for previously launched folders and ordinary Agent Goals.", refs = ["crates/eliot-daemon/src/router/goals.rs:674-708", "crates/eliot-daemon/src/router/goals.rs:1190-1313", "crates/eliot-daemon/src/router/goals.rs:1438-1483", "crates/eliot-daemon/src/router/goals.rs:1954-1970", "crates/eliot-daemon/src/router/goals.rs:2036-2045"], symbols = ["goal_round_with_cancellation", "real_goal_check", "run_goal_driver"] },
   { stage = 3, what = "Use the legacy check runner, bounded output, dirty-worktree evidence and continuation text as donors for checks and Task feedback. Keep legacy Goal checks for retained Agent callers.", refs = ["crates/eliot-daemon/src/router/goals.rs:228", "crates/eliot-daemon/src/router/goals.rs:2198", "crates/eliot-daemon/src/router/goals.rs:2271", "crates/eliot-daemon/src/router/goals.rs:2327", "crates/eliot-daemon/src/router/goals.rs:2445", "crates/eliot-daemon/src/router/goals.rs:2451"], symbols = ["real_goal_check", "goal_check_result", "task_work_present", "goal_continuation_text"] },
+  { stage = 4, what = "Keep legacy Agent Goal rounds, exact check publication and retirement readback during folder drain. New folder continuation consumes committed Task/CheckRun/IntegrationStep evidence, with no duplicate legacy completion event.", refs = ["crates/eliot-daemon/src/router/goals.rs:745", "crates/eliot-daemon/src/router/goals.rs:1132", "crates/eliot-daemon/src/router/goals.rs:2028", "crates/eliot-daemon/src/router/project_checks.rs:1454"], symbols = ["reconcile_idle_goals", "publish_goal_worktree_pass"] },
 ]
 
 [[entry]]
@@ -2174,7 +2214,7 @@ target = "integrator.md"
 take = "preserve parent/child control, project identity, same-harness frozen credential bindings and cross-harness allowlist/capacity bounds; use parent workspace as the source for a separate managed child worktree"
 why = "current launch authority requires the child workspace path to equal the parent's path, and omitted workspace is copied verbatim. Stage 4 must change this binding so the child owns its worktree without widening repo/project/profile/control authority"
 src = "checked"
-edits = [{ stage = 4, what = "replace shared-workspace equality with a parent-source/child-worktree binding while retaining policy snapshot comparison and scoped reads", refs = ["crates/eliot-daemon/src/router/hierarchy.rs:126-199", "crates/eliot-daemon/src/router/hierarchy.rs:226-277", "crates/eliot-daemon/src/router/hierarchy.rs:279-374", "crates/eliot-daemon/src/router/hierarchy.rs:434-474", "crates/eliot-daemon/src/router/hierarchy.rs:494-605"], symbols = ["child_snapshot_within_parent", "inherit_child_launch_bounds", "check_agent_launch_authority", "default_child_workspace", "inherit_launch_project_scope", "authorize_retained_work_read"] }]
+edits = [{ stage = 4, what = "Bind a derived child Workspace to its authorized parent source instead of requiring the two execution paths to match. Keep child snapshot comparison, inherited launch bounds and retained work-read authorization for the router's Agent child submission and read paths.", refs = ["crates/eliot-daemon/src/router/hierarchy.rs:199", "crates/eliot-daemon/src/router/hierarchy.rs:226", "crates/eliot-daemon/src/router/hierarchy.rs:279", "crates/eliot-daemon/src/router/hierarchy.rs:374", "crates/eliot-daemon/src/router/hierarchy.rs:442", "crates/eliot-daemon/src/router/hierarchy.rs:456", "crates/eliot-daemon/src/router/hierarchy.rs:605"], symbols = ["child_snapshot_within_parent", "inherit_child_launch_bounds", "check_agent_launch_authority", "default_child_workspace", "inherit_launch_project_scope", "authorize_retained_work_read"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/inference.rs"
@@ -2216,7 +2256,7 @@ why = "Only folder launch preparation and its new waits move to Task. Interactiv
 src = "checked"
 edits = [
   { stage = 0, what = "сохранить auth-hold preflight через harness_auth_applies, где external_route проверяется независимо от quota_readback", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:507"], symbols = ["harness_auth_applies"] },
-  { stage = 4, what = "Remove the folder-only launch preparer after manual and scheduled folder sources switch together. Replace the new folder wait projection while keeping Agent arbitration, exact readback and existing route auth preflight.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:224", "crates/eliot-daemon/src/router/launch_queue.rs:388-440", "crates/eliot-daemon/src/router/launch_queue.rs:440-542"], symbols = ["prepare_assignment_launch", "prepare_arbitrated_launch", "try_launch_intent_in_pass", "enqueue_launch"] },
+  { stage = 4, what = "Remove the folder-only launch preparer after manual and scheduled folder sources switch together. Replace the new folder wait projection while keeping Agent arbitration, exact readback and existing route auth preflight. The scheduled path calls prepare_assignment_launch. The manual path uses assignment::prepare and Router::prepare_owner_submission. Interactive enqueue and the Agent arbiter keep their existing scope and route checks.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:224", "crates/eliot-daemon/src/router/launch_queue.rs:388", "crates/eliot-daemon/src/router/launch_queue.rs:395", "crates/eliot-daemon/src/router/launch_queue.rs:440", "crates/eliot-daemon/src/automation.rs:2564", "crates/eliot-daemon/src/router/rules.rs:441"], symbols = ["prepare_assignment_launch", "prepare_arbitrated_launch", "try_launch_intent_in_pass", "enqueue_launch"] },
   { stage = 5, what = "validate_launch_inputs из project_checks.rs (launch_queue.rs:244) переходит в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:244"], symbols = ["validate_launch_inputs"] },
 ]
 
@@ -2274,6 +2314,7 @@ why = "owner inbox удаляется (этап 7)"
 src = "checked"
 edits = [
   { stage = 3, what = "Read Task wait and Hold Envelopes under current Owner authorization. Route budget approval through the Task Gate admission path. Keep legacy paging, read binding and other Owner operations.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:45", "crates/eliot-daemon/src/router/owner_inbox.rs:60", "crates/eliot-daemon/src/router/owner_inbox.rs:77", "crates/eliot-daemon/src/router/owner_inbox.rs:122", "crates/eliot-daemon/src/router/owner_inbox.rs:310"], symbols = ["read_owner_projection", "owner_inbox_inspect"] },
+  { stage = 4, what = "Move the WorkCommitProof/WorkCommitRequest caller of the donor with its exact same-ID receipt, missing-work lookup and Git verification. Preserve the retained Owner resolution until its replacement is wired.", refs = ["crates/eliot-daemon/src/router/owner_inbox.rs:13", "crates/eliot-daemon/src/router/owner_inbox.rs:287-290", "crates/eliot-daemon/src/router/owner_inbox.rs:293"], symbols = ["WorkCommitProof", "WorkCommitRequest", "Store::work_commit_receipt", "Store::missing_work"] },
 ]
 
 [[entry]]
@@ -2297,18 +2338,24 @@ path = "crates/eliot-daemon/src/router/patch_digest.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "дайджест патча для ревью в гейте merge"
-why = "гейт и ревью на этапе 4"
+take = "Reuse exact checkout and bounded diff metadata for ReviewSubject construction."
+why = "The Agent and rule digest is a projection. Verdict carry needs the stable patch identity of the frozen Candidate."
 src = "checked"
+edits = [
+  { stage = 4, what = "Reuse exact checkout and bounded diff inputs for Candidate review. Compute stable no-context patch identity from the frozen Git objects for Verdict carry; the current agent_patch_digest and rule attachment format remain projections for their callers.", refs = ["crates/eliot-daemon/src/router/patch_digest.rs:73", "crates/eliot-daemon/src/router/patch_digest.rs:100", "crates/eliot-daemon/src/router/patch_digest.rs:200", "crates/eliot-daemon/src/router/patch_digest.rs:453", "crates/eliot-daemon/src/automation.rs:2825"], symbols = ["agent_patch_digest", "attach_rule_patch_digest", "build_agent_patch_digest"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/patch_digest/cache.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "кэш проекции Git для дайджеста"
-why = "вместе с patch_digest.rs"
+take = "Keep cache entries fenced by exact checkout identity for display reads."
+why = "The router caches Agent/rule patch projections. The Task verdict refers to immutable Candidate evidence."
 src = "checked"
+edits = [
+  { stage = 4, what = "Keep PatchReadCache as a display projection with checkout stamps for the router's Agent/rule digest callers. Keep the durable review subject and Verdict transfer anchored to exact Candidate objects outside this cache.", refs = ["crates/eliot-daemon/src/router/patch_digest/cache.rs:21", "crates/eliot-daemon/src/router/patch_digest/cache.rs:39", "crates/eliot-daemon/src/router.rs:345"], symbols = ["PatchReadCache"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/patch_digest/diff_text.rs"
@@ -2342,6 +2389,9 @@ fate = "delete"
 stage = 5
 why = "остаток файла удаляется на этапе 5 (backlog.md, этап 5) после выноса classify_outcome в CheckRun; цели переходят на Task на этапе 7"
 src = "checked"
+edits = [
+  { stage = 4, what = "Route integration checks to the Stage 3 CheckRun owner with the frozen integration Workspace, base, tree, command and environment. The local merge runner calls run_argv_with_index; Agent Goals and project rules still have their own completion callers during cutover.", refs = ["crates/eliot-daemon/src/router/project_checks.rs:413", "crates/eliot-daemon/src/router/project_checks.rs:786", "crates/eliot-daemon/src/router/project_checks.rs:1385", "crates/eliot-daemon/src/router/project_checks.rs:1670", "crates/eliot-daemon/src/git_integration.rs:549", "crates/eliot-daemon/src/router/goals.rs:1132"], symbols = ["run_project_checks", "wants_checked_review", "run_argv_with_index"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/provider_resilience.rs"
@@ -2411,7 +2461,7 @@ take = "правила таймера и событий переписать к�
 why = "migration: этап 12, триггеры"
 src = "checked"
 edits = [
-  { stage = 4, what = "Switch the manual timer.run folder path to durable Task admission with the same source fingerprint as reconcile_timer. Preserve manual replay and non-folder rules, and retire the legacy folder slot gate for new work.", refs = ["crates/eliot-daemon/src/router/rules.rs:286", "crates/eliot-daemon/src/router/rules.rs:528", "crates/eliot-daemon/src/router/rules.rs:50", "crates/eliot-daemon/src/router/rules.rs:71", "crates/eliot-daemon/src/router/rules.rs:441", "crates/eliot-daemon/src/router/rules.rs:414"], symbols = ["timer_run", "admit_manual_timer_run", "require_assignment_slot", "stable_assignment_briefs"] },
+  { stage = 4, what = "Switch the manual timer.run folder path to durable Task admission with the same source fingerprint as reconcile_timer. Preserve manual replay and non-folder rules, and retire the legacy folder slot gate for new work. The Owner-only METHODS dispatch enters timer_run before either manual receipt replay or folder selection.", refs = ["crates/eliot-daemon/src/router/rules.rs:50", "crates/eliot-daemon/src/router/rules.rs:71", "crates/eliot-daemon/src/router/rules.rs:286", "crates/eliot-daemon/src/router/rules.rs:414", "crates/eliot-daemon/src/router/rules.rs:441", "crates/eliot-daemon/src/router/rules.rs:448", "crates/eliot-daemon/src/router/rules.rs:467", "crates/eliot-daemon/src/router/rules.rs:502", "crates/eliot-daemon/src/router/rules.rs:528", "crates/eliot-daemon/src/router/rules.rs:639"], symbols = ["timer_run", "admit_manual_timer_run", "require_assignment_slot", "stable_assignment_briefs"] },
   { stage = 3, what = "Remove both legacy repeat-refusal hooks with the old counter. Keep rule refusal outcomes and replay for unrelated triggers.", refs = ["crates/eliot-daemon/src/router/rules.rs:843", "crates/eliot-daemon/src/router/rules.rs:930"], symbols = ["note_rule_refusals"] },
 ]
 
@@ -2486,6 +2536,7 @@ src = "checked"
 edits = [
   { stage = 2, what = "Keep binding.list and binding.get on the retained Agent queries with their authority and paging. Route Task list/get to the current Store Task snapshot, including when Git export lags.", refs = ["crates/eliot-daemon/src/router/task_records.rs:8", "crates/eliot-daemon/src/router/task_records.rs:36"], symbols = ["binding_list", "binding_get"] },
   { stage = 3, what = "Flush owner Task create, edit and cancel records before publishing wakes or replying. Use authenticated Task admission and committed receipts for result and manager commands.", refs = ["crates/eliot-daemon/src/router/task_records.rs:10", "crates/eliot-daemon/src/router/task_records.rs:34", "crates/eliot-daemon/src/router/task_records.rs:49", "crates/eliot-daemon/src/router/task_records.rs:74"], symbols = ["task_create", "task_edit", "task_cancel", "flush_task_controls"] },
+  { stage = 4, what = "Keep task edit and cancel on the original admission and control-log ordering when an active IntegrationStep makes the outcome deferred. Reply using the retained pending or settled receipt. Folder ingestion reuses the Task Store writer instead of calling this RPC internally.", refs = ["crates/eliot-daemon/src/router/task_records.rs:10", "crates/eliot-daemon/src/router/task_records.rs:34", "crates/eliot-daemon/src/router/task_records.rs:49", "crates/eliot-daemon/src/router/task_records.rs:74"], symbols = ["task_create", "task_edit", "task_cancel", "flush_task_controls"] },
 ]
 
 [[entry]]
@@ -2547,7 +2598,7 @@ why = "run_work_truth consumes Agent events; ensure_work_task writes a Git task 
 src = "checked"
 edits = [
   { stage = 2, what = "Drain committed Task exports while preserving legacy Agent bindings and checkpoints.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:100", "crates/eliot-daemon/src/router/work_truth.rs:158"] },
-  { stage = 4, what = "Use committed Task definitions and frozen source/check evidence for folder Task cards and continuation. Keep launch Goal and Agent binding/checkpoint readback for pre-cutover Agents.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:808", "crates/eliot-daemon/src/router/work_truth.rs:841-890", "crates/eliot-daemon/src/router/work_truth.rs:914"], symbols = ["launch_goal_definition"] },
+  { stage = 4, what = "Use committed Task definitions and frozen source/check evidence for folder Task cards and continuation. Keep launch Goal and Agent binding/checkpoint readback for pre-cutover Agents. The Agent work-truth worker and command/handoff callers still consume launch Goal and checkpoint evidence.", refs = ["crates/eliot-daemon/src/router/work_truth.rs:778", "crates/eliot-daemon/src/router/work_truth.rs:808", "crates/eliot-daemon/src/router/work_truth.rs:900", "crates/eliot-daemon/src/router/work_truth.rs:914"], symbols = ["launch_goal_definition"] },
 ]
 
 [[entry]]
@@ -2608,7 +2659,7 @@ take = "shared local child supervisor: explicit platform env allowlist, bounded 
 why = "this is the concrete process-custody implementation used by both script runs and integration. Preserve proof-before-output and unknown unless exit/pipes/family quiescence settle; ProcessProfile/clean env/SecretRef extend it at stage 6"
 src = "checked"
 edits = [
-  { stage = 4, what = "reuse run_integration_process with its IntegrationLease; do not remove this supervisor before integrator replacement", refs = ["crates/eliot-daemon/src/scripts/process.rs:25-61", "crates/eliot-daemon/src/scripts/process.rs:216-237"], symbols = ["local_process_command", "run_integration_process"] },
+  { stage = 4, what = "Reuse run_integration_process and its IntegrationLease for the integrator and isolated project checks. Preserve process-family quiescence on success, timeout and crash.", refs = ["crates/eliot-daemon/src/scripts/process.rs:217", "crates/eliot-daemon/src/git_integration.rs:333", "crates/eliot-daemon/src/router/project_checks.rs:1677"], symbols = ["local_process_command", "run_integration_process"] },
   { stage = 6, what = "adopt as ProcessProfile runtime; retain bounded IO, timeout/cancel, OS family custody and Unknown on unproven settlement", refs = ["crates/eliot-daemon/src/scripts/process.rs:25-87", "crates/eliot-daemon/src/scripts/process.rs:89-150", "crates/eliot-daemon/src/scripts/process.rs:201-309", "crates/eliot-daemon/src/scripts/process.rs:334-623", "crates/eliot-daemon/src/scripts/process.rs:677-1029"], symbols = ["local_process_command", "ProcessOutcome", "run_owned_process", "run_integration_process", "run_supervised_process", "settle_interrupted", "settle_linux_custody", "wait_for_quiescence"] },
   { stage = 3, what = "Use the existing bounded process runner and output/custody facts for independent checks on the frozen Task subject. Keep process ownership and exact Unknown handling.", refs = ["crates/eliot-daemon/src/scripts/process.rs:90", "crates/eliot-daemon/src/scripts/process.rs:174", "crates/eliot-daemon/src/scripts/process.rs:202", "crates/eliot-daemon/src/scripts/process.rs:217"], symbols = ["run_owned_process", "run_owned_process_with_stderr"] },
 ]
@@ -2741,38 +2792,51 @@ path = "crates/eliot-daemon/src/workspace_git.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "оставить точные Git-проверки: замороженные repo/common-dir/base/path identity; уникальность branch/path до worktree add; parent-base ancestry; двусторонний linked-worktree registration/HEAD readback; tracked-clean + разрешённые scratch; non-force remove и повторная identity проверка. Перепривязать WorkspacePreparation к Task/Candidate owner; не считать обычный local ancestor proof эквивалентом fresh upstream containment"
-why = "prepare_create (483–578), subject/readback и removal paths связывают checkout с точным common-dir, branch, tip и Store preparation; automatic removal делает только local refs readback/ancestor check, отдельный свежий remote proof находится в containment.rs"
+take = "Reuse exact checkout creation and removal preflight with repository, path and ref readback."
+why = "The Workspace owner issues guarded local Git effects. Fresh remote publication proof has a separate source."
 src = "checked"
+edits = [
+  { stage = 4, what = "Use the Workspace owner's exact common-dir, path, refs, creation/removal preflight and readback for the integration checkout. Existing Agent and Task worktree callers retain their per-operation Git fences.", refs = ["crates/eliot-daemon/src/workspace_git.rs:165", "crates/eliot-daemon/src/workspace_git.rs:490", "crates/eliot-daemon/src/workspace_git.rs:727", "crates/eliot-daemon/src/workspace_git.rs:1255", "crates/eliot-daemon/src/workspace_git.rs:1547", "crates/eliot-daemon/src/workspaces.rs:567"], symbols = ["WorkspaceGit", "WorkspaceGit::prepare_create", "WorkspaceGit::prepare_remove"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspace_git/containment.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "сохранить общий prove_containment: свежий isolated fetch/default HEAD, отказ для shallow/grafts, raw whole-tree delta с mode/full OID и повторное remote-head readback; используется для явного remote branch delete и retired_git_base в context_notes.rs:39–82, поэтому на этапе 8 перепривязать второй вызов к Task/workspace identity"
-why = "classify_branch свежо квалифицирует upstream перед удалением; context_notes проверяет прежний и новый upstream tips тем же строгим content proof, это разные callers одного safety proof"
+take = "Keep fresh remote containment and local content proof for cleanup and context-note callers."
+why = "Remote branch deletion and merge-proof classification need their existing exact checks. The Task journal uses ancestry of its frozen pushed OID."
 src = "checked"
-edits = [{ stage = 8, what = "router/context_notes.rs::retired_git_base сохраняет prove_containment для обоих upstream OID, но checkout/Task binding берётся из Task-scoped worktree" }]
+edits = [
+  { stage = 8, what = "router/context_notes.rs::retired_git_base сохраняет prove_containment для обоих upstream OID, но checkout/Task binding берётся из Task-scoped worktree" },
+  { stage = 4, what = "Reuse bounded fresh-upstream transport and exact containment primitives for their cleanup and context-note callers. Task push reconciliation needs authoritative ref ancestry and sender status, rather than the cleanup-specific content verdict.", refs = ["crates/eliot-daemon/src/workspace_git/containment.rs:20", "crates/eliot-daemon/src/workspace_git/containment.rs:193", "crates/eliot-daemon/src/workspace_git/containment.rs:480", "crates/eliot-daemon/src/router/cleanup.rs:3463", "crates/eliot-daemon/src/router/context_notes.rs:48"], symbols = ["prove_containment", "classify_branch", "branch_rev_parse"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspace_git/readback.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "сохранить ProjectReadCache revision/watch и live fallback только как непроверенное наблюдение; для diff продолжать pin root/git/common Directory identities, reciprocal linked-worktree pointers, HEAD/ref и index stamp до/после read. Readback — snapshot, не полномочие на Task mutation"
-why = "кэш группирует checkout по common-dir и не принимает Pending/Fallback за verified; DiffCheckout открывает exact checkout и проверяет linked worktree admin pointers, directory identity, HEAD и index digest"
+take = "Keep exact checkout identity and local-ref readback for monitoring and diff inputs."
+why = "Local tracking refs and Pending/Fallback observations cannot establish authoritative remote push outcomes."
 src = "checked"
+edits = [
+  { stage = 4, what = "Keep DiffCheckout exact identity checks for Candidate inputs and the existing monitor and diff callers. origin_default reads a local tracking ref; authoritative push settlement comes from the frozen endpoint in the Git transport.", refs = ["crates/eliot-daemon/src/workspace_git/readback.rs:419", "crates/eliot-daemon/src/workspace_git/readback.rs:435", "crates/eliot-daemon/src/workspace_git/readback.rs:514", "crates/eliot-daemon/src/workspace_git/readback.rs:587", "crates/eliot-daemon/src/workspace_git/readback.rs:701", "crates/eliot-daemon/src/monitor.rs:1499", "crates/eliot-daemon/src/router/patch_digest/cache.rs:8"], symbols = ["DiffCheckout", "DiffCheckout::origin_default", "WorkspaceGit::refresh_project_readbacks"] },
+]
 
 [[entry]]
 path = "crates/eliot-daemon/src/workspaces.rs"
 fate = "rewrite"
 stage = 4
 target = "integrator.md"
-take = "перенести lifecycle на Task/Attempt Worktree owner, сохранив durable creating/removing/cancel markers до Git/unlink effect; exact command/target generation binding, per-worktree operation gate, repository write reservation, child-process custody/quiescence, scratch revalidation, non-force mutator и readback. Не превращать Unknown после возможного эффекта в retry-success"
-why = "prepare/create/remove/recover paths координируют Store marker, WorkspaceGit и owned process; после возможного Git effect или удаления scratch результат разрешает только exact readback/recovery, shutdown держит admission закрытым и дожидается custody"
+take = "Expose the existing guarded create, remove and recovery mechanisms through integration Workspace ownership."
+why = "The Workspace owner preserves durable markers, process quiescence and exact path/ref evidence before allowing another effect."
 src = "checked"
-edits = [{ stage = 7, what = "оставшиеся owner_inbox::check_binding вызовы и Agent generation ownership заменить на Task-scoped binding; resolution остаётся закрытым до quiescent process custody и Store readback" }, { stage = 2, what = "Reuse fenced creation/readback after Task claim COMMIT. Bind preparation/recovery/stop to the same Attempt and worktree. Preserve old writer custody until exact stop or isolation proof.", refs = ["crates/eliot-daemon/src/workspaces.rs:285", "crates/eliot-daemon/src/workspaces.rs:565", "crates/eliot-daemon/src/workspaces.rs:892", "crates/eliot-daemon/src/workspaces.rs:1761", "crates/eliot-daemon/src/workspaces.rs:2346"], symbols = ["prepare", "prepare_workspace", "finish_workspace_create", "recover_workspace", "cancel_workspace"] }]
+edits = [
+  { stage = 7, what = "оставшиеся owner_inbox::check_binding вызовы и Agent generation ownership заменить на Task-scoped binding; resolution остаётся закрытым до quiescent process custody и Store readback" },
+  { stage = 2, what = "Reuse fenced creation/readback after Task claim COMMIT. Bind preparation/recovery/stop to the same Attempt and worktree. Preserve old writer custody until exact stop or isolation proof.", refs = ["crates/eliot-daemon/src/workspaces.rs:285", "crates/eliot-daemon/src/workspaces.rs:565", "crates/eliot-daemon/src/workspaces.rs:892", "crates/eliot-daemon/src/workspaces.rs:1761", "crates/eliot-daemon/src/workspaces.rs:2346"], symbols = ["prepare", "prepare_workspace", "finish_workspace_create", "recover_workspace", "cancel_workspace"] },
+  { stage = 4, what = "Add the integrator as a caller of fenced Workspace creation, inspection and removal. Keep durable preparation/removal markers, repository reservation, process quiescence and exact source and absence readback for current Agent and Task callers.", refs = ["crates/eliot-daemon/src/workspaces.rs:287", "crates/eliot-daemon/src/workspaces.rs:411", "crates/eliot-daemon/src/workspaces.rs:567", "crates/eliot-daemon/src/workspaces.rs:894", "crates/eliot-daemon/src/workspaces.rs:1241", "crates/eliot-daemon/src/workspaces.rs:1763", "crates/eliot-daemon/src/workspaces.rs:2348", "crates/eliot-daemon/src/workspaces/task.rs:42"], symbols = ["prepare_workspace", "finish_workspace_create", "recover_workspace", "cancel_workspace"] },
+]
 
 [[entry]]
 path = "crates/eliot-plugin/src/"
@@ -2933,7 +2997,8 @@ why = "The Store submit pipeline calls folder record_admission_tx before linking
 src = "checked"
 edits = [
   { stage = 2, what = "Reuse the committed digest and replay pattern; the Task Store owner writes Task admission, revision and export in one transaction.", refs = ["crates/eliot-store/src/admission.rs:53", "crates/eliot-store/src/admission.rs:119", "crates/eliot-store/src/admission.rs:2260", "crates/eliot-store/src/admission.rs:2308"], symbols = ["command_payload_digest", "replay_command_binding", "submit_tx", "admit_start_postlude_tx"] },
-  { stage = 4, what = "Stop installing a legacy assignment Goal and recording folder-specific Agent admission for new briefs. Preserve admission and frozen launch Goals for retained Agent paths.", refs = ["crates/eliot-store/src/admission.rs:1208-1227"], symbols = ["record_admission_tx", "install_assignment_goal_tx"] },
+  { stage = 4, what = "Stop installing a legacy assignment Goal and recording folder-specific Agent admission for new briefs. Preserve admission and frozen launch Goals for retained Agent paths. Legacy launch admission calls assignment::record_admission_tx and goals::install_assignment_goal_tx; ordinary goal installation remains live.", refs = ["crates/eliot-store/src/admission.rs:1211", "crates/eliot-store/src/admission.rs:1213", "crates/eliot-store/src/admission.rs:1224"], symbols = ["record_admission_tx", "install_assignment_goal_tx"] },
+  { stage = 4, what = "Keep legacy local integration admission and same-ID command readback separate from Task queue and Step admission. The router calls Store admission after freezing the legacy branch inputs.", refs = ["crates/eliot-store/src/admission.rs:720-743", "crates/eliot-daemon/src/router.rs:2398"] },
 ]
 
 [[entry]]
@@ -2960,7 +3025,7 @@ take = "Source dedupe, legacy floor and exact live-generation/drain proof for pr
 why = "Folder-specific source admission and capacity give way to Tasks. Retain read and custody evidence for prior Agent generations until they drain."
 src = "checked"
 edits = [
-  { stage = 4, what = "Import source dedupe and floor evidence, remove new folder Agent writes and the folder-specific slot gate after cutover. Keep assignment identity, Goal-open and drain readback for existing Agents until safe retirement.", refs = ["crates/eliot-store/src/assignment.rs:118-179", "crates/eliot-store/src/assignment.rs:181-217", "crates/eliot-store/src/assignment.rs:219-264", "crates/eliot-store/src/assignment.rs:362-405"], symbols = ["require_slot", "unadmitted_briefs", "record_admission_tx", "assignment_generation_drained", "is_assignment_event", "assignment_key_for_agent"] },
+  { stage = 4, what = "Import source dedupe and floor evidence, remove new folder Agent writes and the folder-specific slot gate after cutover. Keep assignment identity, Goal-open and drain readback for existing Agents until safe retirement. Folder preparation, Store admission, rule completion and Agent cleanup are the readers or writers. The floor is a selection guard alongside exact dedupe.", refs = ["crates/eliot-store/src/assignment.rs:22", "crates/eliot-store/src/assignment.rs:118", "crates/eliot-store/src/assignment.rs:150", "crates/eliot-store/src/assignment.rs:181", "crates/eliot-store/src/assignment.rs:194", "crates/eliot-store/src/assignment.rs:207", "crates/eliot-store/src/assignment.rs:264", "crates/eliot-store/src/assignment.rs:365", "crates/eliot-store/src/assignment.rs:404"], symbols = ["require_assignment_slot", "unadmitted_briefs", "record_admission_tx", "assignment_generation_drained", "is_assignment_event", "assignment_key_for_agent"] },
 ]
 
 [[entry]]
@@ -3201,8 +3266,11 @@ path = "crates/eliot-store/src/git_integration_custody.rs"
 fate = "rewrite"
 stage = 4
 target = "integrator.md"
-why = "custody записи интегратора и журнал шагов (пишется до эффекта) переписываются на этапе 4"
+why = "The command-bound custody owner records local scratch and ref/process effects. Task publication uses an IntegrationStep journal and preserves custody for retained commands."
 src = "checked"
+edits = [
+  { stage = 4, what = "Preserve command-bound IntegrationCustody for retained local operations. Reuse the arm, identity, ref-pending and completion evidence behind the Stage 4 Step journal. Its Step owns frozen operation identity and outcome; daemon lease and startup reconcile call the existing custody owner.", refs = ["crates/eliot-store/src/git_integration_custody.rs:4", "crates/eliot-store/src/git_integration_custody.rs:17", "crates/eliot-store/src/git_integration_custody.rs:43", "crates/eliot-store/src/git_integration_custody.rs:93", "crates/eliot-store/src/git_integration_custody.rs:101", "crates/eliot-store/src/git_integration_custody.rs:113", "crates/eliot-store/src/git_integration_custody.rs:121", "crates/eliot-store/src/git_integration_custody.rs:128", "crates/eliot-daemon/src/git_integration.rs:1004", "crates/eliot-daemon/src/git_integration/custody.rs:74", "crates/eliot-daemon/src/router/command_verbs.rs:95"], symbols = ["IntegrationCustody", "reserve_integration_custody", "recoverable_integration_custody", "arm_integration_process", "mark_integration_ref_pending"] },
+]
 
 [[entry]]
 path = "crates/eliot-store/src/goals.rs"
@@ -3213,7 +3281,7 @@ why = "The legacy Agent Goal driver, assignment retirement guard, launch configu
 src = "checked"
 take = "Reuse Goal check, continuation, evidence and exact replay patterns on the Task path."
 edits = [
-  { stage = 4, what = "Move new folder completion/continuation to the Task reducer and Store. Retain legacy installation/readback, round reconciliation and drain for existing Agents.", refs = ["crates/eliot-store/src/goals.rs:925", "crates/eliot-store/src/goals.rs:980", "crates/eliot-store/src/goals.rs:1559", "crates/eliot-store/src/goals.rs:1670", "crates/eliot-store/src/goals.rs:1762", "crates/eliot-store/src/goals.rs:4953-5021"], symbols = ["continue_stop_paused_goal_tx", "advance_resume_tx", "launch_goal_definition", "goal_reconcile_candidates", "goal_round_probe", "install_assignment_goal_tx", "assignment_goal_open"] },
+  { stage = 4, what = "Move new folder completion/continuation to the Task reducer and Store. Retain legacy installation/readback, round reconciliation and drain for existing Agents. Agent Goal reconciliation, folder retirement, launch admission and switch/resume still use these paths.", refs = ["crates/eliot-store/src/goals.rs:925", "crates/eliot-store/src/goals.rs:980", "crates/eliot-store/src/goals.rs:1559", "crates/eliot-store/src/goals.rs:1670", "crates/eliot-store/src/goals.rs:1762", "crates/eliot-store/src/goals.rs:4953"], symbols = ["continue_stop_paused_goal_tx", "advance_resume_tx", "launch_goal_definition", "goal_reconcile_candidates", "goal_round_probe", "install_assignment_goal_tx", "assignment_goal_open"] },
 ]
 
 [[entry]]
@@ -3304,7 +3372,7 @@ why = "Cut over folder wait and admission callers while preserving interactive l
 src = "checked"
 edits = [
   { stage = 2, what = "Use queue pressure from committed Store state in Task scheduler admission.", refs = ["crates/eliot-store/src/launch_queue.rs:671"], symbols = ["queue_usage"] },
-  { stage = 4, what = "Stop creating folder Agent intents and timer wait rows for new folder Tasks. Preserve queued Agent admission, historical timer readback, and the live pressure facts used by the Task scheduler.", refs = ["crates/eliot-store/src/launch_queue.rs:205", "crates/eliot-store/src/launch_queue.rs:370", "crates/eliot-store/src/launch_queue.rs:492-575", "crates/eliot-store/src/launch_queue.rs:645", "crates/eliot-store/src/launch_queue.rs:671"], symbols = ["enqueue_launch", "admit_launch_intent", "queue_usage", "timer_wait", "write_timer_wait"] },
+  { stage = 4, what = "Stop creating folder Agent intents and timer wait rows for new folder Tasks. Preserve queued Agent admission, historical timer readback, and the live pressure facts used by the Task scheduler. The router arbiter reads and admits Agent intents. Store rule_timers writes and replays legacy timer waits.", refs = ["crates/eliot-store/src/launch_queue.rs:205", "crates/eliot-store/src/launch_queue.rs:370", "crates/eliot-store/src/launch_queue.rs:492", "crates/eliot-store/src/launch_queue.rs:645", "crates/eliot-store/src/launch_queue.rs:671"], symbols = ["enqueue_launch", "admit_launch_intent", "queue_usage", "timer_wait", "write_timer_wait"] },
 ]
 
 [[entry]]
@@ -3338,6 +3406,7 @@ edits = [
   { stage = 12, what = "mod agent_retirement (lib.rs:342) и pub use rules::{...} (lib.rs:75) убираются на этапе 12 вместе с файлами; вызов bound_script_outcome_stderr из scripts (lib.rs:6189) переписывается на этапе 12" },
   { stage = 2, what = "Wire the Task Store owner to admission, the scoped command outbox and export queue in one writer transaction. Keep old assignment module readers needed to drain retained Agent work.", refs = ["crates/eliot-store/src/lib.rs:21", "crates/eliot-store/src/lib.rs:301"] },
   { stage = 3, what = "Retire repeat-alert exports after the detector and retained owner inbox consumers migrate; keep assignment readers until pre-switch Agents drain.", refs = ["crates/eliot-store/src/lib.rs:323", "crates/eliot-store/src/lib.rs:356", "crates/eliot-store/src/lib.rs:361"], symbols = ["repeat_failure_alerts"] },
+  { stage = 4, what = "Re-export the relocated work-in-Git proof types and preserve the command-retention dependency on open integration custody while Step-based Task publication is introduced.", refs = ["crates/eliot-store/src/lib.rs:38", "crates/eliot-store/src/lib.rs:40", "crates/eliot-store/src/lib.rs:357", "crates/eliot-store/src/lib.rs:5279", "crates/eliot-store/src/lib.rs:5290"], symbols = ["IntegrationCustody", "WorkCommitProof", "WorkCommitRequest", "MissingWork"] },
 ]
 
 [[entry]]
@@ -3445,7 +3514,10 @@ stage = 7
 target = "task-controller.md"
 take = "ключ залипания (owner_decisions.rs:41-48) — для группировки причин разбора; StuckState в детектор не берётся: сигналы детектора свои (task-controller.md, «Детектор»); файл уходит со старым owner inbox (этап 7), подмодуль owner_decisions/ — на этапе 4"
 why = "reuse-map: логика залипания и сигнал детектора берутся в task-controller, файл удаляется"
-src = "reuse-map"
+src = "checked"
+edits = [
+  { stage = 4, what = "Move the work_not_in_git module registration and its exports with the proof donor. Keep the remaining owner decision handlers and retained resolution path.", refs = ["crates/eliot-store/src/owner_decisions.rs:22-24"], symbols = ["work_not_in_git::recorded_missing_work"] },
+]
 
 [[entry]]
 path = "crates/eliot-store/src/owner_decisions/"
@@ -3461,9 +3533,12 @@ path = "crates/eliot-store/src/owner_decisions/work_not_in_git.rs"
 fate = "donor"
 stage = 4
 target = "integrator.md"
-take = "WorkCommitProof and the exact check/receipt binding for verify_work_commit; preserve the proof facts in the IntegrationStep journal before removing the old Owner decision writer"
-why = "this inherited file reads the retained Git task index and records work_in_git in Workspace outcome; target has immutable Candidate/IntegrationStep evidence, so donor the proof contract at stage 4, not the whole old owner_decisions module"
+take = "Extract the typed commit proof and exact retained receipt binding. Rehome its Agent consumers before removing this module."
+why = "The legacy Owner path resolves work-in-Git from retained evidence. A Task's published change is settled by its exact IntegrationStep OID and remote readback."
 src = "checked"
+edits = [
+  { stage = 4, what = "Extract WorkCommitProof and exact retained receipt/input binding for Git proof. Move Store re-exports, daemon verification/resolution and owner-inbox projection with the donor. Retained Agent resolution still needs its own input and idempotent receipt; Candidate existence alone proves neither an Agent resolution nor a Task main push.", refs = ["crates/eliot-store/src/owner_decisions/work_not_in_git.rs:9", "crates/eliot-store/src/owner_decisions/work_not_in_git.rs:19", "crates/eliot-store/src/owner_decisions/work_not_in_git.rs:52", "crates/eliot-store/src/owner_decisions/work_not_in_git.rs:60", "crates/eliot-store/src/owner_decisions/work_not_in_git.rs:178", "crates/eliot-store/src/owner_decisions/work_not_in_git.rs:188", "crates/eliot-store/src/owner_decisions.rs:22-24", "crates/eliot-store/src/lib.rs:357", "crates/eliot-store/src/owner_inbox.rs:1418", "crates/eliot-daemon/src/git_monitor/work_commit.rs:3", "crates/eliot-daemon/src/router/owner_inbox.rs:13", "crates/eliot-daemon/src/router/owner_inbox.rs:287-290"], symbols = ["WorkCommitRequest", "WorkCommitProof", "MissingWork", "recorded_missing_work"] },
+]
 
 [[entry]]
 path = "crates/eliot-store/src/owner_inbox.rs"
@@ -3472,8 +3547,9 @@ stage = 7
 why = "старый owner inbox удаляется на этапе 7; gate и swarm inbox заменяют его (reuse-map про конверт здесь не применяется)"
 src = "checked"
 edits = [
-  { stage = 4, what = "Project the live folder Task wait and next action from its committed Event and owner notification. Keep retained timer wait readback for ordinary timer callers during their migration.", refs = ["crates/eliot-store/src/owner_inbox.rs:133-134", "crates/eliot-store/src/owner_inbox.rs:2490", "crates/eliot-store/src/owner_inbox.rs:2617"], symbols = ["project_assignment_waits"] },
+  { stage = 4, what = "Project the live folder Task wait and next action from its committed Event and owner notification. Keep retained timer wait readback for ordinary timer callers during their migration. The retained Owner inbox combines Task and assignment wait projections.", refs = ["crates/eliot-store/src/owner_inbox.rs:133", "crates/eliot-store/src/owner_inbox.rs:134", "crates/eliot-store/src/owner_inbox.rs:2490", "crates/eliot-store/src/owner_inbox.rs:2617"], symbols = ["project_assignment_waits"] },
   { stage = 3, what = "Project current Task waits and route/Account Hold Envelopes from the same committed transition and delivery records. Replace the legacy repeat-failure projection where retired, preserving readback for prior Agents and ordinary timers.", refs = ["crates/eliot-store/src/owner_inbox.rs:100", "crates/eliot-store/src/owner_inbox.rs:115", "crates/eliot-store/src/owner_inbox.rs:366", "crates/eliot-store/src/owner_inbox.rs:1501", "crates/eliot-store/src/owner_inbox.rs:2490", "crates/eliot-store/src/owner_inbox.rs:2617"], symbols = ["project_repeated_failures", "project_holds", "project_task_owner_waits", "project_assignment_waits"] },
+  { stage = 4, what = "Move recorded_missing_work and its reconciliation predicate with the proof donor. Keep legacy unresolved-work projection tied to authoritative retained evidence.", refs = ["crates/eliot-store/src/owner_inbox.rs:1418", "crates/eliot-store/src/owner_inbox.rs:1425"], symbols = ["owner_decisions::recorded_missing_work"] },
 ]
 
 [[entry]]
@@ -3619,7 +3695,10 @@ stage = 7
 target = "operations.md"
 take = "keyset-курсоры и обрезка событий как есть; на этапе 7 убрать обрезку digests, mail и orphan attention"
 why = "сроки хранения остаются; ветки под удалённые подсистемы уходят"
-src = "reuse-map"
+src = "checked"
+edits = [
+  { stage = 4, what = "Preserve the current command retention guard for unsettled integration custody and apply equivalent retention to unresolved Step and pending edit evidence through their owning Store APIs.", refs = ["crates/eliot-store/src/retention.rs:1115"] },
+]
 
 [[entry]]
 path = "crates/eliot-store/src/retention/"
@@ -3644,7 +3723,7 @@ stage = 12
 why = "таймеры удалены (11а); cron-триггеры строятся заново в triggers.toml"
 src = "checked"
 edits = [
-  { stage = 4, what = "Bind the scheduled timer cursor and manual replay receipt to the committed folder Task source admission. Stop submitting folder Agent launches here while keeping ordinary timer/rule actions and the retained readback.", refs = ["crates/eliot-store/src/rule_timers.rs:145", "crates/eliot-store/src/rule_timers.rs:243", "crates/eliot-store/src/rule_timers.rs:324-466", "crates/eliot-store/src/rule_timers.rs:603", "crates/eliot-store/src/rule_timers.rs:678-875", "crates/eliot-store/src/rule_timers.rs:1125"], symbols = ["commit_timer_slot_arbitrated", "replay_timer_slot", "admit_manual_timer_run", "replay_timer_run"] },
+  { stage = 4, what = "Bind the scheduled timer cursor and manual replay receipt to the committed folder Task source admission. Stop submitting folder Agent launches here while keeping ordinary timer/rule actions and the retained readback. Automation reconcile_timer calls the slot transaction. Router::timer_run calls manual admission and replay.", refs = ["crates/eliot-store/src/rule_timers.rs:243", "crates/eliot-store/src/rule_timers.rs:324", "crates/eliot-store/src/rule_timers.rs:466", "crates/eliot-store/src/rule_timers.rs:603", "crates/eliot-store/src/rule_timers.rs:678", "crates/eliot-store/src/rule_timers.rs:691", "crates/eliot-store/src/rule_timers.rs:713", "crates/eliot-store/src/rule_timers.rs:1125"], symbols = ["commit_timer_slot_arbitrated", "replay_timer_slot", "admit_manual_timer_run", "replay_timer_run"] },
 ]
 
 [[entry]]
@@ -3666,7 +3745,8 @@ src = "checked"
 edits = [
   { stage = 3, what = "Use the existing serialized Task write, admission replay, definition revision and export transaction for manager plan application. Allocate children and parent budget only after exact manager drain and final usage.", refs = ["crates/eliot-store/src/tasks.rs:34", "crates/eliot-store/src/tasks.rs:108", "crates/eliot-store/src/tasks.rs:300", "crates/eliot-store/src/tasks.rs:319", "crates/eliot-store/src/tasks.rs:366", "crates/eliot-store/src/tasks.rs:392", "crates/eliot-store/src/tasks.rs:491", "crates/eliot-store/src/tasks.rs:611"], symbols = ["admit_task", "task_write", "insert_task_admission_tx", "apply_task_execution_state_tx"] },
   { stage = 3, what = "Record ordered owner control obligations with Task admission and require exact admission and submission evidence on replay.", refs = ["crates/eliot-store/src/tasks.rs:368", "crates/eliot-store/src/tasks.rs:430", "crates/eliot-store/src/tasks.rs:614"], symbols = ["task_control_watermark", "replay_task_control", "record_task_control_tx"] },
-  { stage = 4, what = "Use the existing serialized Task write, admission replay, definition revision and export transaction for source-bound folder admission.", refs = ["crates/eliot-store/src/tasks.rs:34", "crates/eliot-store/src/tasks.rs:108", "crates/eliot-store/src/tasks.rs:300", "crates/eliot-store/src/tasks.rs:319", "crates/eliot-store/src/tasks.rs:366", "crates/eliot-store/src/tasks.rs:392", "crates/eliot-store/src/tasks.rs:491", "crates/eliot-store/src/tasks.rs:611"], symbols = ["admit_task", "task_write", "insert_task_admission_tx", "apply_task_execution_state_tx"] },
+  { stage = 4, what = "Use the existing serialized Task write, admission replay, definition revision and export transaction for source-bound folder admission. Router Task creation and the scheduler use this single Store write path. Any folder receipt and cursor write must join that transaction.", refs = ["crates/eliot-store/src/tasks.rs:64", "crates/eliot-store/src/tasks.rs:138", "crates/eliot-store/src/tasks.rs:349", "crates/eliot-store/src/tasks.rs:737", "crates/eliot-store/src/tasks.rs:866"], symbols = ["admit_task", "task_write", "insert_task_admission_tx", "apply_task_execution_state_tx"] },
+  { stage = 4, what = "Persist Candidate and review/queue Task transitions through the existing Task writer, using Event sequence as queue order. Apply publish outcomes and pending-edit receipts atomically with the Task; the integrator reads from Store rather than a second persistent queue. The existing owner control record must be durable before dispatch that depends on it.", refs = ["crates/eliot-store/src/tasks.rs:138", "crates/eliot-store/src/tasks.rs:349", "crates/eliot-store/src/tasks.rs:391", "crates/eliot-store/src/tasks.rs:614", "crates/eliot-store/src/tasks.rs:737", "crates/eliot-store/src/tasks.rs:866"], symbols = ["admit_task", "task_write", "apply_task_execution_state_tx"] },
 ]
 
 [[entry]]
@@ -3681,7 +3761,8 @@ edits = [
   { stage = 2, what = "Append the route qualification migration after accepted definitions, independently of Task admission.", symbols = ["ROUTE_QUALIFICATION_VERSION"] },
   { stage = 2, what = "Stage 2 migrations add committed Task definitions, admissions, export intents, Attempt execution and runtime intents alongside accepted Account/Hold identities.", refs = ["crates/eliot-store/src/schema.rs:4", "crates/eliot-store/src/schema.rs:2949-3013", "crates/eliot-store/src/schema.rs:3030-3129"] },
   { stage = 3, what = "Append journal sequence, digest and pending-frame fields to Task admissions.", refs = ["crates/eliot-store/src/schema.rs:3133"], symbols = ["TASK_CONTROL_LOG_VERSION"] },
-  { stage = 4, what = "Import the legacy folder source records and floor; reconcile pending timer receipts before accepting new work. Retire the assignment busy view, indexes and triggers only when old readers are clear. Preserve project-manager schema.", refs = ["crates/eliot-store/src/schema.rs:1241-1333", "crates/eliot-store/src/schema.rs:2949-3013", "crates/eliot-store/src/schema.rs:3030-3129"], symbols = ["TASK_DEFINITIONS_VERSION", "TASK_EXECUTION_VERSION", "TASK_RUNTIME_INTENT_KIND_VERSION"] },
+  { stage = 4, what = "Import the legacy folder source records and floor; reconcile pending timer receipts before accepting new work. Retire the assignment busy view, indexes and triggers only when old readers are clear. Preserve project-manager schema. Store startup runs the migration. Store assignment reads the legacy dedupe and floor through its owning module.", refs = ["crates/eliot-store/src/schema.rs:1242", "crates/eliot-store/src/schema.rs:1245", "crates/eliot-store/src/schema.rs:2045", "crates/eliot-store/src/schema.rs:2071", "crates/eliot-store/src/schema.rs:2978", "crates/eliot-store/src/schema.rs:2987", "crates/eliot-store/src/schema.rs:3035"], symbols = ["TASK_DEFINITIONS_VERSION", "TASK_EXECUTION_VERSION", "TASK_RUNTIME_INTENT_KIND_VERSION"] },
+  { stage = 4, what = "Add the journal's Stage 4 schema and lookups from the existing Store migration owner. Bind queue ordering to Task.queue_ticket, preserve legacy command custody rows and keep process/retention reconciliation references valid.", refs = ["crates/eliot-store/src/schema.rs:2191", "crates/eliot-store/src/schema.rs:2203", "crates/eliot-store/src/schema.rs:2978", "crates/eliot-store/src/schema.rs:2987", "crates/eliot-store/src/schema.rs:3133", "crates/eliot-store/src/lib.rs:5279", "crates/eliot-store/src/retention.rs:1115"], symbols = ["TASK_DEFINITIONS_VERSION"] },
 ]
 
 [[entry]]
@@ -3828,7 +3909,7 @@ target = "store.md"
 why = "Router work_truth currently selects and records Agent work_task_bindings. The work_truth/task_records submodule reads those bindings."
 src = "checked"
 edits = [
-  { stage = 4, what = "Use the Task Store owner for folder definition admission. Retain ordinary Agent bindings and exact handoff/checkpoint custody.", refs = ["crates/eliot-store/src/work_truth.rs:1355-1386", "crates/eliot-store/src/work_truth.rs:1399-1467"], symbols = ["HandoffTaskBinding"] },
+  { stage = 4, what = "Use the Task Store owner for folder definition admission. Retain ordinary Agent bindings and exact handoff/checkpoint custody. The router work-truth path and its handoff callers still use the Agent binding.", refs = ["crates/eliot-store/src/work_truth.rs:1355", "crates/eliot-store/src/work_truth.rs:1386", "crates/eliot-store/src/work_truth.rs:1399", "crates/eliot-store/src/work_truth.rs:1467"], symbols = ["HandoffTaskBinding"] },
 ]
 
 [[entry]]
@@ -3858,7 +3939,10 @@ target = "automata.md"
 take = "идентичность checkout и переиспользование существующего worktree; жизненный цикл Workspace переходит в automata"
 why = "факты времени работы и reuse checkout сохраняются (donors.md Kandev)"
 src = "checked"
-edits = [{ stage = 2, what = "Adapt the workspace preparation and recovery boundary to Task Attempt identity and exact start operation. Serialize TTL revocation and stop intent with ownership; preserve existing Agent and project-manager custody.", refs = ["crates/eliot-store/src/workspace.rs:1011", "crates/eliot-store/src/workspace.rs:3426", "crates/eliot-store/src/workspace.rs:3310"], symbols = ["gate_workspace_start", "recover_workspaces", "pending_workspace_for_stop"] }]
+edits = [
+  { stage = 2, what = "Adapt the workspace preparation and recovery boundary to Task Attempt identity and exact start operation. Serialize TTL revocation and stop intent with ownership; preserve existing Agent and project-manager custody.", refs = ["crates/eliot-store/src/workspace.rs:1011", "crates/eliot-store/src/workspace.rs:3426", "crates/eliot-store/src/workspace.rs:3310"], symbols = ["gate_workspace_start", "recover_workspaces", "pending_workspace_for_stop"] },
+  { stage = 4, what = "Reuse the Store Workspace owner for integration worktree preparation, removal eligibility and recovery. The daemon workspaces and cleanup workers already consume this boundary. Bind journal use to exact Workspace custody and keep existing Agent and Task Attempt owners intact.", refs = ["crates/eliot-store/src/workspace.rs:1592", "crates/eliot-store/src/workspace.rs:2102", "crates/eliot-daemon/src/workspaces.rs:567", "crates/eliot-daemon/src/router/cleanup.rs:2168"], symbols = ["admit_workspace_preparation", "workspace_removal_eligibility"] },
+]
 
 [[entry]]
 path = "crates/eliot/build.rs"
@@ -3965,7 +4049,7 @@ take = "команды goal (GoalCommand set/show/pause/resume/clear/round, cli/
 why = "файл содержит цели, а цели с аудитом и продолжением — требование владельца; core.md:62 и migration.md:34 переводят цели на Task на этапе 7, полное удаление на этапе 12 потеряет CLI целей"
 src = "checked"
 edits = [
-  { stage = 4, what = "Read the Task admission/receipt for a manual folder timer run through eliot-client. Keep other timer and rule commands and project manager lease routes.", refs = ["crates/eliot/src/cli/rules.rs:548", "crates/eliot/src/cli/rules.rs:624"], symbols = ["run_timer"] },
+  { stage = 4, what = "Read the Task admission/receipt for a manual folder timer run through eliot-client. Keep other timer and rule commands and project manager lease routes. The CLI timer command uses typed registry dispatch and prints the retained reply.", refs = ["crates/eliot/src/cli/rules.rs:548", "crates/eliot/src/cli/rules.rs:624"], symbols = ["run_timer"] },
 ]
 
 [[entry]]
@@ -4042,7 +4126,7 @@ src = "checked"
 edits = [
   { stage = 1, what = "Use the Core mutation-ID query and retain and echo the caller ID across timeout and readback. Update the bundled Swarm skill for the two tools.", symbols = ["is_mutation_id_method", "search_methods"] },
   { stage = 2, what = "Discover Task and binding methods through api.methods and invoke through common authorized RPC dispatch.", refs = ["crates/eliot/src/mcp.rs:250", "crates/eliot/src/mcp.rs:477"], symbols = ["call_tool", "search_methods"] },
-  { stage = 4, what = "Keep timer.run on registered, owner-authorized dispatch and retain its caller mutation ID through typed folder Task receipt readback.", refs = ["crates/eliot/src/mcp.rs:250", "crates/eliot/src/mcp.rs:477"], symbols = ["call_tool", "search_methods"] },
+  { stage = 4, what = "Keep timer.run on registered, owner-authorized dispatch and retain its caller mutation ID through typed folder Task receipt readback. Generic MCP discovery and call_tool consume the shared registry. The Owner timer override remains a daemon admission decision.", refs = ["crates/eliot/src/mcp.rs:250", "crates/eliot/src/mcp.rs:477"], symbols = ["call_tool", "search_methods"] },
 ]
 
 [[entry]]
@@ -4658,8 +4742,12 @@ stage = 0
 target = "core.md"
 take = "типы и чистые функции ядра без изменений"
 why = "чистое ядро без tokio, fs и процессов; отдельный крейт swarm-core не нужен"
-src = "reuse-map"
-edits = [{ stage = 7, what = "mod autonomy (api.rs:8), mod digests (api.rs:19), mod organization (api.rs:39), mod owner_inbox (api.rs:41) и mod waits (api.rs:69) убираются на этапе 7 вместе с файлами" }, { stage = 12, what = "mod rule_edit (api.rs:56), mod rules (api.rs:57), mod script_edit (api.rs:58), mod scripts (api.rs:59), mod timers (api.rs:67) и pub use timers (api.rs:286) убираются на этапе 12 вместе с файлами" }]
+src = "checked"
+edits = [
+  { stage = 7, what = "mod autonomy (api.rs:8), mod digests (api.rs:19), mod organization (api.rs:39), mod owner_inbox (api.rs:41) и mod waits (api.rs:69) убираются на этапе 7 вместе с файлами" },
+  { stage = 12, what = "mod rule_edit (api.rs:56), mod rules (api.rs:57), mod script_edit (api.rs:58), mod scripts (api.rs:59), mod timers (api.rs:67) и pub use timers (api.rs:286) убираются на этапе 12 вместе с файлами" },
+  { stage = 4, what = "Wire the folder Task timer receipt through the public typed registry/re-exports. Retain AssignmentGoal and Agent launch DTOs for the existing Agent drain path.", refs = ["crates/eliot-core/src/api.rs:169", "crates/eliot-core/src/api/discovery.rs:794", "crates/eliot-core/src/api/discovery.rs:970"], symbols = ["AssignmentGoal"] },
+]
 
 [[entry]]
 path = "crates/eliot-core/src/api/agent_views.rs"
@@ -4835,7 +4923,7 @@ src = "checked"
 edits = [
   { stage = 1, what = "Validate typed offline settings and data-directory replies from the sibling recovery helper.", symbols = ["desktop_recovery", "read_settings_for_repair", "save_settings_for_repair", "create_private_data_dir", "persist_selected_root"] },
   { stage = 12, what = "use eliot_core::api::{script_edit, timers} (config_client.rs:21), RuleReadResponse с rule_edit (config_client.rs:436) и RuleShowView с rules (config_client.rs:482) уходят на этапе 12" },
-  { stage = 4, what = "Use the registered timer mutation response for folder Task receipt readback, retaining the mutation ID and non-folder timer behavior.", refs = ["apps/swarm-desktop/src/config_client.rs:589-603"], symbols = ["run_timer"] },
+  { stage = 4, what = "Use the registered timer mutation response for folder Task receipt readback, retaining the mutation ID and non-folder timer behavior. The automation UI calls this client for manual submit and same-ID readback.", refs = ["apps/swarm-desktop/src/config_client.rs:589", "apps/swarm-desktop/src/config_client.rs:599", "apps/swarm-desktop/src/ui/automation_ui.rs:1030"], symbols = ["run_timer"] },
 ]
 
 [[entry]]
@@ -4848,7 +4936,7 @@ why = "десктоп линкует демон и крейт eliot; импор�
 src = "checked"
 edits = [
   { stage = 12, what = "use eliot_core::api::{...TimerSchedule...} (config_view.rs:14) уходит с таймерами на этапе 12" },
-  { stage = 4, what = "Explain folder automation as Task ingestion after cutover. Keep the interpretation of retained legacy rule actions for their history view.", refs = ["apps/swarm-desktop/src/config_view.rs:610", "apps/swarm-desktop/src/config_view.rs:617"], symbols = ["action_words"] },
+  { stage = 4, what = "Explain folder automation as Task ingestion after cutover. Keep the interpretation of retained legacy rule actions for their history view. The desktop automation UI consumes the rule-action labels.", refs = ["apps/swarm-desktop/src/config_view.rs:610", "apps/swarm-desktop/src/config_view.rs:617"], symbols = ["action_words"] },
 ]
 
 [[entry]]
