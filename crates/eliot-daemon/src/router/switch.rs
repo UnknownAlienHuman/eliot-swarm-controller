@@ -782,7 +782,7 @@ impl Router {
             }
             // Continuation retains the source registration unless the Owner
             // named and verified a target project above.
-            super::project_checks::freeze_launch_goal(
+            super::goals::launch::freeze_launch_goal(
                 self,
                 &mut prepared.request,
                 &Principal::Owner,

@@ -48,7 +48,7 @@ impl Router {
                         routing::LaunchRouting::default(),
                     )
                     .await?;
-                    super::project_checks::freeze_launch_goal(self, &mut launch, principal).await?;
+                    super::goals::launch::freeze_launch_goal(self, &mut launch, principal).await?;
                     if policy.contains_value(&launch.args) {
                         return Err(Error::new(
                             ErrorCode::SecretInPayload,
@@ -303,7 +303,7 @@ impl Router {
             if let Some(goal) = &request.goal {
                 launch.args["goal"] = json!(goal);
             }
-            super::project_checks::freeze_launch_goal(self, &mut launch, principal).await?;
+            super::goals::launch::freeze_launch_goal(self, &mut launch, principal).await?;
             self.reject_secret_command_args(&launch)?;
             Ok((launch, preparation))
         }

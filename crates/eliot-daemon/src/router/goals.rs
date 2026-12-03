@@ -6,7 +6,11 @@
 //! Unknown check outcomes retain no Goal progress or continuation and never
 //! authorize another check; the reservation retains their error.
 
+pub(super) mod launch;
 pub(super) mod program;
+mod project_worker;
+
+pub(crate) use project_worker::run_project_checks;
 
 use super::{
     Principal, Router, RpcParams, RpcReply,
@@ -21,7 +25,7 @@ use crate::{
     git_monitor::GitProbe,
     scripts::process::{
         ARTIFACT_ROOT_ENV, ProcessCapture, ProcessFailure, ProcessOutcome, TASK_BASE_ENV,
-        local_process_command, run_owned_process,
+        local_process_command, run_check_process, wait_for_cancellation,
     },
 };
 use eliot_core::ErrorCode;
@@ -183,7 +187,7 @@ impl Drop for ClaimedGoalRound {
             }
             if let Some(check) = check {
                 // Await this exact invocation, never reconstruct or replay it.
-                // run_owned_process retains and drains its existing supervisor.
+                // The check runner retains and drains its existing supervisor.
                 let outcome = check.await;
                 check_custody = goal_check_custody(&outcome);
                 if !check_custody.is_quiescent() {
@@ -232,12 +236,13 @@ pub(crate) fn real_goal_check(
     policy: Arc<SecretPolicy>,
     cancellation: watch::Receiver<bool>,
 ) -> Pin<Box<dyn Future<Output = ProcessOutcome> + Send>> {
-    Box::pin(run_owned_process(
+    Box::pin(run_check_process(
         command,
         stdin,
         timeout,
         policy,
         cancellation,
+        None,
     ))
 }
 
@@ -721,7 +726,7 @@ impl Router {
             let lock = self.workspace_check_lock(workspace);
             Some(tokio::select! {
                 biased;
-                _ = super::project_checks::wait_for_check_shutdown(&mut cancellation) => {
+                _ = wait_for_cancellation(&mut cancellation) => {
                     return Err(Error::new(ErrorCode::Cancelled, "Goal cancelled before checking its worktree"));
                 }
                 permit = lock.lock_owned() => permit,
@@ -1108,8 +1113,7 @@ impl Router {
             && let GoalRoundKey::Idle(seq) = commit.round_key
             && let Some(fingerprint) = commit.fingerprint_before.as_deref()
         {
-            super::project_checks::publish_goal_worktree_pass(self, seq, fingerprint, &definition)
-                .await;
+            project_worker::publish_goal_worktree_pass(self, seq, fingerprint, &definition).await;
         }
         claimed.complete(result)
     }
