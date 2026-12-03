@@ -231,7 +231,7 @@ impl Router {
         // Leave its deadline in Store and skip it until the next rebuild.
         deferred.insert(task_id.to_owned());
         let mut diagnostic = error.clone();
-        diagnostic.message = format!("Task {task_id}: {}", error.message);
+        *diagnostic.message = format!("Task {task_id}: {}", error.message);
         crate::logging::record(
             &self.secret_policy_snapshot(),
             "task.reconcile_failed",
