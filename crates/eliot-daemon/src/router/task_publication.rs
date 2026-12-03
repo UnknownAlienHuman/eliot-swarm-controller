@@ -199,8 +199,9 @@ impl Router {
                 return self.defer_unsent_publication(&step, error, &shutdown).await;
             }
             let probe = async {
-                let git =
+                let mut git =
                     PublicationGit::open(&self.inner.data_root, &step, shutdown.clone()).await?;
+                git.qualify_hardened(self.secret_policy_snapshot()).await?;
                 git.qualify_target().await
             }
             .await;
@@ -542,7 +543,7 @@ impl Router {
         let sender_boot = boot_id()?;
         let committed = self.inner.store.lock().await.begin_integration_push(
             &step.id,
-            (&step.transport, &before),
+            (&step.transport, &before, git.hardened_receipt()),
             &scan,
             &sender_boot,
             now_ms(),
@@ -601,7 +602,7 @@ impl Router {
                 )
                 .with_where("publication.target.registration")
             })?;
-        let git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
+        let mut git = PublicationGit::open(&self.inner.data_root, step, shutdown.clone()).await?;
         let paths = git.changed_paths(&step.candidate.base, new_oid).await?;
         if super::goal_scope::task_result_finding(
             &paths,
@@ -616,6 +617,7 @@ impl Router {
             )
             .with_where("publication.admission.scope"));
         }
+        git.qualify_hardened(self.secret_policy_snapshot()).await?;
         let observed = git.qualify_target().await?;
         Ok((git, observed))
     }
@@ -727,6 +729,7 @@ impl Router {
             reason,
             "integration_target_access" | "integration_origin_unreadable"
         ) || location == Some("publication.target.ref")
+            || reason.starts_with("integration_hardened_")
         {
             self.inner
                 .store
@@ -854,6 +857,15 @@ fn publication_wait_reason(error: &Error) -> &'static str {
     match error.failure_where.as_deref() {
         Some("publication.admission.owner_gate") => "integration_owner_gate",
         Some("publication.admission.workflow") => "integration_workflow_changed",
+        Some("publication.hardened.target") => "integration_hardened_target",
+        Some("publication.hardened.credential") => "integration_hardened_credential",
+        Some("publication.hardened.scope") => "integration_hardened_scope",
+        Some("publication.hardened.os") => "integration_hardened_os",
+        Some("publication.hardened.network") => "integration_hardened_network",
+        Some("publication.hardened.merge") => "integration_hardened_merge",
+        Some("publication.hardened.visibility") => "integration_hardened_visibility",
+        Some("publication.hardened.bypass") => "integration_hardened_bypass",
+        Some("publication.hardened.policy") => "integration_hardened_policy",
         Some(location) if location.starts_with("publication.target.") => {
             "integration_target_configuration"
         }
