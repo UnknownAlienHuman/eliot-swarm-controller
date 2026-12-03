@@ -189,6 +189,7 @@ impl PluginHost {
                     expected_credential: credential.clone(),
                     observation: Some(agent.clone()),
                     command_guard_policy: crate::command_guard::CommandGuardPolicy::empty(),
+                    journal: None,
                 },
             ))
         } else {

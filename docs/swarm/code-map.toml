@@ -434,6 +434,15 @@ why = "configure_ui currently targets one live Agent; Task route/profile is sepa
 src = "checked"
 
 [[entry]]
+path = "apps/swarm-desktop/src/ui/assignment_ui.rs"
+fate = "keep"
+stage = 7
+target = "migration.md"
+take = "Project page manager assignment, transfer and note UI per Fluent 12.1-12.3: AssignState/AssignMsg reads project.assignment.get with the chat.organization header and submits claim/launch/release/transfer/broadcast through the desktop client"
+why = "Backlog stage 7 preserves project assignment/transfer with the manager lease and the ordinary project overview per Fluent; the module owns no Store and issues no RPC itself"
+src = "checked"
+
+[[entry]]
 path = "apps/swarm-desktop/src/ui/handoff_ui.rs"
 fate = "keep"
 stage = 7
@@ -6227,6 +6236,15 @@ take = "Move events.put send, exact source ACK validation and rejection versus u
 why = "Part of the existing adapter source path reused by Runtime journal replay."
 src = "checked"
 edits = [{ stage = 6, what = "Move events.put send, exact source ACK validation and rejection versus unknown classification onto the journal-backed Runtime connection.", refs = ["crates/eliot-plugin/src/peer.rs:416", "crates/eliot-plugin/src/peer.rs:464-499"] }]
+
+[[entry]]
+path = "crates/eliot-plugin/src/peer/journal.rs"
+fate = "keep"
+stage = 6
+target = "runtime.md"
+take = "Bind native sending records and source ACKs to the original Runtime and retain them for scoped recovery."
+why = "Shared bounded journal on the current plugin transport."
+src = "checked"
 
 [[entry]]
 path = "crates/eliot-plugin/src/session.rs"

@@ -28,6 +28,8 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 
+pub mod journal;
+
 const WRITE_QUEUE_CAPACITY: usize = 16;
 const MAX_PENDING_CALLS: usize = 16;
 const INVALID_FRAME_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -416,10 +418,15 @@ impl CommitSink {
     pub async fn commit_task(
         &self,
         mut batch: eliot_core::TaskSourceBatch,
+        journal: &journal::Journal,
         deadline: Instant,
     ) -> Result<BatchAck> {
         self.check_batch_events(&mut batch.events)?;
         let cursor = batch.cursor.clone();
+        let digest = journal::digest(&batch_params(&batch)?)?;
+        let frame = journal
+            .source(journal::Batch::Task(batch.clone()), digest)
+            .await?;
         let ack = self.put_batch(batch, deadline).await?;
         if ack.cursor != cursor
             || ack.first_seq < 0
@@ -428,6 +435,10 @@ impl CommitSink {
         {
             return Err(self.lost_ack());
         }
+        journal
+            .ack(frame, digest, &ack)
+            .await
+            .map_err(|_| self.lost_ack())?;
         Ok(ack)
     }
 
@@ -462,8 +473,8 @@ impl CommitSink {
     }
 
     async fn put_batch(&self, batch: impl Serialize, deadline: Instant) -> Result<BatchAck> {
-        let mut params = serde_json::to_value(batch)
-            .map_err(|_| Error::new(ErrorCode::Invalid, "event batch could not be encoded"))?;
+        let mut params = batch_params(batch)?;
+        let digest = journal::digest(&params)?;
         params["credential"] = Value::String(self.credential.clone());
         let prepared = self.client.prepare_call("events.put", params)?;
         let permit = self
@@ -487,6 +498,11 @@ impl CommitSink {
             }
             Err(_) => return Err(self.lost_ack()),
         };
+        let received: [u8; 32] =
+            serde_json::from_value(value["batch_digest"].clone()).map_err(|_| self.lost_ack())?;
+        if received != digest {
+            return Err(self.lost_ack());
+        }
         serde_json::from_value(value).map_err(|_| self.lost_ack())
     }
 
@@ -497,6 +513,11 @@ impl CommitSink {
             "event batch acknowledgement unavailable",
         )
     }
+}
+
+fn batch_params(batch: impl Serialize) -> Result<Value> {
+    serde_json::to_value(batch)
+        .map_err(|_| Error::new(ErrorCode::Invalid, "event batch could not be encoded"))
 }
 
 async fn writer_loop<W>(

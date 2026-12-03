@@ -26,6 +26,7 @@ use eliot_core::{
     TaskSourceBatch,
 };
 use eliot_plugin::RpcRequest;
+use eliot_plugin::peer::journal;
 use eliot_plugin::protocol::{
     HookEvent, HookResponse, SessionUsageSampleAck, SessionUsageSampleRequest,
 };
@@ -48,6 +49,7 @@ struct BatchIntake<'a> {
     monitoring: &'a Monitoring,
     policy: &'a CommandGuardPolicy,
     credentials: &'a [String],
+    journal: Option<&'a journal::Journal>,
 }
 
 #[derive(Default)]
@@ -314,6 +316,7 @@ async fn dispatch_agent_request(
         expected_credential,
         observation,
         command_guard_policy,
+        journal,
     } = source;
     let generation = *generation;
     let agent_id = agent_id.as_str();
@@ -494,6 +497,7 @@ async fn dispatch_agent_request(
                             monitoring,
                             credentials: source_credentials,
                             policy: command_guard_policy,
+                            journal: journal.as_ref(),
                         },
                         request_deadline,
                         &mut rejected_batch,
@@ -778,6 +782,7 @@ async fn put_task_events(
 ) -> Result<Value> {
     let runtime = &source.runtime;
     runtime.validate()?;
+    let digest = journal::digest(&params)?;
     let batch: TaskSourceBatch = serde_json::from_value(params)
         .map_err(|_| Error::new(ErrorCode::Invalid, "Task events.put params are malformed"))?;
     batch.scope.validate()?;
@@ -857,12 +862,18 @@ async fn put_task_events(
         )),
     }?;
     source.bus.publish(&change.events);
-    serde_json::to_value(change.value).map_err(|_| {
+    batch_ack(change.value, digest)
+}
+
+fn batch_ack(ack: eliot_core::BatchAck, digest: [u8; 32]) -> Result<Value> {
+    let mut value = serde_json::to_value(ack).map_err(|_| {
         Error::new(
             ErrorCode::Internal,
-            "Task events.put acknowledgement could not be encoded",
+            "events.put acknowledgement could not be encoded",
         )
-    })
+    })?;
+    value["batch_digest"] = json!(digest);
+    Ok(value)
 }
 
 async fn completion_capture(
@@ -1069,6 +1080,7 @@ async fn put_events(
     rejected: &mut Option<SourceGap>,
 ) -> Result<Value> {
     let invalid_batch = || Error::new(ErrorCode::Invalid, "events.put params are malformed");
+    let digest = journal::digest(&params)?;
     let credentials = intake.credentials;
     let monitoring = intake.monitoring;
     let guard_policy = intake.policy;
@@ -1125,6 +1137,18 @@ async fn put_events(
         record_planned_restart_cutoff(credentials, &gap, &batch_id, &event_kinds, &cutoff);
         return Err(planned_restart_cutoff_error(&cutoff));
     }
+    let journaled = if !is_child
+        && subject.is_none()
+        && let Some(journal) = intake.journal
+    {
+        let (batch, refused) = batch.journal_source();
+        let frame = journal
+            .source(journal::Batch::Agent { batch, refused }, digest)
+            .await?;
+        Some((journal, frame))
+    } else {
+        None
+    };
     let ready_group = if !is_child
         && subject.is_none()
         && ready.source == "stream"
@@ -1281,9 +1305,32 @@ async fn put_events(
         Ok(commit) => {
             let mut ack = commit.ack;
             ack.permission_refusal = permission_refusal;
-            Ok(json!(ack))
+            if let Some((journal, frame)) = journaled {
+                journal
+                    .ack(frame, digest, &ack)
+                    .await
+                    .map_err(|error| error.with_code(ErrorCode::Unknown))?;
+            }
+            batch_ack(ack, digest)
         }
         Err(error) => {
+            if let Some((journal, frame)) = journaled
+                && matches!(
+                    error.code,
+                    ErrorCode::Invalid
+                        | ErrorCode::StaleGeneration
+                        | ErrorCode::NotAllowed
+                        | ErrorCode::SourceIntegrity
+                        | ErrorCode::BadState
+                        | ErrorCode::NotFound
+                        | ErrorCode::FrameTooLarge
+                )
+            {
+                journal
+                    .reject(frame, digest)
+                    .await
+                    .map_err(|error| error.with_code(ErrorCode::Unknown))?;
+            }
             let cause = safe_cause_code(error.code.as_str());
             record_store_batch_rejection(
                 credentials,

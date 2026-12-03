@@ -1481,6 +1481,10 @@ impl Router {
         Ok(())
     }
 
+    pub(crate) async fn recover_agent_runtime_sources(&self) -> Result<()> {
+        self.inner.plugin_host.recover_agent_journals().await
+    }
+
     pub(crate) async fn recover_accepted_commands(&self) -> Result<()> {
         let mut after = None;
         loop {

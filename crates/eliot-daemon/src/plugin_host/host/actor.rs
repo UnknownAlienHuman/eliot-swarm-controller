@@ -242,6 +242,7 @@ pub(super) async fn run_agent_inner(
         monitoring,
         key,
         agent,
+        journal,
         plugin_credential,
         source_credentials,
         stderr,
@@ -254,6 +255,7 @@ pub(super) async fn run_agent_inner(
         monitoring: &monitoring,
         key: &key,
         agent: &agent,
+        journal: &journal,
         source_credentials: &source_credentials,
         stderr: &stderr,
         client: &client,
@@ -288,6 +290,7 @@ struct AgentDispatch<'a> {
     monitoring: &'a super::Monitoring,
     key: &'a super::AgentKey,
     agent: &'a super::Agent,
+    journal: &'a eliot_plugin::peer::journal::Journal,
     source_credentials: &'a Arc<[String]>,
     stderr: &'a super::StderrView,
     client: &'a PluginClient,
@@ -625,6 +628,10 @@ async fn start_with_archive_recovery(
     params: Value,
     deadline: Instant,
 ) -> Result<Value> {
+    actor
+        .journal
+        .begin(actor.start_command.id.clone(), None, "agent.start", &params)
+        .await?;
     let start = client.call("agent.start", params, deadline).await?;
     if start["state"] != "native_session_archived" {
         return Ok(start);
@@ -664,6 +671,15 @@ async fn start_with_archive_recovery(
             "archived Resume is no longer current",
         ));
     }
+    actor
+        .journal
+        .begin(
+            actor.start_command.id.clone(),
+            None,
+            "native.unarchive",
+            &request,
+        )
+        .await?;
     let restored = client.call("native.unarchive", request.clone(), deadline).await
         .map_err(|error| {
             if error.code == ErrorCode::NativeNotDispatched {
@@ -691,6 +707,15 @@ async fn start_with_archive_recovery(
             "native archive restored after the Resume binding changed",
         ));
     }
+    actor
+        .journal
+        .begin(
+            actor.start_command.id.clone(),
+            None,
+            "agent.start.continue",
+            &request,
+        )
+        .await?;
     client
         .call("agent.start.continue", request, deadline)
         .await
@@ -752,6 +777,7 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
         monitoring,
         key,
         agent,
+        journal,
         source_credentials,
         stderr,
         client,
@@ -876,7 +902,12 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 continue;
                             }
                         };
-                        match agent_command_params(agent, &command, context, config.as_ref()) {
+                        let params = async {
+                            let params = agent_command_params(agent, &command, context, config.as_ref())?;
+                            journal.begin(command.id.clone(), None, "agent.command", &params).await?;
+                            Ok(params)
+                        }.await;
+                        match params {
                             Err(error) => complete_plugin_command(
                                 PluginCommandCompletion {
                                     command,
@@ -1005,6 +1036,10 @@ async fn drive_agent_dispatch(dispatch: AgentDispatch<'_>) {
                                 "generation": agent.generation,
                                 "command_id": command.id,
                             });
+                            if let Err(error) = journal.begin(command.id.clone(), None, "agent.stop", &params).await {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
                             let stop_call = match prepare_queued_stop_call(client, params, deadlines) {
                                 Ok(call) => call,
                                 Err(error) => {

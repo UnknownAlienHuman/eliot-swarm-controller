@@ -3,8 +3,8 @@
 
 use super::{
     PluginEndpoint, PluginHost, RunningPlugin, TaskPluginEntry, TaskPluginProcess,
-    build_process_environment, diagnose_error, prepend_controller_path, source_secret_snapshot,
-    write_plugin_crash_nonce,
+    build_process_environment, diagnose_error, open_runtime_journal, prepend_controller_path,
+    source_secret_snapshot, write_plugin_crash_nonce,
 };
 use crate::common::now_ms;
 use crate::platform;
@@ -75,6 +75,25 @@ impl PluginEndpoint {
             .call(method, params, deadline)
             .await
             .map_err(|error| diagnose_error(error, &self.stderr, &self.source_credentials))
+    }
+
+    async fn call_task_effect(
+        &self,
+        scope: &CommandScope,
+        op_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let mut retained = params.clone();
+        if let Some(object) = retained.as_object_mut() {
+            object.remove("task_credential");
+            object.remove("target_environment");
+        }
+        self.journal
+            .begin(op_id.to_owned(), Some(scope.rev), method, &retained)
+            .await?;
+        self.call(method, params, Instant::now() + Duration::from_secs(90))
+            .await
     }
 }
 
@@ -208,10 +227,11 @@ impl PluginHost {
                 Value::String(self.issue_task_credential(&request.scope).await?);
         }
         let value = client
-            .call(
+            .call_task_effect(
+                &request.scope,
+                &request.scope.op_id,
                 "task.revision_changed",
                 params,
-                Instant::now() + Duration::from_secs(90),
             )
             .await?;
         Self::decode_task_revision_ack(request, value)
@@ -259,6 +279,7 @@ impl PluginHost {
     pub(crate) async fn send_task_revision_turn(
         &self,
         scope: &CommandScope,
+        op_id: &str,
         text: &str,
         budget_ms: u64,
     ) -> Result<String> {
@@ -272,7 +293,9 @@ impl PluginHost {
         request.validate()?;
         let client = self.retained_task_plugin(scope)?;
         let value = client
-            .call(
+            .call_task_effect(
+                scope,
+                op_id,
                 "task.initial_send",
                 serde_json::to_value(request).map_err(|_| {
                     Error::new(
@@ -280,7 +303,6 @@ impl PluginHost {
                         "Task revision turn params could not be encoded",
                     )
                 })?,
-                Instant::now() + Duration::from_secs(90),
             )
             .await?;
         value
@@ -317,7 +339,9 @@ impl PluginHost {
         request.validate()?;
         let client = self.retained_task_plugin(scope)?;
         let value = client
-            .call(
+            .call_task_effect(
+                scope,
+                op_id,
                 "task.initial_send",
                 serde_json::to_value(request).map_err(|_| {
                     Error::new(
@@ -325,7 +349,6 @@ impl PluginHost {
                         "Task detector steer params could not be encoded",
                     )
                 })?,
-                Instant::now() + Duration::from_secs(90),
             )
             .await?;
         value
@@ -556,6 +579,9 @@ impl PluginHost {
             generation,
         };
         let (instance_dir, credential) = self.create_instance_dir(&key)?;
+        let journal = open_runtime_journal(&self.state.data_root, (&request.scope).into(), true)
+            .await?
+            .expect("creating a journal returns a writer");
         let harness = request.qualification.target.harness.as_str();
         let command = self.plugin_command(harness, &request.workspace, true)?;
         if !self
@@ -647,6 +673,7 @@ impl PluginHost {
         let client = connection.client();
         let endpoint = PluginEndpoint {
             client: client.clone(),
+            journal,
             stderr: capture.view(),
             source_credentials: Arc::clone(&source_credentials),
         };
@@ -718,8 +745,11 @@ impl PluginHost {
             task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),
         };
-        let native = client
-            .call(
+        let native = self
+            .retained_task_plugin(&request.scope)?
+            .call_task_effect(
+                &request.scope,
+                &request.scope.op_id,
                 "task.start",
                 serde_json::to_value(start_params).map_err(|_| {
                     Error::new(
@@ -727,7 +757,6 @@ impl PluginHost {
                         "Task plugin start params could not be encoded",
                     )
                 })?,
-                Instant::now() + Duration::from_secs(90),
             )
             .await;
         let native = match native {
@@ -865,8 +894,11 @@ impl PluginHost {
             previous_turn_id: None,
             budget_ms,
         };
-        let turn = client
-            .call(
+        let turn = self
+            .retained_task_plugin(&request.scope)?
+            .call_task_effect(
+                &request.scope,
+                &request.initial_turn_op_id,
                 "task.initial_send",
                 serde_json::to_value(send).map_err(|_| {
                     Error::new(
@@ -874,7 +906,6 @@ impl PluginHost {
                         "Task initial-send params could not be encoded",
                     )
                 })?,
-                Instant::now() + Duration::from_secs(90),
             )
             .await;
         let turn = match turn {
@@ -980,7 +1011,10 @@ impl PluginHost {
                 let exit_code = self
                     .prove_task_plugin_exit(&scope, &intent.custody_namespace, identity)
                     .await?;
-                self.recover_task_pending_source(&scope).await?;
+                let runtime = self.state.store.lock().await.task_source_runtime(&scope)?;
+                if let Some(runtime) = runtime {
+                    self.recover_task_pending_source(&runtime).await?;
+                }
                 eliot_store::TaskStopProof::ProcessExited {
                     identity: identity.clone(),
                     exit_code,
@@ -1029,7 +1063,14 @@ impl PluginHost {
     pub(crate) async fn recover_task_custody(
         &self,
         intent: &eliot_store::TaskRuntimeIntent,
+        original_start: &CommandScope,
     ) -> Result<TaskRuntimeReceipt> {
+        if intent.scope.execution_scope() != original_start.execution_scope() {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task custody readback named another start scope",
+            ));
+        }
         let mut receipt = TaskRuntimeReceipt {
             scope: intent.scope.clone(),
             process: intent.process_identity.clone(),
@@ -1044,15 +1085,44 @@ impl PluginHost {
         receipt.exit_code = self
             .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
             .await?;
-        self.recover_task_pending_source(&intent.scope).await?;
+        self.recover_task_pending_source(original_start).await?;
         receipt.state = TaskRuntimeState::Stopped;
         Ok(receipt)
     }
 
-    async fn recover_task_pending_source(&self, scope: &CommandScope) -> Result<()> {
-        let Some(runtime) = self.state.store.lock().await.task_source_runtime(scope)? else {
+    async fn recover_task_pending_source(&self, runtime: &CommandScope) -> Result<()> {
+        let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
+        self.drain_legacy_task_source(runtime, &secrets).await?;
+        let Some(journal) =
+            open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
+        else {
             return Ok(());
         };
+        for (frame, digest, batch) in journal.pending().await? {
+            let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task journal contains an unrelated source",
+                ));
+            };
+            let change =
+                self.state
+                    .store
+                    .lock()
+                    .await
+                    .put_task_batch(runtime, batch, &secrets, now_ms())?;
+            self.state.bus.publish(&change.events);
+            journal.ack(frame, digest, &change.value).await?;
+        }
+        Ok(())
+    }
+
+    // Existing installations can still have one file staged by the old writer.
+    async fn drain_legacy_task_source(
+        &self,
+        runtime: &CommandScope,
+        secrets: &[String],
+    ) -> Result<()> {
         let journal = self
             .state
             .data_root
@@ -1070,13 +1140,12 @@ impl PluginHost {
         else {
             return Ok(());
         };
-        let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
         let change =
             self.state
                 .store
                 .lock()
                 .await
-                .put_task_batch(&runtime, batch, &secrets, now_ms())?;
+                .put_task_batch(runtime, batch, secrets, now_ms())?;
         self.state.bus.publish(&change.events);
         if !matches!(
             tokio::task::spawn_blocking(move || std::fs::remove_file(journal)).await,
