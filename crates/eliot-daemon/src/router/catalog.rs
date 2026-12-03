@@ -23,7 +23,7 @@ use eliot_core::api::{
     RouteQualifyRequest, RoutesQualificationRequest, RoutesQualificationResponse,
     SUPPORTED_HARNESSES, TaskRouteCapability,
 };
-use eliot_core::{Error, Result};
+use eliot_core::{AcceptedRouteBinding, Agent, Error, Result};
 use eliot_plugin::protocol::ModelCatalogue;
 use eliot_plugin::sync::LockExt;
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,177 @@ impl Router {
     ) -> Result<RouteQualificationTarget> {
         self.inspect_route_profile(route, deadline)
             .map(|(target, _)| target)
+    }
+
+    /// Find a qualified replacement for the executable within the Agent's
+    /// existing route. The retained account, native subject and process
+    /// configuration still belong to the original session.
+    pub(super) async fn qualified_resume_executable(
+        &self,
+        agent: &Agent,
+        refresh: bool,
+    ) -> Result<Option<RouteQualificationBinding>> {
+        let capabilities = HarnessCapabilities::of(&agent.harness);
+        if agent.observe_only
+            || agent.is_harness_check()
+            || !capabilities
+                .launch_capabilities
+                .is_some_and(|launch| launch.resume)
+        {
+            return Ok(None);
+        }
+        let frozen_route =
+            agent.profile_snapshot[AcceptedRouteBinding::SNAPSHOT_FIELD]["route_id"].as_str();
+        let Some(route) = ({
+            let store = self.inner.store.lock().await;
+            let routes = store.routes_definition()?.definition;
+            routes.and_then(|routes| {
+                let mut matching = routes.route.into_iter().filter(|route| {
+                    route.qualification_profile() == agent.profile
+                        && route.harness == agent.harness
+                        && frozen_route.is_none_or(|id| route.id == id)
+                });
+                let route = matching.next()?;
+                matching.next().is_none().then_some(route)
+            })
+        }) else {
+            return Ok(None);
+        };
+        let retained = self
+            .inner
+            .store
+            .lock()
+            .await
+            .route_qualification(&route.id)?;
+        if !refresh
+            && retained.as_ref().is_none_or(|record| {
+                !resume_executable_changed(agent, &record.binding) && record.refusal.is_none()
+            })
+        {
+            return Ok(None);
+        }
+        let router = self.clone();
+        let selected = route.clone();
+        let deadline = Instant::now() + crate::adhoc::DISCOVERY_BUDGET;
+        let target = crate::adhoc::blocking_discovery(deadline, move || {
+            router.route_qualification_target(&selected, deadline)
+        })
+        .await??;
+        if target.executable.as_ref().is_some_and(|executable| {
+            agent.profile_snapshot["cmd"].as_str() == Some(executable.path.as_str())
+                && agent.profile_snapshot["cmd_version"].is_null()
+        }) {
+            return Ok(None);
+        }
+        let record = match retained {
+            Some(record) if record.binding.target == target => record,
+            _ if refresh => {
+                let request = RouteQualifyRequest {
+                    id: ulid::Ulid::generate().to_string(),
+                    route_id: route.id,
+                };
+                self.requalify_route(&request, None).await?
+            }
+            _ => return Ok(None),
+        };
+        let binding = &record.binding;
+        if binding.target != target {
+            return Ok(None);
+        }
+        if let Some(refusal) = &record.refusal {
+            let failure = Error::new(ErrorCode::ProfileError, refusal.description());
+            self.defer_agent_executable(agent, &record, &failure)
+                .await?;
+            return Ok(None);
+        }
+        if !resume_executable_changed(agent, binding) {
+            return Ok(None);
+        }
+        let Some(executable) = binding.target.executable.as_ref() else {
+            return Ok(None);
+        };
+        let notice_id = executable_upgrade_notice_id(agent, &record)?;
+        if !refresh
+            && self
+                .inner
+                .store
+                .lock()
+                .await
+                .get_command(&notice_id)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let mut candidate = agent.clone();
+        crate::adhoc::write_profile_command_snapshot(
+            &mut candidate.profile_snapshot,
+            HarnessCandidate {
+                cmd: executable.path.clone(),
+                version: binding.version.clone(),
+            },
+        )?;
+        let mut source_state = {
+            let store = self.inner.store.lock().await;
+            let current = store.get_agent(&agent.id)?.filter(|current| {
+                current.generation == agent.generation
+                    && current.native_scope == agent.native_scope
+                    && current.native_ref == agent.native_ref
+                    && current.active_turn.is_none()
+                    && current.profile_snapshot == agent.profile_snapshot
+            });
+            let Some(current) = current else {
+                return Ok(None);
+            };
+            super::command::retained_resume_source(&store, &current)?
+        };
+        self.redact_native_value(&mut source_state);
+        if let Err(error) = self
+            .inner
+            .plugin_host
+            .validate_retained_start(candidate, Some(source_state))
+            .await
+        {
+            self.defer_agent_executable(agent, &record, &error).await?;
+            return Ok(None);
+        }
+        Ok(Some(record.binding))
+    }
+
+    async fn defer_agent_executable(
+        &self,
+        agent: &Agent,
+        record: &RouteQualification,
+        error: &Error,
+    ) -> Result<()> {
+        let id = executable_upgrade_notice_id(agent, record)?;
+        if self.inner.store.lock().await.get_command(&id)?.is_none() {
+            Box::pin(self.submit(
+                &json!({
+                    "id": id,
+                    "verb": "notify",
+                    "args": {
+                        "title": "Harness upgrade deferred",
+                        "message": format!("{} is keeping its previous {} executable. The replacement could not qualify for its retained session ({}).", agent.id, agent.harness, error.code),
+                    }
+                }),
+                &Principal::Owner,
+                "harness.upgrade",
+            )).await?;
+        }
+        if agent.profile_snapshot["cmd"].as_str()
+            == record
+                .binding
+                .target
+                .executable
+                .as_ref()
+                .map(|executable| executable.path.as_str())
+        {
+            return Err(Error::new(
+                ErrorCode::ProfileError,
+                "the retained executable path is also the unqualified replacement",
+            ));
+        }
+        Ok(())
     }
 
     fn inspect_route_profile(
@@ -2266,6 +2437,46 @@ impl NativeLoginRevision {
                 .all(|(path, revision)| &Self::file_revision(path) == revision),
         }
     }
+}
+
+fn executable_upgrade_notice_id(agent: &Agent, record: &RouteQualification) -> Result<String> {
+    let digest = eliot_core::canonical_json_sha256(&json!([
+        "harness_upgrade_deferred",
+        agent.id,
+        agent.generation,
+        record.binding,
+    ]))
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::Internal,
+            "harness upgrade notice could not be encoded",
+        )
+    })?;
+    let mut random = [0; 16];
+    random[6..].copy_from_slice(&digest[..10]);
+    Ok(ulid::Ulid::from_parts(
+        record.checked_at_ms.max(0) as u64,
+        u128::from_be_bytes(random),
+    )
+    .to_string())
+}
+
+fn resume_executable_changed(agent: &Agent, binding: &RouteQualificationBinding) -> bool {
+    let Some(executable) = binding.target.executable.as_ref() else {
+        return false;
+    };
+    let version = |version| {
+        crate::harness_capabilities::qualification_version(&agent.harness, version)
+            .map(|(_, number, prerelease)| (number, !prerelease))
+    };
+    let previous = agent.profile_snapshot["cmd_version"]
+        .as_str()
+        .and_then(version);
+    let current = binding.version.as_deref().and_then(version);
+    current.is_some()
+        && current >= previous
+        && (agent.profile_snapshot["cmd"].as_str() != Some(executable.path.as_str())
+            || current != previous)
 }
 
 async fn check_selected_route(

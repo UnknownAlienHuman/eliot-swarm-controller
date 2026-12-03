@@ -4,6 +4,31 @@ use eliot_core::{is_attachment_verb, is_request_reply_verb};
 
 mod targetless;
 
+pub const HARNESS_UPGRADE_PRINCIPAL: &str = "swarm:harness_upgrade";
+
+pub(super) fn harness_upgrade_idle_on(
+    connection: &Connection,
+    agent: &Agent,
+    stop_id: Option<&str>,
+) -> Result<bool> {
+    if agent.observe_only
+        || agent.archived
+        || agent.is_harness_check()
+        || agent.state != AgentState::Idle
+        || agent.active_turn.is_some()
+        || !agent.pending.is_empty()
+        || agent.native_scope.is_none()
+        || agent.native_ref.is_none()
+    {
+        return Ok(false);
+    }
+    let agent_id = parse_agent_id(&agent.id)?;
+    Ok(send_gate_open(connection, agent_id, agent.generation)?
+        && pending_command_ids(connection, agent_id, agent.generation)?
+            .iter()
+            .all(|id| Some(id.as_str()) == stop_id))
+}
+
 /// Open a dispatch: load the command record and reject states that can no
 /// longer be dispatched.
 fn load_dispatchable_tx(tx: &Transaction<'_>, id: &str) -> Result<CommandRecord> {
@@ -250,6 +275,7 @@ fn dispatch_resume_tx(
     agent: &Agent,
     agent_num: i64,
     command_generation: i64,
+    refreshed_profile_snapshot: Option<&Value>,
     now: i64,
     events: &mut Vec<Event>,
 ) -> Result<()> {
@@ -382,6 +408,7 @@ fn dispatch_resume_tx(
              pending = '[]', token = ?2, updated_at = ?3,
              native_scope = CASE WHEN ?8 THEN NULL ELSE native_scope END,
              native_ref = CASE WHEN ?8 THEN NULL ELSE native_ref END,
+             profile_snapshot = COALESCE(?9, profile_snapshot),
              custody_namespace = (SELECT namespace FROM custody_binding WHERE singleton = 1)
          WHERE id = ?4 AND generation = ?5
            AND state IN ('stopped', 'failed', 'lost')
@@ -394,7 +421,8 @@ fn dispatch_resume_tx(
             agent.generation,
             native_scope,
             native_ref,
-            restart_fresh_native
+            restart_fresh_native,
+            refreshed_profile_snapshot.map(encode_json).transpose()?
         ],
     ));
     if changed != 1 {
@@ -439,8 +467,8 @@ fn dispatch_resume_tx(
     // A new generation explicitly inherits the previous generation's latest
     // overlay as its own revision 1 with `inherited_from` provenance, so a
     // `resume` never silently reverts to the frozen snapshot and the new
-    // generation's readback shows what it runs under. The frozen snapshot
-    // itself is unchanged (the Agent row carries it across generations).
+    // generation's readback shows what it runs under. A qualified executable
+    // refresh changes only the binary of the existing process profile.
     // Generations without an overlay start at revision 0 with no row.
     let inherited = current_config_revision_tx(tx, agent_num, old_generation)?;
     if inherited > 0 {
@@ -524,6 +552,22 @@ fn dispatch_resume_tx(
         id,
         json!({"command_id": id, "verb": "resume"}),
     )?);
+    if let Some(snapshot) = refreshed_profile_snapshot
+        && let Some(version) = snapshot["cmd_version"].as_str()
+    {
+        events.push(insert_daemon_event(
+            tx,
+            now,
+            "x.user.notify",
+            "daemon",
+            Some(agent_num),
+            Some(next_generation),
+            json!({
+                "title": "Harness upgrade",
+                "message": format!("Resuming {} on qualified {} {} with its retained session.", agent.id, agent.harness, version),
+            }),
+        )?);
+    }
     Ok(())
 }
 
@@ -775,6 +819,22 @@ fn dispatch_stop_tx(
     }
     super::switch::require_unused_switch_successor(tx, id, agent)?;
     super::launch_refusal::require_refused_launch_stop(tx, &command.command, agent)?;
+    if command.command.principal == HARNESS_UPGRADE_PRINCIPAL {
+        if !harness_upgrade_idle_on(tx, agent, Some(id))? {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "harness upgrade is waiting for an idle Agent with settled input",
+            ));
+        }
+        let binding = serde_json::from_value(command.command.args["qualification"].clone())
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "harness upgrade lost its qualification",
+                )
+            })?;
+        definitions::refreshed_resume_profile_snapshot(tx, agent, &binding)?;
+    }
     let turn = if command.command.principal == "owner" {
         admission::owner_control_turn(tx, agent)?
     } else {
@@ -1399,6 +1459,7 @@ impl Store {
         id: &str,
         now: i64,
         native_store: Option<(&Agent, &core::ProfileStoreResult)>,
+        resume_executable: Option<(&Agent, &core::api::RouteQualificationBinding)>,
         input: Option<&mut SendInput>,
     ) -> Result<Change<Command>> {
         let tx = self
@@ -1426,6 +1487,12 @@ impl Store {
                 "native store binding can be appended only at launch dispatch",
             ));
         }
+        if resume_executable.is_some() && command.command.verb != "resume" {
+            return Err(Error::new(
+                ErrorCode::BadState,
+                "resume executable refresh can be applied only at Resume dispatch",
+            ));
+        }
         if let Some(command) = targetless::dispatch_tx(&tx, id, &command, now, &mut events)? {
             commit_transaction(tx, &self.write_faulted)?;
             return Ok(Change {
@@ -1440,6 +1507,32 @@ impl Store {
             return Ok(Change { value, events });
         }
         let (agent_num, agent, command_generation) = dispatch_target_tx(&tx, &command)?;
+        let refreshed_profile_snapshot =
+            if let Some((expected_agent, qualification)) = resume_executable {
+                if expected_agent.id != agent.id
+                    || expected_agent.generation != command_generation
+                    || expected_agent.generation != agent.generation
+                    || expected_agent.harness != agent.harness
+                    || expected_agent.profile != agent.profile
+                    || expected_agent.native_scope != agent.native_scope
+                    || expected_agent.native_ref != agent.native_ref
+                    || expected_agent.profile_snapshot != agent.profile_snapshot
+                    || command.command.target.as_deref() != Some(expected_agent.id.as_str())
+                    || command.command.generation != Some(expected_agent.generation)
+                {
+                    return Err(Error::new(
+                        ErrorCode::StaleGeneration,
+                        "Resume executable refresh no longer matches its observed Agent subject",
+                    ));
+                }
+                Some(definitions::refreshed_resume_profile_snapshot(
+                    &tx,
+                    &agent,
+                    qualification,
+                )?)
+            } else {
+                None
+            };
         // A safe-point steer has no direct native effect: it stays pending for
         // the hook claim of its exact turn, which applies the rule-action gate.
         if command.command.verb == "steer" && agent.steers_at_turn_safe_point() {
@@ -1481,6 +1574,7 @@ impl Store {
                     &agent,
                     agent_num,
                     command_generation,
+                    refreshed_profile_snapshot.as_ref(),
                     now,
                     &mut events,
                 )?;

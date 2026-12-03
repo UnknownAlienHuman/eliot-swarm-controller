@@ -398,6 +398,96 @@ pub(super) fn check_route_qualification(
         }))
 }
 
+/// Build the Agent profile snapshot that will be committed by a qualified
+/// executable-refresh Resume. The route identity remains frozen; only the
+/// executable fields and the derived process-profile revision advance.
+pub(super) fn refreshed_resume_profile_snapshot(
+    conn: &Connection,
+    agent: &Agent,
+    qualification: &RouteQualificationBinding,
+) -> Result<serde_json::Value> {
+    let target = &qualification.target;
+    let route = selected_route(conn, &target.route_id)?;
+    if !target.matches_route(&route)
+        || route.qualification_profile() != agent.profile
+        || target.harness != agent.harness
+        || target.process_profile_id != agent.profile
+        || target
+            .process_profile_rev
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "qualified executable does not match the Agent's retained route",
+        ));
+    }
+    if check_route_qualification(conn, qualification)? != RouteQualificationStatus::Qualified {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "the latest route qualification is no longer current and successful",
+        ));
+    }
+    let executable = target.executable.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::Conflict,
+            "route qualification has no executable identity",
+        )
+    })?;
+    let version = qualification
+        .version
+        .as_deref()
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| {
+            Error::new(
+                ErrorCode::Conflict,
+                "route qualification has no observed version",
+            )
+        })?;
+    let mut snapshot = agent.profile_snapshot.clone();
+    let object = snapshot.as_object_mut().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Agent profile snapshot is not an object",
+        )
+    })?;
+    let (routes_rev, routes) = require_routing_policy(conn)?;
+    let mut accepted = resolve_route(routes_rev, &routes, agent)?;
+    let effective_model = if route.legacy_profile.is_some() {
+        profile_model(&agent.profile_snapshot).unwrap_or(NATIVE_DEFAULT_ROUTE_MODEL)
+    } else {
+        route.model.as_str()
+    };
+    if accepted.route_id != target.route_id
+        || accepted.harness != target.harness
+        || accepted.model != effective_model
+        || accepted.account_id != target.account_id
+        || accepted.process_profile_id != target.process_profile_id
+    {
+        return Err(Error::new(
+            ErrorCode::Conflict,
+            "qualified route does not match the Agent's frozen route identity",
+        ));
+    }
+    object.insert(
+        "cmd".to_owned(),
+        serde_json::Value::String(executable.path.clone()),
+    );
+    object.insert(
+        "cmd_version".to_owned(),
+        serde_json::Value::String(version.to_owned()),
+    );
+    accepted.process_profile_rev = agent_process_profile_revision(&snapshot)?;
+    snapshot[AcceptedRouteBinding::SNAPSHOT_FIELD] =
+        serde_json::to_value(accepted).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "accepted route binding could not be encoded",
+            )
+        })?;
+    Ok(snapshot)
+}
+
 fn qualification_changed() -> Error {
     Error::new(
         ErrorCode::Conflict,
@@ -692,6 +782,18 @@ fn profile_model(snapshot: &Value) -> Option<&str> {
         .or_else(|| snapshot["daemon_model"].as_str())
 }
 
+fn agent_process_profile_revision(snapshot: &Value) -> Result<String> {
+    let digest = canonical::digest(&json!([
+        snapshot.get("cmd"),
+        snapshot.get("pass_env"),
+        snapshot.get("literal_env"),
+        snapshot.get("native_route_identity"),
+        snapshot.get("route_binding"),
+        snapshot.get("setup"),
+    ]))?;
+    Ok(core::api::inference::sha256_hex(&digest))
+}
+
 pub(super) fn resolve_route(
     routes_rev: i64,
     routes: &RoutesDefinition,
@@ -748,16 +850,7 @@ pub(super) fn resolve_route(
     })?;
     // Authority changes have their own admission checks. The automatic probe
     // uses narrower authority while keeping the same executable and route.
-    let snapshot = &agent.profile_snapshot;
-    let process_profile_rev = canonical::digest(&json!([
-        snapshot.get("cmd"),
-        snapshot.get("pass_env"),
-        snapshot.get("literal_env"),
-        snapshot.get("native_route_identity"),
-        snapshot.get("route_binding"),
-        snapshot.get("setup"),
-    ]))?;
-    let process_profile_rev = core::api::inference::sha256_hex(&process_profile_rev);
+    let process_profile_rev = agent_process_profile_revision(&agent.profile_snapshot)?;
     let current = AcceptedRouteBinding {
         route_id: route.id.clone(),
         routes_rev,
