@@ -586,6 +586,21 @@ impl Store {
         exact_secrets: &[String],
         now: i64,
     ) -> Result<Change<BatchAck>> {
+        self.put_task_batch_with_turn_capture(runtime, batch, exact_secrets, now, None)
+    }
+
+    /// Commit an authenticated Task source batch, optionally carrying the
+    /// bounded F-component captured at the live turn boundary.  Journal replay
+    /// deliberately uses the wrapper above with no capture and never probes
+    /// the worktree after the fact.
+    pub fn put_task_batch_with_turn_capture(
+        &mut self,
+        runtime: &core::CommandScope,
+        batch: core::TaskSourceBatch,
+        exact_secrets: &[String],
+        now: i64,
+        turn_capture: Option<task_attempts::TaskTurnCapture>,
+    ) -> Result<Change<BatchAck>> {
         runtime.validate()?;
         batch.scope.validate()?;
         if now < 0 {
@@ -604,7 +619,8 @@ impl Store {
             ));
         }
         self.ensure_writer_healthy()?;
-        let result = self.put_task_batch_inner(runtime, batch, exact_secrets, now);
+        let result =
+            self.put_task_batch_inner(runtime, batch, exact_secrets, now, turn_capture.as_ref());
         self.fault_on_persistence_error(&result);
         result
     }
@@ -615,6 +631,7 @@ impl Store {
         batch: core::TaskSourceBatch,
         exact_secrets: &[String],
         now: i64,
+        turn_capture: Option<&task_attempts::TaskTurnCapture>,
     ) -> Result<Change<BatchAck>> {
         require_nonempty(&batch.batch_id, "batch_id")?;
         if batch.events.is_empty() {
@@ -752,6 +769,7 @@ impl Store {
 
         let stale = !current;
         let mut committed = Vec::new();
+        let mut observation_events = Vec::new();
         for (index, event) in events.iter().enumerate() {
             if refused.binary_search(&index).is_err() && stale && !is_late_task_fact(&event.kind) {
                 continue;
@@ -784,6 +802,16 @@ impl Store {
                 &runtime.op_id,
                 !stale,
             )?;
+            if event.kind == "turn.completed" {
+                observation_events.extend(super::task_attempts::record_task_turn_observation_tx(
+                    &tx,
+                    runtime,
+                    &batch.scope,
+                    &stored,
+                    turn_capture,
+                    now,
+                )?);
+            }
             committed.push(stored);
         }
         let first_seq = committed.first().map_or(0, |event| event.seq);
@@ -815,6 +843,8 @@ impl Store {
             &batch_digest,
         )?;
         commit_transaction(tx, &self.write_faulted)?;
+        committed.extend(observation_events);
+        committed.sort_by_key(|event| event.seq);
         Ok(Change {
             value: ack,
             events: committed,
@@ -2495,144 +2525,4 @@ fn commit_source_batch(tx: Transaction<'_>, write_faulted: &Cell<bool>) -> Resul
         ErrorCode::Unknown,
         "native batch commit could not be settled",
     ))
-}
-
-impl Store {
-    /// Read the exact bounded command and failure text for one committed native
-    /// completion, plus the number of matching failures in this Agent,
-    /// generation and turn (capped at the reaction threshold).
-    ///
-    /// The command and output must both be complete redacted values. Older
-    /// adapter rows without explicit truncation flags and any truncated
-    /// payload are deliberately ineligible, so prefixes can never masquerade
-    /// as equal full failures.
-    pub fn repeated_command_failure_evidence(
-        &self,
-        agent: &str,
-        generation: i64,
-        turn_id: &str,
-        event_seq: i64,
-    ) -> Result<Option<(String, String, u8)>> {
-        if generation < 1 || turn_id.trim().is_empty() || turn_id.len() > 256 || event_seq < 1 {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid repeated-command failure binding",
-            ));
-        }
-        let agent_num = parse_agent_id(agent)?;
-        let current: Option<(String, String, String)> = self
-            .connection
-            .query_row(
-                "SELECT s.source, json_extract(s.data, '$.command'),
-                        json_extract(c.data, '$.native_error.message')
-                 FROM events AS c
-                 JOIN events AS s
-                   ON s.agent = c.agent AND s.generation = c.generation
-                  AND s.source = c.source AND s.kind = 'tool.started'
-                  AND s.native_id IS NOT NULL
-                  AND s.seq < c.seq
-                  AND json_extract(s.data, '$.turn_id') = ?4
-                  AND json_extract(s.data, '$.item_id') =
-                      json_extract(c.data, '$.item_id')
-                 WHERE c.seq = ?1 AND c.agent = ?2 AND c.generation = ?3
-                   AND c.native_id IS NOT NULL
-                   AND c.kind = 'tool.completed'
-                   AND json_extract(c.data, '$.turn_id') = ?4
-                   AND json_extract(c.data, '$.status') = 'error'
-                   AND json_type(c.data, '$.native_error.message') = 'text'
-                   AND json_extract(c.data, '$.native_error.truncated') = 0
-                   AND json_type(s.data, '$.command') = 'text'
-                   AND json_extract(s.data, '$.command_truncated') = 0
-                 LIMIT 1",
-                params![event_seq, agent_num, generation, turn_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(sql_error)?;
-        let Some((source, command, output)) = current else {
-            return Ok(None);
-        };
-        if command.is_empty()
-            || output.is_empty()
-            || command.len() > 1024
-            || output.len() > 4 * 1024
-        {
-            return Ok(None);
-        }
-        let count: i64 = self
-            .connection
-            .query_row(
-                "SELECT COUNT(*) FROM (
-                    SELECT DISTINCT c.seq
-                    FROM events AS c
-                    JOIN events AS s
-                      ON s.agent = c.agent AND s.generation = c.generation
-                     AND s.source = c.source AND s.kind = 'tool.started'
-                     AND s.native_id IS NOT NULL
-                     AND s.seq < c.seq
-                     AND json_extract(s.data, '$.turn_id') = ?4
-                     AND json_extract(s.data, '$.item_id') =
-                         json_extract(c.data, '$.item_id')
-                    WHERE c.agent = ?1 AND c.generation = ?2 AND c.source = ?3
-                      AND c.kind = 'tool.completed' AND c.native_id IS NOT NULL AND c.seq <= ?7
-                      AND json_extract(c.data, '$.turn_id') = ?4
-                      AND json_extract(c.data, '$.status') = 'error'
-                      AND json_extract(c.data, '$.native_error.message') = ?6
-                      AND json_extract(c.data, '$.native_error.truncated') = 0
-                      AND json_extract(s.data, '$.command') = ?5
-                      AND json_extract(s.data, '$.command_truncated') = 0
-                    ORDER BY c.seq DESC
-                    LIMIT 3
-                 )",
-                params![
-                    agent_num, generation, source, turn_id, command, output, event_seq
-                ],
-                |row| row.get(0),
-            )
-            .map_err(sql_error)?;
-        let count = u8::try_from(count)
-            .map_err(|_| Error::new(ErrorCode::Internal, "failure count exceeded its bound"))?;
-        Ok(Some((command, output, count)))
-    }
-}
-
-impl Store {
-    /// Read a bounded recent tail of committed native tool completions.
-    /// Results are returned in event order and contain only native terminal
-    /// rows, so recovery never treats a daemon or user event as tool evidence.
-    pub fn recent_native_tool_completions(
-        &self,
-        after: i64,
-        through: i64,
-        limit: usize,
-    ) -> Result<Vec<Event>> {
-        validate_limit(limit)?;
-        if after < 0 || through < after {
-            return Err(Error::new(
-                ErrorCode::Invalid,
-                "invalid tool event sequence bounds",
-            ));
-        }
-        self.require_retained(after)?;
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT seq, ts, kind, agent, generation, source, native_id, data, subject, cause
-                 FROM events INDEXED BY events_kind
-                 WHERE kind = 'tool.completed' AND native_id IS NOT NULL
-                   AND seq > ?1 AND seq <= ?2
-                 ORDER BY seq DESC LIMIT ?3",
-            )
-            .map_err(sql_error)?;
-        let rows = statement
-            .query_map(params![after, through, limit as i64], event_record_from_row)
-            .map_err(sql_error)?;
-        let mut events = Vec::new();
-        for row in rows {
-            events.push(event_from_record(row.map_err(sql_error)?)?);
-        }
-        events.reverse();
-        enforce_page_bytes(&mut events)?;
-        Ok(events)
-    }
 }

@@ -12,7 +12,10 @@ use super::{
 use crate::common::secure_eq;
 use crate::platform::custody::LocalPeer;
 use eliot_core::ErrorCode;
-use eliot_core::api::discovery::{Method, MethodHandler, MethodPrincipal};
+use eliot_core::api::{
+    TaskPlanRequest,
+    discovery::{Method, MethodHandler, MethodPrincipal},
+};
 use eliot_core::{Command, Error, Result, SubmitCommand};
 use eliot_core::{is_coordination_verb, is_request_reply_verb, is_user_event_verb};
 use eliot_plugin::sync::LockExt;
@@ -21,6 +24,7 @@ use serde_json::Value;
 impl Router {
     pub(super) async fn authenticate(
         &self,
+        method: &str,
         wire_params: Value,
         peer: Option<LocalPeer>,
     ) -> Result<(Principal, Value, Option<LocalPeer>)> {
@@ -74,18 +78,50 @@ impl Router {
         let authenticated = match kind {
             "attempt" => {
                 let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
-                let scope = self
+                let verdict_replay = if method == "task.verdict" {
+                    let store = self.inner.store.lock().await;
+                    payload
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(|id| store.task_verdict_replay_scope(&digest, id))
+                        .transpose()?
+                        .flatten()
+                } else {
+                    None
+                };
+                let current = self
                     .inner
                     .store
                     .lock()
                     .await
-                    .task_credential_scope(&digest)?;
-                if !self.inner.plugin_host.controls_task_attempt(&scope) {
-                    return Err(Error::new(
-                        ErrorCode::StaleGeneration,
-                        "Task Attempt has no live Runtime",
-                    ));
-                }
+                    .task_credential_scope(&digest)
+                    .and_then(|scope| {
+                        if self.inner.plugin_host.controls_task_attempt(&scope) {
+                            Ok(scope)
+                        } else {
+                            Err(Error::new(
+                                ErrorCode::StaleGeneration,
+                                "Task Attempt has no live Runtime",
+                            ))
+                        }
+                    });
+                let scope = match verdict_replay {
+                    Some(scope) => scope,
+                    None => match current {
+                        Ok(scope) => scope,
+                        Err(error) if method == "task.plan" => {
+                            let request = serde_json::from_value::<TaskPlanRequest>(payload.clone())
+                                .map_err(|_| error.clone())?;
+                            self.inner
+                                .store
+                                .lock()
+                                .await
+                                .task_plan_replay_scope(&digest, &request)?
+                                .ok_or(error)?
+                        }
+                        Err(error) => return Err(error),
+                    },
+                };
                 self.inner
                     .secrets
                     .lock_recover()

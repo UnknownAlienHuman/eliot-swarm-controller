@@ -191,79 +191,6 @@ pub(crate) fn record_liveness_stuck(policy: &SecretPolicy, subject: &str, reason
     );
 }
 
-pub(crate) fn record_repeated_rule_failure(
-    policy: &SecretPolicy,
-    principal: &str,
-    rule: &str,
-    code: &str,
-    message: &str,
-    count: u32,
-) {
-    let detail = Map::from_iter([
-        (
-            "principal".to_owned(),
-            json!(bounded_text(policy, principal, 256)),
-        ),
-        ("rule".to_owned(), json!(bounded_text(policy, rule, 256))),
-        (
-            "failure_code".to_owned(),
-            json!(bounded_text(policy, code, 64)),
-        ),
-        (
-            "message".to_owned(),
-            json!(bounded_text(policy, message, 512)),
-        ),
-        ("count".to_owned(), json!(count)),
-    ]);
-    write_record(policy, "repeated", &[], None, Some(detail), None);
-}
-
-pub(crate) struct RepeatedGoalFailure<'a> {
-    pub(crate) goal_id: &'a str,
-    pub(crate) principal: &'a str,
-    pub(crate) agent: &'a str,
-    pub(crate) generation: i64,
-    pub(crate) failure_class: &'a str,
-    pub(crate) code: &'a str,
-    pub(crate) message: &'a str,
-}
-
-pub(crate) fn record_repeated_goal_failure(
-    policy: &SecretPolicy,
-    failure: RepeatedGoalFailure<'_>,
-    count: u32,
-) {
-    let detail = Map::from_iter([
-        (
-            "goal_id".to_owned(),
-            json!(bounded_text(policy, failure.goal_id, 256)),
-        ),
-        (
-            "principal".to_owned(),
-            json!(bounded_text(policy, failure.principal, 256)),
-        ),
-        (
-            "agent".to_owned(),
-            json!(bounded_text(policy, failure.agent, 64)),
-        ),
-        ("generation".to_owned(), json!(failure.generation)),
-        (
-            "failure_class".to_owned(),
-            json!(bounded_text(policy, failure.failure_class, 64)),
-        ),
-        (
-            "failure_code".to_owned(),
-            json!(bounded_text(policy, failure.code, 64)),
-        ),
-        (
-            "message".to_owned(),
-            json!(bounded_text(policy, failure.message, 512)),
-        ),
-        ("count".to_owned(), json!(count)),
-    ]);
-    write_record(policy, "repeated", &[], None, Some(detail), None);
-}
-
 /// Debug-only record: typed nonnegative numeric fields next to bounded
 /// string ids. Numbers are encoded as JSON numbers; callers pass no
 /// free-form text here, so secrets cannot enter through this path. Dropped
@@ -343,51 +270,6 @@ pub(crate) fn record_counts(
     error: Option<&Error>,
 ) {
     write_record(policy, code, &[], Some(counts), None, error)
-}
-
-pub(crate) struct CommandStormMetadata {
-    pub(crate) connection_count: u64,
-    pub(crate) connections_overflow: bool,
-}
-
-pub(crate) fn record_command_storm(
-    policy: &SecretPolicy,
-    ids: &[(&str, &str)],
-    attempts: u64,
-    refused: u64,
-    window_ms: u64,
-    metadata: CommandStormMetadata,
-    error: Option<&Error>,
-) {
-    let detail = Map::from_iter([
-        ("attempts".to_owned(), Value::from(attempts)),
-        (
-            "accepted".to_owned(),
-            Value::from(attempts.saturating_sub(refused)),
-        ),
-        ("refused".to_owned(), Value::from(refused)),
-        ("window_ms".to_owned(), Value::from(window_ms)),
-        (
-            "connection_count".to_owned(),
-            Value::from(metadata.connection_count),
-        ),
-        (
-            "connections_overflow".to_owned(),
-            Value::from(metadata.connections_overflow),
-        ),
-    ]);
-    write_record(
-        policy,
-        if error.is_some() {
-            "daemon.rpc_storm"
-        } else {
-            "daemon.command_storm"
-        },
-        ids,
-        None,
-        Some(detail),
-        error,
-    );
 }
 
 fn write_record(

@@ -2,7 +2,78 @@ use super::*;
 use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
 use eliot_store::TaskWorkspaceCustody;
 
+pub(crate) struct TaskWorkspaceResult {
+    pub commit: String,
+    pub tree: String,
+    pub paths: Vec<String>,
+}
+
 impl WorkspaceManager {
+    pub(crate) async fn inspect_task_workspace_result(
+        &self,
+        scope: &CommandScope,
+        input: &WorkspacePreparationInput,
+        require_clean: bool,
+    ) -> Result<TaskWorkspaceResult> {
+        use crate::git_monitor::GitProbe;
+
+        let branch = format!("swarm/{}-g{}", scope.task, scope.r#gen);
+        let expected = self.inner.data_root.join("worktrees").join(&branch);
+        if input.requested_branch != branch
+            || expected.to_str().is_none_or(|path| {
+                eliot_core::workspace_path_key(path)
+                    != eliot_core::workspace_path_key(&input.worktree_path)
+            })
+        {
+            return Err(problem(
+                ErrorCode::IdentityChanged,
+                "Task result Workspace is outside its reservation",
+            ));
+        }
+        let preparation = task_git_preparation(scope, input.clone());
+        let WorkspaceCreationOutcome::Verified { head: commit, .. } =
+            WorkspaceGit::new()?.inspect_retained(&preparation).await
+        else {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Task result Workspace identity could not be verified",
+            ));
+        };
+        let git = GitProbe::new()?;
+        let state = git.scope_state(&input.worktree_path).await?;
+        if state.head.as_deref() != Some(&commit)
+            || require_clean && state.changed.iter().any(|path| path != ".swarm/task.md")
+        {
+            return Err(problem(
+                ErrorCode::Conflict,
+                "Task check requires its frozen commit and a clean Workspace",
+            ));
+        }
+        let tree_ref = format!("{commit}^{{tree}}");
+        let tree = git
+            .workspace_command(
+                &state.root,
+                &["rev-parse", "--verify", &tree_ref],
+                Instant::now() + CLEANUP_TIME,
+            )
+            .await?;
+        let tree_oid = std::str::from_utf8(&tree.stdout).unwrap_or_default().trim();
+        if tree.code != 0 || !eliot_core::api::is_git_oid(tree_oid) {
+            return Err(problem(
+                ErrorCode::Unavailable,
+                "Task result tree could not be resolved",
+            ));
+        }
+        let paths = git
+            .scope_committed(&state.root, &input.base_oid, &commit)
+            .await?;
+        Ok(TaskWorkspaceResult {
+            commit,
+            tree: tree_oid.to_owned(),
+            paths,
+        })
+    }
+
     pub(crate) async fn reconcile_revoked_task_workspace(
         &self,
         stop: &CommandScope,
@@ -42,6 +113,7 @@ impl WorkspaceManager {
     pub(crate) async fn prepare_task_workspace(
         &self,
         scope: &CommandScope,
+        role: eliot_core::AttemptRole,
         registration: &ProjectRegistrationView,
         saved: Option<TaskWorkspaceCustody>,
         task_md: &str,
@@ -61,7 +133,7 @@ impl WorkspaceManager {
             }
             (input, saved.scope, saved.ready, saved.workspace_process)
         } else {
-            let branch = format!("swarm/{}-g{}", scope.task, scope.r#gen);
+            let branch = scope.workspace_branch(role);
             let path = self.inner.data_root.join("worktrees").join(&branch);
             let path = path.to_str().ok_or_else(|| {
                 problem(
@@ -203,7 +275,7 @@ impl WorkspaceManager {
                 "Cancelled Task Workspace preparation is missing",
             )
         })?;
-        let expected_branch = format!("swarm/{}-g{}", scope.task, scope.r#gen);
+        let expected_branch = scope.workspace_branch(saved.attempt.role);
         let expected_path = self
             .inner
             .data_root
@@ -235,7 +307,7 @@ impl WorkspaceManager {
                 "Cancelled Task Workspace could not be verified for archival",
             ));
         };
-        let archive = format!("refs/swarm/archive/{}-g{}", scope.task, scope.r#gen);
+        let archive = expected_branch.replacen("swarm/", "refs/swarm/archive/", 1);
         let probe = GitProbe::new()?;
         let repo = Path::new(&preparation.repo_path);
         let common = Path::new(&preparation.repo_common_dir);

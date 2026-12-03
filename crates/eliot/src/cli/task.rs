@@ -158,10 +158,15 @@ async fn run_command(
             .and_then(|id| mutation_id(Some(id)))
     };
     match args.command {
-        TaskCommand::Done(TaskDoneArgs { text, text_file }) => {
+        TaskCommand::Done(TaskDoneArgs {
+            text,
+            text_file,
+            no_change,
+        }) => {
             let request = TaskFactRequest {
                 id: mutation_id(supplied_id)?,
                 text: fact_text(text, text_file)?,
+                no_change,
             };
             submit_fact(&data_dir, json_output, TaskFactKind::Done, request).await
         }
@@ -170,6 +175,7 @@ async fn run_command(
             let request = TaskFactRequest {
                 id: mutation_id(supplied_id)?,
                 text: Some(text),
+                no_change: false,
             };
             submit_fact(&data_dir, json_output, TaskFactKind::Note, request).await
         }
@@ -178,6 +184,7 @@ async fn run_command(
             let request = TaskFactRequest {
                 id: mutation_id(supplied_id)?,
                 text: Some(text),
+                no_change: false,
             };
             submit_fact(&data_dir, json_output, TaskFactKind::Blocked, request).await
         }

@@ -434,6 +434,12 @@ macro_rules! swarm_methods {
             TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
                 false, [Owner], false, 30, direct task_get(request),
                 "Read a current Store Task section with revision and digest-bound paging.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
+            TaskManagerStart: "task.manager.start", $crate::api::TaskManagerStartRequest => $crate::api::TaskManagerStartResponse,
+                true, [Owner, Agent], false, 30, direct task_manager_start(request, principal),
+                "Admit the bounded manager Attempt for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"expected_rev":1};
+            TaskPlan: "task.plan", $crate::api::TaskPlanRequest => $crate::api::TaskPlanResponse,
+                true, [Attempt], false, 30, direct task_plan(request, principal),
+                "Submit the manager's complete next-child plan for an aggregate Task.", {"id":$crate::api::discovery::EXAMPLE_ID,"task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":0,"attempt_id":$crate::api::discovery::EXAMPLE_ID,"full_next_child_set":[{"kind":"retained","task_id":"01ARZ3NDEKTSV4RRFFQ69G5GAV","expected_rev":1,"criteria":["C1"],"allocation":null}]};
             TaskBudgetGet: "task.budget.get", $crate::api::TaskBudgetGetRequest => $crate::api::TaskBudgetView,
                 false, [Owner], false, 30, direct task_budget_get(request),
                 "Read the current durable budget state for one Task.", {"task_id":$crate::api::discovery::EXAMPLE_ID};
@@ -446,6 +452,9 @@ macro_rules! swarm_methods {
             TaskBlocked: "task.blocked", $crate::TaskFactRequest => $crate::TaskFactReceipt,
                 true, [Attempt], false, 30, direct task_fact(request, principal, name),
                 "Record a blocker submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Waiting for the required input."};
+            TaskVerdict: "task.verdict", $crate::api::TaskVerdictRequest => $crate::api::TaskMutationResponse,
+                true, [Attempt], false, 30, direct task_verdict(request, principal),
+                "Record a typed review or stagnation-analysis verdict for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"kind":"review","subject":{"kind":"report","task_id":$crate::api::discovery::EXAMPLE_ID,"rev":1,"gen":1,"payload_digest":"0000000000000000000000000000000000000000000000000000000000000000"},"verdict":"accept","note":"Criteria satisfied"};
             OwnerInbox: "owner.inbox", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, current),
                 "Read the Owner decision queue and offered actions.", {};
@@ -1000,6 +1009,8 @@ checked_requests! {
     super::TaskBudgetApproveRequest => super::TaskMutationResponse, TaskBudgetApprove;
     super::TaskListRequest => super::TaskListResponse, TaskList;
     super::TaskGetRequest => super::TaskGetResponse, TaskGet;
+    super::TaskManagerStartRequest => super::TaskManagerStartResponse, TaskManagerStart;
+    super::TaskPlanRequest => super::TaskPlanResponse, TaskPlan;
     super::TaskBudgetGetRequest => super::TaskBudgetView, TaskBudgetGet;
     super::CheckpointListRequest => super::CheckpointListResponse, CheckpointList;
     super::CheckpointGetRequest => super::CheckpointGetResponse, CheckpointGet;
