@@ -416,6 +416,11 @@ pub(crate) fn folder_compatibility(
             if launch.no_policy.is_some() || timer.limit.is_some() || timer.once_per.is_some() {
                 result.blockers.push("A launch policy override or timer-specific limit requires the legacy folder timer.".into());
             }
+            if assignment.max_busy > 0 {
+                result.blockers.push(
+                    "max_busy is not enforced by Task admission yet; this folder stays on the legacy path".into(),
+                );
+            }
             if !Path::new(&assignment.folder).is_absolute() {
                 result.blockers.push("The brief folder must be an absolute path.".into());
             }
