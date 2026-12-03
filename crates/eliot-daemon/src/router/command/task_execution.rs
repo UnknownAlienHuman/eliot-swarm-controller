@@ -750,7 +750,34 @@ impl Router {
                 {
                     return Ok(());
                 }
-                self.recover_task_start(&start).await
+                let error = match self.recover_task_start(&start).await {
+                    Err(error) => error,
+                    Ok(()) => {
+                        let store = self.inner.store.lock().await;
+                        if store
+                            .task_runtime_intent(&intent.scope)?
+                            .is_some_and(|stop| {
+                                matches!(
+                                    stop.dispatch_state,
+                                    eliot_store::TaskDispatchState::ConfirmedAbsent
+                                )
+                            })
+                        {
+                            return Ok(());
+                        }
+                        Error::new(
+                            ErrorCode::ProcessCustodyUnproven,
+                            "Readback of the original Task start has not proved closed custody",
+                        )
+                    }
+                };
+                self.defer_task_intent(
+                    &intent.scope,
+                    TaskIntentWork::Readback,
+                    "task.stop_unconfirmed",
+                    &error,
+                )
+                .await
             }
             TaskIntentKind::Stop => {
                 if !journal_pending

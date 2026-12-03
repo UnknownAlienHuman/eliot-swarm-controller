@@ -207,8 +207,8 @@ Stop отличается от cancel: held(blocked:owner_stop) сохраняе
 | task.gate.get | Owner, Task id | Read the current Gate identity, subject, revisions and decision state. |
 | task.gate.decide | Owner, operation id, Task id, expected rev, Gate id, optional rejection reason | Admit the merge decision and retain its outcome by operation id. Approval authorizes the worker to recheck the exact Step. Rejection returns the Task to the scoped continuation or fresh claim. |
 | task.cancel | owner; expected_rev, reason | Принятый cancel либо pending cancel во время уже отправленного эффекта; done-публикация не откатывается |
-| task.stop | owner; expected_rev, reason | Owner-пауза или pending owner_stop; сохраняет исходную причину hold |
-| task.resume | owner; expected_rev | Снимает только owner_stop, затем перепроверяет исходный hold/этап; не обещает немедленный запуск |
+| task.stop | Owner, `id`, `task_id`, `expected_rev`, `reason`. CLI `swarm task stop --task-id <TASK_ID> --expected-rev <REV> --reason <REASON> --id <ULID>`. | Record the Owner pause and preserve the earlier Hold. An integration-owned Task records `pending: true` in the admission receipt. |
+| task.resume | Owner, `id`, `task_id`, `expected_rev`. CLI `swarm task resume --task-id <TASK_ID> --expected-rev <REV> --id <ULID>`. | Remove the Owner pause or withdraw its pending entry. Existing Holds keep their own resolution rules. |
 | task.infra_fixed | Owner; `id`, `task_id`, `expected_rev`. CLI `swarm task infra-fixed --task-id <TASK_ID> --expected-rev <REV> --id <ULID>`. | Confirm repair of the current `held(infra)` cause. The Store rechecks custody and returns the retained response on exact replay. The controller can also clear a recorded base-fetch hold after the approved origin probe succeeds. |
 | task.verdict | назначенный reviewer или analyst; kind=review/analysis, exact subject, verdict, note/evidence | Сохранённый Verdict и переход либо Gate analysis_verdict/accept_review; executor не подтверждает свою работу |
 | config.edit / routes.edit / workflow.edit | owner; expected_rev, проверенное целое определение | Новая ревизия и export_pending; старое определение остаётся при отказе |
@@ -225,7 +225,9 @@ Review допускает accept/reject; требование доработки
 
 Отложенные edit и plan хранят полное тело в admission-записях; Task ссылается на них через pending_edit_id/plan_pending_id. Read result по исходному id различает accepted_pending, applied_revision, rejected, superseded, follow_up_task_id и suppressed_by_cancel. Конфликт второго edit/plan не увеличивает rev и не теряет принятую запись. План применяется только после drain manager Attempt; budget allocations и окончательное child creation атомарны с edit. Правила выбора исхода, бюджета follow-up и приоритета cancel — [automata.md](automata.md#отложенная-правка-определения).
 
-Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). При полном диске `task.stop` может сообщить best-effort физическую остановку отдельно, но durable-результат остаётся unavailable/unknown до сверки id. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
+Replay `task.stop` or `task.resume` with its original ID and arguments to read the retained admission receipt. Read `task.get` for current Task and Attempt custody after publication or a scoped Stop settles.
+
+Owner cancel/stop/resume/unblock используют резерв admission из [store.md](store.md). Task pause and resume require the Owner control journal to be durable before dispatch. Доступ к локальному проекту не требует remote Grant, Cloudflare или GitHub App.
 
 ## Приёмка
 
