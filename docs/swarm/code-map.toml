@@ -5528,7 +5528,7 @@ edits = [
   { stage = 7, what = "Retain project-name validation and placement fields for the preserved Fluent organization contract.", refs = ["crates/eliot-core/src/api/agent_views.rs:600"], symbols = ["super::organization::validate_project_name"] },
   { stage = 7, what = "поле owner_inbox: BTreeMap (agent_views.rs:2505) и organization::validate_project_name (agent_views.rs:593) уходят на этапе 7" },
   { stage = 12, what = "Drop script interpreter metadata from Agent views when arbitrary Run retires. Keep the retained Agent and Task state projections.", refs = ["crates/eliot-core/src/api/agent_views.rs:5"], symbols = ["super::ScriptInterpreter"] },
-  { stage = 5, what = "Use the registered remote and approved transport configuration to qualify the selected forge target.", refs = ["crates/eliot-core/src/api/agent_views.rs:1450-1483"], symbols = ["ProjectGitView", "ProjectGitPublicationView", "ProjectGitHubCliView"] },
+  { stage = 5, what = "Use the registered publication origin and approved manager helper selection as Task qualification inputs.", refs = ["crates/eliot-core/src/api/agent_views.rs:1450-1483"], symbols = ["ProjectGitView", "ProjectGitPublicationView", "ProjectGitHubCliView"] },
 ]
 
 [[entry]]

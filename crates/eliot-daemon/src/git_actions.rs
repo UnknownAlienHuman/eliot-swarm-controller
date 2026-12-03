@@ -86,9 +86,23 @@ pub(crate) struct ProcessResult {
     pub(crate) exit_code: Option<i32>,
     pub(crate) stdout: Vec<u8>,
     pub(crate) stderr_len: usize,
+    pub(crate) access_denied: bool,
     pub(crate) quiescent: bool,
     pub(crate) quiescence_class: Option<&'static str>,
     pub(crate) interrupted: bool,
+}
+
+// These Git client diagnostics inform the owner wait only. They never prove
+// that an authorized remote mutation did not take effect.
+fn git_access_denied(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        line.starts_with("fatal: Authentication failed for ")
+            || line.starts_with("fatal: could not read Username for ")
+            || line.starts_with("fatal: could not read Password for ")
+            || (line.starts_with("fatal: unable to access ")
+                && (line.ends_with("The requested URL returned error: 401")
+                    || line.ends_with("The requested URL returned error: 403")))
+    })
 }
 
 fn quiescence_class_for(result: &Result<bool>) -> Option<&'static str> {
@@ -2189,6 +2203,7 @@ async fn run_owned_git(
             exit_code: None,
             stdout: Vec::new(),
             stderr_len: 0,
+            access_denied: false,
             quiescent: true,
             quiescence_class: None,
             interrupted: true,
@@ -2373,6 +2388,7 @@ async fn run_owned_git(
             exit_code: None,
             stdout: Vec::new(),
             stderr_len: 0,
+            access_denied: false,
             quiescent: true,
             quiescence_class: None,
             interrupted: true,
@@ -2438,6 +2454,7 @@ async fn run_owned_git(
                 exit_code,
                 stdout,
                 stderr_len: stderr.len(),
+                access_denied: git_access_denied(&stderr),
                 quiescent,
                 quiescence_class,
                 interrupted: false,
@@ -2516,6 +2533,7 @@ async fn stop_owned_child(child: &mut OwnedChild) -> ProcessResult {
         exit_code,
         stdout: Vec::new(),
         stderr_len: 0,
+        access_denied: false,
         quiescent,
         quiescence_class,
         interrupted: true,

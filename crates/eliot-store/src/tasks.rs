@@ -1431,6 +1431,39 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
                 "If the wait persists, inspect the Task's workflow, review evidence and approved origin endpoint.",
             ),
         ),
+        "integration_target_configuration" => (
+            reason,
+            "Swarm will requalify publication against the registered Git endpoint, ref and approved helper.",
+            Some(
+                "Check the Project registration, approved publication origin, main ref and selected Git credential helper.",
+            ),
+        ),
+        "integration_target_access" => (
+            reason,
+            "Swarm will retry the bounded read of the approved Git endpoint and ref.",
+            Some("Restore access for the approved Git credential source."),
+        ),
+        "integration_sender_access" => (
+            reason,
+            "Swarm will reconcile the original send against its recorded Git ref before authorizing another push.",
+            Some(
+                "Restore read access and check whether the approved credential may write the ref.",
+            ),
+        ),
+        "integration_owner_gate" => (
+            reason,
+            "Swarm will recheck the merge Gate against the current workflow before sending.",
+            Some(
+                "Use auto merge for this workflow while owner merge approval is unavailable, or cancel the Task.",
+            ),
+        ),
+        "integration_workflow_changed" => (
+            reason,
+            "Swarm will recheck whether the current publication policy can use the existing evidence.",
+            Some(
+                "Restore the prior check/review policy or re-admit the work for checks and review under the new policy.",
+            ),
+        ),
         "integration_preparing" => (
             reason,
             "Swarm will read origin/main and prepare and check the Candidate before sending.",
