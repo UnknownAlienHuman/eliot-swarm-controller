@@ -678,9 +678,14 @@ impl TaskEditRequest {
             || self.expected_rev.checked_add(1) != Some(reply.rev)
             || !matches!(
                 reply.status,
-                TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running
+                TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Held
             )
-            || reply.held_reason.is_some()
+            || reply.held_reason.is_some() != (reply.status == TaskStatus::Held)
+            || reply
+                .held_reason
+                .as_deref()
+                .is_some_and(|reason| !valid_text(reason))
+            || (self.definition.mode == TaskMode::Aggregate && reply.status != TaskStatus::Held)
             || reply.plan_ready
             || validate_ulid(&reply.budget_root_id).is_err()
         {

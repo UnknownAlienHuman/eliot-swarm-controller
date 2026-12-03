@@ -3948,7 +3948,7 @@ fn edit_task_execution_tx(
     )
 }
 
-pub(super) fn persist_task_edit_tx(
+fn persist_task_edit_tx(
     tx: &Transaction<'_>,
     edited: &core::TaskExecutionTransition,
     previous_rev: i64,
@@ -4019,7 +4019,7 @@ fn task_held_edit_resume_on(
            AND c.native_scope IS NOT NULL AND c.native_ref IS NOT NULL AND c.workspace_ready=1
            AND i.kind='start' AND i.state NOT IN ('sending','unknown')
            AND NOT EXISTS(SELECT 1 FROM task_runtime_intents p WHERE p.attempt_id=a.attempt_id
-             AND p.kind='stop' AND p.state IN ('planned','sending','unknown'))
+             AND (p.state IN ('sending','unknown') OR (p.kind='stop' AND p.state='planned')))
          ORDER BY a.n DESC,i.created_at DESC LIMIT 1",
         params![state.task_id, state.r#gen],
         |row| row.get(0),
@@ -4482,14 +4482,16 @@ impl Store {
             now,
             |tx| {
                 scope_admission?;
-                super::tasks::edit_task_definition_tx(
+                let (receipt, execution) = super::tasks::edit_task_definition_tx(
                     tx,
                     request,
                     now,
                     |definition, unmet_dependency| {
                         edit_task_execution_tx(tx, request, definition, unmet_dependency)
                     },
-                )
+                )?;
+                persist_task_edit_tx(tx, &execution, request.expected_rev, now)?;
+                Ok(receipt)
             },
         )
     }

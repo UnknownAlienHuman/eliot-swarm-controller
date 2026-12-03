@@ -384,7 +384,10 @@ impl Router {
         mut work: TaskCheckWork,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
-        if matches!(work.step, TaskCheckStep::Rejected(_)) {
+        if matches!(
+            work.step,
+            TaskCheckStep::Rejected(_) | TaskCheckStep::Missing(_)
+        ) {
             let mut store = self.inner.store.lock().await;
             let events = store.settle_task_check(task_id, None, None, now_ms())?;
             self.publish_locked(&events);

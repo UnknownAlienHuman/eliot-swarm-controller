@@ -931,6 +931,11 @@ fn task_result_wait_on(
            AND json_extract(e.data,'$.scope.gen')=t.gen
            AND json_extract(e.data,'$.scope')=json_extract(submitted.data,'$.scope')
            AND COALESCE(json_extract(e.data,'$.submission_seq'),t.done_seq)=t.done_seq
+           AND NOT EXISTS (
+               SELECT 1 FROM task_runtime_intents i
+                WHERE i.task_id=t.id AND i.gen=t.gen AND i.kind='start'
+                  AND i.rev>json_extract(submitted.data,'$.scope.rev')
+           )
            AND COALESCE(json_extract(e.data,'$.detail'),json_extract(e.data,'$.reason')) IS NOT NULL
          ORDER BY e.seq DESC LIMIT 1",
             params![task, first, second],
@@ -953,8 +958,12 @@ pub(super) fn legacy_task_scope_repaired_on(
     task: &str,
     scope: &[String],
 ) -> Result<bool> {
-    let Some((rev, detail)) =
-        task_result_wait_on(conn, task, "task.result_unavailable", "task.check_infra")?
+    let Some((rev, detail)) = task_result_wait_on(
+        conn,
+        task,
+        "task.result_unavailable",
+        "task.result_unavailable",
+    )?
     else {
         return Ok(false);
     };
@@ -1018,6 +1027,28 @@ pub(super) fn task_owner_wait_on(
                 _ => action.to_owned(),
             });
         }
+        wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);
+    } else if reason != "queued" {
+        let detail: String = db!(conn.query_row(
+            "SELECT CASE ?2
+                WHEN 'infra' THEN CASE WHEN json_extract(t.counters,'$.launch_failures')>0
+                    THEN printf('Recorded launch failures: %d.',json_extract(t.counters,'$.launch_failures'))
+                    ELSE 'An infrastructure receipt requires attention.' END
+                WHEN 'provider' THEN COALESCE('Provider hold ' || t.provider_wait_scope || '.',
+                    'The selected route could not start or continue.')
+                WHEN 'budget' THEN printf('Attempts left: %d. Wall time left: %d ms.',t.attempts_left,t.wall_left_ms)
+                WHEN 'dependency' THEN COALESCE('Waiting for ' || (
+                    SELECT GROUP_CONCAT(dep.value, ', ') FROM json_each(t.depends) dep
+                    WHERE NOT EXISTS(SELECT 1 FROM tasks d WHERE d.id=dep.value AND d.status='done')
+                ) || '.', 'Dependency admission is pending.')
+                WHEN 'children' THEN CASE WHEN t.plan_ready=0 THEN 'The current revision needs a child plan.'
+                    ELSE printf('Current children: %d.',json_array_length(t.children)) END
+                ELSE COALESCE('Gate ' || json_extract(t.gate_wait,'$.id') || '.',
+                    'Task revision ' || t.rev || COALESCE(', Attempt ' || t.current_attempt_id,'') || '.')
+             END FROM tasks t WHERE t.id=?1",
+            params![task, reason],
+            |row| row.get(0),
+        ));
         wait.next_step = format!("Evidence: {detail}\n\n{}", wait.next_step);
     }
     Ok(wait)
@@ -1104,7 +1135,7 @@ pub(super) fn edit_task_definition_tx(
         &TaskDefinition,
         Option<String>,
     ) -> Result<core::TaskExecutionTransition>,
-) -> Result<TaskMutationResponse> {
+) -> Result<(TaskMutationResponse, core::TaskExecutionTransition)> {
     request.validate()?;
     let task = task_summary(tx, &request.task_id)?;
     if request.expected_rev != task.rev {
@@ -1194,9 +1225,17 @@ pub(super) fn edit_task_definition_tx(
     db!(tx.execute(
         "UPDATE tasks SET rev=?2,request=?3,scope=?4,kind=?5,review=?6,depends=?7,
           gate_wait=NULL,result=NULL,queue_ticket=0,updated_at=?8,project_id=?9,
-          prev_status=CASE WHEN ?10 THEN NULL ELSE prev_status END,
+          prev_status=CASE WHEN ?10 THEN NULL
+              WHEN held_reason='budget' AND NOT ?11
+                AND (prev_status IN ('checking','review','queued') OR held_reason_before='analysis')
+              THEN CASE WHEN EXISTS (
+                  SELECT 1 FROM task_attempts a WHERE a.attempt_id=tasks.current_attempt_id
+                    AND a.role='executor' AND a.status IN ('parked','stopping') AND a.budget_charge='spent'
+              ) THEN 'running' ELSE 'ready' END
+              ELSE prev_status END,
           held_reason_before=CASE WHEN ?10 THEN NULL
               WHEN ?11 AND held_reason IN ('budget','blocked:owner_stop') THEN 'children'
+              WHEN held_reason='budget' AND held_reason_before='analysis' THEN NULL
               ELSE held_reason_before END,
           plan_ready=CASE WHEN ?11 THEN 0 ELSE plan_ready END,
           plan_pending_id=CASE WHEN ?11 THEN NULL ELSE plan_pending_id END
@@ -1216,7 +1255,6 @@ pub(super) fn edit_task_definition_tx(
         ],
     ));
     insert_revision(tx, &task.task_id, rev, Some(task.rev), &definition)?;
-    super::task_attempts::persist_task_edit_tx(tx, &execution, task.rev, now)?;
     if let Some(mut gate) = budget_gate {
         gate.id = request.id.clone();
         write_budget_gate_tx(tx, &task.task_id, &gate, now)?;
@@ -1227,15 +1265,16 @@ pub(super) fn edit_task_definition_tx(
         None,
         now,
     )?;
-    Ok(TaskMutationResponse {
+    let response = TaskMutationResponse {
         id: request.id.clone(),
         task_id: task.task_id,
         rev,
         status: execution.state.status,
         budget_root_id: task.budget_root_id,
-        held_reason: execution.state.held_reason,
+        held_reason: execution.state.held_reason.clone(),
         plan_ready: task.plan_ready && !reset_plan,
-    })
+    };
+    Ok((response, execution))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

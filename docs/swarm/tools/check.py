@@ -921,10 +921,11 @@ def compare_reducer(transition_tables: dict[str, MarkdownTable | None], problems
             guard = label[1] if label else guard
             for source in state_set(row["Из"]):
                 pair = (entity, source, event)
-                # An integration hold shares the held/cancel pair with ordinary
-                # holds. Its pending-cancel branch belongs to the integrator.
+                # Integration-owned holds share held/edit and held/cancel
+                # with ordinary holds. Their deferred controls belong to the integrator.
                 if (pair not in implemented and label is None) or (
-                    pair == ("Task", "held", "cancel") and guard == "integration_owned"
+                    entity == "Task" and source == "held" and event in {"cancel", "edit"}
+                    and guard == "integration_owned"
                 ):
                     future += 1
                     continue

@@ -6202,6 +6202,7 @@ take = "Persist frozen Task check intents and settle CheckRuns under their origi
 why = "One owner records and recovers check execution for Task verification and integration."
 src = "checked"
 edits = [
+  { stage = 3, what = "Settle a captured Task scope violation as red verification evidence and retain the observation for continuation or the owner Envelope.", symbols = ["Store::record_task_done_observation", "Store::settle_task_check"] },
   { stage = 4, what = "Record exact secret scan receipts and bind project CheckRun execution to the captured environment before the process starts.", symbols = ["begin_secret_scan", "settle_secret_scan", "clean_secret_scan_receipt_on", "begin_task_check"] },
   { stage = 4, what = "Use the same accepted workflow check selection for Task verification and the folder compatibility preflight. The Doctor reader performs no check execution or admission.", symbols = ["Store::required_task_checks_for_workflow", "required_task_checks"] },
 ]
