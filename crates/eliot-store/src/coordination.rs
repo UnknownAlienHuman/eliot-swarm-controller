@@ -139,6 +139,23 @@ pub(super) fn sync_owner_wait_tx(
     Ok(())
 }
 
+/// Close notices left open by versions that committed exact restart custody
+/// release without closing the matching Envelope.
+pub(super) fn close_released_runtime_waits_tx(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE messages SET owner_wait_closed_at=?1
+         WHERE recipient=0 AND owner_wait_closed_at IS NULL
+           AND thread IN (
+             SELECT 'runtime-adoption:agent:a' || agent || ':' || generation FROM events
+             WHERE kind='capacity.released'
+               AND json_extract(data, '$.reason')='restart_custody_closed'
+               AND json_extract(data, '$.orphan_possible')=0
+           )",
+        [now],
+    ));
+    Ok(())
+}
+
 macro_rules! self_completion_mail {
     () => {
         "m.sender = 'swarm' AND EXISTS (
