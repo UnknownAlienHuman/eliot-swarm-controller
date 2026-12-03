@@ -208,6 +208,10 @@ impl Store {
         if principal == "owner"
             && let Some(state) = &mut view
             && let Some(key) = id.strip_prefix("assignment-")
+            && state
+                .last_outcome
+                .as_deref()
+                .is_none_or(|code| matches!(code, "task_admitted" | "not_found" | "missed"))
         {
             let current: Option<String> = self.connection.query_row(
                 "SELECT t.status FROM assignment_admissions a JOIN tasks t ON t.id=a.task_id
@@ -920,6 +924,18 @@ impl Store {
         };
         if let Some(command) = command {
             validate_manual_assignment_include(principal, request, command)?;
+            if principal == "owner"
+                && let Some(key) = command
+                    .args
+                    .pointer("/assignment/key")
+                    .and_then(Value::as_str)
+                && crate::assignment::assignment_task_cutover_on(&tx, key)?
+            {
+                return Err(Error::new(
+                    ErrorCode::ArbitrationRetry,
+                    "Folder timer switched to Task admission. Retry this timer.run with the same mutation ID.",
+                ));
+            }
             let valid = if command.verb == "run" {
                 valid_targetless_rule_run_request(command)
             } else {
