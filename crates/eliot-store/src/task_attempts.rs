@@ -4561,8 +4561,9 @@ impl Store {
                     {
                         return Err(Error::new(
                             ErrorCode::Conflict,
-                            format!("edit_pending: Task edit {existing} is already pending"),
-                        ));
+                            format!("edit_pending: pending_edit_id={existing}, rev={}", task.rev),
+                        )
+                        .with_where("task.edit.edit_pending"));
                     }
                     if request.definition.mode != task.mode {
                         return Err(Error::invalid_field(

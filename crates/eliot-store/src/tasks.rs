@@ -2288,6 +2288,7 @@ pub(super) fn apply_task_execution_state_tx(
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,attempts_left=?4,
+             queue_ticket=CASE WHEN ?2 IN ('held','done','cancelled') THEN 0 ELSE queue_ticket END,
              counters=json_set(CASE WHEN gen<>?3 THEN json_set(counters,
                  '$.no_progress_turns',0,'$.no_progress',0,'$.review_rejects',0)
                  ELSE counters END,'$.launch_failures',?5,'$.false_done',?10),held_reason=?6,
