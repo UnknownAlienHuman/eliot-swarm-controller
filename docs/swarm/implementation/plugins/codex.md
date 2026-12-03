@@ -6,23 +6,23 @@
 
 **Вход и выход.** Общий контракт из [README.md](README.md). Внешний API использует thread/start или thread/resume, turn/start, turn/steer и turn/interrupt; stream events переводятся в turn/tool/error events.
 
-**Статус проверки.** App-server документы сверены 2026-12-01; адаптер не запускался в доступной проверке.
+**Verification.** The installed binary reports Codex 0.172.0, released 2026-11-24. Context7 returned rolling docs. The tagged event registry and schemas establish the vendor surface. This opening adds no live hook qualification for Swarm's app-server Runtime. [Release](https://github.com/openai/codex/releases/tag/rust-v0.172.0)
 
 ## Контракт API
 
 - describe публикует resume, steer, interrupt, hooks и inject_items только для закреплённой версии, где каждую возможность подтвердили.
 - Native start creates or resumes the thread. Task Runtime start and the first business turn have distinct intents. Bind the first send to its original Envelope, revision and native thread/turn evidence.
-- Для текущего хода адаптер вызывает turn/steer с expectedTurnId активного turn. Если API явно вернул -32600 «no active turn to steer», это подтверждение, что steer не принят: адаптер запускает turn/start с тем же Envelope. При таймауте, обрыве или неопределённом ответе fallback запрещён; Delivery становится unknown.
+- For current-turn steer, send the captured expectedTurnId. The adapter returns the original operation's applied, refused, unsupported or unknown outcome. The controller owns a later next-input continuation only after proven absence under the same Delivery fence. The adapter issues no automatic turn/start on a failed steer.
 - turn/interrupt вызывается с {threadId, turnId}. Завершение turn со статусом interrupted и дочитанный event stream подтверждают прерывание хода. Runtime остаётся живым; stopped при mode=stop требует также выхода принадлежащих runtime процессов/custody.
 - thread/resume восстанавливает сохранённый тред по thread_id. Возможность продолжения должна быть объявлена; если она исчезла, нужен явный replace_executor, а не новая сессия под старым Attempt.
 - thread/inject_items может добавить записи в историю без нового хода. Поведение при активном ходе в документации не определено; адаптер не использует его для текущей доставки и не объявляет steer на этом основании.
-- Stop и прочие hooks переводятся по [hooks.md](../hooks.md). Поддержка onFailure и поведение при её ошибке не считаются гарантией безопасности.
+- Stage 8 qualifies and wires Task callbacks through the existing Runtime and [hook contract](../hooks.md). The current Task observer retains native facts on its authenticated source. The existing ordinary Agent hook context admission is a separate scope.
 
 ## Инварианты и отказы
 
-- Гонку завершения хода закрывает только распознанный отказ «нет активного хода» с code=-32600 для закреплённой схемы. Этот код также используется другими ошибками; одного числа недостаточно для fallback. Неизвестный исход не превращается в новый turn.
+- A recognized NoActiveTurn rejection is evidence for the original operation. The same numeric code is used for other errors. Read back unknown effects by the original ID, and require authoritative absence and a current fence before admitting any new input.
 - Внешние RPC не повторяются после неопределённого ответа. Классификация provider restriction требует структурированного кода/поля и передаётся в routing; обычный текст даёт Stop с reason = provider_hint и не ставит Hold.
-- Квотные поля app-server в проверенной документации не найдены на 2026-12-01; неизвестная квота не синтезируется чтением файла авторизации.
+- Native quota readback uses account/rateLimits/read. The direct ordinary-Agent adapter can publish account/rateLimits/updated as a quota observation. The Task Hold writer takes authenticated terminal restriction evidence.
 - Ошибка авторизации или доверия проекта блокирует claim на route через doctor; ожидающий запрос разрешений харнесса не одобряется автоматически ([security.md](../security.md)).
 - Ответы JSON-RPC сохраняют effect: none только при явном отклонении до эффекта, applied при подтверждённом принятии, unknown при потерянном ответе.
 - Эффективная MCP-конфигурация перечитывается после подготовки: подавленные владельцем серверы не включаются обратно через allowlist, собственный Swarm server имеет Attempt scope. Named Responses route заморожен и проверяется по readback; его секреты не попадают в вывод/Store. Эти механизмы сохраняют выбранную native конфигурацию, а не требуют отключить пользовательские tools/MCP.
@@ -37,13 +37,13 @@
 
 Адрес подтверждён переходом с официального [developers.openai.com/codex/app-server](https://developers.openai.com/codex/app-server/), который перенаправляет на ChatGPT Learn. Схемы генерируются установленным `codex app-server generate-json-schema`, как указано в [карте доноров](../../../reference/donors.md); имя поля/error subtype не выводится только из текста старого приложения.
 
-Схема хуков в той же проверке перечисляла Stop и другие события, но семантика onFailure для Stop не была подтверждена. Источник: https://learn.chatgpt.com/docs/hooks.md, сверено 2026-12-01; поведение при ошибке требует прогона на установленной версии.
+The 0.172.0 tag lists Stop, SessionStart, PreCompact and PostCompact. Stop carries session_id, turn_id and stop_hook_active. The registry omits PostToolBatch. Use the event-specific response and qualify failures, timeouts, hook trust and invocation on the managed Task surface. [Rolling docs](https://developers.openai.com/codex/hooks/)
 
-Исходники повторно прочитаны 2026-12-01 на `afe555b9d3e95b4f58b247212565070f1555bc5d` (точные ссылки ниже, в источниках донора). Они различают NoActiveTurn/NotIdle, ExpectedTurnMismatch, ServerDraining и ActiveTurnNotSteerable, использующие общий -32600. Fallback turn/start применим только к распознанному NoActiveTurn исходу с тем же Envelope; mismatch/draining/review/compact не разрешают новый ход. Этот pin — источник семантики, а не утверждение о любой установленной версии.
+Исходники повторно прочитаны 2026-12-01 на `afe555b9d3e95b4f58b247212565070f1555bc5d` (точные ссылки ниже, в источниках донора). Они различают NoActiveTurn/NotIdle, ExpectedTurnMismatch, ServerDraining и ActiveTurnNotSteerable, использующие общий -32600. The distinction informs native error classification. The Swarm adapter returns the exact steer receipt and keeps new input on the controller path.
 
 ## Приёмка
 
-- Прогон на закреплённой версии подтверждает steer, явный -32600 fallback, interrupt и resume.
+- Qualify native steer, interrupt and resume through their existing receipt paths. Exercise refused and uncertain steer without issuing another turn. Qualify Stop and post-compaction callbacks separately., [hooks.md](../hooks.md)
 - При потерянном ответе нет второй отправки; общий Delivery остаётся unknown до сверки.
 - Расширение capability inject_items допускается только после фактической проверки поведения в активном ходе.
 - Проверка доверия/песочницы Codex выполняется до первого claim, как описано в [security.md](../security.md).
@@ -53,3 +53,7 @@
 **Этапы.** [Этап 6: Runtime агента и служба ОС](../../backlog.md#этап-6-runtime-агента-и-служба-ос); [этап 8: хуки](../../backlog.md#этап-8-хуки).
 
 **Донор:** сверить текущую JSON-RPC реализацию и не перенести её ограничения как целевые: plugins/codex/src/host.rs:2727-2787; повторно прочитанный upstream Codex afe555b9d3e95b4f58b247212565070f1555bc5d: [turn processor](https://github.com/openai/codex/blob/afe555b9d3e95b4f58b247212565070f1555bc5d/codex-rs/app-server/src/request_processors/turn_processor.rs), [error codes](https://github.com/openai/codex/blob/afe555b9d3e95b4f58b247212565070f1555bc5d/codex-rs/app-server/src/error_code.rs); hook schema — protocol/src/hooks.rs:152-166. Stage 6 source anchors at the opening base are `crates/eliot-store/src/task_attempts.rs:1562`, `crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:840`.
+Stage 8 Контракт API — [Task turn control at host.rs:3098](../../../../plugins/codex/src/host.rs#L3098), [ordinary Agent steer at host.rs:5469](../../../../plugins/codex/src/host.rs#L5469), [host.rs:1350](../../../../plugins/codex/src/host.rs#L1350), [source_intake.rs:650](../../../../crates/eliot-daemon/src/plugin_host/host/source_intake.rs#L650).
+Stage 8 Инварианты и отказы — [host.rs:3180](../../../../plugins/codex/src/host.rs#L3180), [turn_control.rs:176](../../../../crates/eliot-store/src/task_attempts/turn_control.rs#L176), [host.rs:2071](../../../../plugins/codex/src/host.rs#L2071), [events/mod.rs:1851](../../../../plugins/codex/src/events/mod.rs#L1851), [provider_holds.rs:481](../../../../crates/eliot-store/src/provider_holds.rs#L481).
+Stage 8 Внешние факты и проверка — [tagged registry](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/hooks/src/lib.rs#L26-L42), [tagged Stop input](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/hooks/src/schema.rs#L547-L563), [host.rs:3160](../../../../plugins/codex/src/host.rs#L3160).
+Stage 8 Приёмка — [host.rs:3098](../../../../plugins/codex/src/host.rs#L3098).
