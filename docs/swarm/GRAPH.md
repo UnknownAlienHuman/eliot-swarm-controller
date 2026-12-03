@@ -12,7 +12,8 @@
 | ProjectAssignment: manager, epoch, revision | владелец через project API; Store проверяет epoch на мутациях | [core](implementation/core.md), [store](implementation/store.md), [Fluent project contract](../design/fluent-design-system.md) |
 | Runtime, Hold | harness supervisor через свои операции Store; Runtime закреплён за immutable ExecutionScope | [daemon](implementation/daemon.md), [runtime](implementation/runtime.md), [routing](implementation/routing.md) |
 | Envelope, Delivery, Event, Note; квитанции источников | admission/доставка Store; runtime сообщает нативный исход, привязанный к исходному ExecutionScope | [core](implementation/core.md), [store](implementation/store.md), [runtime](implementation/runtime.md) |
-| CheckRun, IntegrationStep | интегратор; check runner сообщает результат | [integrator](implementation/integrator.md), [checks](implementation/plugins/checks.md) |
+| CheckRun | check runner | [checks](implementation/plugins/checks.md) |
+| IntegrationStep | интегратор | [integrator](implementation/integrator.md), [checks](implementation/plugins/checks.md) |
 | Workspace, резервирование, archive-ref, quarantine, cleanup | workspace; один пишущий ExecutionScope, Task cleanup сохраняет свои quarantine fences | [integrator](implementation/integrator.md), [daemon](implementation/daemon.md) |
 | Grant | владелец через конфигурацию; admission читает актуальную проекцию | [remote-mcp](implementation/remote-mcp.md) |
 | Project, ProjectPolicy, ProcessProfile, SecretRef | владелец через config API; Store хранит принятую ревизию, секрет хранится отдельно | [config](implementation/config.md), [security](implementation/security.md) |

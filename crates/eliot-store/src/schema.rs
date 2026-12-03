@@ -1,7 +1,7 @@
 use super::*;
 use eliot_core::ErrorCode;
 
-pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_BUDGET_VERSION;
+pub(super) const CURRENT_SCHEMA_VERSION: i64 = TASK_CHECK_RUNS_VERSION;
 const HARNESS_CHECK_SCHEMA_VERSION: i64 = 112;
 const WORK_TRUTH_VERSION: i64 = 113;
 const WORK_TRUTH_INTENT_VERSION: i64 = 114;
@@ -61,6 +61,7 @@ const TASK_CONTROL_LOG_VERSION: i64 = 167;
 const TASK_RUNTIME_SOURCE_FACTS_VERSION: i64 = 168;
 const TASK_PROVIDER_RECOVERY_VERSION: i64 = 169;
 const TASK_BUDGET_VERSION: i64 = 170;
+const TASK_CHECK_RUNS_VERSION: i64 = 171;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
     connection
@@ -3259,6 +3260,38 @@ impl Store {
                  ALTER TABLE task_runtime_intents ADD COLUMN budget_terminal_seq INTEGER;
                  ALTER TABLE task_runtime_intents ADD COLUMN budget_unknown_usd INTEGER NOT NULL DEFAULT 0;",
                 Some(TASK_BUDGET_VERSION),
+            )?;
+        }
+        if current < TASK_CHECK_RUNS_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE tasks ADD COLUMN done_seq INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE tasks ADD COLUMN result TEXT CHECK (result IS NULL OR json_valid(result));
+                 CREATE INDEX events_task_done ON events(json_extract(data,'$.task_id'),seq)
+                     WHERE kind='task.done_submitted';
+                 CREATE TABLE check_runs (
+                     id TEXT PRIMARY KEY,
+                     task_id TEXT NOT NULL REFERENCES tasks(id),
+                     rev INTEGER NOT NULL,
+                     gen INTEGER NOT NULL,
+                     attempt_id TEXT NOT NULL,
+                     subject_key TEXT NOT NULL,
+                     check_id TEXT NOT NULL,
+                     attempt_n INTEGER NOT NULL CHECK (attempt_n > 0),
+                     status TEXT NOT NULL CHECK (status IN
+                         ('queued','running','passed','failed','error','superseded')),
+                     command TEXT NOT NULL CHECK (json_valid(command)),
+                     exit_code INTEGER,
+                     output_digest TEXT,
+                     findings TEXT,
+                     reason TEXT,
+                     started_at INTEGER,
+                     finished_at INTEGER,
+                     UNIQUE(task_id,rev,gen,subject_key,check_id,attempt_n),
+                     FOREIGN KEY(task_id,gen,attempt_id) REFERENCES task_attempts(task_id,gen,attempt_id)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX check_runs_pending ON check_runs(task_id, status)
+                     WHERE status IN ('queued','running');",
+                Some(TASK_CHECK_RUNS_VERSION),
             )?;
         }
         Ok(())

@@ -490,6 +490,25 @@ pub struct TaskGetResponse {
     pub next_offset: Option<usize>,
 }
 
+/// The verified result and its original submission fence.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskResult {
+    Change {
+        scope: crate::CommandScope,
+        base: String,
+        tree: String,
+        commit: String,
+        workflow_rev: i64,
+        check_run_id: Option<String>,
+    },
+    Report {
+        scope: crate::CommandScope,
+        artifact: String,
+        payload_digest: String,
+    },
+}
+
 impl TaskGetRequest {
     pub fn validate(&self) -> Result<()> {
         validate_ulid(&self.task_id)?;
@@ -503,6 +522,7 @@ impl TaskGetRequest {
                 | "scope"
                 | "constraints"
                 | "checks"
+                | "result"
                 | "sources"
         ) || task_definition_source_index(&self.section).is_some() && self.rev.is_some())
             || self.rev.is_some_and(|rev| rev < 1)

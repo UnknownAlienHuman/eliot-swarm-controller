@@ -687,13 +687,13 @@ mod runtime {
         let reason = TaskIntentReason::read(reason)?;
         let revision_digest = if intent_kind == TaskIntentKind::RevisionChanged {
             match reason.reason {
-                Some(digest) => {
+                Some(ref digest) => {
                     eliot_core::TaskRevisionChangedParams {
                         scope: scope.clone(),
                         task_md_digest: digest.clone(),
                     }
                     .validate()?;
-                    Some(digest)
+                    Some(digest.clone())
                 }
                 None if matches!(dispatch.as_str(), "planned" | "superseded") => None,
                 None => {
@@ -736,6 +736,11 @@ mod runtime {
                 .transpose()?,
             changed_at_ms: updated_at,
             revision_digest,
+            continuation: if intent_kind == TaskIntentKind::Start {
+                reason.reason
+            } else {
+                None
+            },
             recovery_deferred: reason.wait.is_some_and(|wait| wait.recover_start),
             recovery_start: recovery_start_scope_json
                 .as_deref()
@@ -1903,10 +1908,19 @@ mod runtime {
                 params![scope.task, scope.r#gen, scope.attempt_id],
                 |row| row.get(0),
             ).map_err(sql_error)?;
-            let park = native_session && state.held_reason.as_deref() == Some("budget")
+            let stop_reason = TaskIntentReason::read(tx.query_row(
+                "SELECT reason FROM task_runtime_intents WHERE op_id=?1",
+                [&scope.op_id], |row| row.get(0),
+            ).map_err(sql_error)?)?.reason;
+            let result_stop = matches!(stop_reason.as_deref(), Some("task_result" | "false_done"));
+            let park = native_session && (state.held_reason.as_deref() == Some("budget")
+                || result_stop && !matches!(state.status, TaskStatus::Cancelled | TaskStatus::Done))
                 && state.current_attempt.as_ref().is_some_and(|attempt|
-                    attempt.budget_charge == core::BudgetCharge::Spent && attempt.status == AttemptStatus::Stopping);
-            let event = if park { TaskExecutionEvent::BudgetParked { scope: scope.clone() } }
+                    attempt.budget_charge == core::BudgetCharge::Spent
+                        && (attempt.status == AttemptStatus::Stopping
+                            || result_stop && attempt.status == AttemptStatus::Lost));
+            let event = if park && result_stop { TaskExecutionEvent::ResultParked { scope: scope.clone() } }
+                else if park { TaskExecutionEvent::BudgetParked { scope: scope.clone() } }
                 else { TaskExecutionEvent::StopConfirmed {
                 scope: scope.clone(),
                 native_work: if native_session { NativeWorkEvidence::Observed } else { NativeWorkEvidence::Unknown },
@@ -1914,13 +1928,24 @@ mod runtime {
                 retry_start_op_id: None,
             }};
             let transition = reduce_task_execution(&state, &event)?;
-            let events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
+            let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             tx.execute(
                 "UPDATE task_runtime_intents SET state='confirmed_absent',updated_at=?2
                  WHERE op_id=?1 AND kind='stop' AND state='sending'",
                 params![scope.op_id, now],
             ).map_err(sql_error)?;
             retire_unknown_task_starts(tx, scope, now)?;
+            if stop_reason.as_deref() == Some("false_done") && transition.state.status == TaskStatus::Running {
+                let continuation = park.then(|| core::TaskCheckContinuation {
+                    op_id: format!("continue-{}",scope.op_id),
+                    text: "Swarm found no committed diff against the Workspace base. Commit the requested changes before submitting done again.".to_owned(),
+                });
+                let next = reduce_task_execution(&transition.state, &TaskExecutionEvent::ContinueFalseDone {
+                    scope: scope.clone(), continuation,
+                })?;
+                events.extend(persist_task_execution_transition_tx(tx, &next, None, now)?);
+                events.push(insert_daemon_event(tx, now, "task.false_done_continuation", "task", None, None, json!({"scope":scope}))?);
+            }
             Ok(Change { value: true, events })
         })
         }
@@ -3097,6 +3122,7 @@ pub struct TaskRuntimeIntent {
     pub initial_turn_op_id: Option<String>,
     pub initial_turn_state: Option<TaskDispatchState>,
     pub revision_digest: Option<String>,
+    pub continuation: Option<String>,
     pub recovery_deferred: bool,
     pub recovery_start: Option<CommandScope>,
     pub revision_boundary_deadline_ms: Option<i64>,
@@ -3442,6 +3468,16 @@ pub(crate) fn load_task_execution_state_on(
         r#gen: generation,
         attempts_left,
         launch_failures,
+        false_done: counters
+            .get("false_done")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "stored Task false_done counter is invalid",
+                )
+            })?,
         held_reason,
         current_attempt,
         pending_cancel: false,
@@ -3495,6 +3531,9 @@ pub(crate) fn persist_task_execution_transition_tx(
     for intent in &transition.intents {
         let (scope, kind, reason) = match intent {
             TaskExecutionIntent::Start { scope } => (scope, TaskIntentKind::Start, None),
+            TaskExecutionIntent::Continue { scope, text } => {
+                (scope, TaskIntentKind::Start, Some(text.as_str()))
+            }
             TaskExecutionIntent::RevisionChanged { scope } => {
                 (scope, TaskIntentKind::RevisionChanged, None)
             }
@@ -3523,6 +3562,9 @@ pub(crate) fn persist_task_execution_transition_tx(
                 Error::new(ErrorCode::SourceIntegrity, "Task intent has no Attempt")
             })?;
         scope.validate_for(attempt)?;
+        if matches!(intent, TaskExecutionIntent::Continue { .. }) {
+            reset_task_resume_custody_tx(tx, scope, now)?;
+        }
         insert_task_intent_tx(tx, scope, kind, reason, now)?;
     }
     transition
@@ -3547,6 +3589,27 @@ pub(crate) fn persist_task_execution_transition_tx(
             insert_daemon_event(tx, now, kind, "task", None, None, json!(fact))
         })
         .collect()
+}
+
+fn reset_task_resume_custody_tx(
+    tx: &Transaction<'_>,
+    scope: &CommandScope,
+    now: i64,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE task_attempt_custody SET process_identity_json=NULL,stop_proof_json=NULL,
+             turn_id=NULL,turn_start_state=NULL,turn_start_op_id=NULL,updated_at=?4
+         WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND stop_proof_json IS NOT NULL
+           AND native_scope IS NOT NULL AND native_ref IS NOT NULL",
+        params![scope.task, scope.r#gen, scope.attempt_id, now],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::ProcessCustodyUnproven,
+            "Task continuation requires proven park and a native session",
+        ));
+    }
+    Ok(())
 }
 
 fn insert_task_intent_tx(
@@ -4367,6 +4430,23 @@ impl Store {
                     value,
                     events: Vec::new(),
                 });
+            }
+            if kind == TaskFactKind::Done {
+                if request.no_change {
+                    return Err(Error::new(
+                        ErrorCode::Unsupported,
+                        "no_change is unsupported before Stage 4 because it requires review",
+                    ));
+                }
+                let task = task_summary(tx, &scope.task)?;
+                if task.kind == core::api::TaskKind::Report
+                    && request
+                        .text
+                        .as_deref()
+                        .is_none_or(|text| text.trim().is_empty())
+                {
+                    return Err(Error::invalid_field("text", "nonblank report artifact"));
+                }
             }
             if super::command_binding(tx, &request.id)?.is_some()
                 || super::write_exists(tx, &request.id)?

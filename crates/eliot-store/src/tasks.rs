@@ -790,6 +790,11 @@ pub(super) fn set_provider_wait_tx(
 
 pub(super) fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
     let (reason, next_step, owner_action) = match reason {
+        "queued" => (
+            "queued",
+            "The checked change waits in queued for integration, which arrives with Stage 4. No owner action is needed.",
+            None,
+        ),
         "provider" => (
             "provider",
             "Recheck this Task when its provider Hold is lifted.",
@@ -1353,7 +1358,7 @@ pub(super) fn apply_task_execution_state_tx(
         .map(|attempt| attempt.id.as_str());
     let changed = db!(tx.execute(
         "UPDATE tasks SET status=?2,gen=?3,attempts_left=?4,
-             counters=json_set(counters,'$.launch_failures',?5),held_reason=?6,
+             counters=json_set(counters,'$.launch_failures',?5,'$.false_done',?10),held_reason=?6,
              current_attempt_id=?7,updated_at=?8 WHERE id=?1 AND rev=?9",
         params![
             state.task_id,
@@ -1365,6 +1370,7 @@ pub(super) fn apply_task_execution_state_tx(
             current_attempt,
             now,
             state.rev,
+            i64::from(state.false_done),
         ],
     ));
     if changed != 1 {
@@ -1391,15 +1397,50 @@ pub(super) fn apply_task_execution_state_tx(
             return Ok(());
         }
     }
-    sync_task_wait_tx(
-        tx,
-        &state.task_id,
-        state
-            .held_reason
-            .as_deref()
-            .filter(|_| state.status == TaskStatus::Held),
-        now,
-    )
+    let wait = match state.status {
+        TaskStatus::Held => state.held_reason.as_deref(),
+        TaskStatus::Queued => Some("queued"),
+        _ => None,
+    };
+    sync_task_wait_tx(tx, &state.task_id, wait, now)
+}
+
+pub(super) fn settle_task_submission_tx(
+    tx: &Transaction<'_>,
+    scope: &eliot_core::CommandScope,
+    seq: i64,
+    result: Option<&eliot_core::api::TaskResult>,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET done_seq=?4,result=?5
+         WHERE id=?1 AND rev=?2 AND gen=?3 AND done_seq<?4",
+        params![
+            scope.task,
+            scope.rev,
+            scope.r#gen,
+            seq,
+            result.map(encode_json).transpose()?
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task submission fence changed",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn record_task_queue_ticket_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    seq: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET queue_ticket=?2 WHERE id=?1 AND status='queued'",
+        params![task, seq]
+    ));
+    Ok(())
 }
 
 pub(super) fn pin_task_workflow_tx(
