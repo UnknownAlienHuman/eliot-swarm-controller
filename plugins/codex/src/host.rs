@@ -128,6 +128,51 @@ impl TaskSession {
         }
         Ok(())
     }
+
+    async fn settle_turn_for_shutdown(&mut self) -> Result<()> {
+        let turn = self.event_turn.borrow().clone();
+        let turn_id = match turn {
+            TaskEventTurn::Idle => return Ok(()),
+            TaskEventTurn::Pending { .. } => {
+                return Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Codex Task shutdown could not identify the dispatched turn",
+                ));
+            }
+            TaskEventTurn::Bound { turn_id, .. } => turn_id,
+        };
+        if self.completed_turn.borrow().as_ref() == Some(&turn_id) {
+            return Ok(());
+        }
+        let until = Instant::now() + RPC_TIMEOUT;
+        let params = serde_json::to_value(NativeTurnInterruptParams {
+            thread_id: self.native_ref.clone(),
+            turn_id: turn_id.clone(),
+        })
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task interrupt could not be encoded"))?;
+        // An interrupt response can race a natural completion or be lost.
+        // Only the exact terminal fact committed by source intake closes the turn.
+        let _ = self.client.call("turn/interrupt", params, until).await;
+        tokio::time::timeout_at(
+            until,
+            self.completed_turn
+                .wait_for(|completed| completed.as_ref() == Some(&turn_id)),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Timeout,
+                "Codex Task shutdown timed out waiting for terminal turn acknowledgement",
+            )
+        })?
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Codex Task source closed before terminal turn acknowledgement",
+            )
+        })?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -1612,6 +1657,7 @@ pub(crate) async fn run() -> Result<()> {
             break;
         }
         let is_shutdown = request.method == "shutdown";
+        let is_task_shutdown = is_shutdown && plugin.task_session.is_some();
         let result = if request.method == "agent.snapshot" {
             match eliot_plugin::preemptible_snapshot(
                 &mut requests,
@@ -1642,11 +1688,21 @@ pub(crate) async fn run() -> Result<()> {
         } else {
             plugin.dispatch(&request, &client).await
         };
+        let task_shutdown_error = if is_task_shutdown {
+            result.as_ref().err().cloned()
+        } else {
+            None
+        };
         let response = client
             .respond(request.id, result, Instant::now() + RPC_TIMEOUT)
             .await;
         if is_shutdown {
-            completed_shutdown = response.is_ok();
+            if is_task_shutdown {
+                native_retirement = task_shutdown_error.map_or(response, Err);
+                native_endpoint_retired = true;
+            } else {
+                completed_shutdown = response.is_ok();
+            }
             break;
         }
         if response.is_err() {
@@ -5469,16 +5525,24 @@ impl CodexPlugin {
         }
         self.observer = None;
         if let Some(mut session) = self.task_session.take() {
+            if !best_effort {
+                session.settle_turn_for_shutdown().await?;
+            }
             let until = Instant::now() + RPC_TIMEOUT;
             let result = session.native.terminate(best_effort, until).await;
             if !best_effort {
-                result?;
-                session.native.await_output_drained(until).await?;
+                result.map_err(|error| {
+                    Error::new(
+                        error.code,
+                        "Codex Task native process or output did not settle during shutdown",
+                    )
+                })?;
                 tokio::time::timeout_at(until, wait_task_events(Some(&mut session.event_actor)))
                     .await
-                    .map_err(|_| {
-                        Error::new(ErrorCode::Unknown, "Task fact source did not drain")
-                    })??;
+                    .map_err(|_| Error::new(ErrorCode::Unknown, "Task fact source did not drain"))?
+                    .map_err(|error| {
+                        Error::new(error.code, "Codex Task fact source failed during shutdown")
+                    })?;
             }
         }
         eliot_plugin::session::shutdown_session(
