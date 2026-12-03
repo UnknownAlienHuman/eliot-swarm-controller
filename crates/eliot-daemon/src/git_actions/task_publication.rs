@@ -14,6 +14,7 @@ use std::sync::Arc;
 const MAIN: &str = "refs/heads/main";
 const READBACK_REF: &str = "refs/eliot/readback/main";
 const PUBLICATION_TIMEOUT_MS: i64 = 60_000;
+pub(crate) const WORKSPACE_BASE_FAILURE: &str = "task.workspace.remote_base";
 const CHECK_CARGO_TARGET_CAP: u64 = 24 * 1024 * 1024 * 1024;
 
 pub(crate) fn check_cargo_target(root: &Path, key: &str) -> Result<PathBuf> {
@@ -85,20 +86,29 @@ pub(crate) async fn freeze(
     registration: &ProjectRegistrationView,
     base: &str,
 ) -> Result<FrozenGitFetch> {
-    let git = registration.git.as_ref().ok_or_else(missing_target)?;
-    let publication = git.publication.as_ref().ok_or_else(missing_target)?;
-    if publication.hardened.is_some()
-        && publication.task_publication != eliot_core::api::TaskPublicationMode::Main
-    {
+    let publication = registration
+        .git
+        .as_ref()
+        .and_then(|git| git.publication.as_ref());
+    if publication.is_some_and(|policy| {
+        policy.hardened.is_some()
+            && policy.task_publication != eliot_core::api::TaskPublicationMode::Main
+    }) {
         return Err(hardened::refuse(
             "forge_steps",
             "The hardened route authorizes direct main publication only",
         ));
     }
-    let endpoint = publication
-        .remotes
-        .get("origin")
-        .ok_or_else(missing_target)?;
+    freeze_origin(registration, base).await
+}
+
+async fn freeze_origin(
+    registration: &ProjectRegistrationView,
+    base: &str,
+) -> Result<FrozenGitFetch> {
+    let git = registration.git.as_ref().ok_or_else(missing_target)?;
+    let publication = git.publication.as_ref().ok_or_else(missing_target)?;
+    let endpoint = origin_endpoint(registration).ok_or_else(missing_target)?;
     validate_approved_endpoint(endpoint)
         .map_err(|error| error.with_where("publication.target.configuration"))?;
     let hardened = publication
@@ -155,6 +165,48 @@ pub(crate) async fn freeze(
     Ok(transport)
 }
 
+pub(crate) fn origin_endpoint(registration: &ProjectRegistrationView) -> Option<&String> {
+    registration
+        .git
+        .as_ref()?
+        .publication
+        .as_ref()?
+        .remotes
+        .get("origin")
+}
+
+/// Fetch the approved publication base into the registered repository's object
+/// database. The private ref belongs only to this observation.
+pub(crate) async fn fetch_workspace_base(
+    root: &Path,
+    registration: &ProjectRegistrationView,
+    local_oid: &str,
+    shutdown: watch::Receiver<bool>,
+) -> Result<String> {
+    // The repository's existing OID selects the object format for the transport.
+    // The Workspace base comes from the private fetch readback.
+    let transport = freeze_origin(registration, local_oid).await?;
+    let deadline = operation_deadline(transport.timeout_ms)?;
+    let id = Ulid::generate().to_string();
+    let git = match PublicationGit::open_transport(root, &id, &transport, deadline, shutdown).await
+    {
+        Ok(git) => git,
+        Err(error) => {
+            if error.code != ErrorCode::Unknown {
+                cleanup(root, &id);
+            }
+            return Err(error);
+        }
+    };
+    let (tip, quiescent) = git.fetch_ref_tip_until(MAIN, READBACK_REF, deadline).await;
+    if quiescent {
+        cleanup(root, &id);
+    }
+    tip.map_err(|error| {
+        error.with_message("Swarm could not fetch the Project's approved origin/main")
+    })
+}
+
 pub(crate) struct PublicationGit {
     process: GitProcessContext,
     view: PathBuf,
@@ -175,31 +227,34 @@ impl PublicationGit {
         shutdown: watch::Receiver<bool>,
     ) -> Result<Self> {
         let frozen = &step.transport;
-        frozen.validate()?;
-        validate_approved_endpoint(&frozen.endpoint)?;
         if frozen.source_ref != MAIN || frozen.advertised_oid != step.candidate.base {
             return Err(not_allowed(
                 "Task publication target differs from its frozen input",
             ));
         }
+        let deadline = operation_deadline(frozen.timeout_ms)?;
+        Self::open_transport(root, &step.id, frozen, deadline, shutdown).await
+    }
+
+    async fn open_transport(
+        root: &Path,
+        id: &str,
+        frozen: &FrozenGitFetch,
+        deadline: Instant,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<Self> {
+        frozen.validate()?;
+        validate_approved_endpoint(&frozen.endpoint)?;
         let git = GitProbe::new()?;
         let repo = repository_binding(&frozen.canonical_checkout, &frozen.common_dir).await?;
         verify_helper_receipt(&git, &repo, frozen.credential_helper.as_ref())
             .await
             .map_err(|error| error.with_where("publication.target.helper"))?;
-        if verify_transport_view(root, &step.id, frozen).is_err() {
-            ensure_transport_view(
-                root,
-                &step.id,
-                &git,
-                &repo,
-                frozen,
-                operation_deadline(frozen.timeout_ms)?,
-                shutdown.clone(),
-            )
-            .await?;
+        if verify_transport_view(root, id, frozen).is_err() {
+            ensure_transport_view(root, id, &git, &repo, frozen, deadline, shutdown.clone())
+                .await?;
         }
-        let view = private_view_path(root, &step.id)?;
+        let view = private_view_path(root, id)?;
         let object_directory = shared_object_directory(&repo.common_dir)?;
         let mut process = git_process_context(
             &git,
@@ -642,31 +697,46 @@ impl PublicationGit {
     }
 
     pub(crate) async fn fetch_tip(&self) -> Result<String> {
-        self.fetch_ref_tip_with_readback(MAIN, READBACK_REF).await
+        let deadline = operation_deadline(PUBLICATION_TIMEOUT_MS)?;
+        self.fetch_ref_tip_until(MAIN, READBACK_REF, deadline)
+            .await
+            .0
     }
 
     async fn fetch_ref_tip(&self, full_ref: &str) -> Result<String> {
         let readback = branch_readback_ref(full_ref)?;
-        self.fetch_ref_tip_with_readback(full_ref, &readback).await
+        let deadline = operation_deadline(PUBLICATION_TIMEOUT_MS)?;
+        self.fetch_ref_tip_until(full_ref, &readback, deadline)
+            .await
+            .0
     }
 
-    async fn fetch_ref_tip_with_readback(
+    async fn fetch_ref_tip_until(
         &self,
         full_ref: &str,
         readback_ref: &str,
-    ) -> Result<String> {
+        deadline: Instant,
+    ) -> (Result<String>, bool) {
         let refspec = format!("+{full_ref}:{readback_ref}");
-        self.require_success(&[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-recurse-submodules",
-            PRIVATE_REMOTE,
-            &refspec,
-        ])
-        .await?;
-        read_private_ref(&self.view, readback_ref)
+        let fetched = self
+            .run_until(
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--no-recurse-submodules",
+                    PRIVATE_REMOTE,
+                    &refspec,
+                ],
+                deadline,
+            )
+            .await;
+        let quiescent = fetched.as_ref().is_ok_and(|result| result.quiescent);
+        let tip = fetched
+            .and_then(successful)
+            .and_then(|_| read_private_ref(&self.view, readback_ref));
+        (tip, quiescent)
     }
 
     pub(crate) async fn push(
@@ -771,12 +841,17 @@ impl PublicationGit {
     }
 
     async fn run(&self, args: &[&str]) -> Result<ProcessResult> {
+        self.run_until(args, operation_deadline(PUBLICATION_TIMEOUT_MS)?)
+            .await
+    }
+
+    async fn run_until(&self, args: &[&str], deadline: Instant) -> Result<ProcessResult> {
         let args: Vec<_> = args.iter().copied().map(OsString::from).collect();
         run_transport_command(
             &self.process,
             &self.view,
             &args,
-            operation_deadline(PUBLICATION_TIMEOUT_MS)?,
+            deadline,
             self.shutdown.clone(),
         )
         .await

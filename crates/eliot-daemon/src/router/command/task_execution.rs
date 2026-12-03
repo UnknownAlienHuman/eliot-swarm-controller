@@ -172,7 +172,7 @@ impl Router {
                             let check_shutdown = shutdown.clone();
                             let worker = workers.spawn(async move {
                                 match work {
-                                    TaskDispatch::Runtime(scope) => router.dispatch_task_intent(&scope).await,
+                                    TaskDispatch::Runtime(scope) => router.dispatch_task_intent(&scope, check_shutdown).await,
                                     TaskDispatch::Result(task) => router.drive_task_result(&task, check_shutdown).await,
                                     TaskDispatch::Analysis(task) => router.claim_task_analyst(&task, check_shutdown).await,
                                     TaskDispatch::Steer(steer) => router.dispatch_task_detector_steer(&steer).await,
@@ -645,7 +645,11 @@ impl Router {
         Ok(())
     }
 
-    async fn dispatch_task_intent(&self, scope: &CommandScope) -> Result<()> {
+    async fn dispatch_task_intent(
+        &self,
+        scope: &CommandScope,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
         let (intent, journal_pending) = {
             let store = self.inner.store.lock().await;
             match store.ensure_task_control_durable() {
@@ -675,7 +679,7 @@ impl Router {
                 }
                 Ok(())
             }
-            TaskIntentKind::Start => self.dispatch_task_start(intent).await,
+            TaskIntentKind::Start => self.dispatch_task_start(intent, shutdown).await,
             TaskIntentKind::Stop if let Some(start) = intent.recovery_start => {
                 if intent.dispatch_state == eliot_store::TaskDispatchState::Planned
                     && !self
@@ -794,7 +798,11 @@ impl Router {
             .record_task_workspace_archive(scope, &oid, now_ms())
     }
 
-    async fn dispatch_task_start(&self, intent: TaskRuntimeIntent) -> Result<()> {
+    async fn dispatch_task_start(
+        &self,
+        intent: TaskRuntimeIntent,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
         let scope = intent.scope.clone();
         if matches!(
             intent.dispatch_state,
@@ -817,11 +825,25 @@ impl Router {
                 &project,
                 intent.workspace.clone(),
                 &task_md,
+                shutdown,
             )
             .await
         {
             Ok(workspace) => workspace,
             Err(error) if transient_admission_change(&error) => return Ok(()),
+            Err(error)
+                if error.failure_where.as_deref()
+                    == Some(crate::git_actions::task_publication::WORKSPACE_BASE_FAILURE) =>
+            {
+                return self
+                    .defer_task_intent(
+                        &scope,
+                        TaskIntentWork::WorkspaceBase,
+                        "task.workspace_base_unavailable",
+                        &error,
+                    )
+                    .await;
+            }
             Err(error) => return self.refuse_task_start(&scope, false, &error).await,
         };
         let Some(executable) = qualification.target.executable.clone() else {
@@ -882,11 +904,11 @@ impl Router {
                         now_ms(),
                     )?;
                     self.publish_locked(&change.events);
-                    if scope.op_id.starts_with("edit-resume-")
-                        && store.task_runtime_intent(&scope)?.is_some_and(|start| {
-                            start.process_identity.is_some() && start.initial_turn_op_id.is_none()
-                        })
-                    {
+                    if store.task_runtime_intent(&scope)?.is_some_and(|start| {
+                        start.continuation.is_some()
+                            && start.process_identity.is_some()
+                            && start.initial_turn_op_id.is_none()
+                    }) {
                         TaskIntentWork::RecoverStart
                     } else {
                         TaskIntentWork::Readback

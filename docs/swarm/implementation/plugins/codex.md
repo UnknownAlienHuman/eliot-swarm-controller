@@ -11,7 +11,7 @@
 ## Контракт API
 
 - describe публикует resume, steer, interrupt, hooks и inject_items только для закреплённой версии, где каждую возможность подтвердили.
-- start создаёт thread и первый turn. Runtime сохраняет thread_id и активный turn_id; сообщения связываются с Envelope id и ревизией Task.
+- Native start creates or resumes the thread. Task Runtime start and the first business turn have distinct intents. Bind the first send to its original Envelope, revision and native thread/turn evidence.
 - Для текущего хода адаптер вызывает turn/steer с expectedTurnId активного turn. Если API явно вернул -32600 «no active turn to steer», это подтверждение, что steer не принят: адаптер запускает turn/start с тем же Envelope. При таймауте, обрыве или неопределённом ответе fallback запрещён; Delivery становится unknown.
 - turn/interrupt вызывается с {threadId, turnId}. Завершение turn со статусом interrupted и дочитанный event stream подтверждают прерывание хода. Runtime остаётся живым; stopped при mode=stop требует также выхода принадлежащих runtime процессов/custody.
 - thread/resume восстанавливает сохранённый тред по thread_id. Возможность продолжения должна быть объявлена; если она исчезла, нужен явный replace_executor, а не новая сессия под старым Attempt.
@@ -52,4 +52,4 @@
 
 **Этапы.** [Этап 6: Runtime агента и служба ОС](../../backlog.md#этап-6-runtime-агента-и-служба-ос); [этап 8: хуки](../../backlog.md#этап-8-хуки).
 
-**Донор:** сверить текущую JSON-RPC реализацию и не перенести её ограничения как целевые: plugins/codex/src/host.rs:2727-2787; повторно прочитанный upstream Codex afe555b9d3e95b4f58b247212565070f1555bc5d: [turn processor](https://github.com/openai/codex/blob/afe555b9d3e95b4f58b247212565070f1555bc5d/codex-rs/app-server/src/request_processors/turn_processor.rs), [error codes](https://github.com/openai/codex/blob/afe555b9d3e95b4f58b247212565070f1555bc5d/codex-rs/app-server/src/error_code.rs); hook schema — protocol/src/hooks.rs:152-166.
+**Донор:** сверить текущую JSON-RPC реализацию и не перенести её ограничения как целевые: plugins/codex/src/host.rs:2727-2787; повторно прочитанный upstream Codex afe555b9d3e95b4f58b247212565070f1555bc5d: [turn processor](https://github.com/openai/codex/blob/afe555b9d3e95b4f58b247212565070f1555bc5d/codex-rs/app-server/src/request_processors/turn_processor.rs), [error codes](https://github.com/openai/codex/blob/afe555b9d3e95b4f58b247212565070f1555bc5d/codex-rs/app-server/src/error_code.rs); hook schema — protocol/src/hooks.rs:152-166. Stage 6 source anchors at the opening base are `crates/eliot-store/src/task_attempts.rs:1562`, `crates/eliot-daemon/src/plugin_host/host/task_runtime.rs:840`.

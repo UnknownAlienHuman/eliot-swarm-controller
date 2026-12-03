@@ -411,18 +411,20 @@ fn extend_budget_tx(
         && state.current_attempt.as_ref().is_some_and(|attempt| {
             attempt.status == AttemptStatus::Parked && attempt.budget_charge == BudgetCharge::Spent
         });
-    let pending: Option<(String, String)> = if resume {
-        db!(tx.query_row(
+    let pending: Option<(String, String)> =
+        if resume {
+            db!(tx.query_row(
             "SELECT i.op_id,i.reason FROM task_runtime_intents i JOIN tasks t ON t.id=i.task_id
              WHERE t.id=?1 AND i.attempt_id=t.current_attempt_id AND i.rev=t.rev AND i.gen=t.gen
                AND i.kind='start' AND i.state='planned'
-               AND (i.op_id GLOB 'result-resume-*' OR i.op_id GLOB 'continue-result-park-*' OR i.op_id GLOB 'analysis-resume-*')
+               AND (i.op_id GLOB 'result-resume-*' OR i.op_id GLOB 'continue-result-park-*'
+                 OR i.op_id GLOB 'analysis-resume-*' OR i.op_id GLOB 'review-resume-*')
              ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
             [task_id], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional())
-    } else {
-        None
-    };
+        } else {
+            None
+        };
     if resume && pending.is_none() {
         db!(tx.execute(
             "UPDATE task_attempt_custody SET process_identity_json=NULL,stop_proof_json=NULL,
@@ -1147,6 +1149,15 @@ mod runtime {
                 {
                     return Ok(Vec::new());
                 }
+                if work == TaskIntentWork::WorkspaceBase
+                    && (kind != "start" || state != "planned"
+                        || load_task_runtime_intent_on(tx, scope)?.is_none_or(|intent| {
+                            intent.attempt.status != AttemptStatus::Starting
+                                || scope.validate_for(&intent.attempt).is_err()
+                        }))
+                {
+                    return Ok(Vec::new());
+                }
                 let mut reason = TaskIntentReason::read(reason)?;
                 let failures = reason.wait.as_ref().map_or(0, |wait| wait.failures);
                 let mut events = Vec::new();
@@ -1200,6 +1211,13 @@ mod runtime {
                     "UPDATE task_runtime_intents SET state=?2,reason=?3,updated_at=?4 WHERE op_id=?1",
                     params![scope.op_id, next_state, encode_runtime_json(&reason)?, now],
                 ).map_err(sql_error)?;
+                if work == TaskIntentWork::WorkspaceBase {
+                    super::super::coordination::sync_owner_wait_tx(
+                        tx, &format!("task-workspace:{}", scope.task),
+                        Some(&task_workspace_owner_wait(Some(retry_at_ms))), now,
+                    )?;
+                    return Ok(events);
+                }
                 if failures != 0 {
                     return Ok(events);
                 }
@@ -1620,12 +1638,9 @@ mod runtime {
                         "Task route entered a provider Hold",
                     ));
                 }
-                let (left, reserved, usd_left, unresolved) =
-                    super::tasks::budget_balance(tx, &scope.task)?;
-                let wall = left.saturating_sub(reserved);
-                if wall <= 0 || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
+                let Some(wall) = task_turn_wall_available(tx, &scope.task)? else {
                     return Ok(None);
-                }
+                };
                 let (_, workflow) = super::tasks::budget_workflow(tx)?;
                 let limit = wall
                     .unsigned_abs()
@@ -2254,9 +2269,10 @@ mod runtime {
                     && intent.attempt.status == AttemptStatus::Starting
                     && intent.attempt.budget_charge == BudgetCharge::Spent
                     && intent.attempt.native_work != NativeWorkEvidence::ConfirmedAbsent
-                    && start.op_id.starts_with("edit-resume-") && intent.initial_turn_op_id.is_none()
+                    && matches!(intent.dispatch_state, TaskDispatchState::Sending | TaskDispatchState::Unknown)
+                    && intent.continuation.is_some() && intent.initial_turn_op_id.is_none()
                 {
-                    // The resumed process exited before a turn was dispatched for the edited Task.
+                    // The resumed process exited before dispatching the continuation turn.
                     // Keep the previous Attempt charge and use the bounded resume failure path.
                     TaskExecutionEvent::LaunchRefused {
                         scope: start.clone(), route_failure: false,
@@ -2968,6 +2984,9 @@ mod workspaces {
                  WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND workspace_json IS NULL",
                 params![scope.task, scope.r#gen, scope.attempt_id, encode_json(input)?, now],
             ))?;
+            super::super::coordination::sync_owner_wait_tx(
+                tx, &format!("task-workspace:{}", scope.task), None, now,
+            )?;
             read_workspace(tx, scope)
         })
         }
@@ -3362,11 +3381,24 @@ pub struct TaskRuntimeIntent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TaskIntentWork {
     Dispatch,
+    WorkspaceBase,
     RevisionBoundary,
     Readback,
     RecoverStart,
     ExpireClaim,
     Archive,
+}
+
+pub(super) fn task_workspace_owner_wait(retry_at_ms: Option<i64>) -> core::api::OwnerWait {
+    core::api::OwnerWait {
+        reason: "task_workspace_base_unavailable".into(),
+        next_step: "Swarm will retry the approved origin/main fetch before reserving a Workspace."
+            .into(),
+        next_at_ms: retry_at_ms,
+        owner_action: Some(
+            "Check the Project's approved origin endpoint and its availability.".into(),
+        ),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3723,6 +3755,19 @@ pub(crate) fn persist_task_execution_transition_tx(
 ) -> Result<Vec<Event>> {
     let manager_failed = record_manager_exit_tx(tx, transition, now)?;
     super::tasks::apply_task_execution_state_tx(tx, &transition.state, now)?;
+    if transition
+        .state
+        .current_attempt
+        .as_ref()
+        .is_none_or(|attempt| attempt.status != AttemptStatus::Starting)
+    {
+        super::coordination::sync_owner_wait_tx(
+            tx,
+            &format!("task-workspace:{}", transition.state.task_id),
+            None,
+            now,
+        )?;
+    }
     if let Some(attempt) = &transition.state.current_attempt {
         let route_binding = encode_json(&attempt.route_binding)?;
         db!(tx.execute(
@@ -3874,17 +3919,22 @@ fn record_manager_exit_tx(
         .transpose()
 }
 
+fn task_turn_wall_available(conn: &Connection, task: &str) -> Result<Option<i64>> {
+    let (left, reserved, usd, unresolved) = budget_balance(conn, task)?;
+    let wall = left.saturating_sub(reserved);
+    Ok((wall > 0 && !unresolved && usd.is_none_or(|left| left > 0.0)).then_some(wall))
+}
+
 pub(super) fn task_check_continuation_on(
     conn: &Connection,
     task: &str,
     op_id: String,
     text: String,
 ) -> Result<core::TaskCheckContinuation> {
-    let (wall, _, usd, unresolved) = budget_balance(conn, task)?;
     Ok(core::TaskCheckContinuation {
         op_id,
         text,
-        wait_for_budget: wall <= 0 || usd.is_some_and(|left| left <= 0.0) || unresolved,
+        wait_for_budget: task_turn_wall_available(conn, task)?.is_none(),
     })
 }
 
@@ -4120,19 +4170,13 @@ fn task_held_edit_resume_on(
         Err(error) if error.code == ErrorCode::SourceIntegrity => return Ok(None),
         Err(error) => return Err(error),
     }
-    let (wall_left, wall_reserved, usd_left, unresolved) = budget_balance(tx, &state.task_id)?;
-    if wall_left <= wall_reserved || unresolved || usd_left.is_some_and(|left| left <= 0.0) {
-        return Ok(None);
-    }
-    Ok(Some((
-        runtime.attempt,
-        core::TaskCheckContinuation {
-            op_id: format!("edit-resume-{edit_id}"),
-            text: "The Owner updated the Task. Read the new Task definition before continuing."
-                .to_owned(),
-            wait_for_budget: false,
-        },
-    )))
+    let continuation = task_check_continuation_on(
+        tx,
+        &state.task_id,
+        format!("edit-resume-{edit_id}"),
+        "The Owner updated the Task. Read the new Task definition before continuing.".to_owned(),
+    )?;
+    Ok((!continuation.wait_for_budget).then_some((runtime.attempt, continuation)))
 }
 
 fn supersede_unsent_task_commands(

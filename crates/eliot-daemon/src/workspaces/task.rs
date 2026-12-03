@@ -1,4 +1,5 @@
 use super::*;
+use crate::git_actions::task_publication;
 use eliot_core::{CommandScope, ProcessIdentity, api::ProjectRegistrationView};
 use eliot_store::TaskWorkspaceCustody;
 
@@ -118,6 +119,7 @@ impl WorkspaceManager {
         registration: &ProjectRegistrationView,
         saved: Option<TaskWorkspaceCustody>,
         task_md: &str,
+        shutdown: watch::Receiver<bool>,
     ) -> Result<PathBuf> {
         scope.validate()?;
         let git = WorkspaceGit::new()?;
@@ -153,23 +155,50 @@ impl WorkspaceManager {
                     "Task repository registration changed",
                 ));
             }
+            let base_oid = if task_publication::origin_endpoint(registration).is_some() {
+                task_publication::fetch_workspace_base(
+                    &self.inner.data_root,
+                    registration,
+                    &frozen.base_oid,
+                    shutdown,
+                )
+                .await
+                .map_err(|error| error.with_where(task_publication::WORKSPACE_BASE_FAILURE))?
+            } else {
+                let (task, _) = self.inner.store.lock().await.task_definition(&scope.task)?;
+                if task.kind == eliot_core::api::TaskKind::Change {
+                    return Err(problem(
+                        ErrorCode::Unavailable,
+                        "Configure an approved origin publication endpoint for the change Task",
+                    )
+                    .with_where(task_publication::WORKSPACE_BASE_FAILURE));
+                }
+                frozen.base_oid
+            };
+            crate::automation::verify_project_registration(&self.inner.data_root, registration)
+                .await?;
             let input = WorkspacePreparationInput {
                 project: registration.id.clone(),
                 repo_path: frozen.repo_path,
                 repo_common_dir: frozen.repo_common_dir,
                 requested_branch: frozen.requested_branch,
                 base_ref: None,
-                base_oid: frozen.base_oid,
+                base_oid,
                 worktree_path: frozen.worktree_path,
                 frozen_setup: Vec::new(),
                 generated: None,
             };
-            let saved =
-                self.inner
-                    .store
-                    .lock()
-                    .await
-                    .reserve_task_workspace(scope, &input, now_ms())?;
+            let mut store = self.inner.store.lock().await;
+            if store
+                .get_project_registration("owner", &registration.id)?
+                .is_none_or(|current| current.revision != registration.revision)
+            {
+                return Err(problem(
+                    ErrorCode::StaleRevision,
+                    "Task Project registration changed before reserving its Workspace",
+                ));
+            }
+            let saved = store.reserve_task_workspace(scope, &input, now_ms())?;
             (input, saved.scope, false, None)
         };
         if input.project != registration.id
