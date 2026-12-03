@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::git_integration::IntegrationLease;
-use crate::scripts::process::{ProcessFailure, ProcessOutcome, run_integration_process};
+use crate::scripts::process::{
+    LocalProcessEnvironment, ProcessFailure, ProcessOutcome, run_integration_process,
+};
 use eliot_core::SecretPolicy;
-use eliot_store::TaskIntegrationStep;
+use eliot_store::{IntegrationRebuildInput, TaskIntegrationStep};
 use std::sync::Arc;
 
 const MAIN: &str = "refs/heads/main";
@@ -118,6 +120,253 @@ impl PublicationGit {
     }
 
     pub(crate) async fn squash(&mut self, step: &TaskIntegrationStep) -> Result<String> {
+        self.verify_candidate(step).await?;
+        let candidate = &step.candidate;
+        let task = &candidate.author.task;
+        let message = format!(
+            "Integrate task {task}\n\nSwarm-Task: {task}\nSwarm-Gen: {}\n",
+            candidate.author.r#gen
+        );
+        self.commit_tree(
+            &step.id,
+            &candidate.tree,
+            &candidate.base,
+            message.as_bytes(),
+        )
+        .await
+    }
+
+    pub(crate) async fn rebuild(
+        &mut self,
+        step: &TaskIntegrationStep,
+        base: &str,
+    ) -> Result<Option<IntegrationRebuildInput>> {
+        self.verify_candidate(step).await?;
+        let candidate = &step.candidate;
+        if !self.ancestor(&candidate.base, base).await? {
+            return Err(not_allowed(
+                "Origin main no longer descends from the checked base",
+            ));
+        }
+        let merge_base = format!("--merge-base={}", candidate.base);
+        let result = self
+            .run(&[
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                &merge_base,
+                base,
+                &candidate.commit,
+            ])
+            .await?;
+        if result.quiescent && !result.interrupted && result.exit_code == Some(1) {
+            return Ok(None);
+        }
+        let tree = one_line(&successful(result)?)?;
+        if !is_git_oid(&tree) {
+            return Err(unavailable("Git rebuild returned an invalid tree"));
+        }
+        let commit = self
+            .commit_tree(&step.id, &tree, base, b"Prepare rebuilt Task candidate\n")
+            .await?;
+        let (original_patch, rebuilt_patch) = tokio::try_join!(
+            self.patch_id(&candidate.base, &candidate.commit),
+            self.patch_id(base, &commit),
+        )?;
+        Ok(Some(IntegrationRebuildInput {
+            base: base.to_owned(),
+            tree,
+            commit,
+            original_patch,
+            rebuilt_patch,
+        }))
+    }
+
+    pub(crate) async fn rebuilt_paths(
+        &self,
+        input: &IntegrationRebuildInput,
+    ) -> Result<Vec<String>> {
+        let output = self
+            .require_success(&[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                &input.base,
+                &input.commit,
+                "--",
+            ])
+            .await?;
+        let paths = std::str::from_utf8(&output)
+            .map_err(|_| not_allowed("Rebuilt paths are not valid UTF-8"))?;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let paths = paths
+            .strip_suffix('\0')
+            .ok_or_else(|| unavailable("Rebuilt path listing is incomplete"))?;
+        Ok(paths.split('\0').map(str::to_owned).collect())
+    }
+
+    pub(crate) async fn prepare_check_checkout(
+        &self,
+        input: &IntegrationRebuildInput,
+    ) -> Result<PublicationGit> {
+        if ![&input.base, &input.tree, &input.commit]
+            .into_iter()
+            .all(|oid| is_git_oid(oid))
+        {
+            return Err(not_allowed("Rebuild checkout requires full Git object IDs"));
+        }
+        let view = self.view.join(format!("check-{}", Ulid::new()));
+        create_private_directory_new(&view)?;
+        let mut checkout = Self {
+            view,
+            shutdown: self.shutdown.clone(),
+            process: GitProcessContext {
+                toolchain: GitToolchain {
+                    program: self.process.toolchain.program.clone(),
+                    exec_path: self.process.toolchain.exec_path.clone(),
+                },
+                environment: self.process.environment.clone(),
+                helper: None,
+                protocol: "file".to_owned(),
+                binding: None,
+                integration_sender: None,
+                commit_date: None,
+            },
+        };
+        let template = format!(
+            "--template={}",
+            git_path_argument(&checkout.process.environment.template)?
+        );
+        let object_format = if input.commit.len() == 64 {
+            "--object-format=sha256"
+        } else {
+            "--object-format=sha1"
+        };
+        checkout
+            .require_success(&["init", "--quiet", &template, object_format])
+            .await?;
+        let dir = checkout.view.join(".git");
+        let objects = self
+            .process
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.object_directory.as_deref())
+            .ok_or_else(|| unavailable("Task publication object store is unavailable"))?;
+        let alternate = git_path_argument(objects)?;
+        if alternate.contains(['\r', '\n']) {
+            return Err(not_allowed(
+                "Git object store path contains an invalid delimiter",
+            ));
+        }
+        write_private_file_new(
+            &dir.join("objects/info/alternates"),
+            format!("{alternate}\n").as_bytes(),
+        )?;
+        checkout.process.binding = Some(GitProcessBinding {
+            git_dir: dir.clone(),
+            common_dir: dir,
+            work_tree: Some(checkout.view.clone()),
+            object_directory: None,
+        });
+        checkout
+            .require_success(&[
+                "checkout",
+                "--quiet",
+                "--detach",
+                "--no-recurse-submodules",
+                &input.commit,
+            ])
+            .await?;
+        checkout.verify_check_checkout(input).await?;
+        Ok(checkout)
+    }
+
+    pub(crate) fn check_process_environment(&self) -> Result<LocalProcessEnvironment> {
+        let mut environment = LocalProcessEnvironment::capture()?;
+        environment.set(
+            "GIT_CONFIG_GLOBAL",
+            git_path_argument(&self.process.environment.global_config)?,
+        );
+        environment.set("GIT_CONFIG_NOSYSTEM", "1");
+        environment.set("GIT_ATTR_NOSYSTEM", "1");
+        Ok(environment)
+    }
+
+    pub(crate) fn check_worktree(&self) -> Result<String> {
+        git_path_argument(&self.view)
+    }
+
+    pub(crate) async fn verify_check_checkout(
+        &self,
+        input: &IntegrationRebuildInput,
+    ) -> Result<()> {
+        ensure_no_reparse_path(&self.view)?;
+        ensure_no_reparse_path(&self.view.join(".git"))?;
+        let verified = self
+            .require_success(&["rev-parse", "HEAD", "HEAD^{tree}"])
+            .await?;
+        let expected = format!("{}\n{}", input.commit, input.tree);
+        if std::str::from_utf8(&verified).ok().map(str::trim_end) != Some(expected.as_str())
+            || !self
+                .require_success(&["status", "--porcelain", "-z", "--untracked-files=no"])
+                .await?
+                .is_empty()
+        {
+            return Err(not_allowed(
+                "Rebuild check workspace differs from its frozen input",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn patch_id(&self, base: &str, commit: &str) -> Result<Option<String>> {
+        let diff = self
+            .require_success(&[
+                "diff",
+                "-U0",
+                "--binary",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                base,
+                commit,
+                "--",
+            ])
+            .await?;
+        if diff.is_empty() {
+            return Ok(None);
+        }
+        let args = [OsString::from("patch-id"), OsString::from("--stable")];
+        let output = successful(
+            run_repository_command(
+                &self.process,
+                &self.view,
+                &args,
+                &diff,
+                operation_deadline(PUBLICATION_TIMEOUT_MS)?,
+                self.shutdown.clone(),
+            )
+            .await?,
+        )?;
+        let line = one_line(&output)?;
+        let (patch, source) = line
+            .split_once(' ')
+            .filter(|(patch, source)| is_git_oid(patch) && is_git_oid(source))
+            .ok_or_else(|| unavailable("Git could not identify the complete candidate patch"))?;
+        if source.bytes().any(|byte| byte != b'0') {
+            return Err(unavailable(
+                "Git returned a patch ID for an unexpected input",
+            ));
+        }
+        Ok(Some(patch.to_owned()))
+    }
+
+    async fn verify_candidate(&self, step: &TaskIntegrationStep) -> Result<()> {
         let candidate = &step.candidate;
         if ![&candidate.base, &candidate.tree, &candidate.commit]
             .into_iter()
@@ -136,23 +385,28 @@ impl PublicationGit {
                 "Task squash input differs from the checked Candidate",
             ));
         }
-        let id = Ulid::from_string(&step.id)
-            .map_err(|_| not_allowed("Task squash identity is invalid"))?;
+        Ok(())
+    }
+
+    async fn commit_tree(
+        &mut self,
+        id: &str,
+        tree: &str,
+        base: &str,
+        message: &[u8],
+    ) -> Result<String> {
+        let id =
+            Ulid::from_string(id).map_err(|_| not_allowed("Task squash identity is invalid"))?;
         self.process.commit_date = Some(format!("@{} +0000", id.timestamp_ms() / 1_000));
-        let task = &candidate.author.task;
-        let message = format!(
-            "Integrate task {task}\n\nSwarm-Task: {task}\nSwarm-Gen: {}\n",
-            candidate.author.r#gen
-        );
         let args = [
             "-c",
             "user.name=Eliot Swarm",
             "-c",
             "user.email=eliot@localhost",
             "commit-tree",
-            &candidate.tree,
+            tree,
             "-p",
-            &candidate.base,
+            base,
             "-F",
             "-",
         ]
@@ -161,13 +415,13 @@ impl PublicationGit {
             &self.process,
             &self.view,
             &args,
-            message.as_bytes(),
+            message,
             operation_deadline(PUBLICATION_TIMEOUT_MS)?,
             self.shutdown.clone(),
         )
         .await?;
         let oid = one_line(&successful(result)?)?;
-        if !is_git_oid(&oid) || oid == candidate.base {
+        if !is_git_oid(&oid) || oid == base {
             return Err(unavailable("Task squash returned an invalid commit"));
         }
         Ok(oid)
@@ -200,6 +454,12 @@ impl PublicationGit {
         if new_oid == tip {
             return Ok((tip.to_owned(), true));
         }
+        let observed = self.fetch_tip().await?;
+        let reachable = self.ancestor(new_oid, &observed).await?;
+        Ok((observed, reachable))
+    }
+
+    pub(crate) async fn fetch_tip(&self) -> Result<String> {
         let refspec = format!("+{MAIN}:{READBACK_REF}");
         self.require_success(&[
             "fetch",
@@ -211,9 +471,7 @@ impl PublicationGit {
             &refspec,
         ])
         .await?;
-        let observed = read_private_ref(&self.view, READBACK_REF)?;
-        let reachable = self.ancestor(new_oid, &observed).await?;
-        Ok((observed, reachable))
+        read_private_ref(&self.view, READBACK_REF)
     }
 
     pub(crate) async fn push(

@@ -329,18 +329,7 @@ impl Store {
             if !same_check(&current, run) {
                 return Ok(None);
             }
-            let key = core::task_revision_digest(
-                format!("{}:{environment_digest}", run.subject_key).as_bytes(),
-            );
-            let changed = db!(tx.execute(
-                "UPDATE check_runs AS run SET status='running',started_at=?3,subject_key=?4,
-                      attempt_n=(SELECT COALESCE(MAX(prior.attempt_n),0)+1 FROM check_runs prior
-                         WHERE prior.task_id=run.task_id AND prior.rev=run.rev AND prior.gen=run.gen
-                           AND prior.subject_key=?4 AND prior.check_id=run.check_id)
-                 WHERE id=?1 AND subject_key=?2 AND status='queued'",
-                params![run.id, run.subject_key, now, key],
-            ));
-            Ok((changed == 1).then_some(key))
+            begin_frozen_check_tx(tx, run, environment_digest, now)
         })?;
         if let Some(key) = binding {
             run.subject_key = key;
@@ -832,59 +821,10 @@ pub(super) fn integration_check_work_on(
     scope: &CommandScope,
     ids: &[String],
 ) -> Result<TaskCheckStep> {
-    if ids.is_empty() {
-        return Ok(TaskCheckStep::Empty);
-    }
-    let mut statement = db!(conn.prepare_cached(
-        "SELECT check_id,subject_key,command,status FROM check_runs
-         WHERE id=?1 AND task_id=?2 AND rev=?3 AND gen=?4 AND attempt_id=?5"
-    ));
-    let mut pending = 0;
-    let mut next = None;
-    for id in ids {
-        let row: Option<(String, String, String, String)> = db!(statement
-            .query_row(
-                params![id, scope.task, scope.rev, scope.r#gen, scope.attempt_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .optional());
-        let Some((check_id, subject_key, command, status)) = row else {
-            return Ok(TaskCheckStep::Missing(format!(
-                "Integration CheckRun {id} is missing."
-            )));
-        };
-        match status.as_str() {
-            "passed" => {}
-            "queued" | "running" => {
-                pending += 1;
-                if next.is_none() {
-                    next = Some(TaskCheckRun {
-                        id: id.clone(),
-                        check_id,
-                        subject_key,
-                        command: decode(&command)?,
-                        running: status == "running",
-                        last: false,
-                    });
-                }
-            }
-            _ => {
-                return Ok(TaskCheckStep::Missing(format!(
-                    "Integration CheckRun {id} has no usable passing evidence."
-                )));
-            }
-        }
-    }
-    Ok(match next {
-        Some(mut run) => {
-            run.last = pending == 1;
-            TaskCheckStep::Run(run)
-        }
-        None => TaskCheckStep::Empty,
-    })
+    read_required_run(conn, scope, ids, true)
 }
 
-pub(super) fn begin_integration_check_tx(
+pub(super) fn begin_frozen_check_tx(
     tx: &Transaction<'_>,
     run: &TaskCheckRun,
     environment_digest: &str,
@@ -1005,7 +945,7 @@ fn read_check_work(conn: &Connection, task: &str) -> Result<Option<TaskCheckWork
             ),
         },
         Some(ids) if ids.is_empty() => TaskCheckStep::Empty,
-        Some(ids) => read_required_run(conn, scope, ids)?,
+        Some(ids) => read_required_run(conn, scope, ids, false)?,
     };
     Ok(Some(TaskCheckWork { result, step }))
 }
@@ -1041,6 +981,7 @@ fn read_required_run(
     conn: &Connection,
     scope: &CommandScope,
     ids: &[String],
+    integration: bool,
 ) -> Result<TaskCheckStep> {
     let mut statement = db!(conn.prepare_cached(
         "SELECT check_id,subject_key,command,status FROM check_runs
@@ -1075,6 +1016,11 @@ fn read_required_run(
                     });
                 }
             }
+            "failed" if integration => {
+                return Ok(TaskCheckStep::Rejected(format!(
+                    "Required CheckRun {id} failed."
+                )));
+            }
             _ => {
                 return Ok(TaskCheckStep::Missing(format!(
                     "Required CheckRun {id} has no usable passing evidence."
@@ -1087,6 +1033,7 @@ fn read_required_run(
             run.last = pending == 1;
             TaskCheckStep::Run(run)
         }
+        None if integration => TaskCheckStep::Empty,
         None => TaskCheckStep::Missing(
             "Required CheckRuns finished without a Task settlement.".to_owned(),
         ),

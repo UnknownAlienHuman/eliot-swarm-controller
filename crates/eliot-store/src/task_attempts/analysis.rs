@@ -192,7 +192,7 @@ impl Store {
             }
             let summary = task_summary(tx,&scope.task)?;
             let value = TaskMutationResponse {id:request.id.clone(),task_id:summary.task_id,rev:summary.rev,
-                status:summary.status,budget_root_id:summary.budget_root_id,held_reason:summary.held_reason,plan_ready:summary.plan_ready};
+                status:summary.status,budget_root_id:summary.budget_root_id,held_reason:summary.held_reason,plan_ready:summary.plan_ready,edit_disposition:None};
             let receipt = VerdictReceipt::Recorded { response: value.clone(), verdict: Box::new(verdict) };
             insert_task_admission_tx(tx,&request.id,&principal,"task.verdict",&digest,&scope.task,&receipt,now)?;
             Ok(Change {value,events})

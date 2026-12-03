@@ -16,7 +16,7 @@ path = "crates/eliot-store/src/task_integration.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Persist frozen preparation, outgoing admissions, sender custody and authoritative readback."
+take = "Persist move-base preparation with its CheckRun intents, deferred controls, outgoing admissions, sender custody and authoritative readback."
 why = "IntegrationStep and Task outcomes share one serialized Store transaction."
 src = "checked"
 
@@ -25,7 +25,7 @@ path = "crates/eliot-daemon/src/router/task_publication.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Drive Task publication and recover its journal through the Git transport."
+take = "Drive the repository FIFO through merge tests, frozen checks and publication readback."
 why = "The Task queue and IntegrationStep are the durable inputs to the publication worker."
 src = "checked"
 
@@ -34,7 +34,7 @@ path = "crates/eliot-daemon/src/git_actions/task_publication.rs"
 fate = "keep"
 stage = 4
 target = "integrator.md"
-take = "Use the isolated Git transport for a verified expected-old main push and ancestry readback."
+take = "Use isolated Git for a pinned merge-tree and check checkout, verified expected-old main push and ancestry readback."
 why = "Task publication carries the journaled outgoing OID into a supervised Git process."
 src = "checked"
 

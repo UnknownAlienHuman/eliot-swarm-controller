@@ -659,6 +659,16 @@ impl TaskPlanRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub enum TaskEditDisposition {
+    AppliedRevision,
+    AcceptedPending,
+    FollowUpTaskId(String),
+    SuppressedByCancel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskMutationResponse {
     pub id: String,
@@ -668,6 +678,8 @@ pub struct TaskMutationResponse {
     pub budget_root_id: String,
     pub held_reason: Option<String>,
     pub plan_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_disposition: Option<TaskEditDisposition>,
 }
 
 impl TaskCreateRequest {
@@ -710,21 +722,60 @@ impl TaskEditRequest {
     pub fn validate_response(&self, reply: &TaskMutationResponse) -> Result<()> {
         if reply.id != self.id
             || reply.task_id != self.task_id
-            || self.expected_rev.checked_add(1) != Some(reply.rev)
-            || !matches!(
-                reply.status,
-                TaskStatus::Ready | TaskStatus::Claimed | TaskStatus::Running | TaskStatus::Held
-            )
-            || reply.held_reason.is_some() != (reply.status == TaskStatus::Held)
-            || reply
-                .held_reason
-                .as_deref()
-                .is_some_and(|reason| !valid_text(reason))
-            || (self.definition.mode == TaskMode::Aggregate && reply.status != TaskStatus::Held)
-            || reply.plan_ready
             || validate_ulid(&reply.budget_root_id).is_err()
         {
             return Err(invalid_reply());
+        }
+        match &reply.edit_disposition {
+            None | Some(TaskEditDisposition::AppliedRevision) => {
+                if self.expected_rev.checked_add(1) != Some(reply.rev)
+                    || !matches!(
+                        reply.status,
+                        TaskStatus::Ready
+                            | TaskStatus::Claimed
+                            | TaskStatus::Running
+                            | TaskStatus::Held
+                    )
+                    || reply.held_reason.is_some() != (reply.status == TaskStatus::Held)
+                    || reply
+                        .held_reason
+                        .as_deref()
+                        .is_some_and(|reason| !valid_text(reason))
+                    || (self.definition.mode == TaskMode::Aggregate
+                        && reply.status != TaskStatus::Held)
+                    || reply.plan_ready
+                {
+                    return Err(invalid_reply());
+                }
+            }
+            Some(TaskEditDisposition::AcceptedPending) => {
+                if reply.rev != self.expected_rev
+                    || !matches!(reply.status, TaskStatus::Integrating | TaskStatus::Held)
+                    || reply.plan_ready
+                    || reply
+                        .held_reason
+                        .as_deref()
+                        .is_some_and(|reason| !valid_text(reason))
+                {
+                    return Err(invalid_reply());
+                }
+            }
+            Some(TaskEditDisposition::FollowUpTaskId(child)) => {
+                if reply.rev != self.expected_rev
+                    || reply.status != TaskStatus::Done
+                    || validate_ulid(child).is_err()
+                {
+                    return Err(invalid_reply());
+                }
+            }
+            Some(TaskEditDisposition::SuppressedByCancel) => {
+                if reply.rev != self.expected_rev
+                    || !matches!(reply.status, TaskStatus::Done | TaskStatus::Cancelled)
+                    || reply.held_reason.is_some()
+                {
+                    return Err(invalid_reply());
+                }
+            }
         }
         Ok(())
     }

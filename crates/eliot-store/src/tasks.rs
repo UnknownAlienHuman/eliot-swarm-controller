@@ -111,6 +111,24 @@ pub(super) const PENDING_TASK_DONE: &str = "
       AND json_extract(e.data,'$.scope.attempt_id')=t.current_attempt_id";
 
 impl Store {
+    pub fn release_expired_integration_review_reservations(&mut self, now: i64) -> Result<()> {
+        self.task_write(|tx| {
+            db!(tx.execute(
+                "UPDATE tasks SET queue_ticket=0,updated_at=?1
+                 WHERE status='review' AND queue_ticket>0
+                   AND EXISTS(SELECT 1 FROM integration_steps s
+                     JOIN accepted_definitions workflow ON workflow.kind='workflow'
+                       AND workflow.revision=json_extract(tasks.result,'$.workflow_rev')
+                     WHERE s.id=json_extract(tasks.result,'$.scope.op_id')
+                       AND s.task_id=tasks.id AND s.rev=tasks.rev AND s.gen=tasks.gen
+                       AND s.kind='merge_test' AND s.state='done' AND s.outcome='rebased'
+                       AND s.updated_at <= ?1-60000*json_extract(workflow.definition,'$.limits.review_ttl_min'))",
+                [now],
+            ));
+            Ok(())
+        })
+    }
+
     pub fn task_aggregate_work_keys(&self) -> Result<Vec<String>> {
         self.ensure_committed_reads()?;
         let sql = format!(
@@ -340,6 +358,7 @@ impl Store {
                     budget_root_id: request.id.clone(),
                     held_reason: held_reason.map(str::to_owned),
                     plan_ready: false,
+                    edit_disposition: None,
                 })
             },
         )
@@ -397,6 +416,17 @@ impl Store {
             db!(insert_write_tx(
                 tx, id, principal, method, &digest, "null", now
             ));
+            let deferred_edit = method == "task.edit"
+                && matches!(
+                    value.edit_disposition,
+                    Some(eliot_core::api::TaskEditDisposition::AcceptedPending)
+                );
+            let receipt = if deferred_edit {
+                json!({"response": value, "request": request})
+            } else {
+                serde_json::to_value(&value)
+                    .map_err(|_| Error::new(ErrorCode::Internal, "Task receipt encoding failed"))?
+            };
             insert_task_admission_tx(
                 tx,
                 id,
@@ -404,11 +434,13 @@ impl Store {
                 method,
                 &digest,
                 &value.task_id,
-                &value,
+                &receipt,
                 now,
             )?;
             let kind = if method == "task.create" {
                 "task.created"
+            } else if deferred_edit {
+                "task.edit_pending"
             } else {
                 "task.edited"
             };
@@ -1466,11 +1498,6 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
             "Wait for the required permission.",
             Some("Review the reported operation and grant the required permission if appropriate."),
         ),
-        "integration_failed" => (
-            reason,
-            "Reconcile the recorded integration step with the remote branch.",
-            Some("Inspect the integration receipt and resolve any reported remote failure."),
-        ),
         _ => (
             reason,
             "Wait until the recorded Task blocker is resolved.",
@@ -1654,7 +1681,18 @@ pub(super) fn replay<T: serde::de::DeserializeOwned>(
             "Task operation id is already bound to another principal, method or request",
         ));
     }
-    Ok(Some(decode(&receipt)?))
+    let value: Value = decode(&receipt)?;
+    let value = if method == "task.edit" {
+        value.get("response").cloned().unwrap_or(value)
+    } else {
+        value
+    };
+    Ok(Some(serde_json::from_value(value).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task admission receipt is invalid",
+        )
+    })?))
 }
 
 pub(super) fn require_registered_task_project(conn: &Connection, project_id: &str) -> Result<()> {
@@ -1848,8 +1886,54 @@ pub(super) fn edit_task_definition_tx(
         budget_root_id: task.budget_root_id,
         held_reason: execution.state.held_reason.clone(),
         plan_ready: task.plan_ready && !reset_plan,
+        edit_disposition: None,
     };
     Ok((response, execution))
+}
+
+pub(super) fn task_has_open_integration_tx(tx: &Transaction<'_>, task: &str) -> Result<bool> {
+    Ok(db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM integration_steps
+             WHERE task_id=?1 AND state IN ('planned','sending','unknown'))",
+        [task],
+        |row| row.get(0),
+    )))
+}
+
+pub(super) fn task_pending_kind_tx(tx: &Transaction<'_>, task: &str, kind: &str) -> Result<bool> {
+    Ok(db!(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM json_each(pending)
+             WHERE json_extract(value,'$.kind')=?2) FROM tasks WHERE id=?1",
+        params![task, kind],
+        |row| row.get(0),
+    )))
+}
+
+pub(super) fn task_pending_edit_id_tx(tx: &Transaction<'_>, task: &str) -> Result<Option<String>> {
+    Ok(db!(tx.query_row(
+        "SELECT pending_edit_id FROM tasks WHERE id=?1",
+        [task],
+        |row| row.get(0),
+    )))
+}
+
+pub(super) fn append_task_pending_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    value: &Value,
+    now: i64,
+) -> Result<()> {
+    let raw: String = db!(
+        tx.query_row("SELECT pending FROM tasks WHERE id=?1", [task], |row| row
+            .get(0))
+    );
+    let mut pending: Vec<Value> = decode(&raw)?;
+    pending.push(value.clone());
+    db!(tx.execute(
+        "UPDATE tasks SET pending=?2,updated_at=?3 WHERE id=?1",
+        params![task, encode_json(&pending)?, now],
+    ));
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2748,6 +2832,292 @@ pub(super) fn set_publication_result_tx(
     Ok(())
 }
 
+/// Update the verified publication result without changing lifecycle state.
+/// The integration journal owns the state transition; this helper owns the
+/// Task result column so settlement cannot accidentally rewrite other fields.
+pub(super) fn set_integration_task_result_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    result: Option<&TaskResult>,
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE tasks SET result=?2 WHERE id=?1",
+        params![task, result.map(encode_json).transpose()?],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::NotFound,
+            "Task disappeared during integration settlement",
+        ));
+    }
+    Ok(())
+}
+
+/// Apply one retained integration control after its journal has settled.
+/// The caller must have already marked a published Task done and recorded its
+/// merged OID; this helper never rolls that fact back.
+pub(super) fn settle_deferred_integration_controls_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    published: bool,
+    now: i64,
+) -> Result<Option<Event>> {
+    let (pending_raw, pending_edit): (String, Option<String>) = db!(tx.query_row(
+        "SELECT pending,pending_edit_id FROM tasks WHERE id=?1",
+        [task],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ));
+    let pending: Vec<Value> = decode(&pending_raw)?;
+    let cancel = pending
+        .iter()
+        .find(|item| item.get("kind").and_then(Value::as_str) == Some("cancel"));
+    let stop = pending.iter().any(|item| {
+        item.as_str()
+            .or_else(|| item.get("kind").and_then(Value::as_str))
+            == Some("owner_stop")
+    });
+    if cancel.is_none() && pending_edit.is_none() && !stop {
+        return Ok(None);
+    }
+    let cancel_id = cancel
+        .and_then(|item| item.get("id"))
+        .and_then(Value::as_str);
+    if published {
+        if let Some(cancel_id) = cancel_id {
+            if let Some(edit_id) = pending_edit.as_deref() {
+                suppress_pending_edit_receipt_tx(tx, edit_id, TaskStatus::Done)?;
+            }
+            db!(tx.execute(
+                "UPDATE tasks SET pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
+                params![task, now],
+            ));
+            return insert_daemon_event(
+                tx,
+                now,
+                "task.integration_cancel_suppressed",
+                "task",
+                None,
+                None,
+                json!({"task_id":task,"cancel_id":cancel_id,"edit_id":pending_edit}),
+            )
+            .map(Some);
+        }
+        let Some(edit_id) = pending_edit else {
+            db!(tx.execute("UPDATE tasks SET pending='[]' WHERE id=?1", [task]));
+            return insert_daemon_event(
+                tx,
+                now,
+                "task.integration_stop_after_merge",
+                "task",
+                None,
+                None,
+                json!({"task_id":task}),
+            )
+            .map(Some);
+        };
+        let raw: String = db!(tx.query_row(
+            "SELECT receipt FROM task_admissions WHERE id=?1 AND method='task.edit'",
+            [edit_id.as_str()],
+            |row| row.get(0),
+        ));
+        let wrapper: Value = decode(&raw)?;
+        let request: TaskEditRequest =
+            serde_json::from_value(wrapper["request"].clone()).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Pending Task edit payload is invalid",
+                )
+            })?;
+        let parent = task_summary(tx, task)?;
+        let child_id = ulid::Ulid::new().to_string();
+        insert_task_plan_child_tx(tx, &parent, &child_id, &request.definition, now)?;
+        let (attempts, wall_ms, usd): (i64, i64, Option<f64>) = db!(tx.query_row(
+            "SELECT attempts_left,wall_left_ms,usd_left FROM tasks WHERE id=?1",
+            [task],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ));
+        transfer_task_plan_budget_tx(
+            tx,
+            task,
+            &child_id,
+            TaskPlanBudget {
+                attempts,
+                wall_ms,
+                usd: usd.unwrap_or_default(),
+            },
+            &edit_id,
+            now,
+        )?;
+        if stop {
+            apply_deferred_owner_stop_tx(tx, &child_id, "ready", now)?;
+        }
+        let mut receipt: TaskMutationResponse = serde_json::from_value(wrapper["response"].clone())
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Pending Task edit receipt is invalid",
+                )
+            })?;
+        receipt.rev = parent.rev;
+        receipt.status = TaskStatus::Done;
+        receipt.held_reason = None;
+        receipt.edit_disposition = Some(eliot_core::api::TaskEditDisposition::FollowUpTaskId(
+            child_id.clone(),
+        ));
+        db!(tx.execute(
+            "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
+            params![edit_id, encode_json(&receipt)?],
+        ));
+        db!(tx.execute(
+            "UPDATE tasks SET pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
+            params![task, now],
+        ));
+        return insert_daemon_event(
+            tx,
+            now,
+            "task.integration_follow_up_created",
+            "task",
+            None,
+            None,
+            json!({"task_id":task,"edit_id":edit_id,"follow_up_task_id":child_id}),
+        )
+        .map(Some);
+    }
+
+    if let Some(cancel_id) = cancel_id {
+        if let Some(edit_id) = pending_edit.as_deref() {
+            suppress_pending_edit_receipt_tx(tx, edit_id, TaskStatus::Cancelled)?;
+        }
+        db!(tx.execute(
+            "UPDATE tasks SET status='cancelled',held_reason=NULL,queue_ticket=0,pending='[]',pending_edit_id=NULL,updated_at=?2 WHERE id=?1",
+            params![task, now],
+        ));
+        sync_task_wait_tx(tx, task, None, now)?;
+        return insert_daemon_event(
+            tx,
+            now,
+            "task.integration_cancel_applied",
+            "task",
+            None,
+            None,
+            json!({"task_id":task,"cancel_id":cancel_id,"edit_id":pending_edit}),
+        )
+        .map(Some);
+    }
+    let Some(edit_id) = pending_edit else {
+        apply_deferred_owner_stop_tx(tx, task, "queued", now)?;
+        return insert_daemon_event(
+            tx,
+            now,
+            "task.integration_stop_applied",
+            "task",
+            None,
+            None,
+            json!({"task_id":task}),
+        )
+        .map(Some);
+    };
+    let raw: String = db!(tx.query_row(
+        "SELECT receipt FROM task_admissions WHERE id=?1 AND method='task.edit'",
+        [edit_id.as_str()],
+        |row| row.get(0),
+    ));
+    let wrapper: Value = decode(&raw)?;
+    let request: TaskEditRequest =
+        serde_json::from_value(wrapper["request"].clone()).map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Pending Task edit payload is invalid",
+            )
+        })?;
+    request.definition.validate()?;
+    let parent = task_summary(tx, task)?;
+    let rev = parent
+        .rev
+        .checked_add(1)
+        .ok_or_else(|| Error::new(ErrorCode::Unavailable, "Task revision limit reached"))?;
+    db!(tx.execute(
+        "UPDATE tasks SET rev=?2,status='ready',held_reason=NULL,prev_status=NULL,request=?3,scope=?4,kind=?5,review=?6,depends=?7,result=NULL,gate_wait=NULL,queue_ticket=0,current_attempt_id=NULL,pending='[]',pending_edit_id=NULL,updated_at=?8 WHERE id=?1 AND rev=?9",
+        params![task, rev, request.definition.source_request, encode_json(&request.definition.scope)?, enum_text(request.definition.kind)?, request.definition.review.unwrap_or(parent.review), encode_json(&request.definition.depends)?, now, parent.rev],
+    ));
+    insert_revision(tx, task, rev, Some(parent.rev), &request.definition)?;
+    if stop {
+        apply_deferred_owner_stop_tx(tx, task, "ready", now)?;
+    } else {
+        sync_task_wait_tx(tx, task, None, now)?;
+    }
+    let mut receipt: TaskMutationResponse = serde_json::from_value(wrapper["response"].clone())
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Pending Task edit receipt is invalid",
+            )
+        })?;
+    receipt.rev = rev;
+    receipt.status = if stop {
+        TaskStatus::Held
+    } else {
+        TaskStatus::Ready
+    };
+    receipt.held_reason = stop.then(|| "blocked:owner_stop".to_owned());
+    receipt.edit_disposition = Some(eliot_core::api::TaskEditDisposition::AppliedRevision);
+    db!(tx.execute(
+        "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
+        params![edit_id, encode_json(&receipt)?]
+    ));
+    insert_daemon_event(
+        tx,
+        now,
+        "task.integration_edit_applied",
+        "task",
+        None,
+        None,
+        json!({"task_id":task,"edit_id":edit_id,"rev":rev}),
+    )
+    .map(Some)
+}
+
+fn apply_deferred_owner_stop_tx(
+    tx: &Transaction<'_>,
+    task: &str,
+    previous: &str,
+    now: i64,
+) -> Result<()> {
+    db!(tx.execute(
+        "UPDATE tasks SET status='held',held_reason='blocked:owner_stop',prev_status=?2,
+                 queue_ticket=0,pending='[]',pending_edit_id=NULL,updated_at=?3 WHERE id=?1",
+        params![task, previous, now],
+    ));
+    sync_task_wait_tx(tx, task, Some("blocked:owner_stop"), now)
+}
+
+fn suppress_pending_edit_receipt_tx(
+    tx: &Transaction<'_>,
+    edit_id: &str,
+    status: TaskStatus,
+) -> Result<()> {
+    let raw: String = db!(tx.query_row(
+        "SELECT receipt FROM task_admissions WHERE id=?1 AND method='task.edit'",
+        [edit_id],
+        |row| row.get(0),
+    ));
+    let wrapper: Value = decode(&raw)?;
+    let mut response = wrapper.get("response").cloned().ok_or_else(|| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Pending Task edit wrapper is invalid",
+        )
+    })?;
+    response["edit_disposition"] = json!(eliot_core::api::TaskEditDisposition::SuppressedByCancel);
+    response["status"] = json!(status);
+    response["held_reason"] = Value::Null;
+    db!(tx.execute(
+        "UPDATE task_admissions SET receipt=?2 WHERE id=?1",
+        params![edit_id, encode_json(&response)?],
+    ));
+    Ok(())
+}
+
 pub(super) fn record_review_decision_tx(
     tx: &Transaction<'_>,
     task: &str,
@@ -2986,7 +3356,7 @@ fn insert_revision(
     Ok(())
 }
 
-fn check_dependencies(tx: &Transaction<'_>, id: &str, depends: &[String]) -> Result<()> {
+pub(super) fn check_dependencies(tx: &Transaction<'_>, id: &str, depends: &[String]) -> Result<()> {
     if depends.is_empty() {
         return Ok(());
     }

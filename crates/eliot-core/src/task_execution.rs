@@ -589,6 +589,8 @@ pub enum TaskExecutionEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntegrationTaskOutcome {
+    Rebased { review: bool },
+    Rejected,
     Published,
     LeaseLost,
     Unknown,
@@ -926,6 +928,27 @@ pub fn reduce_task_execution(
                 ));
             }
             match (outcome, reconciling) {
+                (IntegrationTaskOutcome::Rebased { review }, false) => {
+                    state.status = if *review {
+                        TaskStatus::Review
+                    } else {
+                        TaskStatus::Queued
+                    };
+                    state.held_reason = None;
+                }
+                (IntegrationTaskOutcome::Rejected, false) => {
+                    state.status = TaskStatus::Ready;
+                    state.held_reason = None;
+                    state.current_attempt = None;
+                }
+                (
+                    IntegrationTaskOutcome::Rebased { .. } | IntegrationTaskOutcome::Rejected,
+                    true,
+                ) => {
+                    return Err(invalid_transition(
+                        "Local preparation requires the active integration",
+                    ));
+                }
                 (IntegrationTaskOutcome::Published, _) => {
                     state.status = TaskStatus::Done;
                     state.held_reason = None;
