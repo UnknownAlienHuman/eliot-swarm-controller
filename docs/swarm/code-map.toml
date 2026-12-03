@@ -4608,12 +4608,13 @@ target = "plugins/opencode.md"
 take = "взять prompt_with_delivery и interrupt; удалить resume-доказательства (host.rs:1728-2610) и steer_input_removed (:3509); steer_input_removed (host.rs:3509) убирается здесь, не в events.rs"
 why = "reuse-map: переписать хост OpenCode; второй харнесс первой волны (этап 6)"
 src = "reuse-map"
+edits = [{ stage = 10, what = "Replace selected integration transfer in both the isolated model reader and the owned server start/resume path only after the OpenCode replacement is qualified. Keep explicit credential selection and the separate local-provider path.", refs = ["plugins/opencode/src/host.rs:2-15", "plugins/opencode/src/host.rs:351", "plugins/opencode/src/host.rs:874-887", "plugins/opencode/src/host.rs:1232-1235", "plugins/opencode/src/host.rs:3905-3933"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration", "start_auth_selector", "launch_start_session"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/auth.rs"
 fate = "delete"
 stage = 10
-why = "перенос учётных данных из канонического файла в изолированный: сырой ключ в файле авторизации уходит с шлюзом подстановки (migration, этап 10); до этого — названное исключение правила 10 security.md, критерий этапа 0 его не касается"
+why = "The isolated native-login transfer is the explicit security.md exception. Retire this file only after a working OpenCode replacement covers its callers in Stage 10."
 src = "checked"
 edits = [{ stage = 0, what = "quota_credential_for/quota_credential и импорт BoundedReadError удаляются вместе с веткой opencode-go; изоляционный код auth.rs остаётся до этапа 10", refs = ["plugins/opencode/src/native/auth.rs:43", "plugins/opencode/src/native/auth.rs:679-770", "plugins/opencode/src/quota.rs:53-55"], symbols = ["quota_credential_for", "quota_credential", "BoundedReadError"] }]
 
@@ -4887,7 +4888,7 @@ target = "plugins/opencode.md"
 take = "capability declaration сохраняется с Console selector opencode; устаревший opencode-go получает unsupported"
 why = "opencode-go quota/export удаляется на этапе 0, но Console route и адаптер остаются"
 src = "checked"
-edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs" }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
+edits = [{ stage = 10, what = "Move the native auth-list arguments and argv construction here before removing the isolation transfer module. Preserve the Console auth-list capability.", refs = ["plugins/opencode/src/capabilities.rs:26", "plugins/opencode/src/capabilities.rs:35"], symbols = ["LIST_ARGUMENTS", "list_argv"] }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/mod.rs"
@@ -4897,7 +4898,7 @@ target = "plugins/opencode.md"
 take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
 why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
-edits = [{ stage = 10, what = "pub(crate) mod auth; (native/mod.rs:1) убирается вместе с native/auth.rs (этап 10)" }]
+edits = [{ stage = 10, what = "Remove the auth module declaration and transfer re-exports after all users move to the working replacement.", refs = ["plugins/opencode/src/native/mod.rs:1", "plugins/opencode/src/native/mod.rs:11-13"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/server.rs"
@@ -4907,7 +4908,7 @@ target = "plugins/opencode.md"
 take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
 why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
-edits = [{ stage = 10, what = "use crate::native::{...auth::AuthSetup} (server.rs:51) и поле auth: Option<AuthSetup> (server.rs:318) переходят на шлюз подстановки до удаления native/auth.rs (этап 10)" }]
+edits = [{ stage = 10, what = "Move the launch credential setup and pre-serve transfer to the qualified replacement before removing native/auth.rs. Preserve typed start outcomes and the separate local-provider path.", refs = ["plugins/opencode/src/native/server.rs:52-56", "plugins/opencode/src/native/server.rs:319", "plugins/opencode/src/native/server.rs:560-606"], symbols = ["AuthSetup", "AuthTransfer", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/settings_ui.rs"
