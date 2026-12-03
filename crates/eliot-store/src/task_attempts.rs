@@ -28,9 +28,10 @@ use eliot_core::{
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
         TaskBudgetApproveRequest, TaskBudgetView, TaskCancelRequest, TaskDefinition,
-        TaskEditRequest, TaskManagerStartRequest, TaskManagerStartResponse, TaskMode,
-        TaskMutationResponse, TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanStatus,
-        TaskStatus, WorkflowDefinition,
+        TaskEditRequest, TaskGateDecisionRequest, TaskGateSubject, TaskGateView,
+        TaskManagerStartRequest, TaskManagerStartResponse, TaskMode, TaskMutationResponse,
+        TaskPlanChild, TaskPlanRequest, TaskPlanResponse, TaskPlanStatus, TaskStatus,
+        WorkflowDefinition,
     },
     reduce_task_execution,
 };
@@ -632,34 +633,7 @@ fn require_task_terminal_turn<'a>(
     pending_source: Option<&CommandScope>,
     pending: impl IntoIterator<Item = &'a core::TaskSourceBatch>,
 ) -> Result<()> {
-    let (turn, state, runtime_id, possible_new_turn): (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        bool,
-    ) = db!(conn.query_row(
-        "SELECT c.turn_id,c.turn_start_state,
-                 (SELECT i.op_id FROM task_runtime_intents i WHERE i.task_id=c.task_id
-                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
-                  ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1),
-                 (EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.task_id=c.task_id
-                    AND s.attempt_id=c.attempt_id AND s.state IN ('sending','unknown'))
-                  OR EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
-                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='revision_changed'
-                    AND i.state IN ('sending','unknown')))
-         FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
-        params![scope.task, scope.r#gen, scope.attempt_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ));
-    let missing = || {
-        Error::new(
-            ErrorCode::ProcessCustodyUnproven,
-            "The exact Task turn terminal outcome is unproven. Retain the original native session and source journal for readback",
-        )
-    };
-    if possible_new_turn || matches!(state.as_deref(), Some("sending" | "unknown")) {
-        return Err(missing());
-    }
+    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
     let Some(turn) = turn else {
         return if matches!(
             state.as_deref(),
@@ -667,13 +641,13 @@ fn require_task_terminal_turn<'a>(
         ) {
             Ok(())
         } else {
-            Err(missing())
+            Err(unproven_task_terminal_turn())
         };
     };
-    let runtime_id = runtime_id.ok_or_else(missing)?;
+    let runtime_id = runtime_id.ok_or_else(unproven_task_terminal_turn)?;
     let committed: bool = db!(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND task_gen=?2 AND attempt_id=?3
-          AND runtime_id=?4 AND source='runtime' AND kind='turn.completed'
+          AND runtime_id=?4 AND source IN ('runtime','native_readback') AND kind='turn.completed'
           AND json_extract(data,'$.turn_id')=?5
           AND json_extract(data,'$.outcome') IN ('success','failure','interrupted'))",
         params![scope.task, scope.r#gen, scope.attempt_id, runtime_id, turn],
@@ -682,7 +656,7 @@ fn require_task_terminal_turn<'a>(
     let mut pending_terminal = false;
     if let Some(source) = pending_source {
         if source.op_id != runtime_id || source.execution_scope() != scope.execution_scope() {
-            return Err(missing());
+            return Err(unproven_task_terminal_turn());
         }
         for batch in pending {
             require_task_source_scope_on(conn, source, &batch.scope)?;
@@ -699,12 +673,98 @@ fn require_task_terminal_turn<'a>(
     if committed || pending_terminal {
         Ok(())
     } else {
-        Err(missing())
+        Err(unproven_task_terminal_turn())
     }
+}
+
+fn unproven_task_terminal_turn() -> Error {
+    Error::new(
+        ErrorCode::ProcessCustodyUnproven,
+        "The exact Task turn terminal outcome is unproven. Retain the original native session and source journal for readback",
+    )
+}
+
+type TaskTurnBinding = (Option<String>, Option<String>, Option<String>);
+
+fn task_terminal_turn_binding(conn: &Connection, scope: &CommandScope) -> Result<TaskTurnBinding> {
+    let (turn, state, runtime_id, possible_new_turn): (_, Option<String>, _, bool) = db!(conn
+        .query_row(
+            "SELECT c.turn_id,c.turn_start_state,
+                 (SELECT i.op_id FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='start'
+                  ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1),
+                 (EXISTS(SELECT 1 FROM task_detector_steers s WHERE s.task_id=c.task_id
+                    AND s.attempt_id=c.attempt_id AND s.state IN ('sending','unknown'))
+                  OR EXISTS(SELECT 1 FROM task_runtime_intents i WHERE i.task_id=c.task_id
+                    AND i.gen=c.gen AND i.attempt_id=c.attempt_id AND i.kind='revision_changed'
+                    AND i.state IN ('sending','unknown')))
+         FROM task_attempt_custody c WHERE c.task_id=?1 AND c.gen=?2 AND c.attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ));
+    if possible_new_turn || matches!(state.as_deref(), Some("sending" | "unknown")) {
+        return Err(unproven_task_terminal_turn());
+    }
+    Ok((turn, state, runtime_id))
 }
 
 fn task_custody_wait_thread(scope: &CommandScope) -> String {
     format!("task-custody:{}", scope.attempt_id)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TaskTerminalReadback {
+    pub runtime: CommandScope,
+    pub harness: String,
+    pub native_scope: String,
+    pub native_ref: String,
+    pub turn_id: String,
+    pub executable: Option<RouteExecutableIdentity>,
+}
+
+fn task_terminal_readback_on(
+    conn: &Connection,
+    scope: &CommandScope,
+    original: Option<&CommandScope>,
+    process: &ProcessIdentity,
+) -> Result<Option<TaskTerminalReadback>> {
+    let (turn, state, runtime_id) = task_terminal_turn_binding(conn, scope)?;
+    let (Some(turn_id), Some("applied"), Some(runtime_id)) = (turn, state.as_deref(), runtime_id)
+    else {
+        return Ok(None);
+    };
+    let encoded: String = db!(conn.query_row(
+        "SELECT scope_json FROM task_runtime_intents WHERE op_id=?1",
+        [&runtime_id],
+        |row| row.get(0),
+    ));
+    let runtime: CommandScope = runtime::decode_runtime_json(&encoded)?;
+    if runtime.execution_scope() != scope.execution_scope()
+        || original.is_some_and(|original| *original != runtime)
+    {
+        return Err(unproven_task_terminal_turn());
+    }
+    let start = runtime::load_task_runtime_intent_on(conn, &runtime)?
+        .ok_or_else(unproven_task_terminal_turn)?;
+    let harness = start.attempt.route_binding.harness;
+    if start.process_identity.as_ref() != Some(process)
+        || core::api::HarnessCapabilities::of(&harness)
+            .frozen_store_environment
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(start
+        .native_scope
+        .zip(start.native_ref)
+        .map(|(native_scope, native_ref)| TaskTerminalReadback {
+            runtime,
+            harness,
+            native_scope,
+            native_ref,
+            turn_id,
+            executable: start.qualified_executable,
+        }))
 }
 
 mod runtime {
@@ -1428,7 +1488,7 @@ mod runtime {
                         &task_custody_wait_thread(scope),
                         Some(&core::api::OwnerWait {
                             reason: "task_custody_unproven".into(),
-                            next_step: "Swarm will recheck the exact Attempt and retain its Workspace and capacity reservation until custody is proven closed.".into(),
+                            next_step: "Swarm will recheck the exact Attempt, including retained native history when available. Its Workspace and capacity stay reserved until custody closes.".into(),
                             next_at_ms: Some(retry_at_ms),
                             owner_action: Some(format!("{detail}. Preserve the Workspace, native session, and original Runtime journal for readback.")),
                         }),
@@ -3921,7 +3981,7 @@ pub struct TaskClaimInput {
     pub external_blockers: Vec<ClaimBlocker>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskClaimOutcome {
     pub task: TaskMutationResponse,
@@ -4183,7 +4243,7 @@ pub(super) fn owner_inbox_task_waits(
                         .as_ref()
                         .map_or(changed_at_ms, |value| value.changed_at_ms),
                     next_step: if unresolved_custody {
-                        "The Workspace and account slot stay reserved until custody is proven closed."
+                        "Swarm will recheck the original Runtime and exact turn, including retained native history when available. The Workspace and account slot stay reserved until custody closes."
                             .to_owned()
                     } else if waiting_on_runtime {
                         "Swarm will recheck the blocked operation after its retry delay.".to_owned()
@@ -4682,6 +4742,19 @@ fn persist_task_edit_tx(
     Ok(())
 }
 
+fn apply_task_edit_tx(
+    tx: &Transaction<'_>,
+    request: &TaskEditRequest,
+    now: i64,
+) -> Result<TaskMutationResponse> {
+    let (receipt, execution) =
+        super::tasks::edit_task_definition_tx(tx, request, now, |definition, unmet_dependency| {
+            edit_task_execution_tx(tx, request, definition, unmet_dependency)
+        })?;
+    persist_task_edit_tx(tx, &execution, request.expected_rev, now)?;
+    Ok(receipt)
+}
+
 fn authorize_edited_attempt_tx(
     tx: &Transaction<'_>,
     attempt: &TaskAttempt,
@@ -4699,6 +4772,192 @@ fn authorize_edited_attempt_tx(
         ],
     ));
     supersede_unsent_task_commands(tx, attempt, now)
+}
+
+pub(super) fn verdict_task_gate_on(conn: &Connection, task: &str) -> Result<Option<TaskGateView>> {
+    if let Some(gate) = super::tasks::review_task_gate_on(conn, task)? {
+        return Ok(Some(gate));
+    }
+    analysis::analysis_task_gate_on(conn, task)
+}
+
+pub(super) fn decide_verdict_gate_tx(
+    tx: &Transaction<'_>,
+    request: &TaskGateDecisionRequest,
+    now: i64,
+    events: &mut Vec<Event>,
+) -> Result<bool> {
+    let Some(gate) =
+        verdict_task_gate_on(tx, &request.task_id)?.filter(|gate| gate.id == request.gate_id)
+    else {
+        return Ok(false);
+    };
+    if gate.rev != request.expected_rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task Gate revision changed",
+        ));
+    }
+    events.extend(match gate.subject {
+        TaskGateSubject::AcceptReview { result, verdict_id } => {
+            analysis::apply_review_gate_tx(tx, request, &result, verdict_id.as_deref(), now)?
+        }
+        TaskGateSubject::AnalysisVerdict {
+            subject,
+            verdict_id,
+            analyst_attempt_id,
+            ..
+        } => analysis::apply_analysis_gate_tx(
+            tx,
+            request,
+            &subject,
+            &verdict_id,
+            &analyst_attempt_id,
+            now,
+        )?,
+        _ => return Ok(false),
+    });
+    Ok(true)
+}
+
+pub(super) fn decide_dependency_gate_tx(
+    tx: &Transaction<'_>,
+    request: &TaskGateDecisionRequest,
+    now: i64,
+) -> Result<bool> {
+    let Some(gate) = super::tasks::dependency_task_gate_on(tx, &request.task_id)?
+        .filter(|gate| gate.id == request.gate_id)
+    else {
+        return Ok(false);
+    };
+    if gate.rev != request.expected_rev || task_summary(tx, &gate.task_id)?.rev != gate.rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Dependency Gate revision changed",
+        ));
+    }
+    let TaskGateSubject::Dependency {
+        edit_id,
+        definition_digest,
+        depends,
+    } = gate.subject
+    else {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Invalid persisted dependency Gate",
+        ));
+    };
+    apply_dependency_gate_tx(tx, request, &edit_id, &definition_digest, &depends, now)?;
+    Ok(true)
+}
+
+fn changes_task_dependencies_on(conn: &Connection, request: &TaskEditRequest) -> Result<bool> {
+    let mut current = super::tasks::task_dependencies_on(conn, &request.task_id)?;
+    let mut proposed = request.definition.depends.clone();
+    current.sort_unstable();
+    proposed.sort_unstable();
+    Ok(current != proposed)
+}
+
+fn dependency_definition_digest(request: &TaskEditRequest) -> Result<String> {
+    Ok(core::task_revision_digest(
+        encode_json(&request.definition)?.as_bytes(),
+    ))
+}
+
+fn pending_task_edit_response(task: &core::api::TaskSummary, id: &str) -> TaskMutationResponse {
+    TaskMutationResponse {
+        id: id.to_owned(),
+        task_id: task.task_id.clone(),
+        rev: task.rev,
+        status: task.status,
+        budget_root_id: task.budget_root_id.clone(),
+        held_reason: task.held_reason.clone(),
+        plan_ready: task.plan_ready,
+        edit_disposition: Some(core::api::TaskEditDisposition::AcceptedPending),
+    }
+}
+
+fn validate_deferred_task_edit_on(
+    conn: &Transaction<'_>,
+    request: &TaskEditRequest,
+    task: &core::api::TaskSummary,
+) -> Result<()> {
+    request.validate()?;
+    if task.rev != request.expected_rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task revision changed before edit",
+        ));
+    }
+    if request.definition.mode != task.mode {
+        return Err(Error::invalid_field(
+            "definition.mode",
+            "existing Task mode",
+        ));
+    }
+    if request.definition.project_id != task.project_id {
+        return Err(Error::invalid_field(
+            "definition.project_id",
+            "immutable registered Project ID",
+        ));
+    }
+    super::tasks::check_dependencies(conn, &task.task_id, &request.definition.depends)
+}
+
+pub(super) fn apply_dependency_gate_tx(
+    tx: &Transaction<'_>,
+    decision: &core::api::TaskGateDecisionRequest,
+    edit_id: &str,
+    digest: &str,
+    dependencies: &[String],
+    now: i64,
+) -> Result<()> {
+    let task = &decision.task_id;
+    let stale = || {
+        Error::new(
+            ErrorCode::StaleSubject,
+            "The pending dependency edit changed",
+        )
+    };
+    let edit = super::tasks::pending_dependency_edit_on(tx, task, edit_id)?.ok_or_else(stale)?;
+    if edit.task_id != *task
+        || edit.id != edit_id
+        || edit.expected_rev != decision.expected_rev
+        || edit.definition.depends != dependencies
+        || dependency_definition_digest(&edit)? != digest
+        || !changes_task_dependencies_on(tx, &edit)?
+    {
+        return Err(stale());
+    }
+    let receipt = if decision.reject.is_some() {
+        let summary = task_summary(tx, task)?;
+        if summary.rev != edit.expected_rev {
+            return Err(stale());
+        }
+        TaskMutationResponse {
+            id: edit.id,
+            task_id: summary.task_id,
+            rev: summary.rev,
+            status: summary.status,
+            budget_root_id: summary.budget_root_id,
+            held_reason: summary.held_reason,
+            plan_ready: summary.plan_ready,
+            edit_disposition: Some(core::api::TaskEditDisposition::Rejected),
+        }
+    } else {
+        if super::tasks::task_has_open_integration_tx(tx, task)? {
+            let summary = task_summary(tx, task)?;
+            validate_deferred_task_edit_on(tx, &edit, &summary)?;
+            super::tasks::approve_deferred_dependency_edit_tx(tx, task, edit_id, now)?;
+            return Ok(());
+        }
+        let mut receipt = apply_task_edit_tx(tx, &edit, now)?;
+        receipt.edit_disposition = Some(core::api::TaskEditDisposition::AppliedRevision);
+        receipt
+    };
+    super::tasks::finish_dependency_edit_tx(tx, task, &receipt)?;
+    super::tasks::sync_dependency_gate_closed_tx(tx, task, now)
 }
 
 pub(super) fn task_held_resume_on(
@@ -5206,81 +5465,112 @@ impl Store {
         secrets: &core::SecretPolicy,
         now: i64,
     ) -> Result<Change<TaskMutationResponse>> {
-        self.admit_task(
+        self.edit_task_with_dependency_gate(
             principal,
-            &request.id,
-            "task.edit",
             request,
+            (scope_admission, None),
             secrets,
             now,
-            |tx| {
-                scope_admission?;
-                let task = super::tasks::task_summary(tx, &request.task_id)?;
-                if super::tasks::task_has_open_integration_tx(tx, &request.task_id)? {
-                    request.validate()?;
-                    if task.rev != request.expected_rev {
-                        return Err(Error::new(
-                            ErrorCode::StaleRevision,
-                            "Task revision changed before edit",
-                        ));
-                    }
-                    if let Some(existing) =
-                        super::tasks::task_pending_edit_id_tx(tx, &request.task_id)?
-                    {
-                        return Err(Error::new(
-                            ErrorCode::Conflict,
-                            format!("edit_pending: pending_edit_id={existing}, rev={}", task.rev),
-                        )
-                        .with_where("task.edit.edit_pending"));
-                    }
-                    if request.definition.mode != task.mode {
-                        return Err(Error::invalid_field(
-                            "definition.mode",
-                            "existing Task mode",
-                        ));
-                    }
-                    if request.definition.project_id != task.project_id {
-                        return Err(Error::invalid_field(
-                            "definition.project_id",
-                            "immutable registered Project ID",
-                        ));
-                    }
-                    super::tasks::check_dependencies(
-                        tx,
-                        &request.task_id,
-                        &request.definition.depends,
-                    )?;
-                    super::tasks::append_task_pending_tx(
-                        tx,
-                        &request.task_id,
-                        &json!({"kind":"edit","id":request.id}),
-                        now,
-                    )?;
-                    return Ok(TaskMutationResponse {
-                        id: request.id.clone(),
-                        task_id: request.task_id.clone(),
-                        rev: task.rev,
-                        status: task.status,
-                        budget_root_id: task.budget_root_id,
-                        held_reason: task.held_reason,
-                        plan_ready: task.plan_ready,
-                        edit_disposition: Some(
-                            eliot_core::api::TaskEditDisposition::AcceptedPending,
-                        ),
-                    });
-                }
-                let (receipt, execution) = super::tasks::edit_task_definition_tx(
-                    tx,
-                    request,
-                    now,
-                    |definition, unmet_dependency| {
-                        edit_task_execution_tx(tx, request, definition, unmet_dependency)
-                    },
-                )?;
-                persist_task_edit_tx(tx, &execution, request.expected_rev, now)?;
-                Ok(receipt)
-            },
         )
+    }
+
+    pub(super) fn edit_task_with_dependency_gate(
+        &mut self,
+        principal: &str,
+        request: &TaskEditRequest,
+        (scope_admission, replay_gate): (Result<()>, Option<bool>),
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        use super::tasks::{TaskAdmission, TaskAdmissionOutcome};
+        let admission =
+            TaskAdmission::prepare(principal, &request.id, "task.edit", request, secrets, now)?;
+        self.ensure_committed_reads()?;
+        if let Some(value) = admission.replay_on(&self.connection)? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        self.task_write(|tx| {
+            admission.commit_with(tx, |tx, payload| {
+                scope_admission?;
+                let task = task_summary(tx, &request.task_id)?;
+                let integrating = super::tasks::task_has_open_integration_tx(tx, &task.task_id)?;
+                let dependency_policy = if principal == "owner" && replay_gate != Some(false) {
+                    let (revision, workflow) = super::tasks::budget_workflow(tx)?;
+                    (workflow.gate.dependency == "owner"
+                        && changes_task_dependencies_on(tx, request)?)
+                    .then_some(revision)
+                } else {
+                    None
+                };
+                if (integrating || replay_gate != Some(false))
+                    && let Some(existing) =
+                        super::tasks::task_pending_edit_id_tx(tx, &task.task_id)?
+                {
+                    return Err(Error::new(
+                        ErrorCode::Conflict,
+                        format!("edit_pending: pending_edit_id={existing}, rev={}", task.rev),
+                    )
+                    .with_where("task.edit.edit_pending"));
+                }
+                let mut events = Vec::new();
+                let (response, receipt, event_kind) = if integrating || dependency_policy.is_some()
+                {
+                    if integrating {
+                        validate_deferred_task_edit_on(tx, request, &task)?;
+                    } else {
+                        super::tasks::validate_task_edit_on(tx, request)?;
+                    }
+                    let response = pending_task_edit_response(&task, &request.id);
+                    let mut receipt = json!({"response":response, "request":payload});
+                    if let Some(workflow_rev) = dependency_policy {
+                        let policy_rev = db!(tx.query_row(
+                            "SELECT COALESCE(policy_rev,0) FROM tasks WHERE id=?1",
+                            [&task.task_id],
+                            |row| row.get(0),
+                        ));
+                        let view = core::api::TaskGateView {
+                            id: request.id.clone(),
+                            task_id: task.task_id,
+                            rev: task.rev,
+                            r#gen: task.r#gen,
+                            workflow_rev,
+                            policy_rev,
+                            subject: core::api::TaskGateSubject::Dependency {
+                                edit_id: request.id.clone(),
+                                definition_digest: dependency_definition_digest(request)?,
+                                depends: request.definition.depends.clone(),
+                            },
+                            state: core::api::TaskGateState::Open,
+                        };
+                        events.push(super::tasks::bind_dependency_gate_tx(tx, &view, now)?);
+                        receipt["gate"] = json!(view);
+                    } else {
+                        super::tasks::append_task_pending_tx(
+                            tx,
+                            &task.task_id,
+                            &json!({"kind":"edit","id":request.id}),
+                            now,
+                        )?;
+                    }
+                    (response, receipt, "task.edit_pending")
+                } else {
+                    let response = apply_task_edit_tx(tx, request, now)?;
+                    let receipt = json!(response);
+                    (response, receipt, "task.edited")
+                };
+                Ok(TaskAdmissionOutcome {
+                    task_id: response.task_id.clone(),
+                    response,
+                    receipt,
+                    event_kind,
+                    events,
+                    requeue: false,
+                })
+            })
+        })
     }
 
     /// Commit source ownership before the runtime can dispatch a native turn.
@@ -5352,6 +5642,61 @@ impl Store {
         self.ensure_committed_reads()?;
         scope.validate()?;
         require_task_terminal_turn(&self.connection, scope, pending_source, pending)
+    }
+
+    pub fn task_terminal_readback(
+        &self,
+        scope: &CommandScope,
+        original: Option<&CommandScope>,
+        process: &ProcessIdentity,
+    ) -> Result<Option<TaskTerminalReadback>> {
+        self.ensure_committed_reads()?;
+        task_terminal_readback_on(&self.connection, scope, original, process)
+    }
+
+    pub fn record_task_terminal_readback(
+        &mut self,
+        scope: &CommandScope,
+        process: &ProcessIdentity,
+        readback: &TaskTerminalReadback,
+        outcome: core::api::TurnResolveStatus,
+        now: i64,
+    ) -> Result<Option<Event>> {
+        self.task_write(|tx| {
+            if task_terminal_readback_on(tx, scope, Some(&readback.runtime), process)?.as_ref()
+                != Some(readback)
+            {
+                return Err(unproven_task_terminal_turn());
+            }
+            match require_task_terminal_turn(tx, scope, None, []) {
+                Ok(()) => return Ok(None),
+                Err(error) if error.code == ErrorCode::ProcessCustodyUnproven => {}
+                Err(error) => return Err(error),
+            }
+            use eliot_core::{TurnOutcome, api::TurnResolveStatus};
+            let outcome = match outcome {
+                TurnResolveStatus::Completed => TurnOutcome::Success,
+                TurnResolveStatus::Failed => TurnOutcome::Failure,
+                TurnResolveStatus::Interrupted => TurnOutcome::Interrupted,
+            };
+            let event = EventInsert {
+                ts: now,
+                kind: "turn.completed",
+                family: Some(family_for_kind("turn.completed")?),
+                agent: None,
+                generation: Some(readback.runtime.r#gen),
+                source: "native_readback",
+                native_id: None,
+                cursor: None,
+                payload_digest: None,
+                subject: None,
+                cause: None,
+                data: json!({"turn_id": readback.turn_id, "outcome": outcome}),
+            };
+            // Cold evidence settles custody after exit. It cannot drive live turn detectors.
+            insert_task_native_event(tx, event, &readback.runtime, &readback.runtime.op_id, false)
+                .map(Some)
+        })
     }
 
     /// Bind the digest of the runtime-only Task Attempt credential to the
@@ -5672,20 +6017,6 @@ impl Store {
                     "Task manager credential changed before submission",
                 ));
             }
-            if super::command_binding(tx, &request.id)?.is_some()
-                || super::write_exists(tx, &request.id)?
-            {
-                return Err(Error::new(
-                    ErrorCode::IdConflict,
-                    "Task plan id is already bound",
-                ));
-            }
-            super::ensure_no_digest_id(
-                tx,
-                &request.id,
-                "Task plan id is already bound to a digest",
-            )?;
-            validate_id_age(&request.id, now)?;
             let state = load_task_execution_state_on(tx, &scope.task)?;
             let transition = reduce_task_execution(
                 &state,
@@ -5695,37 +6026,11 @@ impl Store {
                 },
             )?;
             require_task_manager_authority(tx, &scope.task, &scope.attempt_id)?;
-            validate_task_plan_children(tx, request)?;
-            super::tasks::write_task_plan_pending_tx(tx, &scope.task, &request.id)?;
-            let receipt = TaskPlanResponse {
-                status: TaskPlanStatus::AcceptedPending,
-                plan_pending_id: request.id.clone(),
-                rev: None,
-                child_ids: Vec::new(),
-                reason: None,
-            };
-            super::tasks::insert_task_admission_tx(
-                tx,
-                &request.id,
-                &principal,
-                "task.plan",
-                &digest,
-                &scope.task,
-                &TaskPlanAdmission {
-                    request: request.clone(),
-                    receipt: receipt.clone(),
-                },
-                now,
-            )?;
+            let receipt = admit_task_plan_tx(tx, request, &principal, None, now)?;
             let mut events = persist_task_execution_transition_tx(tx, &transition, None, now)?;
             events.push(insert_daemon_event(
-                tx,
-                now,
-                "task.plan_pending",
-                "task",
-                None,
-                None,
-                json!({"task_id":scope.task,"scope":scope,"plan_pending_id":request.id}),
+                tx, now, "task.plan_pending", "task", None, None,
+                json!({"task_id":scope.task,"scope":scope,"plan_pending_id":receipt.plan_pending_id}),
             )?);
             Ok(Change {
                 value: receipt,
@@ -6782,6 +7087,67 @@ fn sync_manager_admission_wait(
 pub(super) struct TaskPlanAdmission {
     pub request: TaskPlanRequest,
     pub receipt: TaskPlanResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    analysis: Option<AnalysisSplitPlan>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct AnalysisSplitPlan {
+    verdict_id: String,
+    subject: core::AnalysisSubject,
+    source_attempt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval: Option<AnalysisSplitApproval>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AnalysisSplitApproval {
+    Auto,
+    Owner(String),
+}
+
+fn admit_task_plan_tx(
+    tx: &Transaction<'_>,
+    request: &TaskPlanRequest,
+    principal: &str,
+    analysis: Option<AnalysisSplitPlan>,
+    now: i64,
+) -> Result<TaskPlanResponse> {
+    if super::command_binding(tx, &request.id)?.is_some() || super::write_exists(tx, &request.id)? {
+        return Err(Error::new(
+            ErrorCode::IdConflict,
+            "Task plan id is already bound",
+        ));
+    }
+    super::ensure_no_digest_id(tx, &request.id, "Task plan id is already bound to a digest")?;
+    validate_id_age(&request.id, now)?;
+    validate_task_plan_children(tx, request)?;
+    super::tasks::write_task_plan_pending_tx(tx, request, analysis.is_some())?;
+    let receipt = TaskPlanResponse {
+        status: TaskPlanStatus::AcceptedPending,
+        plan_pending_id: request.id.clone(),
+        rev: None,
+        child_ids: Vec::new(),
+        reason: None,
+    };
+    let payload = serde_json::to_value(request)
+        .map_err(|_| Error::new(ErrorCode::Internal, "Task plan could not be encoded"))?;
+    super::tasks::insert_task_admission_tx(
+        tx,
+        &request.id,
+        principal,
+        "task.plan",
+        &canonical::digest(&payload)?,
+        &request.task_id,
+        &TaskPlanAdmission {
+            request: request.clone(),
+            receipt: receipt.clone(),
+            analysis,
+        },
+        now,
+    )?;
+    Ok(receipt)
 }
 
 fn task_plan_replay_scope_on(
@@ -6837,7 +7203,7 @@ pub(super) fn validate_task_plan_children(
             "Stored Task definition is invalid",
         )
     })?;
-    for child in &request.full_next_child_set {
+    for child in &request.full_next_child_set.0 {
         let (definition, criteria) = match child {
             TaskPlanChild::Retained {
                 task_id,
@@ -7247,11 +7613,21 @@ impl Store {
             } else {
                 if parent.status != TaskStatus::Held
                     || parent.held_reason.as_deref() != Some("children")
-                    || !task_plan_manager_drained_on(tx, request)?
                 {
                     return Ok(Vec::new());
                 }
-                match require_task_manager_authority(tx, task_id, &request.attempt_id) {
+                let authority = if let Some(split) = &admission.analysis {
+                    if !analysis::split_plan_drained_on(tx, request, split)? {
+                        return Ok(Vec::new());
+                    }
+                    Ok(())
+                } else {
+                    if !task_plan_author_drained_on(tx, request, &request.id, "manager")? {
+                        return Ok(Vec::new());
+                    }
+                    require_task_manager_authority(tx, task_id, &request.attempt_id)
+                };
+                match authority {
                     Err(error) if error.code == ErrorCode::NotAllowed => {
                         admission.receipt.status = TaskPlanStatus::Superseded;
                         admission.receipt.reason = Some(*error.message);
@@ -7263,6 +7639,7 @@ impl Store {
                             tx,
                             &parent,
                             request,
+                            admission.analysis.is_some(),
                             now,
                             validate_task_plan_children,
                             |tx, child| cancel_quiescent_plan_child_tx(tx, child, &request.id, now),
@@ -7303,6 +7680,9 @@ impl Store {
                 &admission.receipt,
                 now,
             )?);
+            if let Some(split) = &admission.analysis {
+                analysis::finish_split_plan_tx(tx, request, split, &admission.receipt, now)?;
+            }
             Ok(events)
         })
     }
@@ -7312,17 +7692,17 @@ fn pending_task_plan_on(
     conn: &Connection,
     task_id: &str,
 ) -> Result<Option<(core::api::TaskSummary, TaskPlanAdmission)>> {
-    let pending: Option<(String, Option<String>)> = db!(conn
+    let pending: Option<(String, Option<String>, Option<Vec<u8>>)> = db!(conn
         .query_row(
-            "SELECT t.plan_pending_id,a.receipt FROM tasks t
+            "SELECT t.plan_pending_id,a.receipt,a.digest FROM tasks t
              LEFT JOIN task_admissions a ON a.id=t.plan_pending_id AND a.task_id=t.id
                AND a.method='task.plan'
              WHERE t.id=?1 AND t.plan_pending_id IS NOT NULL",
             [task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional());
-    let Some((id, raw)) = pending else {
+    let Some((id, raw, digest)) = pending else {
         return Ok(None);
     };
     let raw = raw.ok_or_else(|| {
@@ -7340,9 +7720,11 @@ fn pending_task_plan_on(
     let parent = super::tasks::task_summary(conn, task_id)?;
     if admission.request.id != id
         || admission.request.task_id != task_id
+        || digest.as_deref() != Some(canonical::digest_serializable(&admission.request)?.as_slice())
         || admission.receipt.plan_pending_id != id
         || admission.receipt.status != core::api::TaskPlanStatus::AcceptedPending
-        || parent.mode != TaskMode::Aggregate
+        || (admission.analysis.is_none() && parent.mode != TaskMode::Aggregate)
+        || (admission.analysis.is_some() && parent.mode != TaskMode::Direct)
     {
         return Err(Error::new(
             ErrorCode::SourceIntegrity,
@@ -7352,9 +7734,11 @@ fn pending_task_plan_on(
     Ok(Some((parent, admission)))
 }
 
-fn task_plan_manager_drained_on(
+fn task_plan_author_drained_on(
     conn: &Connection,
     request: &core::api::TaskPlanRequest,
+    stop_id: &str,
+    role: &str,
 ) -> Result<bool> {
     Ok(db!(conn.query_row(
         "SELECT EXISTS(
@@ -7365,7 +7749,7 @@ fn task_plan_manager_drained_on(
                AND c.attempt_id=a.attempt_id
             WHERE stop.op_id=?1 AND stop.task_id=?2 AND stop.rev=?3
               AND stop.gen=?4 AND stop.attempt_id=?5 AND stop.kind='stop'
-              AND stop.state='confirmed_absent' AND a.role='manager'
+              AND stop.state='confirmed_absent' AND a.role=?6
               AND a.authorized_rev=stop.rev AND a.status='stopped' AND a.budget_charge<>'reserved'
               AND a.native_work IN ('observed','confirmed_absent')
               AND (a.native_work='confirmed_absent' OR EXISTS (
@@ -7383,11 +7767,12 @@ fn task_plan_manager_drained_on(
               )
         )",
         params![
-            request.id,
+            stop_id,
             request.task_id,
             request.rev,
             request.r#gen,
-            request.attempt_id
+            request.attempt_id,
+            role,
         ],
         |row| row.get(0),
     )))

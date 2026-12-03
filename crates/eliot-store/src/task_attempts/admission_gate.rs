@@ -3,13 +3,129 @@
 use super::runtime::decode_runtime_json;
 use super::*;
 use crate::tasks::{
-    open_task_gate_on, require_open_task_gate, set_executor_replacement_authority_tx,
-    set_task_gate_wait_tx, task_gate_event, task_gate_policy_revision,
+    TASK_GATE_DECIDE, TaskAdmission, TaskAdmissionOutcome, admission_response,
+    dependency_task_gate_on, open_task_gate_on, require_open_task_gate,
+    set_executor_replacement_authority_tx, set_task_gate_wait_tx, stale_task_gate, task_gate_event,
+    task_gate_policy_revision,
 };
 use eliot_core::api::{
-    HarnessCapabilities, RouteDefinition, TaskGateDecisionRequest, TaskGateState, TaskGateSubject,
-    TaskGateView,
+    HarnessCapabilities, RouteDefinition, TaskGateDecisionRequest, TaskGateGetRequest,
+    TaskGateGetResponse, TaskGateState, TaskGateSubject, TaskGateView,
 };
+
+impl Store {
+    pub fn task_gate(&self, request: &TaskGateGetRequest) -> Result<TaskGateGetResponse> {
+        self.ensure_committed_reads()?;
+        let task = &request.task_id;
+        let summary = task_summary(&self.connection, task)?;
+        let gate = if matches!(summary.status, TaskStatus::Done | TaskStatus::Cancelled) {
+            Self::cleanup_task_gate_on(&self.connection, task, request.workspace_id.as_deref())?
+        } else if request.workspace_id.is_none() {
+            current_task_gate_on(&self.connection, task)?
+        } else {
+            None
+        };
+        Ok(TaskGateGetResponse { gate })
+    }
+
+    pub fn decide_task_gate(
+        &mut self,
+        principal: &str,
+        request: &TaskGateDecisionRequest,
+        secrets: &core::SecretPolicy,
+        now: i64,
+    ) -> Result<Change<TaskMutationResponse>> {
+        request.validate()?;
+        if principal != "owner" {
+            return Err(Error::new(
+                ErrorCode::NotAllowed,
+                "Gate decisions require Owner authority",
+            ));
+        }
+        let admission = TaskAdmission::prepare(
+            principal,
+            &request.id,
+            TASK_GATE_DECIDE,
+            request,
+            secrets,
+            now,
+        )?;
+        self.ensure_committed_reads()?;
+        if let Some(value) = admission.replay_on(&self.connection)? {
+            return Ok(Change {
+                value,
+                events: Vec::new(),
+            });
+        }
+        self.task_write(|tx| {
+            admission.commit_with(tx, |tx, _| {
+                let mut events = Vec::new();
+                let cleanup = Self::decide_cleanup_task_gate_tx(tx, request, now)?;
+                if !cleanup
+                    && !decide_verdict_gate_tx(tx, request, now, &mut events)?
+                    && !decide_dependency_gate_tx(tx, request, now)?
+                    && !Self::decide_claim_task_gate_tx(tx, request, now, &mut events)?
+                    && !Self::decide_merge_task_gate_tx(tx, request, now)?
+                {
+                    return Err(stale_task_gate());
+                }
+                let response = gate_decision_response(tx, request)?;
+                Ok(TaskAdmissionOutcome {
+                    task_id: response.task_id.clone(),
+                    receipt: admission_response(&response)?,
+                    response,
+                    event_kind: match (cleanup, request.reject.is_some()) {
+                        (true, true) => "task.workspace_cleanup_rejected",
+                        (true, false) => "task.workspace_cleanup_approved",
+                        (false, true) => "task.gate_rejected",
+                        (false, false) => "task.gate_approved",
+                    },
+                    events,
+                    requeue: false,
+                })
+            })
+        })
+        .map_err(|mut error| {
+            if error.code == ErrorCode::StaleSubject {
+                error.code = ErrorCode::Conflict;
+                if error.failure_where.is_none() {
+                    return error.with_where("task.gate.basis");
+                }
+            }
+            error
+        })
+    }
+}
+
+fn current_task_gate_on(conn: &Connection, task: &str) -> Result<Option<TaskGateView>> {
+    if let Some(gate) = Store::merge_task_gate_on(conn, task)? {
+        return Ok(Some(gate));
+    }
+    if let Some(gate) = verdict_task_gate_on(conn, task)? {
+        return Ok(Some(gate));
+    }
+    if let Some(gate) = dependency_task_gate_on(conn, task)? {
+        return Ok(Some(gate));
+    }
+    Store::claim_task_gate_on(conn, task)
+}
+
+fn gate_decision_response(
+    conn: &Connection,
+    request: &TaskGateDecisionRequest,
+) -> Result<TaskMutationResponse> {
+    let summary = task_summary(conn, &request.task_id)?;
+    Ok(TaskMutationResponse {
+        id: request.id.clone(),
+        task_id: request.task_id.clone(),
+        rev: summary.rev,
+        status: summary.status,
+        budget_root_id: summary.budget_root_id,
+        held_reason: summary.held_reason,
+        plan_ready: summary.plan_ready,
+        edit_disposition: None,
+    })
+}
 
 pub(super) const CLAIM_WAIT: &str = "gate:claim";
 pub(super) const REPLACE_WAIT: &str = "gate:replace_executor";
@@ -27,7 +143,7 @@ pub(super) struct ExecutorGate {
     replacement_gate_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct ReplacementAuthority {
     view: TaskGateView,
     basis: String,
@@ -71,7 +187,7 @@ struct PriorExecutorRow {
     workspace_identity: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct ClaimAuthority {
     workflow_rev: i64,
     policy_rev: i64,

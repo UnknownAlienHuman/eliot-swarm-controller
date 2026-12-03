@@ -934,6 +934,14 @@ pub async fn owner_decide(
     eliot_client::client_call_typed(data_dir, "owner.decide", request).await
 }
 
+pub async fn owner_decide_bulk(
+    data_dir: &Path,
+    request: &eliot_core::api::OwnerBulkDecideRequest,
+) -> Result<eliot_core::api::OwnerBulkDecideResponse> {
+    request.validate()?;
+    eliot_client::client_call_typed(data_dir, "owner.decide.bulk", request).await
+}
+
 /// The project's current manager assignment (`project.assignment.get`):
 /// identity, epoch, revision, state, workspace and start command.
 pub async fn assignment_get(

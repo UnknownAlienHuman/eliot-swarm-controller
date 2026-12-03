@@ -591,6 +591,7 @@ pub(super) fn project_harness_auth(
                 choice: "sign_in".to_owned(),
                 method: "auth.login".to_owned(),
                 args: json!({"harness": harness, "revision": revision}),
+                confirmation: None,
             })
             .into_iter()
             .collect();
