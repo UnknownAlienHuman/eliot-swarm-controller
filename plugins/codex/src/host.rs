@@ -252,6 +252,13 @@ struct TaskInitialTurn {
     turn_id: Option<String>,
 }
 
+fn task_native_input(text: String, corrections: Vec<String>) -> Vec<NativeUserInput> {
+    std::iter::once(text)
+        .chain(corrections)
+        .map(|text| NativeUserInput::Text(NativeTextUserInput::text(text)))
+        .collect()
+}
+
 struct TaskDetectorSteer {
     scope: CommandScope,
     op_id: String,
@@ -1370,6 +1377,23 @@ async fn retain_task_notification(
 }
 
 impl TaskFactSink {
+    async fn retain_correction_receipt(
+        &self,
+        scope: &CommandScope,
+        corrections: Option<&eliot_core::TaskInputCorrections>,
+        turn_id: &str,
+    ) -> Result<()> {
+        if let Some(input) = corrections {
+            self.retain(scope, eliot_core::NativeEvent {
+                kind: "turn.notice".to_owned(),
+                native_id: input.native_id(),
+                data: json!({"code":"task_correction_receipt", "input":input, "turn_id":turn_id}),
+                ts: None,
+            }).await?;
+        }
+        Ok(())
+    }
+
     async fn begin_interrupt(&self, operation: &str, rev: i64, params: &Value) -> Result<bool> {
         let recorded = tokio::time::timeout(
             RPC_TIMEOUT,
@@ -3125,81 +3149,85 @@ impl CodexPlugin {
         ) && session.completed_turn.borrow().as_ref() != Some(&command.turn_id);
         let contains_secret = matches!(&command.action, TaskTurnAction::Steer { text }
             if session.fact_sink.runtime.secrets.contains_native_secret(text));
-        let state =
-            if active && !contains_secret && session.require_deadline_turn_authority().is_ok() {
-                let (method, params) = match &command.action {
-                    TaskTurnAction::Steer { text } => (
-                        "turn/steer",
-                        serde_json::to_value(NativeTurnSteerParams {
-                            expected_turn_id: command.turn_id.clone(),
-                            input: vec![NativeUserInput::Text(NativeTextUserInput::text(
-                                text.clone(),
-                            ))],
-                            thread_id: session.native_ref.clone(),
-                        })
-                        .map_err(|_| {
-                            Error::new(ErrorCode::Internal, "Codex Task steer could not be encoded")
-                        })?,
-                    ),
-                    TaskTurnAction::Interrupt => (
-                        "turn/interrupt",
-                        task_interrupt_params(&session.native_ref, &command.turn_id)?,
-                    ),
-                };
-                let reply = if command.action == TaskTurnAction::Interrupt
-                    && !session
-                        .fact_sink
-                        .begin_interrupt(&command.scope.op_id, command.scope.rev, &params)
-                        .await?
-                {
-                    Err(Error::new(
-                        ErrorCode::Unknown,
-                        "Task turn already has a journaled interrupt",
-                    ))
-                } else {
-                    session
-                        .client
-                        .call(method, params, Instant::now() + RPC_TIMEOUT)
-                        .await
-                };
-                match reply {
-                    Ok(value) => {
-                        let confirmed = match command.action {
-                            TaskTurnAction::Steer { .. } => {
-                                serde_json::from_value::<NativeTurnSteerResponse>(value)
-                                    .is_ok_and(|reply| reply.turn_id == command.turn_id)
-                            }
-                            TaskTurnAction::Interrupt => value == json!({}),
-                        };
-                        if confirmed {
-                            TaskTurnControlState::Applied
-                        } else {
-                            TaskTurnControlState::Unknown
-                        }
-                    }
-                    Err(error)
-                        if error.code == ErrorCode::Unsupported
-                            || error.failure_where.as_deref()
-                                == Some("plugin.codex.native.response.method_not_found") =>
-                    {
-                        TaskTurnControlState::Unsupported
-                    }
-                    Err(error)
-                        if matches!(
-                            error.code,
-                            ErrorCode::NativeNotDispatched
-                                | ErrorCode::NativeRejected
-                                | ErrorCode::FrameTooLarge
-                                | ErrorCode::Busy
-                        ) =>
-                    {
-                        TaskTurnControlState::Refused
-                    }
-                    Err(_) => TaskTurnControlState::Unknown,
-                }
-            } else {
-                TaskTurnControlState::Refused
+        let can_send = !contains_secret && session.require_deadline_turn_authority().is_ok();
+        let state = if active && can_send {
+            let (method, params) = match &command.action {
+                TaskTurnAction::Steer { text } => (
+                    "turn/steer",
+                    serde_json::to_value(NativeTurnSteerParams {
+                        expected_turn_id: command.turn_id.clone(),
+                        input: vec![NativeUserInput::Text(NativeTextUserInput::text(
+                            text.clone(),
+                        ))],
+                        thread_id: session.native_ref.clone(),
+                    })
+                    .map_err(|_| {
+                        Error::new(ErrorCode::Internal, "Codex Task steer could not be encoded")
+                    })?,
+                ),
+                TaskTurnAction::Interrupt => (
+                    "turn/interrupt",
+                    task_interrupt_params(&session.native_ref, &command.turn_id)?,
+                ),
             };
+            let reply = if command.action == TaskTurnAction::Interrupt
+                && !session
+                    .fact_sink
+                    .begin_interrupt(&command.scope.op_id, command.scope.rev, &params)
+                    .await?
+            {
+                Err(Error::new(
+                    ErrorCode::Unknown,
+                    "Task turn already has a journaled interrupt",
+                ))
+            } else {
+                session
+                    .client
+                    .call(method, params, Instant::now() + RPC_TIMEOUT)
+                    .await
+            };
+            match reply {
+                Ok(value) => {
+                    let confirmed = match command.action {
+                        TaskTurnAction::Steer { .. } => {
+                            serde_json::from_value::<NativeTurnSteerResponse>(value)
+                                .is_ok_and(|reply| reply.turn_id == command.turn_id)
+                        }
+                        TaskTurnAction::Interrupt => value == json!({}),
+                    };
+                    if confirmed {
+                        TaskTurnControlState::Applied
+                    } else {
+                        TaskTurnControlState::Unknown
+                    }
+                }
+                Err(error)
+                    if error.code == ErrorCode::Unsupported
+                        || (error.code == ErrorCode::NativeNotDispatched
+                            && matches!(command.action, TaskTurnAction::Steer { .. }))
+                        || error.failure_where.as_deref()
+                            == Some("plugin.codex.native.response.method_not_found") =>
+                {
+                    TaskTurnControlState::Unsupported
+                }
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::NativeNotDispatched
+                            | ErrorCode::NativeRejected
+                            | ErrorCode::FrameTooLarge
+                            | ErrorCode::Busy
+                    ) =>
+                {
+                    TaskTurnControlState::Refused
+                }
+                Err(_) => TaskTurnControlState::Unknown,
+            }
+        } else if !active && can_send && matches!(command.action, TaskTurnAction::Steer { .. }) {
+            TaskTurnControlState::Unsupported
+        } else {
+            TaskTurnControlState::Refused
+        };
         let receipt = TaskTurnControlReceipt {
             scope: command.scope,
             turn_id: command.turn_id,
@@ -3274,7 +3302,14 @@ impl CodexPlugin {
             )
         })?;
         let input_digest = eliot_core::api::inference::sha256_hex(
-            json!([params.text, params.config]).to_string().as_bytes(),
+            json!([
+                params.text,
+                params.config,
+                params.corrections,
+                params.correction_texts
+            ])
+            .to_string()
+            .as_bytes(),
         );
         if let Some(existing) = session
             .last_turn
@@ -3309,9 +3344,7 @@ impl CodexPlugin {
         });
         let encoded = serde_json::to_value(NativeTurnStartParams {
             thread_id: session.native_ref.clone(),
-            input: vec![NativeUserInput::Text(NativeTextUserInput::text(
-                params.text,
-            ))],
+            input: task_native_input(params.text, params.correction_texts),
             cwd: None,
             model: Some(session.selected_model.clone()),
             effort: params
@@ -3320,7 +3353,10 @@ impl CodexPlugin {
                 .or_else(|| session.selected_effort.clone()),
             collaboration_mode: None,
             sandbox_policy: None,
-            client_user_message_id: None,
+            client_user_message_id: params
+                .corrections
+                .as_ref()
+                .map(|input| input.operation_id.clone()),
         })
         .map_err(|_| {
             Error::new(
@@ -3360,10 +3396,10 @@ impl CodexPlugin {
         }
         let turn_id = turn.turn.id;
         receipt.turn_id = Some(turn_id.clone());
-        session
+        let bound = session
             .event_turn
             .send(TaskEventTurn::Bound {
-                scope: params.scope,
+                scope: params.scope.clone(),
                 turn_id: turn_id.clone(),
                 started_at,
                 budget_ms: params.budget_ms,
@@ -3373,7 +3409,12 @@ impl CodexPlugin {
                     ErrorCode::Unknown,
                     "Task fact source closed after turn dispatch",
                 )
-            })?;
+            });
+        session
+            .fact_sink
+            .retain_correction_receipt(&params.scope, params.corrections.as_ref(), &turn_id)
+            .await?;
+        bound?;
         Ok(json!({"turn_id": turn_id}))
     }
 
@@ -3404,7 +3445,14 @@ impl CodexPlugin {
             ));
         }
         let input_digest = eliot_core::api::inference::sha256_hex(
-            json!([params.text, params.config]).to_string().as_bytes(),
+            json!([
+                params.text,
+                params.config,
+                params.corrections,
+                params.correction_texts
+            ])
+            .to_string()
+            .as_bytes(),
         );
         if let Some(existing) = session
             .last_detector_steer
@@ -3517,9 +3565,7 @@ impl CodexPlugin {
                 "turn/start",
                 serde_json::to_value(NativeTurnStartParams {
                     thread_id: session.native_ref.clone(),
-                    input: vec![NativeUserInput::Text(NativeTextUserInput::text(
-                        params.text,
-                    ))],
+                    input: task_native_input(params.text, params.correction_texts),
                     cwd: None,
                     model: Some(session.selected_model.clone()),
                     effort: params
@@ -3528,7 +3574,10 @@ impl CodexPlugin {
                         .or_else(|| session.selected_effort.clone()),
                     collaboration_mode: None,
                     sandbox_policy: None,
-                    client_user_message_id: None,
+                    client_user_message_id: params
+                        .corrections
+                        .as_ref()
+                        .map(|input| input.operation_id.clone()),
                 })
                 .map_err(|_| {
                     Error::new(
@@ -3557,10 +3606,10 @@ impl CodexPlugin {
             .as_mut()
             .expect("detector receipt inserted above")
             .turn_id = Some(turn_id.clone());
-        session
+        let bound = session
             .event_turn
             .send(TaskEventTurn::Bound {
-                scope: params.scope,
+                scope: params.scope.clone(),
                 turn_id: turn_id.clone(),
                 started_at,
                 budget_ms: params.budget_ms,
@@ -3570,7 +3619,12 @@ impl CodexPlugin {
                     ErrorCode::Unknown,
                     "Task fact source closed after detector dispatch",
                 )
-            })?;
+            });
+        session
+            .fact_sink
+            .retain_correction_receipt(&params.scope, params.corrections.as_ref(), &turn_id)
+            .await?;
+        bound?;
         Ok(json!({"turn_id": turn_id}))
     }
 

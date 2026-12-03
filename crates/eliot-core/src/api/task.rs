@@ -332,6 +332,7 @@ impl TaskTurnControlGetRequest {
 #[serde(rename_all = "snake_case")]
 pub enum TaskTurnControlState {
     Applied,
+    Queued,
     Refused,
     Unsupported,
     Unknown,

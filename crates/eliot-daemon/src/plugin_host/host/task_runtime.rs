@@ -11,7 +11,7 @@ use crate::platform;
 use eliot_core::{
     CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines, SecretPolicy,
     TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
-    TaskRevisionChangedParams, TaskSendConfig,
+    TaskRevisionChangedParams,
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, TaskTurnAction, TaskTurnControlReceipt,
     },
@@ -184,8 +184,17 @@ impl PluginHost {
         &self,
         admission: &TaskTurnAdmission,
     ) -> Result<Option<TaskTurnControlReceipt>> {
+        let correction = self
+            .state
+            .store
+            .lock()
+            .await
+            .task_correction_readback(admission)?;
+        let runtime = correction
+            .as_ref()
+            .map_or(&admission.runtime, |receipt| receipt.runtime());
         let Some(journal) =
-            open_runtime_journal(&self.state.data_root, (&admission.runtime).into(), false).await?
+            open_runtime_journal(&self.state.data_root, runtime.into(), false).await?
         else {
             return Ok(None);
         };
@@ -198,6 +207,15 @@ impl PluginHost {
                     "Task Runtime journal contains an unrelated source",
                 ));
             };
+            if let Some(correction) = &correction {
+                if let Some(turn_id) = correction.read_batch(&batch)? {
+                    let mut receipt = admission.receipt.clone();
+                    receipt.turn_id = turn_id;
+                    receipt.state = eliot_core::api::TaskTurnControlState::Applied;
+                    return Ok(Some(receipt));
+                }
+                continue;
+            }
             if batch.scope.execution_scope() == original.execution_scope()
                 && batch.scope.rev == original.rev
                 && let Some(event) = batch
@@ -380,24 +398,24 @@ impl PluginHost {
         Self::decode_task_revision_ack(request, value).map(Some)
     }
 
-    /// Send a business turn using the retained runtime and the exact revision
-    /// scope. The native response must contain the exact turn identity.
-    pub(crate) async fn send_task_revision_turn(
+    /// Send a committed Task input through its original Runtime operation.
+    pub(crate) async fn send_task_input(
         &self,
-        scope: &CommandScope,
         op_id: &str,
-        text: &str,
-        (budget_ms, config): (u64, TaskSendConfig),
+        request: &TaskAttemptInitialSendParams,
     ) -> Result<String> {
-        let request = TaskAttemptInitialSendParams {
-            scope: scope.clone(),
-            text: text.to_owned(),
-            next_turn_op_id: None,
-            previous_turn_id: None,
-            budget_ms,
-            config,
-        };
+        let scope = &request.scope;
         request.validate()?;
+        if request
+            .corrections
+            .as_ref()
+            .is_some_and(|input| input.operation_id != op_id)
+        {
+            return Err(Error::new(
+                ErrorCode::ScopeMismatch,
+                "Task correction names another input operation",
+            ));
+        }
         let client = self.retained_task_plugin(scope)?;
         let value = client
             .call_task_effect(
@@ -407,7 +425,7 @@ impl PluginHost {
                 serde_json::to_value(request).map_err(|_| {
                     Error::new(
                         ErrorCode::Internal,
-                        "Task revision turn params could not be encoded",
+                        "Task input params could not be encoded",
                     )
                 })?,
             )
@@ -420,54 +438,7 @@ impl PluginHost {
             .ok_or_else(|| {
                 Error::new(
                     ErrorCode::NativeReadback,
-                    "Task revision turn omitted its exact turn ID",
-                )
-            })
-    }
-
-    /// Send one detector steer after the exact prior native turn has drained.
-    /// The plugin owns the native idempotency receipt; an unknown call is
-    /// never retried by this transport.
-    pub(crate) async fn send_task_detector_steer(
-        &self,
-        scope: &CommandScope,
-        op_id: &str,
-        previous_turn_id: &str,
-        (budget_ms, config): (u64, TaskSendConfig),
-        text: &str,
-    ) -> Result<String> {
-        let request = TaskAttemptInitialSendParams {
-            scope: scope.clone(),
-            text: text.to_owned(),
-            next_turn_op_id: Some(op_id.to_owned()),
-            previous_turn_id: Some(previous_turn_id.to_owned()),
-            budget_ms,
-            config,
-        };
-        request.validate()?;
-        let client = self.retained_task_plugin(scope)?;
-        let value = client
-            .call_task_effect(
-                scope,
-                op_id,
-                "task.initial_send",
-                serde_json::to_value(request).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task detector steer params could not be encoded",
-                    )
-                })?,
-            )
-            .await?;
-        value
-            .get("turn_id")
-            .and_then(Value::as_str)
-            .filter(|turn_id| !turn_id.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    "Task detector steer omitted its exact turn ID",
+                    "Task input omitted its exact turn ID",
                 )
             })
     }
@@ -930,12 +901,13 @@ impl PluginHost {
             _ => {}
         }
 
-        let turn_config = self.state.store.lock().await.begin_task_initial_turn(
+        let send = self.state.store.lock().await.begin_task_initial_turn(
             &request.scope,
             &request.initial_turn_op_id,
+            &request.initial_input,
             now_ms(),
         )?;
-        let Some((budget_ms, config)) = turn_config else {
+        let Some(send) = send else {
             // A concurrent edit can supersede the old start after the native
             // session is opened but before its first turn fence is claimed.
             // Re-recording the exact native identity lets Store schedule the
@@ -951,27 +923,8 @@ impl PluginHost {
                 "Task initial turn was not admitted",
             ));
         };
-        let send = TaskAttemptInitialSendParams {
-            scope: request.scope.clone(),
-            text: request.initial_input.clone(),
-            next_turn_op_id: None,
-            previous_turn_id: None,
-            budget_ms,
-            config,
-        };
         let turn = self
-            .retained_task_plugin(&request.scope)?
-            .call_task_effect(
-                &request.scope,
-                &request.initial_turn_op_id,
-                "task.initial_send",
-                serde_json::to_value(send).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task initial-send params could not be encoded",
-                    )
-                })?,
-            )
+            .send_task_input(&request.initial_turn_op_id, &send)
             .await;
         let turn = match turn {
             Ok(turn) => turn,
@@ -995,17 +948,7 @@ impl PluginHost {
                 return Err(error.with_code(ErrorCode::Unknown));
             }
         };
-        let turn_id = turn
-            .get("turn_id")
-            .and_then(Value::as_str)
-            .filter(|turn_id| !turn_id.trim().is_empty())
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorCode::NativeReadback,
-                    "Task initial turn omitted its exact turn ID",
-                )
-            })?
-            .to_owned();
+        let turn_id = turn;
         let change = self.state.store.lock().await.record_task_turn(
             &request.scope,
             &request.initial_turn_op_id,

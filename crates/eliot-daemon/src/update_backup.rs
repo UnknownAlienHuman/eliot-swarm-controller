@@ -897,6 +897,17 @@ fn prove_runtime_command(
         }
     };
     if command.method == "task.initial_send" {
+        if let Some(rev) = command.rev
+            && let Some(proven) = store.prove_task_correction_dispatch(
+                start,
+                &command.op_id,
+                rev,
+                command.digest(),
+                terminal,
+            )?
+        {
+            return Ok(proven);
+        }
         return Ok(store.task_runtime_intent(start)?.is_some_and(|intent| {
             intent.initial_turn_op_id.as_ref() == Some(&command.op_id)
                 && intent.initial_turn_state.is_some_and(witnessed)
