@@ -30,6 +30,7 @@ pub(crate) struct TaskAttemptRuntime {
     /// The process profile accepted by route qualification.
     pub profile: Value,
     pub workspace: PathBuf,
+    pub card_digest: String,
     /// Caller-prepared explicit process environment from the approved profile.
     pub target_environment: Value,
     /// First business input, kept separate until native session custody commits.
@@ -536,6 +537,16 @@ impl PluginHost {
             // Store has already accepted the edited revision and scheduled its
             // safe-boundary intent. Do not send the stale first turn.
             return Ok(());
+        }
+
+        if request.resume_session.is_some() {
+            // A replacement endpoint starts with the current fence. Verify its
+            // card at the native boundary before reusing or starting a turn.
+            self.apply_task_revision(&TaskRevisionChangedParams {
+                scope: request.scope.clone(),
+                task_md_digest: request.card_digest.clone(),
+            })
+            .await?;
         }
 
         match (intent.initial_turn_state, intent.turn_id.as_deref()) {

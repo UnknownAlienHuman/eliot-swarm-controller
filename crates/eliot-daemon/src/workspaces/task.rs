@@ -157,10 +157,13 @@ impl WorkspaceManager {
                 "Task Workspace custody is missing",
             )
         })?;
-        if workspace.scope != intent.scope || !workspace.ready || workspace.state != "ready" {
+        if workspace.scope.execution_scope() != intent.scope.execution_scope()
+            || !workspace.ready
+            || workspace.state != "ready"
+        {
             return Err(problem(
                 ErrorCode::StaleGeneration,
-                "Task Workspace is not retained for this start intent",
+                "Task Workspace is not ready for this Attempt",
             ));
         }
         let input = workspace.preparation.clone().ok_or_else(|| {
@@ -169,7 +172,7 @@ impl WorkspaceManager {
                 "Task Workspace preparation is missing",
             )
         })?;
-        let preparation = task_git_preparation(&intent.scope, input);
+        let preparation = task_git_preparation(&workspace.scope, input);
         require_task_git_verified(WorkspaceGit::new()?.inspect_retained(&preparation).await)?;
         let path = PathBuf::from(&preparation.worktree_path);
         let contents = task_md.as_bytes().to_vec();

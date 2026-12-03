@@ -22,6 +22,8 @@ pub(crate) const WORKER_NAMES: &[&str] = &[
     "catalog_refresh",
     "context_notes",
     "work_truth",
+    "task_exports",
+    "task_scheduler",
     "provider_switch",
 ];
 
