@@ -204,7 +204,9 @@ impl Router {
                     "Run credentials may call only command.get",
                 ));
             }
-            Principal::ProjectRule { .. } | Principal::RemoteManager(_) => {
+            Principal::ProjectRule { .. }
+            | Principal::RemoteManager(_)
+            | Principal::Attempt(..) => {
                 return Err(Error::new(
                     ErrorCode::NotAllowed,
                     "this principal cannot register a digest",

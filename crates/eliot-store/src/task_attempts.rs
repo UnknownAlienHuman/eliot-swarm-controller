@@ -5,8 +5,8 @@ use super::*;
 use eliot_core::{
     AcceptedRouteBinding, AttemptStatus, ClaimBlocker, ClaimBlockerReason, ClaimFacts,
     CommandScope, NativeWorkEvidence, ProcessIdentity, TaskAttempt, TaskEditRuntime,
-    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState,
-    WorkspacePreparationInput,
+    TaskExecutionEvent, TaskExecutionFact, TaskExecutionIntent, TaskExecutionState, TaskFactKind,
+    TaskFactReceipt, TaskFactRequest, WorkspacePreparationInput,
     api::{
         RouteExecutableIdentity, RouteQualificationBinding, RouteQualificationStatus,
         TaskCancelRequest, TaskDefinition, TaskEditRequest, TaskMode, TaskMutationResponse,
@@ -28,6 +28,66 @@ const TASK_WORKSPACE_ARCHIVES: &str = "
           AND s.attempt_id=c.attempt_id AND s.kind='start' ORDER BY s.created_at,s.rev,s.op_id LIMIT 1)
     WHERE t.status='cancelled' AND a.status='stopped' AND c.workspace_state='ready'
       AND c.stop_proof_json IS NOT NULL AND c.workspace_archive_oid IS NULL";
+
+pub(super) fn record_task_source_cursor_tx(
+    tx: &Transaction<'_>,
+    runtime: &CommandScope,
+    ack: &BatchAck,
+    batch_id: &str,
+    digest: &[u8],
+) -> Result<()> {
+    let changed = db!(tx.execute(
+        "UPDATE task_runtime_intents
+         SET source_cursor=?2,source_last_batch_id=?3,source_last_batch_digest=?4,
+             source_last_batch_first_seq=?5,source_last_batch_last_seq=?6
+         WHERE op_id=?1 AND kind='start' AND source_state='open' AND scope_json=?7",
+        params![
+            runtime.op_id,
+            ack.cursor,
+            batch_id,
+            digest,
+            ack.first_seq,
+            ack.last_seq,
+            encode_json(runtime)?
+        ],
+    ));
+    if changed != 1 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task source cursor lost its Runtime binding",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn task_source_runtime_on(
+    conn: &Connection,
+    scope: &CommandScope,
+) -> Result<Option<CommandScope>> {
+    scope.validate()?;
+    let encoded: Option<String> = conn
+        .query_row(
+            "SELECT scope_json FROM (
+                 SELECT scope_json,source_state FROM task_runtime_intents
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3 AND kind='start'
+                 ORDER BY created_at DESC,rev DESC,op_id DESC LIMIT 1
+             ) WHERE source_state='open'",
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    encoded
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::SourceIntegrity,
+                "Task runtime source scope could not be decoded",
+            )
+        })
+}
 
 mod runtime {
     //! Exact-scope Task runtime outbox and native custody receipts.
@@ -3215,6 +3275,77 @@ fn supersede_unsent_task_commands(
     Ok(())
 }
 
+/// Require a scope to name the currently authorized, live Task Attempt.
+///
+/// This check intentionally allows both `claimed/starting` and
+/// `running/running`: the first turn can be admitted after the start intent
+/// was dispatched but before the native launch acknowledgement arrives.  It
+/// is used at the event boundary as well as by fact submission, so stale
+/// generation/revision input cannot reach a reducer or become a replay.
+pub(super) fn require_current_task_scope_on(conn: &Connection, scope: &CommandScope) -> Result<()> {
+    scope.validate()?;
+    let current: Option<(i64, i64, String, i64, String, String)> = conn
+        .query_row(
+            "SELECT t.rev,t.gen,t.current_attempt_id,a.authorized_rev,t.status,a.status
+             FROM tasks t
+             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
+                AND a.attempt_id=t.current_attempt_id
+             WHERE t.id=?1 AND t.gen=?2 AND t.current_attempt_id=?3",
+            params![scope.task, scope.r#gen, scope.attempt_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sql_error)?;
+    let Some((task_rev, task_gen, attempt_id, authorized_rev, task_status, attempt_status)) =
+        current
+    else {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "Task command scope no longer names the current Attempt",
+        ));
+    };
+    if task_gen != scope.r#gen || attempt_id != scope.attempt_id {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "Task command scope no longer names the current Attempt",
+        ));
+    }
+    if task_rev != scope.rev || authorized_rev != scope.rev {
+        return Err(Error::new(
+            ErrorCode::StaleRevision,
+            "Task command scope no longer names the current revision",
+        ));
+    }
+    if !matches!(task_status.as_str(), "claimed" | "running")
+        || !matches!(attempt_status.as_str(), "starting" | "running")
+    {
+        return Err(Error::new(
+            ErrorCode::StaleGeneration,
+            "Task Attempt is no longer authorized for runtime input",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_task_credential_digest(digest: &str) -> Result<()> {
+    if !core::is_lowercase_hex(digest, 64) {
+        return Err(Error::new(
+            ErrorCode::Invalid,
+            "Task Attempt credential digest must be lowercase SHA-256",
+        ));
+    }
+    Ok(())
+}
+
 fn task_writer_scope_blockers_on(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -3376,6 +3507,293 @@ impl Store {
                 )
             },
         )
+    }
+
+    /// Commit source ownership before the runtime can dispatch a native turn.
+    pub fn open_task_source(&mut self, runtime: &CommandScope) -> Result<()> {
+        self.task_write(|tx| {
+            require_current_task_scope_on(tx, runtime)?;
+            let changed = db!(tx.execute(
+                "UPDATE task_runtime_intents SET source_state='open'
+                 WHERE op_id=?1 AND kind='start' AND scope_json=?2
+                   AND state IN ('sending','unknown','applied')
+                   AND EXISTS(SELECT 1 FROM task_attempt_custody c
+                       WHERE c.task_id=?3 AND c.gen=?4 AND c.attempt_id=?5
+                         AND c.process_identity_json IS NOT NULL)",
+                params![
+                    runtime.op_id,
+                    encode_json(runtime)?,
+                    runtime.task,
+                    runtime.r#gen,
+                    runtime.attempt_id
+                ],
+            ));
+            if changed != 1 {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Task source requires an owned runtime start",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Freeze the Runtime that will apply this revision and publish its facts.
+    pub fn bind_task_source_revision(&mut self, revision: &CommandScope) -> Result<()> {
+        self.task_write(|tx| {
+            require_current_task_scope_on(tx, revision)?;
+            let runtime = task_source_runtime_on(tx, revision)?.ok_or_else(|| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task revision has no opened runtime source",
+                )
+            })?;
+            let changed = db!(tx.execute(
+                "UPDATE task_runtime_intents SET source_runtime_id=?2
+                 WHERE op_id=?1 AND kind='revision_changed' AND scope_json=?3 AND state='sending'
+                   AND (source_runtime_id IS NULL OR source_runtime_id=?2)",
+                params![revision.op_id, runtime.op_id, encode_json(revision)?],
+            ));
+            if changed != 1 {
+                return Err(Error::new(
+                    ErrorCode::Conflict,
+                    "Task revision source could not be bound to its Runtime",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn task_source_runtime(&self, scope: &CommandScope) -> Result<Option<CommandScope>> {
+        self.ensure_committed_reads()?;
+        task_source_runtime_on(&self.connection, scope)
+    }
+
+    /// Bind the digest of the runtime-only Task Attempt credential to the
+    /// already-dispatched start or revision intent.  The credential value is
+    /// deliberately not accepted here; only its caller-computed digest ever
+    /// crosses the Store boundary.
+    pub fn bind_task_credential(&mut self, scope: &CommandScope, digest: &str) -> Result<()> {
+        validate_task_credential_digest(digest)?;
+        let scope_json = encode_json(scope)?;
+        self.task_write(|tx| {
+            require_current_task_scope_on(tx, scope)?;
+            let intent: Option<(String, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT kind,state,scope_json,credential_digest
+                     FROM task_runtime_intents WHERE op_id=?1",
+                    [&scope.op_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            let Some((kind, state, retained_scope, retained_digest)) = intent else {
+                return Err(Error::new(
+                    ErrorCode::StaleGeneration,
+                    "Task credential intent is missing",
+                ));
+            };
+            if !matches!(kind.as_str(), "start" | "revision_changed")
+                || !matches!(state.as_str(), "sending" | "unknown" | "applied")
+            {
+                return Err(Error::new(
+                    ErrorCode::BadState,
+                    "Task credential requires a dispatched start or revision intent",
+                ));
+            }
+            if retained_scope != scope_json {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task credential intent is bound to another scope",
+                ));
+            }
+            if let Some(retained_digest) = retained_digest {
+                if retained_digest == digest {
+                    return Ok(());
+                }
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task intent already issued an Attempt credential",
+                ));
+            }
+            // A rotated revision gets a fresh credential. Revoke the prior
+            // digest for this Attempt before binding the replacement; this
+            // also keeps an old runtime token from surviving rotation.
+            db!(tx.execute(
+                "UPDATE task_runtime_intents SET credential_digest=NULL
+                 WHERE task_id=?1 AND gen=?2 AND attempt_id=?3
+                   AND op_id<>?4 AND credential_digest IS NOT NULL",
+                params![scope.task, scope.r#gen, scope.attempt_id, scope.op_id],
+            ));
+            db!(tx.execute(
+                "UPDATE task_runtime_intents SET credential_digest=?2
+                 WHERE op_id=?1 AND credential_digest IS NULL",
+                params![scope.op_id, digest],
+            ));
+            Ok(())
+        })
+    }
+
+    /// Authenticate a Task Attempt credential digest and return a scope fenced
+    /// to the current revision.  A credential is valid only for the exact
+    /// dispatched start/revision intent that issued it; a later revision must
+    /// issue a fresh digest.
+    pub fn task_credential_scope(&self, digest: &str) -> Result<CommandScope> {
+        validate_task_credential_digest(digest)?;
+        self.ensure_committed_reads()?;
+        Self::task_credential_scope_on(&self.connection, digest)
+    }
+
+    fn task_credential_scope_on(connection: &Connection, digest: &str) -> Result<CommandScope> {
+        let row: Option<(String, String, i64, i64, String)> = connection
+            .query_row(
+                "SELECT i.op_id,i.task_id,i.rev,i.gen,i.attempt_id
+                 FROM task_runtime_intents i
+                 JOIN tasks t ON t.id=i.task_id
+                 JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
+                    AND a.attempt_id=t.current_attempt_id
+                 WHERE i.credential_digest=?1
+                   AND i.kind IN ('start','revision_changed')
+                   AND i.state IN ('sending','unknown','applied')
+                   AND (i.kind='start' OR i.state='applied')
+                   AND t.gen=i.gen AND t.current_attempt_id=i.attempt_id
+                   AND t.rev=i.rev
+                   AND NOT EXISTS(
+                     SELECT 1 FROM task_runtime_intents newer
+                     WHERE newer.task_id=i.task_id AND newer.gen=i.gen
+                       AND newer.attempt_id=i.attempt_id
+                       AND newer.rev=i.rev
+                       AND newer.kind IN ('start','revision_changed')
+                       AND (newer.created_at,newer.op_id)>(i.created_at,i.op_id))
+                 ORDER BY i.created_at DESC,i.rev DESC,i.op_id DESC LIMIT 1",
+                [digest],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let Some((op_id, task, rev, r#gen, attempt_id)) = row else {
+            return Err(Error::new(
+                ErrorCode::AuthenticationFailed,
+                "Task Attempt credential is not authorized",
+            ));
+        };
+        let scope = CommandScope {
+            op_id,
+            task,
+            rev,
+            r#gen,
+            attempt_id,
+        };
+        require_current_task_scope_on(connection, &scope)?;
+        Ok(scope)
+    }
+
+    /// Admit one authenticated runtime fact and append its scoped Event in the
+    /// same Store transaction as the idempotent receipt.
+    pub fn submit_task_fact(
+        &mut self,
+        scope: &CommandScope,
+        credential_digest: &str,
+        kind: TaskFactKind,
+        request: &TaskFactRequest,
+        now: i64,
+    ) -> Result<Change<TaskFactReceipt>> {
+        scope.validate()?;
+        request.validate(kind)?;
+        validate_ulid(&request.id)?;
+        let method = kind.method();
+        let payload = json!({
+            "kind": method,
+            "scope": scope,
+            "request": request,
+        });
+        let digest = canonical::digest(&payload)?;
+        self.task_write(|tx| {
+            // Verify current fencing before replay as well as before insert:
+            // an old receipt must not be replayable after a revision/Attempt
+            // transition has revoked its scope.
+            if Self::task_credential_scope_on(tx, credential_digest)? != *scope {
+                return Err(Error::new(
+                    ErrorCode::AuthenticationFailed,
+                    "Task Attempt credential changed before submission",
+                ));
+            }
+            if let Some(value) = super::tasks::replay::<TaskFactReceipt>(
+                tx,
+                &request.id,
+                "task-runtime",
+                method,
+                &digest,
+            )? {
+                let expected_scope = CommandScope {
+                    op_id: request.id.clone(),
+                    ..scope.clone()
+                };
+                if value.scope != expected_scope {
+                    return Err(Error::new(
+                        ErrorCode::IdConflict,
+                        "Task fact replay receipt belongs to another scope",
+                    ));
+                }
+                return Ok(Change {
+                    value,
+                    events: Vec::new(),
+                });
+            }
+            if super::command_binding(tx, &request.id)?.is_some()
+                || super::write_exists(tx, &request.id)?
+            {
+                return Err(Error::new(
+                    ErrorCode::IdConflict,
+                    "Task fact operation id is already bound to another mutation",
+                ));
+            }
+            super::ensure_no_digest_id(
+                tx,
+                &request.id,
+                "Task fact operation id is bound to a completion digest",
+            )?;
+            validate_id_age(&request.id, now)?;
+            let receipt_scope = CommandScope {
+                op_id: request.id.clone(),
+                ..scope.clone()
+            };
+            let event = insert_daemon_event(
+                tx,
+                now,
+                kind.event(),
+                "task",
+                None,
+                None,
+                json!({"task_id": scope.task, "scope": receipt_scope, "request": request}),
+            )?;
+            let value = TaskFactReceipt {
+                scope: receipt_scope,
+                seq: event.seq,
+            };
+            super::tasks::insert_task_admission_tx(
+                tx,
+                &request.id,
+                "task-runtime",
+                method,
+                &digest,
+                &scope.task,
+                &value,
+                now,
+            )?;
+            Ok(Change {
+                value,
+                events: vec![event],
+            })
+        })
     }
 
     pub fn cancel_task(

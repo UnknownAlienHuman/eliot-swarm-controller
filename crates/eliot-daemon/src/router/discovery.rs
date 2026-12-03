@@ -165,6 +165,13 @@ impl Router {
                     limits:"Variables default to your project. Global variables are read-only for Agents; other-project variables reject. agent.list follows your frozen control scope (self, subtree, or project); event visibility is self-scoped. Mail send addresses concrete Agents; mailbox reads/acks are self-only. Agent control/read visibility and approved child profiles remain checked at the existing authority boundaries.".to_owned(),
                 })
             }
+            Principal::Attempt(scope, _) => Ok(IdentityResponse {
+                principal: "attempt".to_owned(),
+                agent_id: None,
+                generation: None,
+                allowed_scopes: vec![format!("task:{}", scope.task)],
+                limits: "Task submissions require the active Attempt and revision.".to_owned(),
+            }),
             _ => Err(Error::new(ErrorCode::NotAllowed, "principal has no discovery authority")),
         }
     }
@@ -216,6 +223,9 @@ impl Router {
             "checkpoint.get" => &["swarm checkpoint get"],
             "binding.list" => &["swarm binding list"],
             "binding.get" => &["swarm binding get"],
+            "task.done" => &["swarm task done"],
+            "task.note" => &["swarm task note"],
+            "task.blocked" => &["swarm task blocked"],
             "owner.decide.bulk" => &["swarm inbox apply"],
             "mail.read" => &["swarm msg show"],
             "mail.ack" => &["swarm msg ack"],

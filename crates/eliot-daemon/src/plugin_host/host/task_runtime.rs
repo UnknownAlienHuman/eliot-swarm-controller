@@ -78,6 +78,14 @@ impl PluginEndpoint {
 }
 
 impl PluginHost {
+    pub(crate) fn controls_task_attempt(&self, scope: &CommandScope) -> bool {
+        self.state
+            .running
+            .lock_recover()
+            .task(&scope.execution_scope())
+            .is_some()
+    }
+
     fn task_plugin(&self, scope: &CommandScope) -> Option<PluginEndpoint> {
         self.state
             .running
@@ -174,19 +182,50 @@ impl PluginHost {
     ) -> Result<TaskRevisionAck> {
         request.validate()?;
         let client = self.retained_task_plugin(&request.scope)?;
+        let mut params = serde_json::to_value(request).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task revision params could not be encoded",
+            )
+        })?;
+        let rotate = self
+            .state
+            .store
+            .lock()
+            .await
+            .task_runtime_intent(&request.scope)?
+            .is_some_and(|intent| {
+                intent.intent_kind == eliot_store::TaskIntentKind::RevisionChanged
+            });
+        if rotate {
+            self.state
+                .store
+                .lock()
+                .await
+                .bind_task_source_revision(&request.scope)?;
+            params["task_credential"] =
+                Value::String(self.issue_task_credential(&request.scope).await?);
+        }
         let value = client
             .call(
                 "task.revision_changed",
-                serde_json::to_value(request).map_err(|_| {
-                    Error::new(
-                        ErrorCode::Internal,
-                        "Task revision params could not be encoded",
-                    )
-                })?,
+                params,
                 Instant::now() + Duration::from_secs(90),
             )
             .await?;
         Self::decode_task_revision_ack(request, value)
+    }
+
+    async fn issue_task_credential(&self, scope: &CommandScope) -> Result<String> {
+        let credential = format!("{}{}", Ulid::new(), Ulid::new());
+        let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
+        self.state
+            .store
+            .lock()
+            .await
+            .bind_task_credential(scope, &digest)?;
+        self.state.secrets.lock_recover().insert(credential.clone());
+        Ok(credential)
     }
 
     /// Read back the native revision after an uncertain revision update.
@@ -431,6 +470,7 @@ impl PluginHost {
                 "Task start was superseded before plugin spawn",
             ));
         }
+        let attempt_credential = self.issue_task_credential(&request.scope).await?;
         let mut command = self
             .state
             .agent_custodies
@@ -460,6 +500,11 @@ impl PluginHost {
             &identity,
             now_ms(),
         )?;
+        self.state
+            .store
+            .lock()
+            .await
+            .open_task_source(&request.scope)?;
 
         let mut stdin = command.take_stdin().ok_or_else(|| {
             Error::new(
@@ -484,7 +529,11 @@ impl PluginHost {
         let source_credentials = source_secret_snapshot(
             &request.profile,
             &request.target_environment,
-            vec![self.state.owner_token.clone(), credential.clone()],
+            vec![
+                self.state.owner_token.clone(),
+                credential.clone(),
+                attempt_credential.clone(),
+            ],
         );
         let capture = eliot_plugin::spawn_plugin_stderr(
             stderr,
@@ -501,7 +550,7 @@ impl PluginHost {
         let endpoint = PluginEndpoint {
             client: client.clone(),
             stderr: capture.view(),
-            source_credentials,
+            source_credentials: Arc::clone(&source_credentials),
         };
         let process = Arc::new(Mutex::new(TaskPluginProcess {
             child: command,
@@ -531,6 +580,17 @@ impl PluginHost {
             }
         }
         let process = Arc::downgrade(&process);
+        tokio::spawn(super::source_intake::serve_plugin_requests(
+            connection,
+            super::source_intake::TaskEventSource {
+                store: self.state.store.clone(),
+                bus: self.state.bus.clone(),
+                source_credentials,
+                state: Arc::downgrade(&self.state),
+                runtime: request.scope.clone(),
+                expected_credential: credential.clone(),
+            },
+        ));
         tokio::spawn(async move {
             endpoint.client.wait_closed().await;
             if let Some(process) = process.upgrade() {
@@ -555,6 +615,9 @@ impl PluginHost {
             profile: request.profile.clone(),
             workspace: request.workspace.to_string_lossy().into_owned(),
             target_environment: request.target_environment.clone(),
+            task_credential: attempt_credential,
+            task_data_root: self.state.data_root.to_string_lossy().into_owned(),
+            task_data_scope: eliot_client::identity_data_scope(&self.state.data_root),
             native_session: request.resume_session.clone(),
         };
         let native = client
@@ -825,6 +888,7 @@ impl PluginHost {
             receipt.exit_code = self
                 .prove_task_plugin_exit(&scope, &intent.custody_namespace, &identity)
                 .await?;
+            self.recover_task_pending_source(&scope).await?;
             let proof = eliot_store::TaskStopProof::ProcessExited {
                 identity: identity.clone(),
                 exit_code: receipt.exit_code,
@@ -875,8 +939,50 @@ impl PluginHost {
         receipt.exit_code = self
             .prove_task_plugin_exit(&intent.scope, &intent.custody_namespace, identity)
             .await?;
+        self.recover_task_pending_source(&intent.scope).await?;
         receipt.state = TaskRuntimeState::Stopped;
         Ok(receipt)
+    }
+
+    async fn recover_task_pending_source(&self, scope: &CommandScope) -> Result<()> {
+        let Some(runtime) = self.state.store.lock().await.task_source_runtime(scope)? else {
+            return Ok(());
+        };
+        let journal = self
+            .state
+            .data_root
+            .join("plugins")
+            .join(eliot_core::task_source_pending_name(&runtime.op_id));
+        let path = journal.clone();
+        let Some(batch) = tokio::task::spawn_blocking(move || read_pending_task_fact(&path))
+            .await
+            .map_err(|_| {
+                Error::new(
+                    ErrorCode::PlatformIo,
+                    "Task pending source read did not complete",
+                )
+            })??
+        else {
+            return Ok(());
+        };
+        let secrets: Vec<_> = self.state.secrets.lock_recover().iter().cloned().collect();
+        let change =
+            self.state
+                .store
+                .lock()
+                .await
+                .put_task_batch(&runtime, batch, &secrets, now_ms())?;
+        self.state.bus.publish(&change.events);
+        if !matches!(
+            tokio::task::spawn_blocking(move || std::fs::remove_file(journal)).await,
+            Ok(Ok(()))
+        ) {
+            return Err(Error::new(
+                ErrorCode::PlatformIo,
+                "Task recovered source receipt could not be cleared",
+            ));
+        }
+        Ok(())
     }
 
     async fn prove_task_plugin_exit(
@@ -964,6 +1070,52 @@ impl PluginHost {
 
 /// Stable opaque key used only by local process containment and Job naming.
 /// It is never parsed as an Agent id and never written to the Agent table.
+fn read_pending_task_fact(path: &std::path::Path) -> Result<Option<eliot_core::TaskSourceBatch>> {
+    use std::io::{ErrorKind, Read};
+
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(path.with_extension("staging"));
+            return Ok(None);
+        }
+        Err(_) => {
+            return Err(Error::new(
+                ErrorCode::PlatformIo,
+                "Task pending source receipt could not be inspected",
+            ));
+        }
+    };
+    let limit = eliot_core::limits::MAX_SOURCE_BATCH_BYTES;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task pending source receipt is invalid",
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take((limit + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::PlatformIo,
+                "Task pending source receipt could not be read",
+            )
+        })?;
+    if bytes.len() > limit {
+        return Err(Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task pending source receipt exceeds its bound",
+        ));
+    }
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task pending source receipt could not be decoded",
+        )
+    })
+}
+
 pub(crate) fn task_scope_key(scope: &CommandScope) -> String {
     format!("task-{}-{}", scope.task, scope.attempt_id)
 }
