@@ -1160,10 +1160,12 @@ impl TaskFactSink<'_> {
                 let terminal = batch
                     .events
                     .iter()
-                    .find(|event| event.kind == "turn.completed")
-                    .and_then(|event| event.data["turn_id"].as_str())
-                    .map(str::to_owned);
-                let result = sink
+                    .enumerate()
+                    .find(|(_, event)| event.kind == "turn.completed")
+                    .and_then(|(index, event)| {
+                        Some((index, event.data["turn_id"].as_str()?.to_owned()))
+                    });
+                let ack = match sink
                     .publish_retained_task(
                         batch,
                         frame,
@@ -1171,19 +1173,24 @@ impl TaskFactSink<'_> {
                         journal,
                         Instant::now() + RPC_TIMEOUT,
                     )
-                    .await;
-                if let Err(error) = result {
-                    if (error.code == ErrorCode::Unknown && sink.peer_retired())
-                        || matches!(
-                            error.code,
-                            ErrorCode::TransportClosed | ErrorCode::TransportWrite
-                        )
+                    .await
+                {
+                    Ok(ack) => ack,
+                    Err(error)
+                        if (error.code == ErrorCode::Unknown && sink.peer_retired())
+                            || matches!(
+                                error.code,
+                                ErrorCode::TransportClosed | ErrorCode::TransportWrite
+                            ) =>
                     {
                         return Ok(false);
                     }
-                    return Err(self.report_journal_error(error).await);
-                }
-                if let Some(turn_id) = terminal {
+                    Err(error) => return Err(self.report_journal_error(error).await),
+                };
+                if let Some((index, turn_id)) = terminal
+                    && ack.first_seq > 0
+                    && !ack.refused_native_fields.contains(&index)
+                {
                     self.runtime.completed_turn.send_replace(Some(turn_id));
                 }
             }

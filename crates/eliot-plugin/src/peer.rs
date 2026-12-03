@@ -435,7 +435,13 @@ impl CommitSink {
         digest: [u8; 32],
         journal: &journal::Journal,
         deadline: Instant,
-    ) -> Result<()> {
+    ) -> Result<BatchAck> {
+        if journal::digest(&batch_params(&batch)?)? != digest {
+            return Err(Error::new(
+                ErrorCode::SourceIntegrity,
+                "Retained Task batch digest does not match its journal frame",
+            ));
+        }
         let cursor = batch.cursor.clone();
         let ack = self.put_batch(batch, deadline).await?;
         if ack.cursor != cursor
@@ -445,7 +451,8 @@ impl CommitSink {
         {
             return Err(self.lost_ack());
         }
-        journal.ack(frame, digest, &ack).await
+        journal.ack(frame, digest, &ack).await?;
+        Ok(ack)
     }
 
     pub fn peer_retired(&self) -> bool {
