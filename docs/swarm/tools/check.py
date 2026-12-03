@@ -11,7 +11,6 @@ import json
 import re
 import subprocess
 import sys
-import tempfile
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from itertools import product
@@ -878,12 +877,12 @@ REDUCER_FIELDS = ("entity", "from", "event", "guard", "to")
 
 def export_reducer_rows() -> set[tuple[str, str, str, str, str]]:
     root = Path(__file__).resolve().parents[3]
-    with tempfile.TemporaryDirectory(prefix="swarm-reducer-") as build_dir:
-        exported = subprocess.run(
-            ["cargo", "run", "--locked", "--quiet", "-p", "eliot-core",
-             "--example", "reducer_table", "--target-dir", build_dir],
-            cwd=root, check=True, stdout=subprocess.PIPE, encoding="utf-8",
-        )
+    # Cargo's default target (or CARGO_TARGET_DIR) is reused between runs.
+    exported = subprocess.run(
+        ["cargo", "run", "--locked", "--quiet", "-p", "eliot-core",
+         "--example", "reducer_table"],
+        cwd=root, check=True, stdout=subprocess.PIPE, encoding="utf-8",
+    )
     data = json.loads(exported.stdout)
     if not isinstance(data, list) or not data:
         raise ValueError("expected a nonempty JSON array")
