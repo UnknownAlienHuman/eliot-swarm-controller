@@ -1,7 +1,7 @@
 //! Durable preparation and publication of an exact Task candidate.
 
 use super::check_runs::{
-    TaskCheckOutcome, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx,
+    TaskCheckOutcome, TaskCheckReceipt, TaskCheckRun, TaskCheckStep, begin_frozen_check_tx,
     clean_secret_scan_receipt_on, enqueue_integration_checks, integration_check_work_on,
     publication_check_receipts_on, settle_integration_check_tx, supersede_integration_checks_tx,
 };
@@ -399,6 +399,7 @@ impl Store {
             &self.connection,
             &rebuild_scope(&step),
             &step.rebuild_checks,
+            step.candidate.workflow_rev,
         )
     }
 
@@ -407,6 +408,7 @@ impl Store {
         id: &str,
         run: &TaskCheckRun,
         environment_digest: &str,
+        receipt: &TaskCheckReceipt,
         now: i64,
     ) -> Result<Option<String>> {
         self.ensure_task_control_durable()?;
@@ -417,11 +419,11 @@ impl Store {
                 return Ok(None);
             }
             verify_admission(tx, &step.candidate, &step.transport)?;
-            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks)?;
+            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
             if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && !current.running) {
                 return Ok(None);
             }
-            begin_frozen_check_tx(tx, run, environment_digest, now)
+            begin_frozen_check_tx(tx, run, environment_digest, receipt, now)
         })
     }
 
@@ -435,7 +437,7 @@ impl Store {
         self.task_write(|tx| {
             let step = read_step(tx, id)?;
             require_rebuild(&step)?;
-            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks)?;
+            let current = integration_check_work_on(tx, &rebuild_scope(&step), &step.rebuild_checks, step.candidate.workflow_rev)?;
             if !matches!(current, TaskCheckStep::Run(current) if current.id == run.id && current.subject_key == run.subject_key && current.running) {
                 return Ok(false);
             }
@@ -767,12 +769,20 @@ fn cancel_preparation_tx(
     }
     // A completed CheckRun remains the evidence for the local step even when
     // a control wins the Task transition after a crash or before the next tick.
-    let checked = step.rebuild.is_some()
-        && !step.rebuild_checks.is_empty()
-        && matches!(
-            integration_check_work_on(tx, &rebuild_scope(step), &step.rebuild_checks)?,
-            TaskCheckStep::Empty
-        );
+    let checked = if step.rebuild.is_some() && !step.rebuild_checks.is_empty() {
+        match integration_check_work_on(
+            tx,
+            &rebuild_scope(step),
+            &step.rebuild_checks,
+            step.candidate.workflow_rev,
+        )? {
+            TaskCheckStep::Run(run) if run.running => return Ok(None),
+            TaskCheckStep::Empty => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
     let (state, outcome) = if checked {
         ("done", "rebased")
     } else {
