@@ -158,9 +158,14 @@ fn task_sections(snapshot: &TaskGetResponse) -> Vec<KeyedView> {
         return items;
     };
     if let Some(wait) = &detail.wait {
+        let reason = match wait.reason.as_str() {
+            "task_gate_budget_extend" => "Budget extension Gate".to_owned(),
+            "gate:merge" | "integration_owner_gate" => "Main publication Gate".to_owned(),
+            reason => eliot_core::reason_words(reason),
+        };
         let mut lines = vec![
             KeyedView::new("head", page_ui::heading("Next action")),
-            kv("reason", "Reason", &eliot_core::reason_words(&wait.reason)),
+            kv("reason", "Reason", &reason),
             KeyedView::new("next", wrapped(&wait.next_step)),
         ];
         if let Some(at) = wait.next_at_ms {
