@@ -182,7 +182,9 @@ pub fn refuse_issuing_root(
 /// token. A root with a live (or undeterminable) daemon never qualifies
 /// without that full binding. Returns the owner token. During an interrupted
 /// removal (`removing_pid` recorded, no live daemon, no owner token left)
-/// only the root protections apply and no token is returned.
+/// only the root protections apply and no token is returned. A read-only
+/// Store copy likewise carries no owner token: it starts no daemon, so there
+/// is no credential to bind or return, and only the root protections apply.
 pub fn verify_stand_target(
     root: &Path,
     registration: &crate::stand_cleanup::StandRegistration,
@@ -204,6 +206,9 @@ pub fn verify_stand_target(
         && std::fs::symlink_metadata(root.join("owner.token"))
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
+        return Ok(None);
+    }
+    if !live && read_only_stand_exists(root)? {
         return Ok(None);
     }
     match crate::stand_cleanup::verify_stand_owner_binding(root, registration) {
@@ -369,8 +374,10 @@ pub fn copy_stand_read_only(source: &Path, stand: &Path) -> Result<()> {
             "read-only stand copy already exists",
         ));
     }
-    // Keep the same external registry and owner binding as a live stand.
-    DataDir::open(stand)?;
+    // An offline copy keeps the external registry of a live stand but mints
+    // no owner credential: it starts no daemon, so nothing authenticates to
+    // it, and a diagnostic copy must not carry an Owner token.
+    DataDir::open_existing(stand)?;
     let id = ulid::Ulid::new().to_string();
     let copy = crate::update_backup::copy_store_to_private_root(source, stand, &id)?;
     fs::rename(copy, target).map_err(|error| {
