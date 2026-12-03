@@ -67,7 +67,7 @@ const TASK_AUXILIARY_GENERATION_VERSION: i64 = 173;
 const TASK_INTEGRATION_STEPS_VERSION: i64 = 174;
 const TASK_INTEGRATION_REBUILD_VERSION: i64 = 175;
 const TASK_FOLDER_ADMISSION_VERSION: i64 = 176;
-// 177 and 178 are reserved for the preceding Workspace and CheckRun migrations.
+const TASK_CHECK_RUN_RECEIPT_VERSION: i64 = 178;
 const TASK_FORGE_PUBLICATION_VERSION: i64 = 179;
 
 fn has_restart_continuation_brief_column(connection: &Connection) -> Result<bool> {
@@ -3600,6 +3600,13 @@ impl Store {
                 Some(TASK_FOLDER_ADMISSION_VERSION),
             )?;
         }
+        if current < TASK_CHECK_RUN_RECEIPT_VERSION {
+            self.migrate_sql(
+                "ALTER TABLE check_runs ADD COLUMN local_receipt TEXT
+                     CHECK(local_receipt IS NULL OR json_valid(local_receipt));",
+                Some(TASK_CHECK_RUN_RECEIPT_VERSION),
+            )?;
+        }
         if current < TASK_FORGE_PUBLICATION_VERSION {
             self.migrate_sql(
                 "CREATE TABLE integration_steps_new (
@@ -3609,9 +3616,10 @@ impl Store {
                      gen INTEGER NOT NULL,
                      common_dir TEXT NOT NULL,
                      kind TEXT NOT NULL CHECK(kind IN
-                         ('merge_test','squash','push_main','push_branch','pr')),
+                         ('merge_test','squash','push_main','cleanup','push_branch','pr')),
                      state TEXT NOT NULL CHECK(state IN ('planned','sending','unknown','done','failed','cancelled')),
-                     input TEXT NOT NULL CHECK(json_valid(input)),
+                     input TEXT NOT NULL CHECK(json_valid(input)
+                         AND (kind<>'cleanup' OR json_type(input,'$.scope.attempt_id') IS 'text')),
                      transport TEXT NOT NULL CHECK(json_valid(transport)),
                      new_oid TEXT,
                      admissions TEXT CHECK(admissions IS NULL OR json_valid(admissions)),
@@ -3627,7 +3635,10 @@ impl Store {
                  DROP TABLE integration_steps;
                  ALTER TABLE integration_steps_new RENAME TO integration_steps;
                  CREATE UNIQUE INDEX integration_steps_repo_open ON integration_steps(common_dir)
-                     WHERE state IN ('planned','sending','unknown');
+                     WHERE kind<>'cleanup' AND state IN ('planned','sending','unknown');
+                 CREATE UNIQUE INDEX integration_steps_workspace_open
+                     ON integration_steps(json_extract(input,'$.scope.attempt_id'))
+                     WHERE kind='cleanup' AND state IN ('planned','sending','unknown');
                  CREATE INDEX integration_steps_task ON integration_steps(task_id,rev,gen,updated_at);",
                 Some(TASK_FORGE_PUBLICATION_VERSION),
             )?;

@@ -1558,6 +1558,57 @@ fn task_owner_wait(reason: &str) -> eliot_core::api::OwnerWait {
                 "Restore the prior check/review policy or re-admit the work for checks and review under the new policy.",
             ),
         ),
+        "integration_hardened_forge_steps" => (
+            reason,
+            "Swarm will recheck the project publication policy.",
+            Some("Select main-only Task publication for the hardened route."),
+        ),
+        "integration_hardened_target" => (
+            reason,
+            "Swarm will check the selected hardened publication registration again.",
+            Some("Set the approved origin to the configured github.com repository and main ref."),
+        ),
+        "integration_hardened_credential" => (
+            reason,
+            "Swarm will recheck credential identity and repository scope.",
+            Some("Restore the approved GitHub credential, App JWT or installation permissions."),
+        ),
+        "integration_hardened_scope" => (
+            reason,
+            "Swarm will recheck the user and credential's repository write authorization.",
+            Some(
+                "Use an approved credential with a verifiable repository write scope, or select a scoped App installation.",
+            ),
+        ),
+        "integration_hardened_os" | "integration_hardened_network" => (
+            reason,
+            "This host has no verified implementation of the requested isolation.",
+            Some("Select a publication deployment with evidence for the requested isolation."),
+        ),
+        "integration_hardened_merge" => (
+            reason,
+            "The selected direct sender is waiting for a compatible branch policy.",
+            Some("Select a target where the expected-old direct update is allowed."),
+        ),
+        "integration_hardened_policy" => (
+            reason,
+            "Swarm will retry reading the applicable GitHub protections.",
+            Some(
+                "Restore complete ruleset and bypass read access and verify the protections on main.",
+            ),
+        ),
+        "integration_hardened_visibility" => (
+            reason,
+            "Swarm will retry reading the applicable ruleset bypass actors.",
+            Some(
+                "Use an approved policy reader with write access to every applicable ruleset so GitHub returns the actor lists.",
+            ),
+        ),
+        "integration_hardened_bypass" => (
+            reason,
+            "An applicable ruleset permits bypass. Swarm will recheck the policy.",
+            Some("Choose a target with no bypass actors under the supported hardened policy."),
+        ),
         "integration_preparing" => (
             reason,
             "Swarm will read origin/main and prepare and check the Candidate before sending.",
