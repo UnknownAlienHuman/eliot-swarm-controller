@@ -1153,12 +1153,11 @@ async fn watch_agent_deadlines(
         }
         if daemon_expired && matches!(current, Idle) {
             if !retirement_planned {
-                let op_id = agent_deadline_op_id(&start_op_id, "daemon-loss", "");
                 record_agent_deadline_intent(
                     &journal,
-                    op_id,
-                    "runtime.stop",
-                    &json!({"start_op_id":start_op_id}),
+                    &start_op_id,
+                    "runtime.deadline.daemon_loss",
+                    &json!({}),
                 )
                 .await?;
                 retirement_planned = true;
@@ -1179,12 +1178,11 @@ async fn watch_agent_deadlines(
             } => {
                 let left = runtime_deadline_left(*started_at, now, limits.turn_ms)?;
                 if left == 0 {
-                    let op = agent_deadline_op_id(command_id, "unbound-turn", "");
                     record_agent_deadline_intent(
                         &journal,
-                        op,
-                        "runtime.stop",
-                        &json!({"command_id":command_id}),
+                        command_id,
+                        "runtime.deadline.unbound_turn",
+                        &json!({}),
                     )
                     .await?;
                     if matches!(&*activity.borrow(), Pending { command_id: active, .. } if active == command_id)
@@ -1235,9 +1233,13 @@ async fn watch_agent_deadlines(
                                 "Codex Agent deadline interrupt could not be encoded",
                             )
                         })?;
-                        let op = agent_deadline_op_id(command_id, reason, turn_id);
-                        record_agent_deadline_intent(&journal, op, "turn/interrupt", &encoded)
-                            .await?;
+                        record_agent_deadline_intent(
+                            &journal,
+                            command_id,
+                            "runtime.deadline.interrupt",
+                            &json!({"deadline": reason, "interrupt": &encoded}),
+                        )
+                        .await?;
                         if matches!(&*activity.borrow(), Turn { turn_id: active, .. } if active == turn_id)
                         {
                             interrupted = Some((turn_id.clone(), events::task_clock_now()?));
@@ -1278,27 +1280,23 @@ async fn watch_agent_deadlines(
     }
 }
 
-fn agent_deadline_op_id(command_id: &str, reason: &str, turn_id: &str) -> String {
-    let digest = eliot_core::api::inference::sha256_hex(
-        format!("agent-runtime-deadline\0{command_id}\0{reason}\0{turn_id}").as_bytes(),
-    );
-    format!("runtime-deadline-{reason}-{digest}")
-}
-
 async fn record_agent_deadline_intent(
     journal: &eliot_plugin::peer::journal::Journal,
-    op_id: String,
+    op_id: &str,
     method: &str,
     params: &Value,
 ) -> Result<()> {
-    tokio::time::timeout(RPC_TIMEOUT, journal.begin(op_id, None, method, params))
-        .await
-        .map_err(|_| {
-            Error::new(
-                ErrorCode::PlatformIo,
-                "Codex Agent could not establish a durable deadline intent",
-            )
-        })?
+    tokio::time::timeout(
+        RPC_TIMEOUT,
+        journal.begin(op_id.to_owned(), None, method, params),
+    )
+    .await
+    .map_err(|_| {
+        Error::new(
+            ErrorCode::PlatformIo,
+            "Codex Agent could not establish a durable deadline intent",
+        )
+    })?
 }
 
 async fn retain_task_notification(
