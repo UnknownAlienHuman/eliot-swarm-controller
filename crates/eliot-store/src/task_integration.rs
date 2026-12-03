@@ -8,8 +8,8 @@ use super::check_runs::{
 use super::task_attempts::{accepted_code_review_on, load_task_execution_state_on};
 use super::tasks::{
     apply_task_execution_state_tx, budget_workflow, set_integration_task_result_tx,
-    set_publication_result_tx, settle_deferred_integration_controls_tx, task_result_on,
-    task_summary,
+    set_publication_result_tx, settle_deferred_integration_controls_tx, sync_task_wait_tx,
+    sync_timed_task_wait_tx, task_result_on, task_summary,
 };
 use super::*;
 use eliot_core::api::{FrozenGitFetch, SecretScanKey, TaskResult, TaskStatus, TaskVerdictSubject};
@@ -41,6 +41,8 @@ pub struct TaskIntegrationStep {
     pub sender_armed: bool,
     pub sender_started: bool,
     pub sender_process: Option<ProcessIdentity>,
+    pub origin_wait_expired: bool,
+    updated_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +63,7 @@ pub enum IntegrationOutcome {
     LeaseLost,
     NotSent,
     Unknown,
+    OriginUnreadable,
     Unexpected,
 }
 
@@ -88,7 +91,7 @@ struct ReviewEvidence {
 }
 
 impl Store {
-    pub fn integration_candidates(&self) -> Result<Vec<(String, String)>> {
+    pub fn integration_candidates(&self) -> Result<Vec<(String, String, String)>> {
         self.ensure_committed_reads()?;
         publication_queue_heads(&self.connection, None)
     }
@@ -117,9 +120,77 @@ impl Store {
     pub fn wait_for_publication_preflight(&mut self, task: &str, now: i64) -> Result<()> {
         self.task_write(|tx| {
             if task_summary(tx, task)?.status == TaskStatus::Queued {
-                super::tasks::sync_task_wait_tx(tx, task, Some("integration_preflight"), now)?;
+                sync_task_wait_tx(tx, task, Some("integration_preflight"), now)?;
             }
             Ok(())
+        })
+    }
+
+    pub fn wait_for_integration_origin(&mut self, id: &str, now: i64) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            if matches!(step.phase, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown) {
+                return Err(stale("An authorized push requires publication readback"));
+            }
+            let deadline = integration_deadline(tx, &step)?;
+            let task = &step.candidate.author.task;
+            if now < deadline {
+                sync_timed_task_wait_tx(tx, task, Some("integration_origin_unreadable"), Some(deadline), now)?;
+                return Ok(Vec::new());
+            }
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+                return Ok(events);
+            }
+            // Keep the endpoint and local phase as proof that the Step never
+            // authorized a push. The open row still fences the repository.
+            db!(tx.execute(
+                "UPDATE integration_steps SET outcome='remote_unreadable',updated_at=?2 WHERE id=?1",
+                params![id, now],
+            ));
+            let state = load_task_execution_state_on(tx, task)?;
+            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled {
+                outcome: IntegrationTaskOutcome::Unknown,
+            })?;
+            apply_task_execution_state_tx(tx, &transition.state, now)?;
+            Ok(vec![integration_event(tx, task, id, "task.step_unknown", now)?])
+        })
+    }
+
+    pub fn finish_unsent_origin_wait(
+        &mut self,
+        id: &str,
+        observed: &str,
+        now: i64,
+    ) -> Result<Vec<Event>> {
+        self.ensure_task_control_durable()?;
+        self.task_write(|tx| {
+            let step = read_step(tx, id)?;
+            if !step.origin_wait_expired || !core::api::is_git_oid(observed) {
+                return Err(stale("Origin readback does not match the unsent IntegrationStep"));
+            }
+            if let Some(events) = cancel_preparation_tx(tx, &step, now)? {
+                return Ok(events);
+            }
+            let task = &step.candidate.author.task;
+            let state = load_task_execution_state_on(tx, task)?;
+            if state.status != TaskStatus::Held || state.held_reason.as_deref() != Some("integration_unknown")
+                || state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen
+            {
+                return Err(stale("Task changed while awaiting origin"));
+            }
+            db!(tx.execute(
+                "UPDATE integration_steps SET state='failed',outcome='remote_unreadable',observed_oid=?2,updated_at=?3 WHERE id=?1",
+                params![id, observed, now],
+            ));
+            supersede_integration_checks_tx(tx, &step.rebuild_checks, now)?;
+            let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled {
+                outcome: IntegrationTaskOutcome::NotSent,
+            })?;
+            apply_task_execution_state_tx(tx, &transition.state, now)?;
+            let event = integration_event(tx, task, id, "task.integration_origin_restored", now)?;
+            set_publication_result_tx(tx, task, event.seq, None)?;
+            Ok(vec![event])
         })
     }
 
@@ -161,6 +232,12 @@ impl Store {
                     "UPDATE integration_steps SET state='sending',updated_at=?2 WHERE id=?1",
                     params![id, now],
                 ));
+                sync_task_wait_tx(
+                    tx,
+                    &step.candidate.author.task,
+                    Some("integration_preparing"),
+                    now,
+                )?;
             } else if !matches!(step.phase, MergeTestSending | SquashSending) {
                 return Err(stale("Task preparation has already settled"));
             }
@@ -423,7 +500,12 @@ impl Store {
                  SET state='sending',admissions=?2,sender_boot=?3,updated_at=?4 WHERE id=?1",
                 params![id, encode_json(&admissions)?, sender_boot, now],
             ));
-            Ok(())
+            sync_task_wait_tx(
+                tx,
+                &step.candidate.author.task,
+                Some("integration_readback"),
+                now,
+            )
         })
     }
 
@@ -476,23 +558,37 @@ impl Store {
             use IntegrationOutcome::*;
             let step = read_step(tx, id)?;
             match (outcome, step.phase) {
-                (Published | NotSent | Unknown, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
+                (Published | NotSent | Unknown | OriginUnreadable, IntegrationPhase::PushSending | IntegrationPhase::PushUnknown)
                 | (LeaseLost, IntegrationPhase::PushPlanned | IntegrationPhase::PushSending)
                 | (Unexpected | Rejected, IntegrationPhase::MergeTestPlanned | IntegrationPhase::MergeTestSending
                     | IntegrationPhase::SquashPlanned | IntegrationPhase::SquashSending | IntegrationPhase::PushPlanned) => {}
                 _ => return Err(stale("Publication outcome does not match its journal state")),
             }
-            if outcome == Unknown && step.phase == IntegrationPhase::PushUnknown {
-                db!(tx.execute(
-                    "UPDATE integration_steps SET observed_oid=?2,updated_at=?3 WHERE id=?1",
-                    params![id, observed_oid, now],
-                ));
-                return Ok(Vec::new());
-            }
             let task = &step.candidate.author.task;
             let state = load_task_execution_state_on(tx, task)?;
             if state.rev != step.candidate.author.rev || state.r#gen != step.candidate.author.r#gen {
                 return Err(stale("Publication no longer matches Task revision and generation"));
+            }
+            if matches!(outcome, Unknown | OriginUnreadable) {
+                if state.status == TaskStatus::Held {
+                    db!(tx.execute(
+                        "UPDATE integration_steps SET observed_oid=?2,updated_at=?3 WHERE id=?1",
+                        params![id, observed_oid, now],
+                    ));
+                    return Ok(Vec::new());
+                }
+                if outcome == OriginUnreadable {
+                    let deadline = integration_deadline(tx, &step)?;
+                    if now < deadline {
+                        db!(tx.execute(
+                            "UPDATE integration_steps SET state='unknown',outcome='remote_unreadable'
+                             WHERE id=?1",
+                            [id],
+                        ));
+                        sync_timed_task_wait_tx(tx, task, Some("integration_origin_unreadable"), Some(deadline), now)?;
+                        return Ok(Vec::new());
+                    }
+                }
             }
             if outcome == NotSent && observed_oid != Some(step.candidate.base.as_str())
                 || outcome == Published && (!observed_oid.is_some_and(core::api::is_git_oid)
@@ -503,7 +599,7 @@ impl Store {
             let (phase, name, event_kind, result) = match outcome {
                 Published => ("done", "published", "task.step_merged", IntegrationTaskOutcome::Published),
                 LeaseLost => ("failed", "lease_lost", "task.step_lease_lost", IntegrationTaskOutcome::LeaseLost),
-                Unknown => ("unknown", "unknown", "task.step_unknown", IntegrationTaskOutcome::Unknown),
+                Unknown | OriginUnreadable => ("unknown", "unknown", "task.step_unknown", IntegrationTaskOutcome::Unknown),
                 Unexpected => ("failed", "unexpected", "task.step_unexpected", IntegrationTaskOutcome::Unexpected),
                 Rejected => ("failed", "rejected", "task.step_rejected", IntegrationTaskOutcome::Rejected),
                 NotSent => {
@@ -526,7 +622,7 @@ impl Store {
                 "UPDATE integration_steps SET state=?2,outcome=?3,observed_oid=?4,updated_at=?5 WHERE id=?1",
                 params![id, phase, name, observed_oid, now],
             ));
-            if !matches!(outcome, Published | Unknown) && integration_control_pending(tx, task)? {
+            if !matches!(outcome, Published | Unknown | OriginUnreadable) && integration_control_pending(tx, task)? {
                 return finish_cancelled_preparation(tx, &step, now);
             }
             let transition = reduce_task_execution(&state, &TaskExecutionEvent::IntegrationSettled { outcome: result })?;
@@ -630,7 +726,10 @@ fn rebuild_scope(step: &TaskIntegrationStep) -> CommandScope {
     }
 }
 
-fn publication_queue_heads(conn: &Connection, task: Option<&str>) -> Result<Vec<(String, String)>> {
+fn publication_queue_heads(
+    conn: &Connection,
+    task: Option<&str>,
+) -> Result<Vec<(String, String, String)>> {
     let mut statement = db!(conn.prepare_cached(
         "WITH heads AS (
              SELECT p.repo_common_dir,MIN(t.queue_ticket) AS ticket
@@ -639,7 +738,7 @@ fn publication_queue_heads(conn: &Connection, task: Option<&str>) -> Result<Vec<
                AND json_extract(t.result,'$.kind')='change'
              GROUP BY p.repo_common_dir
          )
-         SELECT t.id,t.project_id FROM tasks t
+         SELECT t.id,t.project_id,p.repo_common_dir FROM tasks t
          JOIN task_attempts a ON a.task_id=t.id AND a.attempt_id=t.current_attempt_id
          JOIN project_registrations p ON p.id=t.project_id
          JOIN heads h ON h.repo_common_dir=p.repo_common_dir AND h.ticket=t.queue_ticket
@@ -649,7 +748,7 @@ fn publication_queue_heads(conn: &Connection, task: Option<&str>) -> Result<Vec<
                           AND s.state IN ('planned','sending','unknown'))
          ORDER BY t.queue_ticket,t.id LIMIT 32"
     ));
-    let rows = db!(statement.query_map([task], |r| Ok((r.get(0)?, r.get(1)?))));
+    let rows = db!(statement.query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))));
     rows.collect::<rusqlite::Result<_>>().map_err(sql_error)
 }
 
@@ -802,12 +901,13 @@ fn current_candidate(conn: &Connection, task: &str) -> Result<TaskPublicationCan
 
 fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
     let row = db!(conn.query_row(
-        "SELECT kind,state,input,transport,new_oid,sender_boot,sender_armed,sender_process,sender_started,admissions
+        "SELECT kind,state,input,transport,new_oid,sender_boot,sender_armed,sender_process,sender_started,admissions,updated_at,
+                COALESCE(outcome='remote_unreadable',0) AND state<>'unknown'
          FROM integration_steps WHERE id=?1",
         [id], |row| Ok((
             row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
             row.get::<_, String>(3)?, row.get(4)?, row.get(5)?, row.get(6)?,
-            row.get::<_, Option<String>>(7)?, row.get(8)?, row.get::<_, Option<String>>(9)?,
+            row.get::<_, Option<String>>(7)?, row.get(8)?, row.get::<_, Option<String>>(9)?, row.get(10)?, row.get(11)?,
         )),
     ));
     let phase = match (row.0.as_str(), row.1.as_str()) {
@@ -839,7 +939,22 @@ fn read_step(conn: &Connection, id: &str) -> Result<TaskIntegrationStep> {
         sender_armed: row.6,
         sender_process: row.7.as_deref().map(decode_step).transpose()?,
         sender_started: row.8,
+        updated_at: row.10,
+        origin_wait_expired: row.11,
     })
+}
+
+fn integration_deadline(conn: &Connection, step: &TaskIntegrationStep) -> Result<i64> {
+    let raw: String = db!(conn.query_row(
+        "SELECT definition FROM accepted_definitions WHERE kind='workflow' AND revision=?1",
+        [step.candidate.workflow_rev],
+        |row| row.get(0),
+    ));
+    let workflow: core::api::WorkflowDefinition = decode_step(&raw)?;
+    let ttl = i64::try_from(workflow.limits.integrate_ttl_min)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(60_000);
+    Ok(step.updated_at.saturating_add(ttl))
 }
 
 fn insert_step(

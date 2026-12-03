@@ -335,12 +335,13 @@ fn project_held_tasks(
         .prepare_cached(
         "SELECT t.id,CASE WHEN t.status='queued' THEN 'queued' ELSE COALESCE(t.held_reason,'provider') END,
                 t.updated_at,m.delivery_id,m.admitted_at,
-                COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL
+                COALESCE(h.next_probe_at,h.retry_after),h.task_probe_op IS NOT NULL,
+                CASE WHEN t.status IN ('queued','review','integrating') THEN m.text END
          FROM tasks t LEFT JOIN messages m ON m.thread='task:' || t.id
             AND m.recipient=0 AND m.owner_wait_closed_at IS NULL
          LEFT JOIN provider_holds h ON h.scope=t.provider_wait_scope
          WHERE (t.status='held' OR (t.status='running' AND h.task_probe_op IS NOT NULL)
-                               OR (t.status='queued' AND m.delivery_id IS NOT NULL))
+                               OR (t.status IN ('queued','review','integrating') AND m.delivery_id IS NOT NULL))
            AND (?1 IS NULL OR t.id=?1)",
         )
         .map_err(sql_error)?;
@@ -351,8 +352,19 @@ fn project_held_tasks(
         let updated: i64 = row.get(2).map_err(sql_error)?;
         let delivery: Option<String> = row.get(3).map_err(sql_error)?;
         let admitted: Option<i64> = row.get(4).map_err(sql_error)?;
-        let mut wait = super::tasks::task_owner_wait_on(db, &task, &reason)?;
-        wait.next_at_ms = row.get(5).map_err(sql_error)?;
+        let recorded: Option<String> = row.get(7).map_err(sql_error)?;
+        let mut wait = if let Some(recorded) = recorded {
+            serde_json::from_str(&recorded).map_err(|_| {
+                eliot_core::Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Stored Task wait Envelope is invalid",
+                )
+            })?
+        } else {
+            let mut wait = super::tasks::task_owner_wait_on(db, &task, &reason)?;
+            wait.next_at_ms = row.get(5).map_err(sql_error)?;
+            wait
+        };
         if row.get::<_, bool>(6).map_err(sql_error)? {
             wait.next_step = "Read the result of the current provider probe.".to_owned();
         }

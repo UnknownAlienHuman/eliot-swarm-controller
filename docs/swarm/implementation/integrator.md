@@ -69,6 +69,12 @@ The publication transaction uses the passing SecretScan CheckRun for its own `ol
 and corresponding tree, command, environment and rules digests. A receipt on the executor's tip
 cannot authorize a different outgoing range, including one produced by rebase or squash.
 
+An owner Envelope reports the next automatic action while a Task waits for review,
+preparation or origin readback. A rebased Candidate reserves its repository's FIFO
+head through the frozen workflow's `review_ttl_min`. An assigned reviewer on that
+reservation can expire at the same boundary. Publication preflight and Git
+observation run in the repository workers.
+
 ### Журнал шагов
 
 Каждый шаг (merge_test, checks, squash, push ветки, push main, PR, чистка) пишется в Store до выполнения, в одной транзакции с изменением состояния интегратора: задача, ревизия, gen, шаг, remote, ref, ожидаемый старый OID, фактически отправляемый new_oid, состояние planned, sending, done, unknown, failed или cancelled. После рестарта незавершённый шаг не повторяется вслепую. Sending относится к конкретному step: подготовка не требует результатов ещё не выполненных checks/review и не разрешает публикацию. Push main получает отдельный шаг со свежим допуском; push_branch/pr следуют собственной policy и не дают права менять main. Успешная подготовка или создание PR сами по себе не завершают Task.
@@ -94,6 +100,11 @@ cannot authorize a different outgoing range, including one produced by rebase or
 Каждый пишущий агент получает свой worktree и ветку swarm/<task>-g<gen>; дочерние исполнители также получают своё место. Reviewer/analyst не становятся вторым писателем executor Workspace. Область записи проверяется на каждом коммите через git diff --name-only и ещё раз при merge. Кандидат несёт типы изменений (`git diff --raw -M`: symlink, бинарный файл, переименование, смена mode, добавление, удаление); symlink с целью вне репозитория и любое изменение вне области отклоняются до проверок (ADA CHK-171). Защищённые пути (CI, конфиги линтеров, скрипты проверок, workflow) правит только задача, которая их объявила. Команды проверок интегратор берёт из main и work-truth.git, а не из ветки агента.
 
 ### Идемпотентность внешних шагов
+
+An unreadable origin keeps the Step open. If a probe still fails at the frozen
+workflow's `integrate_ttl_min` deadline for the current phase, commit
+`step_unknown` and `held(integration_unknown)`. The open Step keeps that repository
+fenced and probes continue in that repository's worker.
 
 - push ветки: --force-with-lease=<ветка>:<ожидаемый SHA>; перед повтором ls-remote.
 - push main: только fast-forward на проверенный OID; после потери ответа — проверка достижимости.

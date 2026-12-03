@@ -176,7 +176,7 @@ impl Store {
                             scope: scope.clone(), stop_op_id, analysis: rejects >= 3,
                         }
                     } else {
-                        super::super::tasks::record_review_decision_tx(tx, &scope.task, approved, owner_gate)?;
+                        super::super::tasks::record_review_decision_tx(tx, &scope.task, approved, owner_gate, now)?;
                         TaskExecutionEvent::ReviewVerdictAccepted {
                             scope: scope.clone(), stop_op_id, approved, owner_gate, code_candidate,
                         }
@@ -682,6 +682,17 @@ fn admit_independent_attempt_tx(
     } else {
         workflow.limits.claim_ttl_min
     };
+    let mut deadline_ms = now.saturating_add(
+        i64::try_from(ttl)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(60_000),
+    );
+    if role == AttemptRole::Reviewer
+        && let Some(reservation) = super::super::tasks::rebased_review_deadline(tx, &scope.task)?
+        && reservation > now
+    {
+        deadline_ms = deadline_ms.min(reservation);
+    }
     let attempt = TaskAttempt {
         id: scope.attempt_id.clone(),
         task: scope.task.clone(),
@@ -695,11 +706,7 @@ fn admit_independent_attempt_tx(
         authorized_rev: scope.rev,
         budget_charge: BudgetCharge::Reserved,
         route_binding: choice.binding.clone(),
-        deadline_ms: now.saturating_add(
-            i64::try_from(ttl)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(60_000),
-        ),
+        deadline_ms,
         status: AttemptStatus::Starting,
         native_work: NativeWorkEvidence::NotObserved,
         independence: Some(choice.independence),
