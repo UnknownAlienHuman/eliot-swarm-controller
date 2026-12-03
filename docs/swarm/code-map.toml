@@ -1858,7 +1858,7 @@ src = "checked"
 edits = [
   { stage = 1, what = "Generate the dispatcher match from Core METHODS and check the registered handler request and response types during compilation.", symbols = ["dispatch_registered"] },
   { stage = 7, what = "mod attention (router.rs:2), mod digests (router.rs:19), mod organization (router.rs:38), pub(crate) mod owner_inbox (router.rs:40), mod owner_inbox_bulk (router.rs:41), mod project_broadcast (router.rs:45), mod session_growth (router.rs:53) убираются на этапе 7; use eliot_core::{...} (router.rs:95: digests и waits), StuckStates из owner_decisions (router.rs:252) и scripts::auth (router.rs:86) переходят на этапе 7" },
-  { stage = 8, what = "mod insertion_facts; (router.rs:30) убирается вместе с файлом на этапе 8 (NoCheckBeforeEnd переходит в Stop hook)" },
+  { stage = 8, what = "Remove the insertion-facts module declaration after edit evidence and the Task Stop decision move to their shared paths.", refs = ["crates/eliot-daemon/src/router.rs:31"], symbols = ["insertion_facts"] },
   { stage = 12, what = "mod agent_retirement (router.rs:1), mod checkpoint_reads (router.rs:9), mod checkpoint_restore (router.rs:10) убираются на этапе 12; use eliot_core::{...scripts, timers} (router.rs:95), use crate::{...definition} (router.rs:86) и use eliot_store::{...rule_timers} (router.rs:127) переходят на этапе 12" },
   { stage = 3, what = "Remove repeat-failure and tool-incident module declarations, re-export and router-local counter after wiring the Task detector and owner projection.", refs = ["crates/eliot-daemon/src/router.rs:50", "crates/eliot-daemon/src/router.rs:60", "crates/eliot-daemon/src/router.rs:82", "crates/eliot-daemon/src/router.rs:279", "crates/eliot-daemon/src/router.rs:828"], symbols = ["repeat_failures", "tool_incident", "run_tool_failure_attention"] },
   { stage = 3, what = "Move applicable RPC and command observations to fenced Task evidence. Retire legacy Rule/script diagnostic producers from the old counter.", refs = ["crates/eliot-daemon/src/router.rs:935", "crates/eliot-daemon/src/router.rs:1028", "crates/eliot-daemon/src/router.rs:2017", "crates/eliot-daemon/src/router.rs:5331", "crates/eliot-daemon/src/router.rs:8128", "crates/eliot-daemon/src/router.rs:8319", "crates/eliot-daemon/src/router.rs:8320"], symbols = ["note_rpc_failure", "note_command_submission", "note_rule_refusals", "note_rule_command_admission", "note_script_failure", "note_command_rejection"] },
@@ -1982,10 +1982,10 @@ path = "crates/eliot-daemon/src/router/catalog.rs"
 fate = "rewrite"
 stage = 8
 target = "routing.md"
-take = "квота из событий харнесса вместо адаптерного чтения; external_route остаётся отдельной capability; login revision Antigravity до ACP — unknown"
-why = "routing.md:44 «Чтение квот заменяет quota.rs … квота берётся из событий харнесса»; quota_for_snapshot (catalog.rs:889) получает квоту от адаптера, чьи чтения учётных данных уходят на этапе 0 (security.md:17), а замена — rate_limit_event на этапе 8 (backlog.md, этап 8)"
+take = "Project qualified structured provider quota events through the routing policy. Keep external_route as an independent capability and retain unknown quota when evidence is unavailable."
+why = "The Stage 8 backlog and routing.md require qualified provider signals for Hold. The current adapter readback and external-route check are in quota_for_snapshot (catalog.rs:1100,1123)."
 src = "checked"
-edits = [{ stage = 0, what = "переименовать external_quota_route в external_route, читать HarnessCapabilities.external_route без quota_readback; удалить NativeLoginRevision::Keyring и его ветви", refs = ["crates/eliot-daemon/src/router/catalog.rs:911", "crates/eliot-daemon/src/router/catalog.rs:1913-2013", "crates/eliot-daemon/src/router/catalog.rs:2030-2036"], symbols = ["external_quota_route", "NativeLoginRevision::Keyring", "ModelLoginSource::Keyring"] }, { stage = 1, what = "Project adapter declarations into the read-only harness inventory while retaining installation and source diagnostics. Enforce adapter workspace and configure policy server-side.", symbols = ["harness_inventory", "harness_models_until"] }, { stage = 2, what = "Reuse bounded executable/version inspection and nonsecret route description for the selected Task route. Keep the existing fleet and model catalog consumers independent of Task qualification.", refs = ["crates/eliot-daemon/src/router/catalog.rs:107", "crates/eliot-daemon/src/router/catalog.rs:2131", "crates/eliot-daemon/src/router/catalog.rs:593"], symbols = ["harness_inventory", "describe_snapshot"] }, { stage = 2, what = "Inspect one selected route, settle its Store request and show Owner qualification status without running fleet discovery.", symbols = ["requalify_route", "routes_qualification"] }, { stage = 6, what = "Pin validated ProcessProfile revision and executable identity with each route. Surface capability refusal through doctor and revalidate the binding before spawn or resume.", refs = ["crates/eliot-daemon/src/router/catalog.rs:210-230", "crates/eliot-daemon/src/router/catalog.rs:2244-2246"] }]
+edits = [{ stage = 1, what = "Project adapter declarations into the read-only harness inventory while retaining installation and source diagnostics. Enforce adapter workspace and configure policy server-side.", symbols = ["harness_inventory", "harness_models_until"] }, { stage = 2, what = "Reuse bounded executable/version inspection and nonsecret route description for the selected Task route. Keep the existing fleet and model catalog consumers independent of Task qualification.", refs = ["crates/eliot-daemon/src/router/catalog.rs:107", "crates/eliot-daemon/src/router/catalog.rs:2131", "crates/eliot-daemon/src/router/catalog.rs:593"], symbols = ["harness_inventory", "describe_snapshot"] }, { stage = 2, what = "Inspect one selected route, settle its Store request and show Owner qualification status without running fleet discovery.", symbols = ["requalify_route", "routes_qualification"] }, { stage = 8, what = "Feed qualified structured rate-limit evidence into route or Account Hold. Keep text hints diagnostic and external-route classification independent of quota readback.", refs = ["crates/eliot-daemon/src/router/catalog.rs:1100", "crates/eliot-daemon/src/router/catalog.rs:1123", "crates/eliot-daemon/src/router/catalog.rs:2370-2375"], symbols = ["quota_for_snapshot", "catalog::external_route"] }, { stage = 6, what = "Pin validated ProcessProfile revision and executable identity with each route. Surface capability refusal through doctor and revalidate the binding before spawn or resume.", refs = ["crates/eliot-daemon/src/router/catalog.rs:210-230", "crates/eliot-daemon/src/router/catalog.rs:2244-2246"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/checkpoint_reads.rs"
@@ -2140,12 +2140,13 @@ edits = [
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/context_notes.rs"
-take = "факты вставки и no_check_before_end уходят; карточки передачи и возобновления, заметки фактов и inject.wait остаются до пакета передачи (task-controller.md, «Передача задачи и компакция»)"
+take = "Move edit evidence and context delivery to shared paths. Keep handoff, resume, fact-note and inject.wait behavior through the cutover."
 target = "task-controller.md"
 fate = "rewrite"
 stage = 8
-why = "файл доставляет карточки передачи и возобновления (switch.rs:842, project_assignment.rs:92, handoff.rs:64, command_verbs.rs:570), заметки фактов (attention/steps.rs:99, work_truth.rs:375, tool_incident.rs:206), inject.wait (router.rs:1013, cli/waits.rs:158) и expire_next_input_contexts (maintenance.rs:255); факты вставки и no_check_before_end (context_notes.rs:265-268) уходят до замены Stop hook этапа 8 (hooks.md:49) (проверено 01.12.2026)"
+why = "The committed-fact handler queues compact/resume cards and insertion notes (context_notes.rs:223-279). Remove the old producer once shared delivery and the Store-owned Task Stop decision cover the Stage 8 paths."
 src = "checked"
+edits = [{ stage = 8, what = "Replace the insertion-facts import, producer call and both match arms with shared edit evidence and the Store-owned Task Stop decision. Preserve ordinary Agent context delivery.", refs = ["crates/eliot-daemon/src/router/context_notes.rs:1", "crates/eliot-daemon/src/router/context_notes.rs:242", "crates/eliot-daemon/src/router/context_notes.rs:270", "crates/eliot-daemon/src/router/context_notes.rs:274"], symbols = ["Router::note_committed_fact", "InsertionFact::Edits", "InsertionFact::NoCheckBeforeEnd"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/coordination.rs"
@@ -2291,7 +2292,7 @@ edits = [{ stage = 0, what = "сохранить replay до metadata, credentia
 path = "crates/eliot-daemon/src/router/insertion_facts.rs"
 fate = "delete"
 stage = 8
-why = "Единственный факт, который не относится к Git-учёту, — NoCheckBeforeEnd (insertion_facts.rs:197). Его замена — Stop hook с проверками (hooks.md:49, этап 8: «агент с красными проверками возвращается к работе»). Удаление на этапе 7 стоит раньше замены (migration.md)."
+why = "Retire the legacy producer after moving edit evidence and the unchecked Task turn decision (insertion_facts.rs:197) to the shared paths. hooks.md:31-41 assigns the Task Stop decision to Store before the runtime replies."
 src = "checked"
 edits = [
   { stage = 7, what = "eliot_core::api::truncate_bytes (insertion_facts.rs:120) переходит в crates/eliot-core/src/text.rs (новый модуль, переносится до удаления waits.rs) до удаления waits.rs (этап 7)" },
@@ -3754,7 +3755,7 @@ path = "crates/eliot-store/src/remote_managers.rs"
 fate = "rewrite"
 stage = 11
 target = "remote-mcp.md"
-why = "делегированные полномочия и удалённые эндпоинты протокола передачи проекта; Grant живёт в config.toml (config.rs:2519), файл переписывается под принципал remote; этап 11"
+why = "Current remote-manager grants are loaded from config.toml by crates/eliot-daemon/src/config.rs:2564. Adapt the project, membership and transfer authorization checks to the Stage 11 remote principal and Grant in remote-mcp.md."
 src = "checked"
 
 [[entry]]
@@ -4481,10 +4482,10 @@ path = "plugins/claude/src/host.rs"
 fate = "keep"
 stage = 8
 target = "plugins/claude-code.md"
-take = "запуск плагина, отправка, interrupt, компакция через /compact (host.rs:1383-1480); страж SessionStart (2172-2184) заменить init-записью; quota-зависимости убрать; этап 0: вызов crate::quota::read (host.rs:561) убрать вместе с quota.rs"
+take = "Reuse plugin start, send, interrupt and native compaction (host.rs:1406). Move the SessionStart startup/resume sentinel (host.rs:2195-2204) to the qualified runtime hook path."
 why = "reuse-map: отправка, interrupt и компакция берутся; страж SessionStart заменяется в хуках (этап 8)"
 src = "checked"
-edits = [{ stage = 0, what = "вызов quota.read (host.rs:561, crate::quota::read) заменяется ответом unsupported до этапа 8; quota-зависимости убираются вместе с quota.rs", refs = ["plugins/claude/src/host.rs:562"] }]
+edits = [{ stage = 0, what = "quota.read returns unsupported at host.rs:562 after removal of the standalone quota reader.", refs = ["plugins/claude/src/host.rs:562"] }]
 
 [[entry]]
 path = "plugins/claude/src/inference.rs"
@@ -4604,7 +4605,7 @@ path = "plugins/codex/src/host.rs"
 fate = "keep"
 stage = 8
 target = "plugins/codex.md"
-take = "компакция сокращается до двух стадий (host.rs:2232-2470); готовность при старте упростить (host.rs:1586-1807)"
+take = "Simplify compaction to two stages at compact_command (host.rs:3297) and startup readiness at settle_start_readiness (host.rs:2719)."
 why = "reuse-map: упростить компакцию и готовность при старте; компакция относится к хукам и компакции (этап 8)"
 src = "checked"
 edits = [
@@ -4747,13 +4748,13 @@ target = "plugins/opencode.md"
 take = "Preserve prompt and interrupt behavior and the exact retained-session proofs required before safe resume."
 why = "Replace legacy host orchestration once detached Runtime carries its session and operation fences. Retire steer_input_removed only after equivalent uncertainty handling is wired."
 src = "checked"
-edits = [{ stage = 6, what = "Reuse prompt_with_delivery and interrupt; move session/readiness evidence into the shared resume flow and keep approval, MCP and retained-session checks until equivalent evidence is wired.", refs = ["plugins/opencode/src/host.rs:1744", "plugins/opencode/src/host.rs:1918", "plugins/opencode/src/host.rs:1967", "plugins/opencode/src/host.rs:2047", "plugins/opencode/src/host.rs:2137", "plugins/opencode/src/host.rs:2183", "plugins/opencode/src/host.rs:3248", "plugins/opencode/src/host.rs:3752", "plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647"] }]
+edits = [{ stage = 6, what = "Reuse prompt_with_delivery and interrupt; move session/readiness evidence into the shared resume flow and keep approval, MCP and retained-session checks until equivalent evidence is wired.", refs = ["plugins/opencode/src/host.rs:1744", "plugins/opencode/src/host.rs:1918", "plugins/opencode/src/host.rs:1967", "plugins/opencode/src/host.rs:2047", "plugins/opencode/src/host.rs:2137", "plugins/opencode/src/host.rs:2183", "plugins/opencode/src/host.rs:3248", "plugins/opencode/src/host.rs:3752", "plugins/opencode/src/native/client.rs:590", "plugins/opencode/src/native/client.rs:647"] }, { stage = 10, what = "Replace selected integration transfer in both the isolated model reader and the owned server start/resume path only after the OpenCode replacement is qualified. Keep explicit credential selection and the separate local-provider path.", refs = ["plugins/opencode/src/host.rs:2-15", "plugins/opencode/src/host.rs:351", "plugins/opencode/src/host.rs:874-887", "plugins/opencode/src/host.rs:1232-1235", "plugins/opencode/src/host.rs:3905-3933"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration", "start_auth_selector", "launch_start_session"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/auth.rs"
 fate = "delete"
 stage = 10
-why = "перенос учётных данных из канонического файла в изолированный: сырой ключ в файле авторизации уходит с шлюзом подстановки (migration, этап 10); до этого — названное исключение правила 10 security.md, критерий этапа 0 его не касается"
+why = "The isolated native-login transfer is the explicit security.md exception. Retire this file only after a working OpenCode replacement covers its callers in Stage 10."
 src = "checked"
 edits = [{ stage = 0, what = "quota_credential_for/quota_credential и импорт BoundedReadError удаляются вместе с веткой opencode-go; изоляционный код auth.rs остаётся до этапа 10", refs = ["plugins/opencode/src/native/auth.rs:43", "plugins/opencode/src/native/auth.rs:679-770", "plugins/opencode/src/quota.rs:53-55"], symbols = ["quota_credential_for", "quota_credential", "BoundedReadError"] }]
 
@@ -5033,7 +5034,7 @@ target = "plugins/opencode.md"
 take = "capability declaration сохраняется с Console selector opencode; устаревший opencode-go получает unsupported"
 why = "opencode-go quota/export удаляется на этапе 0, но Console route и адаптер остаются"
 src = "checked"
-edits = [{ stage = 10, what = "LIST_ARGUMENTS (native/auth.rs:151, capabilities.rs:26) переносится сюда до удаления native/auth.rs", refs = ["plugins/opencode/src/capabilities.rs:26", "plugins/opencode/src/capabilities.rs:35"], symbols = ["LIST_ARGUMENTS", "list_argv"] }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
+edits = [{ stage = 10, what = "Move the native auth-list arguments and argv construction here before removing the isolation transfer module. Preserve the Console auth-list capability.", refs = ["plugins/opencode/src/capabilities.rs:26", "plugins/opencode/src/capabilities.rs:35"], symbols = ["LIST_ARGUMENTS", "list_argv"] }, { stage = 0, what = "adhoc_integration становится Some(opencode); убрать мёртвую Go note branch; Console login и usage сохраняются", refs = ["plugins/opencode/src/capabilities.rs:80-96"], symbols = ["NativeQuotaReadback::adhoc_integration"] }, { stage = 1, what = "Declare profile choices alongside the native subagent policy, provider strategy and native-auth availability used by the daemon projection. The sibling swarm helper uses the same resolve and classify callbacks where supplied.", symbols = ["capabilities::declaration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/mod.rs"
@@ -5043,7 +5044,7 @@ target = "plugins/opencode.md"
 take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
 why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
-edits = [{ stage = 10, what = "pub(crate) mod auth; (native/mod.rs:1) убирается вместе с native/auth.rs (этап 10)", refs = ["plugins/opencode/src/native/mod.rs:1", "plugins/opencode/src/native/mod.rs:11-13"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration"] }]
+edits = [{ stage = 10, what = "Remove the auth module declaration and transfer re-exports after all users move to the working replacement.", refs = ["plugins/opencode/src/native/mod.rs:1", "plugins/opencode/src/native/mod.rs:11-13"], symbols = ["AuthSetup", "AuthTransfer", "IntegrationSelector", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "plugins/opencode/src/native/server.rs"
@@ -5053,7 +5054,7 @@ target = "plugins/opencode.md"
 take = "HTTP-клиент одного agent-сервера, prompt_with_delivery, interrupt, типизированный HttpOutcome, SSE-насос с backpressure"
 why = "reuse-map: переписать хост, оставить клиент; файлы без явного решения сохраняются по умолчанию"
 src = "checked"
-edits = [{ stage = 10, what = "use crate::native::{...auth::AuthSetup} (server.rs:51) и поле auth: Option<AuthSetup> (server.rs:318) переходят на шлюз подстановки до удаления native/auth.rs (этап 10)", refs = ["plugins/opencode/src/native/server.rs:52-56", "plugins/opencode/src/native/server.rs:319"], symbols = ["AuthSetup", "AuthTransfer", "transfer_selected_integration"] }]
+edits = [{ stage = 10, what = "Move the launch credential setup and pre-serve transfer to the qualified replacement before removing native/auth.rs. Preserve typed start outcomes and the separate local-provider path.", refs = ["plugins/opencode/src/native/server.rs:52-56", "plugins/opencode/src/native/server.rs:319", "plugins/opencode/src/native/server.rs:560-606"], symbols = ["AuthSetup", "AuthTransfer", "transfer_selected_integration"] }]
 
 [[entry]]
 path = "apps/swarm-desktop/src/ui/settings_ui.rs"
