@@ -967,6 +967,12 @@ async fn drain_prepared(
                 Err(error) => return Err(error),
             },
         };
+        if blocker
+            .lines()
+            .any(|line| line.starts_with("Workspace settlement required."))
+        {
+            return Err(Failure::new(6, blocker));
+        }
         if Instant::now() >= deadline {
             if !std::mem::take(&mut interrupt_on_deadline) {
                 return Err(Failure::new(
@@ -978,6 +984,7 @@ async fn drain_prepared(
             Box::pin(stop_active_turns(path, old, deadline, stopped, |_| true)).await?;
         }
         if Instant::now() >= next_report {
+            diag!("Update drain: {blocker}");
             report_restart_progress(path).await;
             next_report = Instant::now() + Duration::from_secs(5);
         }
