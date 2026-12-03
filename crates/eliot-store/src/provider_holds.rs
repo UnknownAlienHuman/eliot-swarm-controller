@@ -37,6 +37,8 @@ pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
         "Lift the Hold when the provider reset is due."
     } else if auth && hold.next_probe_at.is_none() {
         "Probe the same route after login."
+    } else if hold.kind == ProviderRestrictionKind::ModelRemoved {
+        "Wait for the Owner to correct the route configuration and clear the Hold."
     } else {
         "Probe the same route."
     };
@@ -57,13 +59,24 @@ pub(super) fn hold_owner_wait(hold: &ProviderHold) -> core::api::OwnerWait {
     }
 }
 
-fn sync_hold_wait_tx(tx: &Transaction<'_>, hold: &ProviderHold, now: i64) -> Result<()> {
-    super::coordination::sync_owner_wait_tx(
-        tx,
-        &format!("hold:{}", hold.scope),
-        Some(&hold_owner_wait(hold)),
-        now,
-    )
+fn sync_hold_wait_tx(
+    tx: &Transaction<'_>,
+    hold: &ProviderHold,
+    route: Option<&core::AcceptedRouteBinding>,
+    now: i64,
+) -> Result<()> {
+    let mut wait = hold_owner_wait(hold);
+    if let Some(route) = route.filter(|_| hold.kind == ProviderRestrictionKind::ModelRemoved) {
+        wait.next_step = format!(
+            "Route `{}` is held because model `{}` was not found.",
+            route.route_id, route.model,
+        );
+        wait.owner_action = Some(format!(
+            "Correct the model in routes.toml and requalify route `{}`, or remove the route. Then run `swarm provider clear-hold {} --corrective-evidence configuration_updated`.",
+            route.route_id, hold.scope,
+        ));
+    }
+    super::coordination::sync_owner_wait_tx(tx, &format!("hold:{}", hold.scope), Some(&wait), now)
 }
 
 pub(super) fn close_hold_wait_tx(tx: &Transaction<'_>, scope: &str, now: i64) -> Result<()> {
@@ -219,7 +232,10 @@ pub(super) struct TaskTurnOutcome {
 }
 
 pub(super) enum TaskProviderTransition {
-    Held(String),
+    Held {
+        scope: String,
+        attempts: Vec<core::CommandScope>,
+    },
     ProbeSucceeded,
 }
 
@@ -303,8 +319,7 @@ fn record_task_hold_tx(
             ) && *at > now
                 && *at <= now.saturating_add(core::MAX_PROVIDER_RESET_HORIZON_MS)
         });
-    let next = (until.is_none() && kind != ProviderRestrictionKind::Auth)
-        .then(|| task_probe_at(now, 0, policy));
+    let next = (until.is_none() && !is_permanent(kind)).then(|| task_probe_at(now, 0, policy));
     let changed = tx
         .execute(
             "INSERT INTO provider_holds(scope,kind,retry_after,state,updated_at,held_since,
@@ -326,7 +341,7 @@ fn record_task_hold_tx(
     }
     let hold = get(tx, scope)?
         .ok_or_else(|| Error::new(ErrorCode::SourceIntegrity, "Task Hold disappeared"))?;
-    sync_hold_wait_tx(tx, &hold, now)?;
+    sync_hold_wait_tx(tx, &hold, Some(route), now)?;
     super::insert_daemon_event(tx, now, "provider.hold_updated", "provider", None, None, json!({
         "scope":scope,"kind":kind.as_str(),"source":source,"retry_after":until,"next_probe_at":next,
         "held_since":now,"task_route":true,
@@ -397,7 +412,10 @@ fn settle_task_provider_probe_tx(
     let transition = if lifted {
         TaskProviderTransition::ProbeSucceeded
     } else {
-        TaskProviderTransition::Held(hold.to_owned())
+        TaskProviderTransition::Held {
+            scope: hold.to_owned(),
+            attempts: vec![outcome.scope.clone()],
+        }
     };
     Ok(Change {
         value: Some(transition),
@@ -447,7 +465,7 @@ fn reschedule_task_probe_tx(
     )
     .map_err(sql_error)?;
     if let Some(provider_hold) = get(tx, hold)? {
-        sync_hold_wait_tx(tx, &provider_hold, now)?;
+        sync_hold_wait_tx(tx, &provider_hold, None, now)?;
     }
     super::insert_daemon_event(
         tx,
@@ -462,6 +480,7 @@ fn reschedule_task_probe_tx(
 
 pub(super) fn apply_task_turn_outcome_tx(
     tx: &Transaction<'_>,
+    seq: i64,
     outcome: &TaskTurnOutcome,
     policy: &core::api::ProbeDefinition,
     now: i64,
@@ -489,12 +508,7 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     };
-    let route: core::AcceptedRouteBinding = serde_json::from_str(&route).map_err(|_| {
-        Error::new(
-            ErrorCode::SourceIntegrity,
-            "Task Attempt route binding is invalid",
-        )
-    })?;
+    let route = decode_task_route(&route)?;
     let route_scope = route.scope()?;
     let trial: Option<String> = tx
         .query_row(
@@ -520,11 +534,11 @@ pub(super) fn apply_task_turn_outcome_tx(
                 ProviderRestrictionKind::Auth
                     | ProviderRestrictionKind::Quota
                     | ProviderRestrictionKind::RateLimit
+                    | ProviderRestrictionKind::ModelRemoved
             )
             && restriction.validate().is_ok()
     });
     let kind = if outcome.outcome == core::TurnOutcome::Failure
-        && outcome.origin.as_deref() != Some("provider")
         && outcome.provider_restriction.is_none()
     {
         let count: i64 = tx
@@ -555,20 +569,88 @@ pub(super) fn apply_task_turn_outcome_tx(
             events: Vec::new(),
         });
     };
-    let mut events = Vec::new();
-    events.extend(record_task_hold_tx(
-        tx,
-        &route_scope,
-        &route,
-        kind,
-        restriction,
-        policy,
-        now,
-    )?);
+    let event = record_task_hold_tx(tx, &route_scope, &route, kind, restriction, policy, now)?;
+    let mut attempts = vec![scope.clone()];
+    if kind == ProviderRestrictionKind::Breaker && event.is_some() {
+        attempts.extend(failed_task_turns_on_route(
+            tx,
+            &route,
+            &route_scope,
+            seq,
+            &scope.task,
+        )?);
+    }
     Ok(Change {
-        value: Some(TaskProviderTransition::Held(route_scope)),
-        events,
+        value: Some(TaskProviderTransition::Held {
+            scope: route_scope,
+            attempts,
+        }),
+        events: event.into_iter().collect(),
     })
+}
+
+fn decode_task_route(raw: &str) -> Result<core::AcceptedRouteBinding> {
+    serde_json::from_str(raw).map_err(|_| {
+        Error::new(
+            ErrorCode::SourceIntegrity,
+            "Task Attempt route binding is invalid",
+        )
+    })
+}
+
+// Earlier failures can belong to other live Tasks. Park only Attempts whose
+// current, applied turn has already failed on this exact route.
+fn failed_task_turns_on_route(
+    tx: &Transaction<'_>,
+    route: &core::AcceptedRouteBinding,
+    route_scope: &str,
+    seq: i64,
+    triggering_task: &str,
+) -> Result<Vec<core::CommandScope>> {
+    let mut statement = tx
+        .prepare_cached(
+            "SELECT json_extract(e.data,'$.scope'),a.route_binding_json
+             FROM tasks t
+             JOIN task_attempts a ON a.task_id=t.id AND a.gen=t.gen
+                AND a.attempt_id=t.current_attempt_id AND a.authorized_rev=t.rev
+             JOIN task_attempt_custody c ON c.attempt_id=a.attempt_id
+             JOIN events e ON e.seq=(
+                SELECT terminal.seq FROM events terminal INDEXED BY events_task_runtime_native
+                JOIN task_runtime_intents i ON i.op_id=terminal.runtime_id AND i.kind='start'
+                  AND i.task_id=t.id AND i.gen=t.gen AND i.attempt_id=a.attempt_id
+                WHERE terminal.task_id=t.id AND terminal.task_gen=t.gen
+                  AND terminal.attempt_id=a.attempt_id AND terminal.task_rev=t.rev
+                  AND terminal.kind='turn.completed' AND terminal.source='runtime'
+                  AND terminal.native_id IS NOT NULL AND terminal.current=1 AND terminal.seq<=?2
+                  AND json_extract(terminal.data,'$.turn_id')=c.turn_id
+                ORDER BY terminal.seq DESC LIMIT 1
+             )
+             WHERE t.id<>?3 AND t.status='running' AND a.status='running'
+               AND c.turn_start_state='applied'
+               AND json_extract(a.route_binding_json,'$.route_id')=?1
+               AND json_extract(e.data,'$.outcome')='failure'
+             ORDER BY t.id",
+        )
+        .map_err(sql_error)?;
+    let rows = statement
+        .query_map(params![route.route_id, seq, triggering_task], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sql_error)?;
+    let mut attempts = Vec::new();
+    for row in rows {
+        let (scope, binding) = row.map_err(sql_error)?;
+        let binding = decode_task_route(&binding)?;
+        if binding.scope()? == route_scope {
+            attempts.push(serde_json::from_str(&scope).map_err(|_| {
+                Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Committed Task turn scope is invalid",
+                )
+            })?);
+        }
+    }
+    Ok(attempts)
 }
 
 pub(super) fn record_task_provider_cursor_tx(tx: &Transaction<'_>, seq: i64) -> Result<()> {
@@ -2489,7 +2571,7 @@ fn record_restriction_tx(
         ],
     )
     .map_err(sql_error)?;
-    sync_hold_wait_tx(tx, &hold, now)?;
+    sync_hold_wait_tx(tx, &hold, None, now)?;
     Ok(Some(super::insert_daemon_event(
         tx,
         now,
