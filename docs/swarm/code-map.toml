@@ -1361,6 +1361,7 @@ edits = [
   { stage = 2, what = "Start recovery from committed Task export and runtime intents, using the same Store and existing process custody. Keep legacy provider Hold attribution at boot when migrating scopes.", refs = ["crates/eliot-daemon/src/daemon.rs:412", "crates/eliot-daemon/src/daemon.rs:448"], symbols = ["initialize_runtime"] },
   { stage = 3, what = "Replace the supervised tool-failure worker with Task detector consumption of committed scoped evidence. Keep ordinary Agent attention and start the Task controller over the existing scheduler and custody path.", refs = ["crates/eliot-daemon/src/daemon.rs:785-801", "crates/eliot-daemon/src/daemon.rs:841-859"], symbols = ["run_tool_failure_attention"] },
   { stage = 4, what = "Retain the Goal driver for legacy Agent Goals while the Task controller takes new folder Task completion and continuation.", refs = ["crates/eliot-daemon/src/daemon.rs:1023-1047"] },
+  { stage = 5, what = "run_project_checks из project_checks.rs (daemon.rs:1053) переходит в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/daemon.rs:1053"], symbols = ["run_project_checks"] },
 ]
 
 [[entry]]
@@ -1413,7 +1414,7 @@ target = "integrator.md"
 take = "скретч-воркдерево, merge, CAS fast-forward (703-840), изоляция упавших веток; добавить squash-обход first-parent"
 why = "кандидат и журнал интегратора (этап 4)"
 src = "migration"
-edits = [{ stage = 5, what = "CheckOutcome, run_argv_with_index и CheckEnvironment из project_checks.rs (git_integration.rs:534-551, 637-641) переходят в CheckRun этапа 5" }]
+edits = [{ stage = 5, what = "CheckOutcome, run_argv_with_index и CheckEnvironment из project_checks.rs (git_integration.rs:534-551, 637-641) переходят в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/git_integration.rs:538", "crates/eliot-daemon/src/git_integration.rs:545", "crates/eliot-daemon/src/git_integration.rs:549", "crates/eliot-daemon/src/git_integration.rs:555", "crates/eliot-daemon/src/git_integration.rs:641", "crates/eliot-daemon/src/git_integration.rs:642", "crates/eliot-daemon/src/git_integration.rs:645", "crates/eliot-daemon/src/git_integration.rs:1065", "crates/eliot-daemon/src/git_integration.rs:1169", "crates/eliot-daemon/src/git_integration.rs:1170", "crates/eliot-daemon/src/git_integration.rs:1212"], symbols = ["CheckOutcome", "run_argv_with_index", "CheckEnvironment"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/git_integration/custody.rs"
@@ -1781,6 +1782,7 @@ edits = [
   { stage = 3, what = "Move applicable RPC and command observations to fenced Task evidence. Retire legacy Rule/script diagnostic producers from the old counter.", refs = ["crates/eliot-daemon/src/router.rs:935", "crates/eliot-daemon/src/router.rs:1028", "crates/eliot-daemon/src/router.rs:2017", "crates/eliot-daemon/src/router.rs:5331", "crates/eliot-daemon/src/router.rs:8128", "crates/eliot-daemon/src/router.rs:8319", "crates/eliot-daemon/src/router.rs:8320"], symbols = ["note_rpc_failure", "note_command_submission", "note_rule_refusals", "note_rule_command_admission", "note_script_failure", "note_command_rejection"] },
   { stage = 4, what = "Remove folder-derived Agent launch authority for new briefs once both callers use Task source admission. Preserve ordinary Agent and manager authority.", refs = ["crates/eliot-daemon/src/router.rs:3618", "crates/eliot-daemon/src/router.rs:8808-8812"], symbols = ["authorize_submission_scope"] },
   { stage = 2, what = "Wire Task handlers through the registry and authenticated admission; keep fleet doctor and the non-Task Agent control boundary.", symbols = ["dispatch_rpc", "harness_doctor"] },
+  { stage = 5, what = "mod project_checks (router.rs:47), use run_project_checks (router.rs:81) и вызовы freeze_launch_goal (router.rs:3777) и validate_launch_inputs (router.rs:8775, 9502) уходят на этапе 5 вместе с удаляемым файлом", refs = ["crates/eliot-daemon/src/router.rs:47", "crates/eliot-daemon/src/router.rs:81", "crates/eliot-daemon/src/router.rs:3777", "crates/eliot-daemon/src/router.rs:8775", "crates/eliot-daemon/src/router.rs:9502"], symbols = ["project_checks", "run_project_checks", "freeze_launch_goal", "validate_launch_inputs"] },
 ]
 
 [[entry]]
@@ -1909,7 +1911,7 @@ fate = "delete"
 stage = 12
 why = "Та же замена, что для checkpoint_reads.rs: откат хода (reset к предыдущему) в operations.md, этап 12. Удаление на этапе 7 стоит раньше замены (migration.md)."
 src = "checked"
-edits = [{ stage = 7, what = "super::owner_inbox::check_binding (checkpoint_restore.rs:180) заменяется проверкой привязки Task на этапе 7" }]
+edits = [{ stage = 7, what = "super::owner_inbox::check_binding (checkpoint_restore.rs:180) заменяется проверкой привязки Task на этапе 7" }, { stage = 5, what = "workspace_check_lock из project_checks.rs (checkpoint_restore.rs:37) переходит в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/router/checkpoint_restore.rs:37"], symbols = ["workspace_check_lock"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/child_run.rs"
@@ -2127,7 +2129,7 @@ take = "цели переписать на Task; требование владе
 why = "этап 7: оставшиеся цели на Task"
 src = "checked"
 edits = [
-  { stage = 5, what = "wait_for_check_shutdown (goals.rs:677) и publish_goal_worktree_pass (goals.rs:1057) из project_checks.rs переходят в CheckRun этапа 5; backlog этапа 5 не назначает эти вызовы, см. лог" },
+  { stage = 5, what = "wait_for_check_shutdown (goals.rs:677) и publish_goal_worktree_pass (goals.rs:1057) из project_checks.rs переходят в CheckRun этапа 5; backlog этапа 5 не назначает эти вызовы, см. лог", refs = ["crates/eliot-daemon/src/router/goals.rs:742", "crates/eliot-daemon/src/router/goals.rs:745", "crates/eliot-daemon/src/router/goals.rs:1132"], symbols = ["wait_for_check_shutdown", "publish_goal_worktree_pass", "workspace_check_lock"] },
   { stage = 3, what = "Remove Goal-specific counter resets and failure notes when the Task detector replaces legacy repeat attention; retain procedural legacy Goal outcomes through drain.", refs = ["crates/eliot-daemon/src/router/goals.rs:365", "crates/eliot-daemon/src/router/goals.rs:529", "crates/eliot-daemon/src/router/goals.rs:573", "crates/eliot-daemon/src/router/goals.rs:1210", "crates/eliot-daemon/src/router/goals.rs:1283", "crates/eliot-daemon/src/router/goals.rs:1290", "crates/eliot-daemon/src/router/goals.rs:1303"], symbols = ["reset_goal_repeat_failures", "note_goal_failure"] },
   { stage = 3, what = "Extract verified result, independent check, retry and continuation semantics for Tasks from the Goal round and driver. Keep Goal reconciliation and audits for previously launched folders and ordinary Agent Goals.", refs = ["crates/eliot-daemon/src/router/goals.rs:674-708", "crates/eliot-daemon/src/router/goals.rs:1190-1313", "crates/eliot-daemon/src/router/goals.rs:1438-1483", "crates/eliot-daemon/src/router/goals.rs:1954-1970", "crates/eliot-daemon/src/router/goals.rs:2036-2045"], symbols = ["goal_round_with_cancellation", "real_goal_check", "run_goal_driver"] },
   { stage = 3, what = "Use the legacy check runner, bounded output, dirty-worktree evidence and continuation text as donors for checks and Task feedback. Keep legacy Goal checks for retained Agent callers.", refs = ["crates/eliot-daemon/src/router/goals.rs:228", "crates/eliot-daemon/src/router/goals.rs:2198", "crates/eliot-daemon/src/router/goals.rs:2271", "crates/eliot-daemon/src/router/goals.rs:2327", "crates/eliot-daemon/src/router/goals.rs:2445", "crates/eliot-daemon/src/router/goals.rs:2451"], symbols = ["real_goal_check", "goal_check_result", "task_work_present", "goal_continuation_text"] },
@@ -2212,6 +2214,7 @@ src = "checked"
 edits = [
   { stage = 0, what = "сохранить auth-hold preflight через harness_auth_applies, где external_route проверяется независимо от quota_readback", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:507"], symbols = ["harness_auth_applies"] },
   { stage = 4, what = "Remove the folder-only launch preparer after manual and scheduled folder sources switch together. Replace the new folder wait projection while keeping Agent arbitration, exact readback and existing route auth preflight.", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:224", "crates/eliot-daemon/src/router/launch_queue.rs:388-440", "crates/eliot-daemon/src/router/launch_queue.rs:440-542"], symbols = ["prepare_assignment_launch", "prepare_arbitrated_launch", "try_launch_intent_in_pass", "enqueue_launch"] },
+  { stage = 5, what = "validate_launch_inputs из project_checks.rs (launch_queue.rs:244) переходит в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/router/launch_queue.rs:244"], symbols = ["validate_launch_inputs"] },
 ]
 
 [[entry]]
@@ -2321,7 +2324,7 @@ target = "task-controller.md"
 take = "Retain manager lease operations and local project transfer."
 why = "These registry handlers dispatch manager get/claim/usage/release/launch and transfer to project-owned Store APIs."
 src = "checked"
-edits = [{ stage = 2, what = "Keep manager authority checks and transfer on the existing project epoch/revision path when folder automation moves.", refs = ["crates/eliot-daemon/src/router/project_assignment.rs:11", "crates/eliot-daemon/src/router/project_assignment.rs:131", "crates/eliot-daemon/src/router/project_assignment.rs:145", "crates/eliot-daemon/src/router/project_assignment.rs:178", "crates/eliot-daemon/src/router/project_assignment.rs:200", "crates/eliot-daemon/src/router/project_assignment.rs:215"], symbols = ["project_transfer", "project_assignment_get", "project_assignment_claim", "project_assignment_usage", "project_assignment_release", "project_assignment_launch"] }]
+edits = [{ stage = 2, what = "Keep manager authority checks and transfer on the existing project epoch/revision path when folder automation moves.", refs = ["crates/eliot-daemon/src/router/project_assignment.rs:11", "crates/eliot-daemon/src/router/project_assignment.rs:131", "crates/eliot-daemon/src/router/project_assignment.rs:145", "crates/eliot-daemon/src/router/project_assignment.rs:178", "crates/eliot-daemon/src/router/project_assignment.rs:200", "crates/eliot-daemon/src/router/project_assignment.rs:215"], symbols = ["project_transfer", "project_assignment_get", "project_assignment_claim", "project_assignment_usage", "project_assignment_release", "project_assignment_launch"] }, { stage = 5, what = "freeze_launch_goal из project_checks.rs (project_assignment.rs:50, 305) переходит в CheckRun этапа 5", refs = ["crates/eliot-daemon/src/router/project_assignment.rs:50", "crates/eliot-daemon/src/router/project_assignment.rs:305"], symbols = ["freeze_launch_goal"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/project_broadcast.rs"
@@ -2457,7 +2460,7 @@ target = "routing.md"
 take = "без изменений: событийный воркер переключения; вызывает context_notes::queue_handoff_task_card (switch.rs:842)"
 why = "reuse-map: оставить switch.rs (уже событийный)"
 src = "reuse-map"
-edits = [{ stage = 5, what = "freeze_launch_goal из project_checks.rs (switch.rs:767) переходит в CheckRun этапа 5; backlog этапа 5 не назначает этот вызов, см. лог" }]
+edits = [{ stage = 5, what = "freeze_launch_goal из project_checks.rs (switch.rs:767) переходит в CheckRun этапа 5; backlog этапа 5 не назначает этот вызов, см. лог", refs = ["crates/eliot-daemon/src/router/switch.rs:785"], symbols = ["freeze_launch_goal"] }]
 
 [[entry]]
 path = "crates/eliot-daemon/src/router/task_card.rs"
