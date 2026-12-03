@@ -72,6 +72,26 @@ impl Router {
         }
         let mut owner_peer = None;
         let authenticated = match kind {
+            "attempt" => {
+                let digest = eliot_core::api::inference::sha256_hex(credential.as_bytes());
+                let scope = self
+                    .inner
+                    .store
+                    .lock()
+                    .await
+                    .task_credential_scope(&digest)?;
+                if !self.inner.plugin_host.controls_task_attempt(&scope) {
+                    return Err(Error::new(
+                        ErrorCode::StaleGeneration,
+                        "Task Attempt has no live Runtime",
+                    ));
+                }
+                self.inner
+                    .secrets
+                    .lock_recover()
+                    .insert(credential.to_owned());
+                Ok((Principal::Attempt(scope, digest), payload))
+            }
             "memory_inference" => {
                 let client_id = auth
                     .get("client_id")
@@ -276,6 +296,7 @@ pub(super) fn authorize_rpc_method(
         Principal::Swarm(_) => Role::Swarm,
         Principal::MemoryInference { .. } => Role::MemoryInference,
         Principal::Agent { .. } => Role::Agent,
+        Principal::Attempt(..) => Role::Attempt,
         Principal::ProjectRule { .. } => Role::ProjectRule,
         Principal::Run { .. } => Role::Run,
     };
@@ -294,12 +315,16 @@ pub(super) fn authorize_rpc_method(
         Role::MemoryInference => "Memory credentials grant inference methods only",
         _ if memory_only => "inference requires a Memory principal",
         Role::Swarm => "Swarm service principals cannot invoke RPC methods",
+        _ if operation.is_some_and(|op| op.principals == [Role::Attempt]) => {
+            "method requires an authenticated Task Attempt"
+        }
         Role::Agent
             if operation.is_some_and(|op| op.principals == [Role::Owner] && !op.mutates) =>
         {
             "Owner-only read. For Agent-scoped information, use api.identity, who, or agent.get on yourself."
         }
         Role::Run => "Run credentials may call only command.get",
+        Role::Attempt => "method is outside the Task Attempt grant",
         Role::RemoteManager => "method is outside the remote manager grant",
         _ if operation.is_none() => return Ok(()),
         _ if operation.is_some_and(|op| op.handler == MethodHandler::ChildRun) => {
@@ -321,6 +346,7 @@ fn auth_fields_are_exact(auth: &serde_json::Map<String, Value>, kind: &str) -> b
         "owner" => &["kind", "credential"],
         "memory_inference" => &["kind", "client_id", "token_version", "credential"],
         "agent" => &["kind", "agent_id", "generation", "credential"],
+        "attempt" => &["kind", "credential"],
         "run" => &["kind", "run_command_id", "credential"],
         _ => return false,
     };

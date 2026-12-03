@@ -355,6 +355,7 @@ pub enum MethodPrincipal {
     Swarm,
     MemoryInference,
     Agent,
+    Attempt,
     ProjectRule,
     Run,
 }
@@ -430,6 +431,15 @@ macro_rules! swarm_methods {
             TaskGet: "task.get", $crate::api::TaskGetRequest => $crate::api::TaskGetResponse,
                 false, [Owner], false, 30, direct task_get(request),
                 "Read a current Store Task section with revision and digest-bound paging.", {"task_id":$crate::api::discovery::EXAMPLE_ID,"section":"task.md"};
+            TaskDone: "task.done", $crate::TaskFactRequest => $crate::TaskFactReceipt,
+                true, [Attempt], false, 30, direct task_fact(request, principal, name),
+                "Record a completion submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID};
+            TaskNote: "task.note", $crate::TaskFactRequest => $crate::TaskFactReceipt,
+                true, [Attempt], false, 30, direct task_fact(request, principal, name),
+                "Record a note submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Updated the setup section."};
+            TaskBlocked: "task.blocked", $crate::TaskFactRequest => $crate::TaskFactReceipt,
+                true, [Attempt], false, 30, direct task_fact(request, principal, name),
+                "Record a blocker submission for the authenticated Task Attempt.", {"id":$crate::api::discovery::EXAMPLE_ID,"text":"Waiting for the required input."};
             OwnerInbox: "owner.inbox", $crate::api::OwnerInboxRequest => $crate::api::OwnerInboxResponse,
                 false, [Owner], false, 30, direct owner_inbox(request, principal, current),
                 "Read the Owner decision queue and offered actions.", {};
@@ -536,13 +546,13 @@ macro_rules! swarm_methods {
                 true, [MemoryInference], false, 30, direct inference_release(request, principal),
                 "Fence publication and clean owned copies after backup classification.", {"id":$crate::api::discovery::EXAMPLE_ID,"call_id":$crate::api::discovery::EXAMPLE_ID,"disposition":"abandon_for_erasure","result_sha256":null,"backup_dependency":"no_backup_dependencies"};
             ApiMethods: "api.methods", $crate::api::discovery::MethodsRequest => $crate::api::discovery::MethodsResponse,
-                false, [Owner, Agent, RemoteManager], true, 30, direct methods(request, principal),
+                false, [Owner, Agent, RemoteManager, Attempt], true, 30, direct methods(request, principal),
                 "List/search callable canonical methods in bounded pages.", {"query":"mail", "limit":20};
             ApiHelp: "api.help", $crate::api::discovery::MethodHelpRequest => $crate::api::discovery::MethodHelpResponse,
-                false, [Owner, Agent, RemoteManager], true, 30, direct method_help(request, principal),
+                false, [Owner, Agent, RemoteManager, Attempt], true, 30, direct method_help(request, principal),
                 "Read compact DTO fields and an example; full schemas are opt-in.", {"method":"mail.send"};
             ApiIdentity: "api.identity", $crate::api::discovery::IdentityRequest => $crate::api::discovery::IdentityResponse,
-                false, [Owner, Agent, RemoteManager], true, 30, direct caller_identity(request, principal),
+                false, [Owner, Agent, RemoteManager, Attempt], true, 30, direct caller_identity(request, principal),
                 "Read your authenticated identity and allowed scopes, without credentials.", {};
             DaemonStatus: "daemon.status", $crate::api::DaemonStatusRequest => $crate::api::DaemonStatusResponse,
                 false, [Owner], false, 30, direct rpc_status(request),

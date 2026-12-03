@@ -5,16 +5,18 @@ use serde_json::Value;
 
 use crate::CommandScope;
 
-/// Private plugin wire input for a TaskAttempt start. It deliberately carries
-/// a Task command scope and no Agent identity or token. Initial business input
+/// Private plugin wire input for a TaskAttempt start. Initial business input
 /// is sent by a separate RPC after the native session id has been persisted.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskAttemptStartParams {
     pub scope: CommandScope,
     pub profile: Value,
     pub workspace: String,
     pub target_environment: Value,
+    pub task_credential: String,
+    pub task_data_root: String,
+    pub task_data_scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session: Option<TaskNativeSession>,
 }
@@ -25,6 +27,13 @@ impl TaskAttemptStartParams {
         if self.workspace.trim().is_empty()
             || !self.profile.is_object()
             || !self.target_environment.is_object()
+            || self.task_credential.len() != 52
+            || !self
+                .task_credential
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric())
+            || self.task_data_root.trim().is_empty()
+            || !crate::is_lowercase_hex(&self.task_data_scope, 64)
             || self
                 .native_session
                 .as_ref()

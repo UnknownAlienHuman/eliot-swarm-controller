@@ -102,6 +102,85 @@ impl CommandScope {
     }
 }
 
+/// Business input from the authenticated Attempt. The caller retains the
+/// operation ID for replay; the daemon supplies the Task and revision fence.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskFactRequest {
+    pub id: String,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
+pub struct TaskFactReceipt {
+    pub scope: CommandScope,
+    pub seq: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskFactKind {
+    Done,
+    Note,
+    Blocked,
+}
+
+impl TaskFactKind {
+    pub const fn method(self) -> &'static str {
+        match self {
+            Self::Done => "task.done",
+            Self::Note => "task.note",
+            Self::Blocked => "task.blocked",
+        }
+    }
+
+    pub const fn event(self) -> &'static str {
+        match self {
+            Self::Done => "task.done_submitted",
+            Self::Note => "task.note_submitted",
+            Self::Blocked => "task.blocked_submitted",
+        }
+    }
+}
+
+impl TaskFactRequest {
+    pub fn validate(&self, kind: TaskFactKind) -> Result<()> {
+        crate::validate_command_id(&self.id)?;
+        if self
+            .text
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
+            && kind != TaskFactKind::Done
+        {
+            return Err(Error::invalid_field("text", "nonblank Task submission"));
+        }
+        if self
+            .text
+            .as_deref()
+            .is_some_and(|text| text.len() > crate::limits::MAX_TEXT_BYTES || text.contains('\0'))
+        {
+            return Err(Error::invalid_field("text", "bounded Task submission"));
+        }
+        Ok(())
+    }
+}
+
+/// A native batch from an owned Task runtime. Transport custody supplies the
+/// runtime identity. The submitted scope is the frozen revision of the turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSourceBatch {
+    pub scope: CommandScope,
+    pub batch_id: String,
+    pub events: Vec<crate::NativeEvent>,
+    pub cursor: Option<String>,
+}
+
+/// The earned source identity fixes one local pending receipt per Runtime.
+pub fn task_source_pending_name(runtime_id: &str) -> String {
+    let key = crate::api::inference::sha256_hex(runtime_id.as_bytes());
+    format!("task-source-{key}.pending")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptRole {

@@ -171,6 +171,7 @@ pub(crate) async fn run_mcp(
     McpArgs {
         http,
         require_agent,
+        require_attempt,
         port,
         public_url,
         managed_child,
@@ -178,10 +179,16 @@ pub(crate) async fn run_mcp(
     data_dir: PathBuf,
     json_output: bool,
 ) -> Result<u8, Failure> {
-    if require_agent && http {
+    if (require_agent || require_attempt) && http {
         return Err(Failure::new(
             2,
-            "--require-agent is only valid with MCP stdio",
+            "--require-agent and --require-attempt are only valid with MCP stdio",
+        ));
+    }
+    if require_agent && require_attempt {
+        return Err(Failure::new(
+            2,
+            "--require-agent and --require-attempt are mutually exclusive",
         ));
     }
     if json_output {
@@ -197,7 +204,7 @@ pub(crate) async fn run_mcp(
                 "--port, --public-url and --managed-child require --http",
             ));
         }
-        mcp::run_stdio(data_dir, require_agent)
+        mcp::run_stdio(data_dir, require_agent, require_attempt)
             .await
             .map_err(Failure::new_from_message)?;
         return Ok(0);
