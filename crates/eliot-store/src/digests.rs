@@ -322,41 +322,6 @@ pub(super) fn follow_project_transfer(
 }
 
 impl Store {
-    /// Return the aggregate parent that still owns a terminal Task child.
-    ///
-    /// This is deliberately a committed, read-only lookup: the event that
-    /// wakes the controller may be delayed or may carry an older child
-    /// revision, so the current Task row is authoritative. Membership is
-    /// checked against the parent's retained `{task_id, rev, criteria}`
-    /// entries by task id; the controller's later aggregate evaluation owns
-    /// the exact revision and dependency checks.
-    pub fn task_aggregate_parent_for_child(&self, child_id: &str) -> Result<Option<String>> {
-        self.ensure_committed_reads()?;
-        self.connection
-            .prepare_cached(
-                "SELECT parent.id
-                 FROM tasks child
-                 JOIN tasks parent ON parent.id = child.parent
-                 WHERE child.id = ?1
-                   AND child.status IN ('done', 'cancelled')
-                   AND parent.mode = 'aggregate'
-                   AND parent.status = 'held'
-                   AND parent.plan_ready = 1
-                   AND parent.plan_pending_id IS NULL
-                   AND (parent.held_reason = 'children'
-                        OR (parent.held_reason = 'blocked:owner_stop'
-                            AND parent.held_reason_before = 'children'))
-                   AND EXISTS (
-                       SELECT 1 FROM json_each(parent.children) member
-                       WHERE json_extract(member.value, '$.task_id') = child.id
-                   )",
-            )
-            .map_err(sql_error)?
-            .query_row([child_id], |row| row.get(0))
-            .optional()
-            .map_err(sql_error)
-    }
-
     /// Recheck an exact completion recipient under the daemon Store writer.
     pub fn closed_completion_parent_eligible(&self, agent: &str, generation: i64) -> Result<bool> {
         let agent = parse_agent_id(agent)?;

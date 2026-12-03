@@ -2,18 +2,43 @@ use super::{
     args::{TaskArgs, TaskCommand, TaskDoneArgs, TaskFactArgs},
     support::{Failure, load_text, mutate_and_print, mutation_id, print_value, read_and_print},
 };
+use eliot_core::api::discovery::Checked;
 use eliot_core::api::{
     TaskBudgetApproveRequest, TaskBudgetGetRequest, TaskBudgetView, TaskCancelRequest,
     TaskControlResponse, TaskCreateRequest, TaskDefinition, TaskEditRequest,
     TaskGateDecisionRequest, TaskGateGetRequest, TaskGateGetResponse, TaskGetRequest,
-    TaskGetResponse, TaskInfraFixedRequest, TaskListRequest, TaskListResponse,
-    TaskMutationResponse, TaskResumeRequest, TaskStopRequest,
+    TaskGetResponse, TaskInfraFixedRequest, TaskInterruptRequest, TaskListRequest,
+    TaskListResponse, TaskMutationResponse, TaskResumeRequest, TaskSteerRequest, TaskStopRequest,
+    TaskTurnControlGetRequest, TaskTurnControlReceipt, TaskTurnControlState,
 };
 use eliot_core::{TaskFactKind, TaskFactReceipt, TaskFactRequest};
 use std::path::PathBuf;
 
 fn fact_text(text: Option<String>, text_file: Option<PathBuf>) -> Result<Option<String>, Failure> {
     load_text(text, text_file.as_deref())
+}
+
+async fn submit_turn_control<R: Checked<Reply = TaskTurnControlReceipt>>(
+    data_dir: &std::path::Path,
+    json_output: bool,
+    request: &R,
+) -> Result<u8, Failure> {
+    request.check().map_err(Failure::for_mutation)?;
+    let receipt: TaskTurnControlReceipt = super::support::call_typed(data_dir, R::METHOD, request)
+        .await
+        .map_err(Failure::for_mutation)?;
+    request
+        .check_reply(&receipt)
+        .map_err(Failure::invalid_response)?;
+    let exit_code = match receipt.state {
+        TaskTurnControlState::Applied => 0,
+        TaskTurnControlState::Refused | TaskTurnControlState::Unsupported => 3,
+        TaskTurnControlState::Unknown => 4,
+    };
+    let result = serde_json::to_value(receipt)
+        .map_err(|_| Failure::new(4, "Task turn control response is invalid"))?;
+    print_value(&result, json_output);
+    Ok(exit_code)
 }
 
 async fn submit_fact(
@@ -283,6 +308,48 @@ async fn run_command(
                 TaskControlResponse
             )
         }
+        TaskCommand::Steer {
+            task_id,
+            text,
+            expected_rev,
+            generation,
+            attempt_id,
+        } => {
+            let request = TaskSteerRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+                r#gen: generation,
+                attempt_id,
+                text,
+            };
+            submit_turn_control(&data_dir, json_output, &request).await
+        }
+        TaskCommand::Interrupt {
+            task_id,
+            expected_rev,
+            generation,
+            attempt_id,
+        } => {
+            let request = TaskInterruptRequest {
+                id: required_id()?,
+                task_id,
+                expected_rev,
+                r#gen: generation,
+                attempt_id,
+            };
+            submit_turn_control(&data_dir, json_output, &request).await
+        }
+        TaskCommand::TurnControl { task_id, op_id } => {
+            let request = TaskTurnControlGetRequest { task_id, op_id };
+            read_and_print!(
+                &data_dir,
+                json_output,
+                "task.turn_control.get",
+                request,
+                TaskTurnControlReceipt
+            )
+        }
         TaskCommand::InfraFixed {
             task_id,
             expected_rev,
@@ -361,7 +428,11 @@ async fn run_command(
             )
         }
         TaskCommand::List { limit, after } => {
-            let request = TaskListRequest { limit, after };
+            let request = TaskListRequest {
+                limit,
+                after,
+                project_id: None,
+            };
             read_and_print!(
                 &data_dir,
                 json_output,

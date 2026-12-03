@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 pub const MAX_TASK_DEFINITION_BYTES: usize = crate::limits::MAX_FRAME_BYTES / 4;
 pub const MAX_TASK_LIST_ROWS: usize = 100;
 pub const MAX_TASK_DEFINITION_ITEMS: usize = 64;
+const MAX_TASK_TITLE_BYTES: usize = 160;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -207,6 +208,202 @@ pub struct TaskResumeRequest {
     pub id: String,
     pub task_id: String,
     pub expected_rev: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSteerRequest {
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub r#gen: i64,
+    pub attempt_id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskInterruptRequest {
+    pub id: String,
+    pub task_id: String,
+    pub expected_rev: i64,
+    pub r#gen: i64,
+    pub attempt_id: String,
+}
+
+impl TaskSteerRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope())?;
+        validate_task_steer_text(&self.text)
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope != self.scope() {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+
+    pub fn scope(&self) -> crate::CommandScope {
+        task_turn_scope(
+            &self.id,
+            &self.task_id,
+            self.expected_rev,
+            self.r#gen,
+            &self.attempt_id,
+        )
+    }
+}
+
+impl TaskInterruptRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope())
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope != self.scope() {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+
+    pub fn scope(&self) -> crate::CommandScope {
+        task_turn_scope(
+            &self.id,
+            &self.task_id,
+            self.expected_rev,
+            self.r#gen,
+            &self.attempt_id,
+        )
+    }
+}
+
+fn validate_task_turn_scope(scope: &crate::CommandScope) -> Result<()> {
+    validate_task_control_request(&scope.op_id, &scope.task, scope.rev)?;
+    validate_ulid(&scope.attempt_id)?;
+    scope.validate()
+}
+
+fn validate_task_steer_text(text: &str) -> Result<()> {
+    if !valid_text(text) || text.len() > crate::limits::MAX_TEXT_BYTES {
+        return Err(Error::invalid_field("text", "nonblank bounded steer text"));
+    }
+    Ok(())
+}
+
+fn task_turn_scope(
+    id: &str,
+    task_id: &str,
+    rev: i64,
+    generation: i64,
+    attempt_id: &str,
+) -> crate::CommandScope {
+    crate::CommandScope {
+        op_id: id.to_owned(),
+        task: task_id.to_owned(),
+        rev,
+        r#gen: generation,
+        attempt_id: attempt_id.to_owned(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnControlGetRequest {
+    pub task_id: String,
+    pub op_id: String,
+}
+
+impl TaskTurnControlGetRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_ulid(&self.task_id)?;
+        validate_ulid(&self.op_id)
+    }
+
+    pub fn validate_response(&self, reply: &TaskTurnControlReceipt) -> Result<()> {
+        if reply.scope.task != self.task_id || reply.scope.op_id != self.op_id {
+            return Err(invalid_reply());
+        }
+        reply.validate()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTurnControlState {
+    Applied,
+    Refused,
+    Unsupported,
+    Unknown,
+}
+
+/// The original operation and captured turn stay addressable after the Task moves on.
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnControlReceipt {
+    pub scope: crate::CommandScope,
+    pub turn_id: String,
+    pub state: TaskTurnControlState,
+    pub terminal_outcome: Option<crate::TurnOutcome>,
+}
+
+impl TaskTurnControlReceipt {
+    fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope)?;
+        validate_native_turn_id(&self.turn_id)
+    }
+
+    pub fn native_id(&self) -> String {
+        format!("task-turn-control:{}", self.scope.op_id)
+    }
+
+    pub fn source_data(&self) -> Result<serde_json::Value> {
+        let receipt = serde_json::to_value(self)
+            .map_err(|_| Error::new(ErrorCode::Internal, "Task turn receipt encoding failed"))?;
+        Ok(serde_json::json!({"code": "task_turn_control_receipt", "receipt": receipt}))
+    }
+}
+
+/// Runtime-only command. The daemon captures the native turn in Store before dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskTurnCommand {
+    pub scope: crate::CommandScope,
+    pub runtime_id: String,
+    pub turn_id: String,
+    pub action: TaskTurnAction,
+}
+
+impl TaskTurnCommand {
+    pub fn validate(&self) -> Result<()> {
+        validate_task_turn_scope(&self.scope)?;
+        validate_ulid(&self.runtime_id)?;
+        validate_native_turn_id(&self.turn_id)?;
+        if let TaskTurnAction::Steer { text } = &self.action {
+            validate_task_steer_text(text)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TaskTurnAction {
+    Steer { text: String },
+    Interrupt,
+}
+
+fn validate_native_turn_id(turn_id: &str) -> Result<()> {
+    if !valid_text(turn_id)
+        || turn_id.len() > crate::limits::MAX_COMMAND_ID_BYTES
+        || turn_id.chars().any(char::is_control)
+    {
+        return Err(Error::invalid_field(
+            "turn_id",
+            "bounded native turn identity",
+        ));
+    }
+    Ok(())
 }
 
 /// Readback for a Task owner control, including admission queued behind integration.
@@ -1107,6 +1304,9 @@ pub struct TaskListRequest {
     pub limit: usize,
     #[serde(default)]
     pub after: Option<String>,
+    /// Limit the page to this registered Project and include Task titles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 const fn default_list_limit() -> usize {
@@ -1130,6 +1330,8 @@ pub struct TaskSummary {
     pub plan_ready: bool,
     pub exported_rev: Option<i64>,
     pub export_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
@@ -1140,6 +1342,14 @@ pub struct TaskListResponse {
 }
 
 impl TaskSummary {
+    pub fn set_title(&mut self, goal: &str, policy: &crate::SecretPolicy) {
+        let title = policy.redact_bounded(goal, MAX_TASK_TITLE_BYTES);
+        self.title = title
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.trim().to_owned());
+    }
+
     fn validate(&self) -> Result<()> {
         if validate_ulid(&self.task_id).is_err()
             || (!self.project_id.is_empty()
@@ -1151,6 +1361,10 @@ impl TaskSummary {
             || self
                 .exported_rev
                 .is_some_and(|rev| rev < 1 || rev > self.rev)
+            || self
+                .title
+                .as_ref()
+                .is_some_and(|title| !valid_text(title) || title.len() > MAX_TASK_TITLE_BYTES)
         {
             return Err(invalid_reply());
         }
@@ -1169,11 +1383,25 @@ impl TaskListRequest {
         if let Some(after) = &self.after {
             validate_ulid(after)?;
         }
+        if self
+            .project_id
+            .as_ref()
+            .is_some_and(|project| !valid_text(project) || project.len() > 256)
+        {
+            return Err(Error::invalid_field(
+                "project_id",
+                "nonblank registered Project ID",
+            ));
+        }
         Ok(())
     }
 
     pub fn validate_response(&self, reply: &TaskListResponse) -> Result<()> {
         if reply.tasks.len() > self.limit
+            || self
+                .project_id
+                .as_ref()
+                .is_some_and(|project| reply.tasks.iter().any(|task| &task.project_id != project))
             || !reply
                 .tasks
                 .windows(2)
@@ -1227,7 +1455,7 @@ fn valid_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskGetResponse {
     pub task: TaskSummary,
@@ -1235,11 +1463,44 @@ pub struct TaskGetResponse {
     pub attempt: Option<crate::TaskAttempt>,
     #[serde(default)]
     pub claim_blocker: Option<crate::ClaimBlocker>,
+    /// Included only for the `detail` section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<TaskDetailState>,
     pub section: String,
     pub content_digest: String,
     pub offset: usize,
     pub text: String,
     pub next_offset: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskDetailState {
+    pub budget: TaskBudgetView,
+    pub gate: Option<TaskGateView>,
+    pub stop: Option<TaskStopView>,
+    pub wait: Option<super::OwnerWait>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStopStatus {
+    Planned,
+    Sending,
+    Unknown,
+    Applied,
+    Refused,
+    ConfirmedAbsent,
+    Superseded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, JsonSchema, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopView {
+    pub scope: crate::CommandScope,
+    pub status: TaskStopStatus,
+    pub reason: Option<String>,
+    pub proof_at_ms: Option<i64>,
 }
 
 /// Provenance for a report result.
@@ -1336,6 +1597,7 @@ impl TaskGetRequest {
         if !(matches!(
             self.section.as_str(),
             "task.md"
+                | "detail"
                 | "definition"
                 | "request"
                 | "goal"
@@ -1366,6 +1628,41 @@ impl TaskGetRequest {
 
     pub fn validate_response(&self, reply: &TaskGetResponse) -> Result<()> {
         reply.task.validate()?;
+        if (self.section == "detail") != reply.detail.is_some() {
+            return Err(invalid_reply());
+        }
+        if let Some(detail) = &reply.detail {
+            TaskBudgetGetRequest {
+                task_id: self.task_id.clone(),
+            }
+            .validate_response(&detail.budget)?;
+            TaskGateGetRequest {
+                task_id: self.task_id.clone(),
+            }
+            .validate_response(&TaskGateGetResponse {
+                gate: detail.gate.clone(),
+            })?;
+            if detail.budget.rev != reply.task.rev
+                || detail.budget.status != reply.task.status
+                || detail.gate.as_ref().is_some_and(|gate| {
+                    gate.rev != reply.task.rev || gate.r#gen != reply.task.r#gen
+                })
+                || detail.stop.as_ref().is_some_and(|stop| {
+                    stop.scope.validate().is_err()
+                        || stop.scope.task != self.task_id
+                        || stop.scope.rev > reply.task.rev
+                        || reply.attempt.as_ref().map_or(
+                            stop.scope.r#gen != reply.task.r#gen,
+                            |attempt| {
+                                stop.scope.attempt_id != attempt.id
+                                    || stop.scope.r#gen != attempt.r#gen
+                            },
+                        )
+                })
+            {
+                return Err(invalid_reply());
+            }
+        }
         if reply.task.task_id != self.task_id
             || reply
                 .attempt

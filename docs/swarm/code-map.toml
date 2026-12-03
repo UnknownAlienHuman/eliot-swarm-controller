@@ -4543,6 +4543,15 @@ why = "The Task owner records the same control receipt for live calls and recove
 src = "checked"
 
 [[entry]]
+path = "crates/eliot-store/src/task_attempts/turn_control.rs"
+fate = "keep"
+stage = 7
+target = "runtime.md"
+take = "Bind live Task controls to the current Attempt, Runtime and native turn at admission."
+why = "The original control receipt is read through the existing Task admission and Runtime evidence."
+src = "checked"
+
+[[entry]]
 path = "crates/eliot-store/src/schema.rs"
 fate = "rewrite"
 stage = 7
@@ -6467,6 +6476,15 @@ take = "Use exact Gate decisions and individual outcomes in the existing bulk co
 edits = [
   { stage = 7, what = "Use exact Gate decisions and individual outcomes in the existing bulk confirmation.", refs = ["apps/swarm-desktop/src/ui/dialog_ui.rs:177", "apps/swarm-desktop/src/ui/dialog_ui.rs:181"] },
 ]
+
+[[entry]]
+path = "apps/swarm-desktop/src/ui/task_ui.rs"
+fate = "keep"
+stage = 7
+src = "checked"
+target = "cli-mcp.md"
+take = "Open and refresh the exact Task through the committed detail read."
+why = "Read the committed Task in one Fluent detail route shared by the Project and Owner Inbox."
 
 [[entry]]
 path = "crates/eliot-store/src/task_integration/merge_gate.rs"

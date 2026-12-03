@@ -73,9 +73,19 @@ const REVEAL_RETRY_MS: u64 = 16;
 const CATALOG_RETRY_MS: u64 = 10_000;
 
 #[derive(Clone, Debug)]
+pub(super) enum AdmittedLaunch {
+    Agent(Box<LaunchOutcome>),
+    Task {
+        task_id: String,
+        goal: Option<client::LaunchGoal>,
+        launch_rev: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub(super) enum LaunchMsg {
     LaunchRequested,
-    LaunchSubmitted(MutationResult<LaunchOutcome>),
+    LaunchSubmitted(MutationResult<AdmittedLaunch>),
     ProfilesListed(Fallible<ProfileListResponse>),
     /// `routing.preview` for the default role.
     PreviewLoaded(Box<Fallible<eliot_core::RoutingDecision>>),
@@ -1611,7 +1621,21 @@ impl DesktopApp {
                     goal.clone(),
                 )
                 .await?;
-                Ok(LaunchOutcome {
+                if let Some(receipt) = reply.outcome.as_ref().and_then(|value| value.get("task")) {
+                    let task: eliot_core::api::TaskMutationResponse =
+                        serde_json::from_value(receipt.clone()).map_err(|_| {
+                            eliot_core::Error::new(
+                                ErrorCode::Unknown,
+                                "Invalid Task launch receipt",
+                            )
+                        })?;
+                    return Ok(AdmittedLaunch::Task {
+                        task_id: task.task_id,
+                        goal,
+                        launch_rev,
+                    });
+                }
+                Ok(AdmittedLaunch::Agent(Box::new(LaunchOutcome {
                     // Admitted without an Agent id: the outcome is
                     // unknown, so the id is kept for a same-id retry.
                     agent: reply.agent.clone().ok_or_else(|| {
@@ -1627,14 +1651,14 @@ impl DesktopApp {
                     goal,
                     launch_rev,
                     submitted,
-                })
+                })))
             })))
         });
     }
 
     fn launch_submitted(
         &mut self,
-        outcome: MutationResult<LaunchOutcome>,
+        outcome: MutationResult<AdmittedLaunch>,
         context: &ComponentContext<Self>,
     ) {
         // Keyboard focus goes back to the composer (no-op while it is unbound).
@@ -1647,19 +1671,23 @@ impl DesktopApp {
         );
         let starting = self.launch.starting.take();
         match outcome {
-            Ok(outcome) => {
+            Ok(AdmittedLaunch::Task {
+                task_id,
+                goal,
+                launch_rev,
+            }) => {
+                self.clear_admitted_launch_draft(launch_rev, &goal);
+                self.set_status(format!("Task {task_id} admitted."));
+                self.shell_update(
+                    ShellMsg::Task(super::task_ui::TaskMsg::Open(task_id)),
+                    context,
+                );
+            }
+            Ok(AdmittedLaunch::Agent(outcome)) => {
                 let label = starting.map(|(_, label)| label);
                 // The first prompt rode the launch admission; it is never
                 // sent again. Clear only the submitted draft.
-                let mut drafts = self.chat.drafts.borrow_mut();
-                if drafts.launch_rev() == outcome.launch_rev {
-                    drafts.clear_launch();
-                }
-                drop(drafts);
-                // The Goal fields rode the admission too.
-                if outcome.goal.is_some() && self.launch.goal == outcome.goal {
-                    self.launch.goal = None;
-                }
+                self.clear_admitted_launch_draft(outcome.launch_rev, &outcome.goal);
                 if let Some(linked) = outcome.linked_command.clone() {
                     self.chat.pending_local =
                         Some((outcome.agent.clone(), linked.clone(), outcome.text.clone()));
@@ -1935,6 +1963,16 @@ impl DesktopApp {
     /// A start that did not go through gives its text back to the composer
     /// (with the same draft revision, so a retry reuses the mutation id),
     /// unless the owner already typed something new.
+    fn clear_admitted_launch_draft(&mut self, launch_rev: u64, goal: &Option<client::LaunchGoal>) {
+        let mut drafts = self.chat.drafts.borrow_mut();
+        if drafts.launch_rev() == launch_rev {
+            drafts.clear_launch();
+        }
+        if goal.is_some() && &self.launch.goal == goal {
+            self.launch.goal = None;
+        }
+    }
+
     fn restore_launch_text(&mut self, starting: Option<(String, String)>) {
         if let Some((text, _)) = starting {
             self.chat.drafts.borrow_mut().restore_launch(text);

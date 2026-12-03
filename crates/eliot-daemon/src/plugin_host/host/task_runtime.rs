@@ -12,9 +12,12 @@ use eliot_core::{
     CommandScope, Error, ErrorCode, ProcessIdentity, Result, RuntimeDeadlines, SecretPolicy,
     TaskAttemptInitialSendParams, TaskAttemptStartParams, TaskNativeSession, TaskRevisionAck,
     TaskRevisionChangedParams, TaskSendConfig,
-    api::{RouteExecutableIdentity, RouteQualificationBinding},
+    api::{
+        RouteExecutableIdentity, RouteQualificationBinding, TaskTurnAction, TaskTurnControlReceipt,
+    },
 };
 use eliot_plugin::sync::LockExt;
+use eliot_store::TaskTurnAdmission;
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -134,6 +137,78 @@ impl PluginHost {
                 "Task runtime plugin is not retained for this ExecutionScope",
             )
         })
+    }
+
+    pub(crate) async fn dispatch_task_turn_control(
+        &self,
+        admission: &TaskTurnAdmission,
+        action: TaskTurnAction,
+    ) -> Result<()> {
+        let scope = &admission.receipt.scope;
+        let endpoint = self
+            .state
+            .running
+            .lock_recover()
+            .task(&scope.execution_scope())
+            .filter(|entry| entry.identity == admission.identity)
+            .map(|entry| entry.endpoint.clone())
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorCode::StaleGeneration,
+                    "The original Task Runtime is no longer attached",
+                )
+            })?;
+        let command = admission.command(action);
+        command.validate()?;
+        let params = serde_json::to_value(command).map_err(|_| {
+            Error::new(
+                ErrorCode::Internal,
+                "Task turn control could not be encoded",
+            )
+        })?;
+        tokio::time::timeout(
+            super::RPC_DEADLINE + super::STOP_GRACE,
+            endpoint.call_task_effect(scope, &scope.op_id, "task.turn_control", params),
+        )
+        .await
+        .map_err(|_| {
+            Error::new(
+                ErrorCode::Unknown,
+                "Task turn control reply expired. Read the original operation.",
+            )
+        })??;
+        Ok(())
+    }
+
+    pub(crate) async fn read_task_turn_journal(
+        &self,
+        admission: &TaskTurnAdmission,
+    ) -> Result<Option<TaskTurnControlReceipt>> {
+        let Some(journal) =
+            open_runtime_journal(&self.state.data_root, (&admission.runtime).into(), false).await?
+        else {
+            return Ok(None);
+        };
+        let native_id = admission.receipt.native_id();
+        let original = &admission.receipt.scope;
+        for (_, _, batch) in journal.pending().await? {
+            let eliot_plugin::peer::journal::Batch::Task(batch) = batch else {
+                return Err(Error::new(
+                    ErrorCode::SourceIntegrity,
+                    "Task Runtime journal contains an unrelated source",
+                ));
+            };
+            if batch.scope.execution_scope() == original.execution_scope()
+                && batch.scope.rev == original.rev
+                && let Some(event) = batch
+                    .events
+                    .iter()
+                    .find(|event| event.kind == "turn.notice" && event.native_id == native_id)
+            {
+                return admission.decode_source_receipt(&event.data).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) async fn check_task_effort(&self, scope: &CommandScope, effort: &str) -> Result<()> {

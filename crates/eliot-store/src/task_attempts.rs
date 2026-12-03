@@ -14,6 +14,7 @@ pub(crate) use analysis::accepted_code_review_on;
 mod detector;
 mod infra;
 mod owner_control;
+mod turn_control;
 pub(crate) use analysis::enter_task_analysis_tx;
 pub use analysis::{TaskAnalysisAdmission, TaskAnalysisRoute};
 pub(super) use detector::record_task_turn_observation_tx;
@@ -34,6 +35,8 @@ use eliot_core::{
 };
 pub use infra::TaskInfraProbe;
 use serde::{Deserialize, Serialize};
+pub use turn_control::TaskTurnAdmission;
+pub(super) use turn_control::validate_turn_control_fact;
 
 impl Store {
     pub fn task_configure_effort(
@@ -6273,6 +6276,39 @@ impl Store {
             }
             Ok(Change { value,events })
         })
+    }
+
+    pub fn task_current_stop(&self, task: &str) -> Result<Option<core::api::TaskStopView>> {
+        self.ensure_committed_reads()?;
+        let choice: Option<(String, core::api::TaskStopStatus, Option<String>, Option<i64>)> =
+            self.connection.query_row(
+                "SELECT i.scope_json,i.state,i.reason,
+                        CASE WHEN i.state='applied' THEN json_extract(c.stop_proof_json,'$.observed_at_ms') END
+                 FROM tasks t JOIN task_runtime_intents i ON i.task_id=t.id AND i.kind='stop'
+                 LEFT JOIN task_attempt_custody c ON c.task_id=i.task_id AND c.gen=i.gen AND c.attempt_id=i.attempt_id
+                 WHERE t.id=?1 AND (
+                   i.attempt_id=t.current_attempt_id
+                   OR (t.current_attempt_id IS NULL AND i.gen=t.gen))
+                 ORDER BY i.created_at DESC,i.op_id DESC LIMIT 1",
+                [task],
+                |row| Ok((row.get(0)?, read_task_enum(row, 1)?, row.get(2)?, row.get(3)?)),
+            ).optional().map_err(sql_error)?;
+        choice
+            .map(|(scope, status, reason, proof_at_ms)| {
+                let scope = serde_json::from_str(&scope).map_err(|_| {
+                    Error::new(
+                        ErrorCode::SourceIntegrity,
+                        "Stored Task Stop scope is invalid",
+                    )
+                })?;
+                Ok(core::api::TaskStopView {
+                    scope,
+                    status,
+                    reason: TaskIntentReason::read(reason)?.reason,
+                    proof_at_ms,
+                })
+            })
+            .transpose()
     }
 
     /// Return the current normalized Attempt and only the blocker receipt that

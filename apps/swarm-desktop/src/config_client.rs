@@ -39,8 +39,9 @@ use eliot_core::api::{
     RetentionView, RoutingPreviewRequest, RoutingPreviewResponse, RuleListEntry, RuleListRequest,
     RuleListResponse, ScriptListRequest, ScriptListResponse, ScriptReadRequest, ScriptReadResponse,
     ScriptSaveRequest, ScriptSaveResponse, SettingsReadResponse, SettingsSaveRequest,
-    SettingsSaveResponse, TaskGetRequest, TaskGetResponse, TimerRunRequest, WorkspaceListRequest,
-    WorkspaceListResponse, discovery::ProjectListViewRequest,
+    SettingsSaveResponse, TaskGetRequest, TaskGetResponse, TaskListRequest, TaskListResponse,
+    TimerRunRequest, WorkspaceListRequest, WorkspaceListResponse,
+    discovery::ProjectListViewRequest,
 };
 use eliot_core::{Command, Error, Result, RoutingDecision};
 use serde_json::Value;
@@ -611,6 +612,37 @@ pub async fn get_task(data_dir: &Path, task_id: &str) -> Result<TaskGetResponse>
         offset: None,
     };
     crate::client::call(data_dir, &request).await
+}
+
+pub async fn task_detail(data_dir: &Path, task_id: String) -> Result<TaskGetResponse> {
+    crate::client::call(
+        data_dir,
+        &TaskGetRequest {
+            task_id,
+            section: "detail".to_owned(),
+            rev: None,
+            content_digest: None,
+            offset: None,
+        },
+    )
+    .await
+}
+
+pub async fn project_tasks(
+    data_dir: &Path,
+    project_id: String,
+    after: Option<String>,
+    limit: usize,
+) -> Result<TaskListResponse> {
+    crate::client::call(
+        data_dir,
+        &TaskListRequest {
+            limit,
+            after,
+            project_id: Some(project_id),
+        },
+    )
+    .await
 }
 
 /// One approved rule source file and its byte revision (`rule.read`).
